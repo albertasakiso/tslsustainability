@@ -39,6 +39,8 @@ import {
   X,
 } from 'lucide-react';
 import { supabase, subscribeToTableChanges } from '../../lib/supabase';
+import { useCms } from '../../context/CmsContext';
+import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import { AdminContext, type AdminDensity } from '../../components/admin/AdminContext';
 import {
   AdminBackToTop,
@@ -283,8 +285,16 @@ const ROUTE_TITLES: Record<string, string> = {
 const DENSITY_STORAGE_KEY = 'tsl_admin_density';
 
 export default function AdminRouter() {
+  const { settings } = useCms();
+  const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
+  const brandName = settings.org_name || 'TSL Sustainability';
   const location = useLocation();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
+  const setScrollContainerNode = useCallback((node: HTMLDivElement | null) => {
+    scrollContainerRef.current = node;
+    setScrollElement(node);
+  }, []);
 
   const [authLoading, setAuthLoading] = useState(true);
   const [actor, setActor] = useState<AdminActor | null>(null);
@@ -465,6 +475,10 @@ export default function AdminRouter() {
   }, [location.pathname, location.search]);
 
   useEffect(() => {
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  }, [normalizedPath]);
+
+  useEffect(() => {
     if (!mobileMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -629,7 +643,14 @@ export default function AdminRouter() {
     return (
       <div className="min-h-dvh bg-[#FAFBF9] flex items-center justify-center p-6">
         <div className="bg-white border border-slate-200 rounded-2xl px-8 py-6 shadow-sm text-center space-y-3">
-          <div className="w-8 h-8 border-2 border-[#0C6460] border-t-transparent rounded-full motion-safe:animate-spin mx-auto" />
+          <img
+            src={brandLogoUrl}
+            alt={brandName}
+            width={44}
+            height={44}
+            className="w-11 h-11 rounded-xl border border-slate-200 bg-white p-1.5 object-contain mx-auto"
+          />
+          <div className="w-7 h-7 border-2 border-[#0C6460] border-t-transparent rounded-full motion-safe:animate-spin mx-auto" />
           <p className="text-sm font-semibold text-slate-800">Verifying TSL Admin Session…</p>
         </div>
       </div>
@@ -671,7 +692,16 @@ export default function AdminRouter() {
             fallback={
               <div className="min-h-dvh flex items-center justify-center p-6 bg-slate-950 text-slate-200">
                 <div className="text-center space-y-3">
-                  <div className="w-8 h-8 border-2 border-emerald-400 border-t-transparent rounded-full motion-safe:animate-spin mx-auto" />
+                  <span className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-white p-1.5 ring-1 ring-white/20 mx-auto">
+                    <img
+                      src={brandLogoUrl}
+                      alt={brandName}
+                      width={36}
+                      height={36}
+                      className="w-full h-full object-contain"
+                    />
+                  </span>
+                  <div className="w-7 h-7 border-2 border-emerald-400 border-t-transparent rounded-full motion-safe:animate-spin mx-auto" />
                   <p className="text-sm font-semibold">Loading Front-Desk Attendance Kiosk…</p>
                 </div>
               </div>
@@ -708,19 +738,30 @@ export default function AdminRouter() {
   const currentTitle = ROUTE_TITLES[normalizedPath] ?? 'Operations Overview';
 
   const sidebarContent = (collapsed: boolean) => (
-    <div className="flex flex-col h-full">
-      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-800 shrink-0">
+    <div className="flex flex-col h-full min-h-0">
+      <div
+        className={`h-16 flex items-center justify-between border-b border-slate-800 shrink-0 ${
+          collapsed ? 'px-2 gap-1' : 'px-4 gap-2'
+        }`}
+      >
         <Link
           to="/admin"
-          className="flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 rounded"
+          aria-label={`${brandName} Admin Console`}
+          className="flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 rounded-lg"
         >
-          <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-[#0C6460] text-white shrink-0">
-            <ShieldCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+          <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white p-1 ring-1 ring-white/15 shrink-0">
+            <img
+              src={brandLogoUrl}
+              alt={brandName}
+              width={36}
+              height={36}
+              className="w-7 h-7 object-contain"
+            />
           </span>
           {!collapsed && (
             <div className="min-w-0">
-              <p className="text-sm font-bold text-white truncate leading-tight">TSL Console</p>
-              <p className="text-[11px] text-emerald-300/90 truncate">Enterprise Admin</p>
+              <p className="text-sm font-bold text-white truncate leading-tight">{brandName}</p>
+              <p className="text-[11px] text-emerald-300/90 truncate">Admin Console</p>
             </div>
           )}
         </Link>
@@ -728,7 +769,9 @@ export default function AdminRouter() {
           type="button"
           onClick={() => setSidebarCollapsed((c) => !c)}
           aria-label={collapsed ? 'Expand sidebar navigation' : 'Collapse sidebar navigation'}
-          className="hidden lg:inline-flex items-center justify-center w-9 h-9 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+          className={`hidden lg:inline-flex items-center justify-center h-9 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+            collapsed ? 'w-8' : 'w-9'
+          }`}
         >
           {collapsed ? (
             <ChevronRight className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -740,7 +783,7 @@ export default function AdminRouter() {
 
       <nav
         aria-label="Admin Console Navigation"
-        className="flex-1 overflow-y-auto px-3 py-4 space-y-5"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-4 space-y-5"
       >
         {visibleNavGroups.map((group) => (
           <div key={group.group} className="space-y-1">
@@ -806,15 +849,15 @@ export default function AdminRouter() {
 
   return (
     <AdminContext.Provider value={adminContextValue}>
-      <div className="min-h-dvh bg-[#FAFBF9] text-slate-900 flex overflow-x-clip">
+      <div className="h-dvh overflow-hidden bg-[#FAFBF9] text-slate-900 flex print:h-auto print:overflow-visible">
         <a href="#admin-main-content" className="skip-link visually-hidden focus:not-sr-only">
           Skip to main content
         </a>
 
-        {/* Desktop Collapsible Sidebar */}
+        {/* Desktop Collapsible Sidebar (locked full viewport height, scrolls independently) */}
         <aside
-          className={`hidden lg:flex flex-col bg-slate-950 text-white shrink-0 border-r border-slate-800 no-print transition-[width] duration-200 ${
-            sidebarCollapsed ? 'w-[76px]' : 'w-64'
+          className={`hidden lg:flex flex-col h-full bg-slate-950 text-white shrink-0 border-r border-slate-800 overflow-hidden no-print transition-[width] duration-200 ${
+            sidebarCollapsed ? 'w-[88px]' : 'w-64'
           }`}
         >
           {sidebarContent(sidebarCollapsed)}
@@ -833,7 +876,7 @@ export default function AdminRouter() {
               aria-hidden="true"
               onClick={() => setMobileMenuOpen(false)}
             />
-            <aside className="relative z-10 w-72 max-w-[85vw] bg-slate-950 text-white flex flex-col shadow-2xl">
+            <aside className="relative z-10 h-full w-72 max-w-[85vw] bg-slate-950 text-white flex flex-col overflow-hidden shadow-2xl">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -847,10 +890,10 @@ export default function AdminRouter() {
           </div>
         )}
 
-        {/* Main Workspace Shell */}
-        <div ref={scrollContainerRef} className="flex-1 flex flex-col min-w-0">
+        {/* Main Workspace Shell (independent vertical scroll pane below locked header) */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden print:overflow-visible">
           {/* Top Operational Header */}
-          <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-3 no-print">
+          <header className="shrink-0 z-30 h-16 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-3 no-print">
             <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 type="button"
@@ -976,7 +1019,7 @@ export default function AdminRouter() {
           {actor.must_change_password && normalizedPath !== '/admin/account' && (
             <div
               role="alert"
-              className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-amber-950 no-print"
+              className="shrink-0 bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-amber-950 no-print"
             >
               <div className="flex items-center gap-2">
                 <KeyRound className="w-4 h-4 text-[#B45309] shrink-0" strokeWidth={1.75} aria-hidden="true" />
@@ -993,12 +1036,16 @@ export default function AdminRouter() {
             </div>
           )}
 
-          {/* Module Content Area */}
-          <main
-            id="admin-main-content"
-            tabIndex={-1}
-            className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 max-w-[1600px] w-full mx-auto min-w-0"
+          {/* Independently Scrollable Module Content Area */}
+          <div
+            ref={setScrollContainerNode}
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain print:overflow-visible"
           >
+            <main
+              id="admin-main-content"
+              tabIndex={-1}
+              className="p-4 sm:p-6 lg:p-8 pb-20 max-w-[1600px] w-full mx-auto min-w-0"
+            >
             <Suspense
               fallback={
                 <div className="py-16 text-center text-sm font-medium text-slate-500">
@@ -1092,10 +1139,14 @@ export default function AdminRouter() {
                 <Route path="*" element={<Navigate to="/admin" replace />} />
               </Routes>
             </Suspense>
-          </main>
+            </main>
+          </div>
         </div>
 
-        <AdminBackToTop />
+        <AdminBackToTop
+          scrollContainerRef={scrollContainerRef}
+          scrollContainer={scrollElement}
+        />
         <AdminCommandPalette
           open={commandOpen}
           onClose={() => setCommandOpen(false)}

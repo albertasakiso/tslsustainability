@@ -9,6 +9,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { useCms } from '../../context/CmsContext';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import {
   ADMIN_ROLES,
@@ -32,6 +33,9 @@ export function AdminLogin({
   onAuthDenied,
   onClearExternalError,
 }: AdminLoginProps) {
+  const { settings } = useCms();
+  const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
+  const brandName = settings.org_name || 'TSL Sustainability';
   const emailId = useId();
   const passwordId = useId();
   const errorId = useId();
@@ -133,15 +137,15 @@ export function AdminLogin({
 
           <div className="flex items-center gap-3 pt-4">
             <img
-              src={TSL_DEFAULT_LOGO_URL}
-              alt="TSL Sustainability"
+              src={brandLogoUrl}
+              alt={brandName}
               width={48}
               height={48}
               className="w-12 h-12 rounded-xl object-contain bg-white p-1.5 shrink-0"
             />
             <div>
               <p className="text-lg font-bold tracking-tight text-white leading-tight">
-                TSL Sustainability
+                {brandName}
               </p>
               <p className="text-xs text-emerald-200 font-medium">
                 Advisory &amp; TSL Academy Console

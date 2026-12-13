@@ -325,16 +325,18 @@ export function AdminEmptyState({
    ============================================================================ */
 export function AdminBackToTop({
   scrollContainerRef,
+  scrollContainer,
   threshold = 320,
 }: {
   scrollContainerRef?: RefObject<HTMLElement | null>;
+  scrollContainer?: HTMLElement | null;
   threshold?: number;
 }) {
   const [visible, setVisible] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    const container = scrollContainerRef?.current ?? null;
+    const container = scrollContainer ?? scrollContainerRef?.current ?? null;
     const readScrollTop = () => (container ? container.scrollTop : window.scrollY);
 
     const onScroll = () => {
@@ -352,14 +354,14 @@ export function AdminBackToTop({
     const target: HTMLElement | Window = container ?? window;
     target.addEventListener('scroll', onScroll, { passive: true });
     return () => target.removeEventListener('scroll', onScroll);
-  }, [scrollContainerRef, threshold]);
+  }, [scrollContainer, scrollContainerRef, threshold]);
 
   const scrollToTop = () => {
     const reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
-    const container = scrollContainerRef?.current;
+    const container = scrollContainer ?? scrollContainerRef?.current ?? null;
 
     if (container) {
       container.scrollTo({ top: 0, behavior });

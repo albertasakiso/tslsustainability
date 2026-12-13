@@ -2,9 +2,14 @@ import { useId, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertCircle, ArrowLeft, CheckCircle2, Mail } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { useCms } from '../../context/CmsContext';
+import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import { logAuthEvent } from '../../components/admin/adminUtils';
 
 export function AdminForgotPassword() {
+  const { settings } = useCms();
+  const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
+  const brandName = settings.org_name || 'TSL Sustainability';
   const emailId = useId();
   const errorId = useId();
 
@@ -63,10 +68,24 @@ export function AdminForgotPassword() {
 
         <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
           <div className="bg-[#024526] px-7 py-6 text-white">
-            <p className="text-xs font-semibold uppercase tracking-wider text-emerald-200">
-              Account Recovery
-            </p>
-            <h1 className="text-2xl font-bold tracking-tight text-white mt-1">
+            <div className="flex items-center gap-3 mb-4">
+              <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-white p-1.5 ring-1 ring-white/20 shrink-0">
+                <img
+                  src={brandLogoUrl}
+                  alt={brandName}
+                  width={36}
+                  height={36}
+                  className="w-full h-full object-contain"
+                />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-white leading-tight truncate">{brandName}</p>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-200">
+                  Account Recovery
+                </p>
+              </div>
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-white">
               Reset Staff Password
             </h1>
             <p className="text-sm text-emerald-100/90 mt-1">

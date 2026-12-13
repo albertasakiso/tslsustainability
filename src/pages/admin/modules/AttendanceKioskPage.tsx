@@ -32,6 +32,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
+import { useCms } from '../../../context/CmsContext';
+import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
 import type {
   PaymentStatus,
   RegistrationStatus,
@@ -236,6 +238,9 @@ function getAccessibleInkColor(hexColor: string): string {
 }
 
 export function AttendanceKioskPage() {
+  const { settings } = useCms();
+  const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
+  const brandName = settings.org_name || 'TSL Sustainability';
   const { eventId: routeEventId } = useParams<{ eventId?: string }>();
   const navigate = useNavigate();
   const adminCtx = useAdminOptional();
@@ -902,8 +907,14 @@ export function AttendanceKioskPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3 min-w-0">
               <div className="flex items-center gap-2.5 shrink-0">
-                <div className="w-9 h-9 rounded-lg bg-white/15 border border-white/25 flex items-center justify-center">
-                  <ScanLine className="w-5 h-5 text-emerald-200" strokeWidth={1.75} aria-hidden="true" />
+                <div className="w-10 h-10 rounded-lg bg-white p-1 ring-1 ring-white/25 flex items-center justify-center shrink-0">
+                  <img
+                    src={brandLogoUrl}
+                    alt={brandName}
+                    width={36}
+                    height={36}
+                    className="w-8 h-8 object-contain"
+                  />
                 </div>
                 <div>
                   <p className="text-[11px] font-bold uppercase tracking-widest text-emerald-200">
