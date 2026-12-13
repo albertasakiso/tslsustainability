@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { TableRow } from '../../../lib/database.types';
+import { writeCachedSiteSettings } from '../../../context/CmsContext';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
@@ -827,19 +828,24 @@ export function SystemConfigManager() {
     }
     setSavingMaint(true);
     try {
+      const nextMaintFields = {
+        maintenance_mode: maintMode,
+        maintenance_title: maintTitle.trim() || null,
+        maintenance_message: maintMessage.trim() || null,
+        maintenance_scheduled_start: fromLocalDateTimeInput(maintStart),
+        maintenance_scheduled_end: fromLocalDateTimeInput(maintEnd),
+        downtime_banner_active: bannerActive,
+        downtime_banner_text: bannerText.trim() || null,
+      };
       const { error } = await supabase
         .from('site_settings')
-        .update({
-          maintenance_mode: maintMode,
-          maintenance_title: maintTitle.trim() || null,
-          maintenance_message: maintMessage.trim() || null,
-          maintenance_scheduled_start: fromLocalDateTimeInput(maintStart),
-          maintenance_scheduled_end: fromLocalDateTimeInput(maintEnd),
-          downtime_banner_active: bannerActive,
-          downtime_banner_text: bannerText.trim() || null,
-        })
+        .update(nextMaintFields)
         .eq('id', settingsRow.id);
       if (error) throw error;
+
+      // Sync same-browser cache immediately so opening "Live Site" or switching tabs
+      // renders Maintenance Mode at frame 0 with zero frontend flash.
+      writeCachedSiteSettings(nextMaintFields);
 
       await logAudit(actor, {
         action: 'site_settings.maintenance_update',

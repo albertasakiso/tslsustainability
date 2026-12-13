@@ -29,31 +29,36 @@ const EventRegistrationModal = lazy(() =>
 
 export function SiteLayout() {
   const {
+    settings,
+    settingsReady,
     searchOpen,
     openSearch,
     closeSearch,
     activeRegistrationEvent,
     closeEventRegistration,
   } = useCms();
+  const isMaintenanceBlocked = settings.maintenance_mode || !settingsReady;
   const [searchMounted, setSearchMounted] = useState(false);
   const location = useLocation();
   const lastTrackedPathRef = useRef<string | null>(null);
 
-  // Initialize anonymous Core Web Vitals & delegated `[data-cta]` tracking once
+  // Initialize anonymous Core Web Vitals & delegated `[data-cta]` tracking once live site is active
   useEffect(() => {
+    if (isMaintenanceBlocked) return;
     const stopVitals = initWebVitalsObserver();
     const stopCtas = installCtaDelegation();
     return () => {
       stopVitals();
       stopCtas();
     };
-  }, []);
+  }, [isMaintenanceBlocked]);
 
   // Consent-aware SPA page_view tracking (re-checks if user grants analytics consent mid-visit)
   useEffect(() => {
+    if (isMaintenanceBlocked) return;
     trackPageView(location.pathname);
     lastTrackedPathRef.current = location.pathname;
-  }, [location.pathname]);
+  }, [location.pathname, isMaintenanceBlocked]);
 
   useEffect(() => {
     return subscribeConsent((record) => {
@@ -72,6 +77,7 @@ export function SiteLayout() {
 
   // Global Cmd/Ctrl + K shortcut works immediately even before SearchModal chunk loads
   useEffect(() => {
+    if (isMaintenanceBlocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -84,7 +90,7 @@ export function SiteLayout() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchOpen, openSearch, closeSearch]);
+  }, [searchOpen, openSearch, closeSearch, isMaintenanceBlocked]);
 
   // Scroll to top & route focus to main heading after SPA navigation (Modern Web Guidance)
   useEffect(() => {

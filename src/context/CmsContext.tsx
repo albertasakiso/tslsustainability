@@ -119,6 +119,8 @@ interface CmsContextValue {
   careers: CareerOpeningRow[];
   partnersSponsors: PartnerSponsorRow[];
   loading: boolean;
+  /** True once the initial live `site_settings` check has settled (or timed out). */
+  settingsReady: boolean;
   /** True once live CMS sections have finished their initial fetch from Supabase. */
   cmsReady: boolean;
   realtimeConnected: boolean;
@@ -145,8 +147,60 @@ interface CmsContextValue {
 
 const CmsContext = createContext<CmsContextValue | null>(null);
 
+const SITE_SETTINGS_CACHE_KEY = 'tsl_site_settings_snapshot_v1';
+const SITE_SETTINGS_SYNC_EVENT = 'tsl:site-settings-sync';
+const SETTINGS_BOOTSTRAP_TIMEOUT_MS = 2500;
+
+function readCachedSiteSettings(): SiteSettingsRow | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SITE_SETTINGS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SiteSettingsRow> | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.maintenance_mode !== 'boolean') {
+      return null;
+    }
+    return { ...FALLBACK_SITE_SETTINGS, ...parsed };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedSiteSettings(next: Partial<SiteSettingsRow>): void {
+  if (typeof window === 'undefined') return;
+  const existing = readCachedSiteSettings() ?? FALLBACK_SITE_SETTINGS;
+  const merged: SiteSettingsRow = { ...existing, ...next };
+  try {
+    window.localStorage.setItem(SITE_SETTINGS_CACHE_KEY, JSON.stringify(merged));
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+  try {
+    window.dispatchEvent(new CustomEvent<SiteSettingsRow>(SITE_SETTINGS_SYNC_EVENT, { detail: merged }));
+  } catch {
+    // Ignore event dispatch errors
+  }
+}
+
+function requestLiveSiteSettings(): Promise<SiteSettingsRow | null> {
+  if (!isSupabaseConfigured) return Promise.resolve(null);
+  return Promise.resolve(
+    supabase.from('site_settings').select('*').eq('singleton_key', 'default').maybeSingle()
+  )
+    .then(({ data }) => (data ? (data as SiteSettingsRow) : null))
+    .catch(() => null);
+}
+
+// Kick off the single-row `site_settings` fetch eagerly at module load so
+// MaintenanceGate resolves live status as fast as possible with zero frontend flash.
+let pendingInitialSettingsRequest: Promise<SiteSettingsRow | null> | null =
+  typeof window !== 'undefined' && isSupabaseConfigured ? requestLiveSiteSettings() : null;
+
 export function CmsProvider({ children }: { children: React.ReactNode }) {
-  const [settings, setSettings] = useState<SiteSettingsRow>(FALLBACK_SITE_SETTINGS);
+  const [settings, setSettings] = useState<SiteSettingsRow>(
+    () => readCachedSiteSettings() ?? FALLBACK_SITE_SETTINGS
+  );
+  const [settingsReady, setSettingsReady] = useState<boolean>(() => !isSupabaseConfigured);
   const [sections, setSections] = useState<CmsSectionRow[]>([]);
   const [ads, setAds] = useState<AdCampaignRow[]>([]);
   const [services, setServices] = useState<ServiceRow[]>([]);
@@ -168,13 +222,21 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   const [activeRegistrationEvent, setActiveRegistrationEvent] = useState<EventRow | null>(null);
 
   const fetchSettings = useCallback(async () => {
-    if (!isSupabaseConfigured) return;
-    const { data } = await supabase
-      .from('site_settings')
-      .select('*')
-      .eq('singleton_key', 'default')
-      .maybeSingle();
-    if (data) setSettings(data);
+    if (!isSupabaseConfigured) {
+      setSettingsReady(true);
+      return;
+    }
+    try {
+      const req = pendingInitialSettingsRequest ?? requestLiveSiteSettings();
+      pendingInitialSettingsRequest = null;
+      const data = await req;
+      if (data) {
+        setSettings(data);
+        writeCachedSiteSettings(data);
+      }
+    } finally {
+      setSettingsReady(true);
+    }
   }, []);
 
   const fetchSections = useCallback(async () => {
@@ -319,6 +381,41 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  // Failsafe so slow or offline networks never block the public shell indefinitely
+  useEffect(() => {
+    if (settingsReady) return;
+    const timer = window.setTimeout(() => {
+      setSettingsReady(true);
+    }, SETTINGS_BOOTSTRAP_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [settingsReady]);
+
+  // Synchronize maintenance / site_settings updates immediately across same-tab and cross-tab views
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== SITE_SETTINGS_CACHE_KEY || !event.newValue) return;
+      const next = readCachedSiteSettings();
+      if (next) {
+        setSettings(next);
+        setSettingsReady(true);
+      }
+    };
+    const onLocalSync = (event: Event) => {
+      const detail = (event as CustomEvent<SiteSettingsRow>).detail;
+      if (detail && typeof detail.maintenance_mode === 'boolean') {
+        setSettings(detail);
+        setSettingsReady(true);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener(SITE_SETTINGS_SYNC_EVENT, onLocalSync);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(SITE_SETTINGS_SYNC_EVENT, onLocalSync);
+    };
+  }, []);
 
   useEffect(() => {
     const seoRec =
@@ -574,6 +671,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       careers,
       partnersSponsors,
       loading,
+      settingsReady,
       cmsReady,
       realtimeConnected,
       lastUpdatedAt,
@@ -604,6 +702,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       careers,
       partnersSponsors,
       loading,
+      settingsReady,
       cmsReady,
       realtimeConnected,
       lastUpdatedAt,

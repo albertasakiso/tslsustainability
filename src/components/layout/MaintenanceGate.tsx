@@ -1,11 +1,38 @@
+import { useEffect } from 'react';
 import { Clock, Mail, Phone, Wrench } from 'lucide-react';
 import { useCms } from '../../context/CmsContext';
 import { formatDate, normalizePhoneHref } from '../../lib/format';
 
 export function MaintenanceGate({ children }: { children: React.ReactNode }) {
-  const { settings } = useCms();
+  const { settings, settingsReady } = useCms();
 
+  useEffect(() => {
+    if (!settings.maintenance_mode) return;
+    const title = settings.maintenance_title || 'Scheduled Platform Maintenance';
+    const org = settings.org_name || 'TSL Sustainability';
+    document.title = `${title} | ${org}`;
+  }, [settings.maintenance_mode, settings.maintenance_title, settings.org_name]);
+
+  // If live or cached settings indicate Maintenance Mode is active, render the
+  // maintenance screen immediately on frame 0 so the public frontend never flashes.
   if (!settings.maintenance_mode) {
+    // Hold public frontend rendering until the fast single-row site_settings check
+    // resolves so cold visits or post-activation refreshes never flash live content.
+    if (!settingsReady) {
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Checking platform availability"
+          className="flex min-h-dvh items-center justify-center bg-[#FAFBF9]"
+        >
+          <div className="flex flex-col items-center gap-3 px-6 text-center">
+            <div className="h-7 w-7 rounded-full border-2 border-[#0C6460] border-t-transparent motion-safe:animate-spin" />
+            <span className="sr-only">Loading TSL Sustainability…</span>
+          </div>
+        </div>
+      );
+    }
     return <>{children}</>;
   }
 
