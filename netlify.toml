@@ -5,151 +5,66 @@
 [build.environment]
   NODE_VERSION = "22"
   NPM_FLAGS = "--no-audit --no-fund"
+  SECRETS_SCAN_OMIT_KEYS = "VITE_SUPABASE_URL,VITE_SUPABASE_PUBLISHABLE_KEY,NEXT_PUBLIC_SUPABASE_URL,NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,VITE_TURNSTILE_SITE_KEY,TURNSTILE_SITE_KEY"
 
-# Public AI / Agent Discovery, Opt-Out & Sitemap Endpoints
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# Public AI / Agent Discovery, Opt-Out & Sitemap Endpoints -> Netlify Functions Adapter (preserves all query params)
 [[redirects]]
   from = "/robots.txt"
-  to = "/api/robots"
+  to = "/.netlify/functions/api/robots.txt"
   status = 200
   force = true
 
 [[redirects]]
   from = "/llms.txt"
-  to = "/api/llms?mode=summary"
+  to = "/.netlify/functions/api/llms.txt"
   status = 200
   force = true
 
 [[redirects]]
   from = "/llms-full.txt"
-  to = "/api/llms?mode=full"
+  to = "/.netlify/functions/api/llms-full.txt"
   status = 200
   force = true
 
 [[redirects]]
   from = "/sitemap.xml"
-  to = "/api/sitemap"
+  to = "/.netlify/functions/api/sitemap.xml"
   status = 200
   force = true
 
 [[redirects]]
   from = "/calendar.ics"
-  to = "/api/calendar"
+  to = "/.netlify/functions/api/calendar.ics"
   status = 200
   force = true
 
 [[redirects]]
   from = "/.well-known/mcp.json"
-  to = "/api/mcp?manifest=mcp"
+  to = "/.netlify/functions/api/.well-known/mcp.json"
   status = 200
   force = true
 
 [[redirects]]
   from = "/.well-known/agent.json"
-  to = "/api/mcp?manifest=agent"
+  to = "/.netlify/functions/api/.well-known/agent.json"
   status = 200
   force = true
 
 [[redirects]]
   from = "/.well-known/ucp.json"
-  to = "/api/ucp?mode=discovery"
+  to = "/.netlify/functions/api/.well-known/ucp.json"
   status = 200
   force = true
 
 [[redirects]]
-  from = "/api/ucp/catalog"
-  to = "/api/ucp?mode=catalog"
+  from = "/api/*"
+  to = "/.netlify/functions/api/api/:splat"
   status = 200
   force = true
-
-[[redirects]]
-  from = "/api/mcp"
-  to = "/api/mcp"
-  status = 200
-
-[[redirects]]
-  from = "/api/render"
-  to = "/api/render"
-  status = 200
-
-[[redirects]]
-  from = "/api/unsubscribe"
-  to = "/api/unsubscribe"
-  status = 200
-
-[[redirects]]
-  from = "/api/public-submit"
-  to = "/api/public-submit"
-  status = 200
-
-[[redirects]]
-  from = "/api/captcha"
-  to = "/api/captcha"
-  status = 200
-
-[[redirects]]
-  from = "/api/payments"
-  to = "/api/payments"
-  status = 200
-
-[[redirects]]
-  from = "/api/notifications"
-  to = "/api/notifications"
-  status = 200
-
-[[redirects]]
-  from = "/api/admin-users"
-  to = "/api/admin-users"
-  status = 200
-
-[[redirects]]
-  from = "/api/consent"
-  to = "/api/consent"
-  status = 200
-
-[[redirects]]
-  from = "/api/calendar"
-  to = "/api/calendar"
-  status = 200
-
-[[redirects]]
-  from = "/api/robots"
-  to = "/api/robots"
-  status = 200
-
-[[redirects]]
-  from = "/api/sitemap"
-  to = "/api/sitemap"
-  status = 200
-
-[[redirects]]
-  from = "/api/llms"
-  to = "/api/llms"
-  status = 200
-
-[[redirects]]
-  from = "/api/ucp"
-  to = "/api/ucp"
-  status = 200
-
-[[redirects]]
-  from = "/api/invoices"
-  to = "/api/invoices"
-  status = 200
-
-[[redirects]]
-  from = "/api/backup-restore"
-  to = "/api/backup-restore"
-  status = 200
-
-[[redirects]]
-  from = "/api/telemetry"
-  to = "/api/telemetry"
-  status = 200
-
-[[redirects]]
-  from = "/api/monitoring"
-  to = "/api/monitoring"
-  status = 200
 
 # SPA fallback for all client-side routes
 [[redirects]]

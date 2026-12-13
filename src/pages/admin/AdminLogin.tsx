@@ -8,7 +8,7 @@ import {
   Lock,
   ShieldCheck,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { useCms } from '../../context/CmsContext';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import {
@@ -55,6 +55,12 @@ export function AdminLogin({
     onClearExternalError?.();
 
     const trimmedEmail = email.trim().toLowerCase();
+    if (!isSupabaseConfigured) {
+      setErrorMessage(
+        'Supabase environment variables are missing in this deployment. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (or NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) in Netlify/Vercel Environment Variables and redeploy.'
+      );
+      return;
+    }
     if (!trimmedEmail || !password) {
       setErrorMessage('Enter both your staff email address and password to continue.');
       return;
@@ -189,6 +195,25 @@ export function AdminLogin({
               Use your authorized TSL Sustainability staff email and password.
             </p>
           </div>
+
+          {!isSupabaseConfigured && (
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-1.5"
+            >
+              <p className="font-semibold text-sm">Supabase Connection Not Configured</p>
+              <p className="leading-relaxed">
+                This deployment was built without public Supabase environment variables. Set{' '}
+                <code className="font-mono bg-amber-100 px-1 py-0.5 rounded">VITE_SUPABASE_URL</code>{' '}
+                and{' '}
+                <code className="font-mono bg-amber-100 px-1 py-0.5 rounded">
+                  VITE_SUPABASE_PUBLISHABLE_KEY
+                </code>{' '}
+                (or the <code className="font-mono bg-amber-100 px-1 py-0.5 rounded">NEXT_PUBLIC_*</code>{' '}
+                equivalents) in your hosting dashboard, then trigger a fresh deploy.
+              </p>
+            </div>
+          )}
 
           {unauthorizedUser && (
             <div

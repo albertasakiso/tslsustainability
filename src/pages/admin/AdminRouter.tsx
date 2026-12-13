@@ -42,7 +42,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { supabase, subscribeToTableChanges } from '../../lib/supabase';
+import { isSupabaseConfigured, supabase, subscribeToTableChanges } from '../../lib/supabase';
 import { useCms } from '../../context/CmsContext';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import { AdminContext, type AdminDensity } from '../../components/admin/AdminContext';
@@ -398,6 +398,7 @@ export default function AdminRouter() {
   }, []);
 
   const refreshMaintenance = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
     const [settingsRes, inqRes, a11yRes] = await Promise.all([
       supabase.from('site_settings').select('maintenance_mode').limit(1).maybeSingle(),
       supabase.from('inquiries').select('id', { count: 'exact', head: true }).eq('status', 'new'),
@@ -413,6 +414,13 @@ export default function AdminRouter() {
   }, []);
 
   const resolveSession = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setActor(null);
+      setPermissions([]);
+      setUnauthorizedUser(null);
+      setAuthLoading(false);
+      return;
+    }
     setAuthLoading(true);
     setAuthError(null);
     try {
@@ -486,6 +494,7 @@ export default function AdminRouter() {
 
   useEffect(() => {
     void resolveSession();
+    if (!isSupabaseConfigured) return;
     const { data: sub } = supabase.auth.onAuthStateChange(() => {
       void resolveSession();
     });
@@ -494,7 +503,7 @@ export default function AdminRouter() {
     };
   }, [resolveSession]);
 
-  const normalizedPath = location.pathname.replace(/\/+$/, '');
+  const normalizedPath = location.pathname.replace(/\/+$/, '').toLowerCase();
   const isKioskRoute =
     normalizedPath === '/admin/kiosk' || normalizedPath.startsWith('/admin/kiosk/');
 

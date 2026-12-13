@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
@@ -372,43 +372,81 @@ function localApiDevPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), tailwindcss(), localApiDevPlugin()],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
+export default defineConfig(({ mode }) => {
+  const env = { ...loadEnv(mode, __dirname, ''), ...process.env };
+  const resolvedSupabaseUrl = (
+    env.VITE_SUPABASE_URL ||
+    env.NEXT_PUBLIC_SUPABASE_URL ||
+    env.SUPABASE_URL ||
+    ''
+  ).trim();
+  const resolvedSupabasePublishableKey = (
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    env.SUPABASE_PUBLISHABLE_KEY ||
+    env.VITE_SUPABASE_ANON_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+
+  if (resolvedSupabasePublishableKey.startsWith('sb_secret_')) {
+    throw new Error(
+      'Security violation: SUPABASE_SECRET_KEY must never be exposed in client bundles.'
+    );
+  }
+
+  const resolvedTurnstileSiteKey = (
+    env.VITE_TURNSTILE_SITE_KEY ||
+    env.NEXT_PUBLIC_TURNSTILE_SITE_KEY ||
+    env.TURNSTILE_SITE_KEY ||
+    ''
+  ).trim();
+
+  return {
+    plugins: [react(), tailwindcss(), localApiDevPlugin()],
+    define: {
+      'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(resolvedSupabaseUrl),
+      'import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY': JSON.stringify(
+        resolvedSupabasePublishableKey
+      ),
+      'import.meta.env.VITE_TURNSTILE_SITE_KEY': JSON.stringify(resolvedTurnstileSiteKey),
     },
-  },
-  build: {
-    target: 'es2022',
-    sourcemap: false,
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (!id.includes('node_modules')) return undefined;
-          if (id.includes('@supabase/')) return 'vendor-supabase';
-          if (id.includes('react-router')) return 'vendor-router';
-          if (id.includes('html5-qrcode') || id.includes('qrcode')) return 'vendor-qr';
-          if (id.includes('lucide-react')) return 'vendor-icons';
-          return undefined;
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, './src'),
+      },
+    },
+    build: {
+      target: 'es2022',
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('@supabase/')) return 'vendor-supabase';
+            if (id.includes('react-router')) return 'vendor-router';
+            if (id.includes('html5-qrcode') || id.includes('qrcode')) return 'vendor-qr';
+            if (id.includes('lucide-react')) return 'vendor-icons';
+            return undefined;
+          },
         },
       },
     },
-  },
-  server: {
-    port: 5173,
-    strictPort: false,
-    headers: {
-      ...SHARED_SECURITY_HEADERS,
-      'Content-Security-Policy': DEV_CSP,
+    server: {
+      port: 5173,
+      strictPort: false,
+      headers: {
+        ...SHARED_SECURITY_HEADERS,
+        'Content-Security-Policy': DEV_CSP,
+      },
     },
-  },
-  preview: {
-    port: 4173,
-    strictPort: false,
-    headers: {
-      ...SHARED_SECURITY_HEADERS,
-      'Content-Security-Policy': PREVIEW_CSP,
+    preview: {
+      port: 4173,
+      strictPort: false,
+      headers: {
+        ...SHARED_SECURITY_HEADERS,
+        'Content-Security-Policy': PREVIEW_CSP,
+      },
     },
-  },
+  };
 });

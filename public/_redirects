@@ -1,31 +1,13 @@
-# Public AI / Agent Discovery & Sitemap Rewrites
-/robots.txt              /api/robots                    200!
-/llms.txt                /api/llms?mode=summary         200!
-/llms-full.txt           /api/llms?mode=full            200!
-/sitemap.xml             /api/sitemap                   200!
-/calendar.ics            /api/calendar                  200!
-/.well-known/mcp.json    /api/mcp?manifest=mcp          200!
-/.well-known/agent.json  /api/mcp?manifest=agent        200!
-/.well-known/ucp.json    /api/ucp?mode=discovery        200!
-/api/ucp/catalog         /api/ucp?mode=catalog          200!
-/api/mcp                 /api/mcp                       200
-/api/render              /api/render                    200
-/api/unsubscribe         /api/unsubscribe               200
-/api/public-submit       /api/public-submit             200
-/api/captcha             /api/captcha                   200
-/api/payments            /api/payments                  200
-/api/notifications       /api/notifications             200
-/api/admin-users         /api/admin-users               200
-/api/consent             /api/consent                   200
-/api/calendar            /api/calendar                  200
-/api/robots              /api/robots                    200
-/api/sitemap             /api/sitemap                   200
-/api/llms                /api/llms                      200
-/api/ucp                 /api/ucp                       200
-/api/invoices            /api/invoices                  200
-/api/backup-restore      /api/backup-restore            200
-/api/telemetry           /api/telemetry                 200
-/api/monitoring          /api/monitoring                200
+# Public AI / Agent Discovery, Sitemap & Serverless API Rewrites (Netlify Functions Adapter)
+/robots.txt              /.netlify/functions/api/robots.txt              200!
+/llms.txt                /.netlify/functions/api/llms.txt                200!
+/llms-full.txt           /.netlify/functions/api/llms-full.txt           200!
+/sitemap.xml             /.netlify/functions/api/sitemap.xml             200!
+/calendar.ics            /.netlify/functions/api/calendar.ics            200!
+/.well-known/mcp.json    /.netlify/functions/api/.well-known/mcp.json    200!
+/.well-known/agent.json  /.netlify/functions/api/.well-known/agent.json  200!
+/.well-known/ucp.json    /.netlify/functions/api/.well-known/ucp.json    200!
+/api/*                   /.netlify/functions/api/api/:splat              200!
 
 # SPA Client Route Fallback
-/*                       /index.html                    200
+/*                       /index.html                                     200
