@@ -572,12 +572,12 @@ export function AdminDataTable<T>({
                 <tr key={idx}>
                   {enableSelection && (
                     <td className="px-3 py-3.5">
-                      <div className="w-4 h-4 rounded bg-slate-200 animate-pulse" />
+                      <div className="w-4 h-4 rounded bg-slate-200 motion-safe:animate-pulse" />
                     </td>
                   )}
                   {columns.map((col) => (
                     <td key={col.key} className="px-4 py-3.5">
-                      <div className="h-4 bg-slate-100 rounded w-3/4 animate-pulse" />
+                      <div className="h-4 bg-slate-100 rounded w-3/4 motion-safe:animate-pulse" />
                     </td>
                   ))}
                 </tr>

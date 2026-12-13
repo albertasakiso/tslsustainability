@@ -61,22 +61,6 @@ export function SearchModal() {
     }
   }, [searchOpen, searchInitialQuery]);
 
-  // Keyboard shortcut Cmd/Ctrl + K
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        if (searchOpen) {
-          closeSearch();
-        } else {
-          window.dispatchEvent(new CustomEvent('tsl:open-search'));
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchOpen, closeSearch]);
-
   useEffect(() => {
     const trimmed = query.trim();
     if (!searchOpen || trimmed.length < 2) {
@@ -107,11 +91,9 @@ export function SearchModal() {
         } else {
           const normalized = (data ?? []).map((item) => ({
             ...item,
-            url_path: item.url_path.startsWith('/insights/')
-              ? item.url_path.replace('/insights/', '/news/')
-              : item.url_path.startsWith('/careers/')
-                ? `/careers?role=${encodeURIComponent(item.slug)}`
-                : item.url_path,
+            url_path: item.url_path.startsWith('/news/')
+              ? item.url_path.replace('/news/', '/insights/')
+              : item.url_path,
           }));
           setResults(normalized);
         }
@@ -136,9 +118,9 @@ export function SearchModal() {
     >
       <div className="flex max-h-[85dvh] flex-col">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-          <h1 id={headingId} className="text-base font-bold text-slate-900">
+          <h2 id={headingId} className="text-base font-bold text-slate-900">
             Search TSL Sustainability &amp; TSL Academy
-          </h1>
+          </h2>
           <button
             type="button"
             onClick={closeSearch}

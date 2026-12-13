@@ -441,13 +441,13 @@ export function Navbar() {
       >
         <div className="flex h-full flex-col bg-white">
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-            <h1
+            <h2
               id={drawerHeadingId}
               className="font-display text-base font-bold text-slate-900"
               translate="no"
             >
               {settings.org_name}
-            </h1>
+            </h2>
             <button
               type="button"
               onClick={() => setMobileOpen(false)}

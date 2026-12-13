@@ -1,4 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -107,6 +116,7 @@ interface NavItem {
   icon: typeof LayoutDashboard;
   end?: boolean;
   permission?: string;
+  anyPermissions?: string[];
   keywords?: string;
 }
 
@@ -136,6 +146,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Site & Page CMS',
         icon: Layers,
         permission: 'cms.view',
+        anyPermissions: ['cms.view', 'cms.edit'],
         keywords: 'sections settings socials seo',
       },
     ],
@@ -167,6 +178,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Events, Calendar & Badges',
         icon: Calendar,
         permission: 'events.view',
+        anyPermissions: ['events.view', 'events.manage', 'events.checkin'],
         keywords: 'registrations payments qr checkin lanyard ics',
       },
       {
@@ -174,6 +186,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Event Passes & Attendance',
         icon: QrCode,
         permission: 'events.view',
+        anyPermissions: ['events.view', 'events.checkin', 'events.manage'],
         keywords: 'attendance pass qr scanner pin feature phone checkin kiosk lanyard badges register',
       },
       {
@@ -193,6 +206,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Participant CRM & Campaigns',
         icon: Mail,
         permission: 'marketing.view',
+        anyPermissions: ['marketing.view', 'marketing.manage'],
         keywords: 'contacts email sms newsletter',
       },
       {
@@ -207,6 +221,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Media, Careers & Inquiries',
         icon: Newspaper,
         permission: 'media.manage',
+        anyPermissions: ['media.manage', 'careers.manage', 'inquiries.manage'],
         keywords: 'news gallery albums jobs rfp',
       },
     ],
@@ -226,6 +241,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Users & RBAC',
         icon: Users,
         permission: 'users.view',
+        anyPermissions: ['users.view', 'users.manage'],
         keywords: 'staff roles permissions invite password',
       },
       {
@@ -239,6 +255,7 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'System Configuration',
         icon: Settings,
         permission: 'settings.view',
+        anyPermissions: ['settings.view', 'settings.manage', 'finance.manage'],
         keywords: 'paystack brevo smtp arkesel maintenance audit',
       },
     ],
@@ -276,6 +293,7 @@ export default function AdminRouter() {
     null
   );
   const [authError, setAuthError] = useState<string | null>(null);
+  const [loginNoticeError, setLoginNoticeError] = useState<string | null>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -355,12 +373,18 @@ export default function AdminRouter() {
       }
 
       if (!profile || !profile.is_active || !isAdminRole(profile.role)) {
+        const roleLabel = profile?.role ? ROLE_LABELS[profile.role] : 'Member / Inactive';
         setActor(null);
         setPermissions([]);
         setUnauthorizedUser({
           email: session.user.email || 'Unknown account',
-          role: profile?.role ? ROLE_LABELS[profile.role] : 'Member / Inactive',
+          role: roleLabel,
         });
+        setLoginNoticeError(
+          profile && !profile.is_active
+            ? `Your account (${session.user.email || 'Unknown account'}) has been deactivated. Contact a Super Administrator for assistance.`
+            : `Access denied for role "${roleLabel}". An active staff account is required to use the Admin Console.`
+        );
         return;
       }
 
@@ -371,6 +395,7 @@ export default function AdminRouter() {
 
       setPermissions((permRows ?? []).map((p) => p.permission));
       setUnauthorizedUser(null);
+      setLoginNoticeError(null);
       setActor({
         id: profile.id,
         email: profile.email,
@@ -465,16 +490,66 @@ export default function AdminRouter() {
     if (!actor) return [];
     return NAV_GROUPS.map((group) => ({
       ...group,
-      items: group.items.filter(
-        (item) =>
-          !item.permission ||
-          isSuperAdmin ||
-          actor.role === 'admin' ||
-          actor.role === 'viewer' ||
-          permissions.includes(item.permission)
-      ),
+      items: group.items.filter((item) => {
+        if (!item.permission || isSuperAdmin) return true;
+        if (item.anyPermissions && item.anyPermissions.length > 0) {
+          return item.anyPermissions.some((p) => permissions.includes(p));
+        }
+        return permissions.includes(item.permission);
+      }),
     })).filter((g) => g.items.length > 0);
   }, [actor, isSuperAdmin, permissions]);
+
+  const canAccess = useCallback(
+    (required: string | string[]) => {
+      if (!actor) return false;
+      if (isSuperAdmin) return true;
+      const list = Array.isArray(required) ? required : [required];
+      return list.some((perm) => permissions.includes(perm));
+    },
+    [actor, isSuperAdmin, permissions]
+  );
+
+  const renderGuarded = useCallback(
+    (required: string | string[], moduleLabel: string, element: ReactNode, dark = false) => {
+      if (canAccess(required)) return element;
+      return (
+        <div
+          role="alert"
+          className={`max-w-xl mx-auto my-12 rounded-2xl border p-8 shadow-sm text-center space-y-4 ${
+            dark
+              ? 'bg-slate-900 border-slate-700 text-slate-100'
+              : 'bg-white border-slate-200 text-slate-900'
+          }`}
+        >
+          <span
+            className={`inline-flex items-center justify-center w-12 h-12 rounded-full mx-auto ${
+              dark ? 'bg-red-950 text-red-300' : 'bg-red-50 text-red-700'
+            }`}
+          >
+            <ShieldCheck className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+          </span>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-bold tracking-tight">Access Restricted</h1>
+            <p className={`text-sm leading-relaxed ${dark ? 'text-slate-300' : 'text-slate-600'}`}>
+              Your assigned role ({actor ? ROLE_LABELS[actor.role] : 'Staff'}) does not include
+              permission to access <strong>{moduleLabel}</strong>. Contact a Super Administrator if
+              you require additional privileges.
+            </p>
+          </div>
+          <div className="pt-2">
+            <Link
+              to="/admin"
+              className="inline-flex items-center justify-center min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+            >
+              Return to Operations Overview
+            </Link>
+          </div>
+        </div>
+      );
+    },
+    [actor, canAccess]
+  );
 
   const commandItems: CommandPaletteItem[] = useMemo(() => {
     const navCommands: CommandPaletteItem[] = visibleNavGroups.flatMap((group) =>
@@ -564,9 +639,14 @@ export default function AdminRouter() {
   if (!actor) {
     return (
       <AdminLogin
-        externalError={authError}
+        externalError={authError || loginNoticeError}
         unauthorizedUser={unauthorizedUser}
         onSignOutUnauthorized={handleSignOut}
+        onAuthDenied={(msg) => setLoginNoticeError(msg)}
+        onClearExternalError={() => {
+          setAuthError(null);
+          setLoginNoticeError(null);
+        }}
       />
     );
   }
@@ -598,8 +678,24 @@ export default function AdminRouter() {
             }
           >
             <Routes>
-              <Route path="kiosk" element={<AttendanceKioskPage />} />
-              <Route path="kiosk/:eventId" element={<AttendanceKioskPage />} />
+              <Route
+                path="kiosk"
+                element={renderGuarded(
+                  ['events.view', 'events.checkin', 'events.manage'],
+                  'Front-Desk Attendance Kiosk',
+                  <AttendanceKioskPage />,
+                  true
+                )}
+              />
+              <Route
+                path="kiosk/:eventId"
+                element={renderGuarded(
+                  ['events.view', 'events.checkin', 'events.manage'],
+                  'Front-Desk Attendance Kiosk',
+                  <AttendanceKioskPage />,
+                  true
+                )}
+              />
               <Route path="*" element={<Navigate to="/admin/kiosk" replace />} />
             </Routes>
           </Suspense>
@@ -912,19 +1008,87 @@ export default function AdminRouter() {
             >
               <Routes>
                 <Route index element={<DashboardOverview />} />
-                <Route path="cms" element={<CmsManager />} />
-                <Route path="services" element={<ServicesManager />} />
-                <Route path="academy" element={<AcademyManager />} />
-                <Route path="events" element={<EventsOperationsManager />} />
-                <Route path="attendance" element={<AttendancePassManager />} />
-                <Route path="certificates" element={<CertificatesManager />} />
-                <Route path="marketing" element={<MarketingCrmManager />} />
-                <Route path="ads" element={<AdCampaignsManager />} />
-                <Route path="content" element={<ContentMediaManager />} />
-                <Route path="compliance" element={<ComplianceManager />} />
-                <Route path="users" element={<UsersManagementManager />} />
+                <Route
+                  path="cms"
+                  element={renderGuarded(['cms.view', 'cms.edit'], 'Site & Page CMS', <CmsManager />)}
+                />
+                <Route
+                  path="services"
+                  element={renderGuarded('services.manage', 'Advisory Services', <ServicesManager />)}
+                />
+                <Route
+                  path="academy"
+                  element={renderGuarded('academy.manage', 'TSL Academy', <AcademyManager />)}
+                />
+                <Route
+                  path="events"
+                  element={renderGuarded(
+                    ['events.view', 'events.manage', 'events.checkin'],
+                    'Events, Calendar & Badges',
+                    <EventsOperationsManager />
+                  )}
+                />
+                <Route
+                  path="attendance"
+                  element={renderGuarded(
+                    ['events.view', 'events.checkin', 'events.manage'],
+                    'Event Passes & Attendance',
+                    <AttendancePassManager />
+                  )}
+                />
+                <Route
+                  path="certificates"
+                  element={renderGuarded(
+                    'certificates.manage',
+                    'Certificates & Verification',
+                    <CertificatesManager />
+                  )}
+                />
+                <Route
+                  path="marketing"
+                  element={renderGuarded(
+                    ['marketing.view', 'marketing.manage'],
+                    'Participant CRM & Campaigns',
+                    <MarketingCrmManager />
+                  )}
+                />
+                <Route
+                  path="ads"
+                  element={renderGuarded('ads.manage', 'Interactive Ads', <AdCampaignsManager />)}
+                />
+                <Route
+                  path="content"
+                  element={renderGuarded(
+                    ['media.manage', 'careers.manage', 'inquiries.manage'],
+                    'Media, Careers & Inquiries',
+                    <ContentMediaManager />
+                  )}
+                />
+                <Route
+                  path="compliance"
+                  element={renderGuarded(
+                    'consent.view',
+                    'Compliance & Accessibility',
+                    <ComplianceManager />
+                  )}
+                />
+                <Route
+                  path="users"
+                  element={renderGuarded(
+                    ['users.view', 'users.manage'],
+                    'Users & RBAC',
+                    <UsersManagementManager />
+                  )}
+                />
                 <Route path="account" element={<MyAccountManager />} />
-                <Route path="system" element={<SystemConfigManager />} />
+                <Route
+                  path="system"
+                  element={renderGuarded(
+                    ['settings.view', 'settings.manage', 'finance.manage'],
+                    'System Configuration',
+                    <SystemConfigManager />
+                  )}
+                />
                 <Route path="*" element={<Navigate to="/admin" replace />} />
               </Routes>
             </Suspense>

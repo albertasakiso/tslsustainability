@@ -106,6 +106,10 @@ export function ServicesManager() {
   }, [loadServices]);
 
   const openCreate = () => {
+    if (!canManage) {
+      notify('error', 'Your account has read-only access to advisory services.');
+      return;
+    }
     setForm(EMPTY_FORM);
     setSlugTouched(false);
     setDeliverableDraft('');
@@ -113,6 +117,10 @@ export function ServicesManager() {
   };
 
   const openEdit = (row: ServiceRow) => {
+    if (!canManage) {
+      notify('error', 'Your account has read-only access to advisory services.');
+      return;
+    }
     setForm({
       id: row.id,
       title: row.title,
@@ -239,11 +247,20 @@ export function ServicesManager() {
   };
 
   const handleDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !canManage) return;
     setDeleting(true);
     try {
-      const { error } = await supabase.from('services').delete().eq('id', deleteTarget.id);
+      const { data: deletedRows, error } = await supabase
+        .from('services')
+        .delete()
+        .eq('id', deleteTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No service was deleted. Your account may lack permission to delete advisory services.'
+        );
+      }
       await logAudit(actor, {
         action: 'service.delete',
         entityType: 'services',
@@ -261,19 +278,32 @@ export function ServicesManager() {
   };
 
   const handleBulkDelete = async () => {
-    if (!bulkDeleteState) return;
+    if (!bulkDeleteState || !canManage) return;
     setDeleting(true);
     try {
       const ids = bulkDeleteState.rows.map((r) => r.id);
-      const { error } = await supabase.from('services').delete().in('id', ids);
+      const { data: deletedRows, error } = await supabase
+        .from('services')
+        .delete()
+        .in('id', ids)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No services were deleted. Your account may lack permission to delete advisory services.'
+        );
+      }
+      const deletedIds = deletedRows.map((r) => r.id);
       await logAudit(actor, {
         action: 'service.bulk_delete',
         entityType: 'services',
-        summary: `Deleted ${ids.length} advisory service(s)`,
-        metadata: { count: ids.length, ids },
+        summary: `Deleted ${deletedIds.length} advisory service(s)`,
+        metadata: { count: deletedIds.length, ids: deletedIds },
       });
-      notify('success', `Deleted ${ids.length} advisory service${ids.length === 1 ? '' : 's'}.`);
+      notify(
+        'success',
+        `Deleted ${deletedIds.length} advisory service${deletedIds.length === 1 ? '' : 's'}.`
+      );
       bulkDeleteState.clear();
       setBulkDeleteState(null);
       await loadServices();
@@ -415,14 +445,16 @@ export function ServicesManager() {
           >
             <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            onClick={() => openEdit(row)}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => openEdit(row)}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Edit
+            </button>
+          )}
           {canManage && (
             <button
               type="button"

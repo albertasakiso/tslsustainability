@@ -477,11 +477,18 @@ export async function verifyPublicFormGuard(
     }
   }
 
-  // 5. Record persistent rate-limit hit & audit allowed submission
+  // 5. Record persistent rate-limit hit, prune stale rows (>24h) & audit allowed submission
   await supabase.from('form_rate_limits').insert({
     ip_hash: ipHash,
     form_type: formType,
   });
+
+  try {
+    const staleRlCutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
+    await supabase.from('form_rate_limits').delete().lt('created_at', staleRlCutoff);
+  } catch {
+    // non-fatal cleanup
+  }
 
   await logAntiAbuseEvent({
     eventType: 'submission_allowed',
@@ -496,6 +503,65 @@ export async function verifyPublicFormGuard(
     settings,
     captchaMode: runtime.mode,
   };
+}
+
+/**
+ * Persistent PostgreSQL rate-limit check & recorder for non-browser machine endpoints
+ * (e.g. public MCP `submit_inquiry`) using `form_rate_limits`.
+ */
+export async function enforcePersistentRateLimit(
+  req: VercelRequest,
+  formType: string
+): Promise<
+  | { allowed: true; ipHash: string }
+  | { allowed: false; retryAfterSeconds: number; error: string }
+> {
+  const { settings } = await loadAntiAbuseSettings();
+  const ipHash = hashClientIp(getClientIp(req));
+  const supabase = getAdminSupabase();
+  const windowMinutes = Math.max(1, settings.rate_limit_window_minutes);
+  const maxSubmissions = Math.max(1, settings.rate_limit_max_submissions);
+  const windowStartIso = new Date(Date.now() - windowMinutes * 60_000).toISOString();
+
+  const { count, error: rlErr } = await supabase
+    .from('form_rate_limits')
+    .select('id', { count: 'exact', head: true })
+    .eq('ip_hash', ipHash)
+    .eq('form_type', formType)
+    .gte('created_at', windowStartIso);
+
+  if (rlErr || (count ?? 0) >= maxSubmissions) {
+    await logAntiAbuseEvent({
+      eventType: 'rate_limited',
+      formType,
+      ipHash,
+      details: {
+        recent_count: count ?? null,
+        max_submissions: maxSubmissions,
+        window_minutes: windowMinutes,
+        db_error: rlErr?.message ?? null,
+      },
+    });
+    return {
+      allowed: false,
+      retryAfterSeconds: windowMinutes * 60,
+      error: `Rate limit exceeded for ${formType}. Please wait ${windowMinutes} minute(s) before trying again.`,
+    };
+  }
+
+  await supabase.from('form_rate_limits').insert({
+    ip_hash: ipHash,
+    form_type: formType,
+  });
+
+  try {
+    const staleRlCutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
+    await supabase.from('form_rate_limits').delete().lt('created_at', staleRlCutoff);
+  } catch {
+    // non-fatal cleanup
+  }
+
+  return { allowed: true, ipHash };
 }
 
 export async function getTodayOutboundEmailCount(): Promise<{

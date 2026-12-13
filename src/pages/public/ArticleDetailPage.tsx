@@ -269,7 +269,7 @@ export function ArticleDetailPage() {
                 {article.tags.map((tag) => (
                   <Link
                     key={tag}
-                    to={`/insights?q=${encodeURIComponent(tag)}`}
+                    to={`/insights?tag=${encodeURIComponent(tag)}`}
                     className="inline-flex min-h-11 items-center rounded-full border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
                   >
                     #{tag}

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -30,9 +30,27 @@ export function AdminResetPassword({ mode = 'reset' }: { mode?: 'reset' | 'invit
   const [submitting, setSubmitting] = useState(false);
   const [completed, setCompleted] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const redirectTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    let fallbackTimer: number | null = null;
+
+    const hashOrSearch = `${window.location.hash}${window.location.search}`.toLowerCase();
+    const hasPendingRecoveryTokens =
+      hashOrSearch.includes('access_token=') ||
+      hashOrSearch.includes('code=') ||
+      hashOrSearch.includes('token_hash=') ||
+      hashOrSearch.includes('type=recovery') ||
+      hashOrSearch.includes('type=invite');
 
     const inspectSession = async () => {
       const {
@@ -42,8 +60,16 @@ export function AdminResetPassword({ mode = 'reset' }: { mode?: 'reset' | 'invit
       if (session?.user) {
         setHasRecoverySession(true);
         setUserEmail(session.user.email ?? null);
+        setCheckingSession(false);
+        return;
       }
-      setCheckingSession(false);
+      if (hasPendingRecoveryTokens) {
+        fallbackTimer = window.setTimeout(() => {
+          if (active) setCheckingSession(false);
+        }, 2500);
+      } else {
+        setCheckingSession(false);
+      }
     };
 
     void inspectSession();
@@ -55,6 +81,10 @@ export function AdminResetPassword({ mode = 'reset' }: { mode?: 'reset' | 'invit
         event === 'SIGNED_IN' ||
         Boolean(session?.user)
       ) {
+        if (fallbackTimer !== null) {
+          window.clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
         setHasRecoverySession(Boolean(session?.user));
         setUserEmail(session?.user?.email ?? null);
         setCheckingSession(false);
@@ -63,6 +93,9 @@ export function AdminResetPassword({ mode = 'reset' }: { mode?: 'reset' | 'invit
 
     return () => {
       active = false;
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+      }
       sub.subscription.unsubscribe();
     };
   }, []);
@@ -102,7 +135,7 @@ export function AdminResetPassword({ mode = 'reset' }: { mode?: 'reset' | 'invit
       );
 
       setCompleted(true);
-      setTimeout(() => {
+      redirectTimerRef.current = window.setTimeout(() => {
         navigate('/admin', { replace: true });
       }, 1400);
     } catch (err) {

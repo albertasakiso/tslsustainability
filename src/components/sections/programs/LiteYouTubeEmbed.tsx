@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, Play } from 'lucide-react';
 
 interface LiteYouTubeEmbedProps {
@@ -14,6 +14,11 @@ interface LiteYouTubeEmbedProps {
 export function LiteYouTubeEmbed({ videoId, title, posterUrl }: LiteYouTubeEmbedProps) {
   const [activated, setActivated] = useState(false);
   const [thumbFallback, setThumbFallback] = useState(false);
+
+  useEffect(() => {
+    setActivated(false);
+    setThumbFallback(false);
+  }, [videoId]);
 
   const thumbnailSrc =
     posterUrl ||

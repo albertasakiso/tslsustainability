@@ -111,6 +111,7 @@ export function Footer() {
 
   async function handleConfirmNewsletter(e: React.FormEvent) {
     e.preventDefault();
+    if (nlSubmitting) return;
     const cleaned = nlEmail.trim().toLowerCase();
     if (!cleaned || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleaned)) {
       setNlVerifyOpen(false);
@@ -216,8 +217,9 @@ export function Footer() {
                 />
                 <button
                   type="submit"
+                  disabled={nlSubmitting}
                   aria-busy={nlSubmitting}
-                  className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-[#B45309] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#92400E]"
+                  className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-[#B45309] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#92400E] disabled:opacity-60"
                 >
                   {nlSubmitting ? (
                     <Loader2 className="h-4 w-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />

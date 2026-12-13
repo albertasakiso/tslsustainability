@@ -90,9 +90,9 @@ export function CareerRoleDrawer({ role, open, onClose, onApply }: CareerRoleDra
                     <Badge label={role.employment_type} tone="inverse" />
                   ) : null}
                 </div>
-                <h1 id={titleId} className="mt-3 text-xl font-bold tracking-tight text-white sm:text-2xl">
+                <h2 id={titleId} className="mt-3 text-xl font-bold tracking-tight text-white sm:text-2xl">
                   {role.title}
-                </h1>
+                </h2>
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-emerald-100">
                   {role.location ? (
                     <span className="inline-flex items-center gap-1.5">

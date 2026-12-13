@@ -9,6 +9,7 @@ import {
 import {
   applyCors,
   assertBodyWithinLimit,
+  escapeLikeExact,
   getAdminSupabase,
   getQueryParam,
   sendJson,
@@ -19,6 +20,41 @@ import {
   maskPhone,
   verifyUnsubscribeToken,
 } from './_lib/unsubscribeToken';
+
+const STRICT_EMAIL_RE =
+  /^[a-z0-9.!#$&'+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function isValidStrictEmail(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  if (/[%*\s]/.test(trimmed)) return false;
+  return STRICT_EMAIL_RE.test(trimmed);
+}
+
+/**
+ * Canonicalizes phone numbers to digits-only, normalizing Ghana formats:
+ *  - `053 054 3452`       -> `233530543452`
+ *  - `+233 53 054 3452`   -> `233530543452`
+ *  - `+233 053 054 3452`  -> `233530543452` (13-digit +2330... variant)
+ *  - `00233530543452`     -> `233530543452`
+ */
+function canonicalizePhoneDigits(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00233') && digits.length === 14) {
+    return `233${digits.slice(5)}`;
+  }
+  if (digits.startsWith('002330') && digits.length === 15) {
+    return `233${digits.slice(6)}`;
+  }
+  if (digits.startsWith('2330') && digits.length === 13) {
+    return `233${digits.slice(4)}`;
+  }
+  if (digits.startsWith('0') && digits.length === 10) {
+    return `233${digits.slice(1)}`;
+  }
+  return digits;
+}
 
 const channelSchema = z.enum(['email', 'sms', 'both']);
 const actionSchema = z.enum(['opt_out', 'opt_in']);
@@ -79,16 +115,95 @@ function parseFlexibleBody(req: VercelRequest): {
 function normalizePhoneVariants(raw: string): string[] {
   const cleaned = raw.replace(/[^\d+]/g, '');
   if (!cleaned) return [];
+  const canonical = canonicalizePhoneDigits(raw);
   const digits = cleaned.replace(/\D/g, '');
-  const variants = new Set<string>([raw.trim(), cleaned, digits]);
-  if (digits.startsWith('0') && digits.length === 10) {
-    variants.add(`+233${digits.slice(1)}`);
-    variants.add(`233${digits.slice(1)}`);
-  } else if (digits.startsWith('233') && digits.length === 12) {
-    variants.add(`+${digits}`);
-    variants.add(`0${digits.slice(3)}`);
+  const variants = new Set<string>([raw.trim(), cleaned, digits, canonical]);
+  if (canonical.startsWith('233') && canonical.length === 12) {
+    const local9 = canonical.slice(3);
+    variants.add(`+${canonical}`);
+    variants.add(`0${local9}`);
+    variants.add(`2330${local9}`);
+    variants.add(`+2330${local9}`);
   }
   return [...variants].filter(Boolean);
+}
+
+interface ContactOptRow {
+  id: string;
+  email: string | null;
+  phone: string | null;
+  email_opt_in: boolean;
+  sms_opt_in: boolean;
+}
+
+async function findMatchingContactsByPhone(
+  supabase: ReturnType<typeof getAdminSupabase>,
+  rawPhone: string
+): Promise<ContactOptRow[]> {
+  const canonical = canonicalizePhoneDigits(rawPhone);
+  const variants = normalizePhoneVariants(rawPhone);
+  const found = new Map<string, ContactOptRow>();
+
+  if (variants.length > 0) {
+    const { data } = await supabase
+      .from('contacts')
+      .select('id, email, phone, email_opt_in, sms_opt_in')
+      .in('phone', variants);
+    for (const row of data ?? []) found.set(row.id, row);
+  }
+
+  // Also match spaced/hyphenated/parenthesized stored numbers by trailing 4 digits
+  const last4 = canonical.slice(-4);
+  if (/^\d{4}$/.test(last4)) {
+    const { data } = await supabase
+      .from('contacts')
+      .select('id, email, phone, email_opt_in, sms_opt_in')
+      .ilike('phone', `%${last4}`)
+      .limit(200);
+    for (const row of data ?? []) {
+      if (row.phone && canonicalizePhoneDigits(row.phone) === canonical) {
+        found.set(row.id, row);
+      }
+    }
+  }
+
+  return [...found.values()];
+}
+
+async function findMatchingRegistrationIdsByPhone(
+  supabase: ReturnType<typeof getAdminSupabase>,
+  rawPhone: string
+): Promise<string[]> {
+  const canonical = canonicalizePhoneDigits(rawPhone);
+  const variants = normalizePhoneVariants(rawPhone);
+  const ids = new Set<string>();
+
+  if (variants.length > 0) {
+    const { data } = await supabase
+      .from('event_registrations')
+      .select('id')
+      .in('primary_contact_phone', variants);
+    for (const row of data ?? []) ids.add(row.id);
+  }
+
+  const last4 = canonical.slice(-4);
+  if (/^\d{4}$/.test(last4)) {
+    const { data } = await supabase
+      .from('event_registrations')
+      .select('id, primary_contact_phone')
+      .ilike('primary_contact_phone', `%${last4}`)
+      .limit(300);
+    for (const row of data ?? []) {
+      if (
+        row.primary_contact_phone &&
+        canonicalizePhoneDigits(row.primary_contact_phone) === canonical
+      ) {
+        ids.add(row.id);
+      }
+    }
+  }
+
+  return [...ids];
 }
 
 async function applyPreferenceUpdate(params: {
@@ -146,11 +261,12 @@ async function applyPreferenceUpdate(params: {
   const targetEmail = (params.email || matchedContact?.email || '').trim().toLowerCase() || null;
   const targetPhone = (params.phone || matchedContact?.phone || '').trim() || null;
 
-  if (targetEmail) {
+  if (targetEmail && isValidStrictEmail(targetEmail)) {
+    const exactEscaped = escapeLikeExact(targetEmail);
     const { data } = await supabase
       .from('contacts')
       .update(contactPatch)
-      .ilike('email', targetEmail)
+      .ilike('email', exactEscaped)
       .select('id, email, phone, email_opt_in, sms_opt_in');
     if (data && data.length > 0) {
       matchedContact = matchedContact ?? data[0];
@@ -160,26 +276,30 @@ async function applyPreferenceUpdate(params: {
     await supabase
       .from('event_registrations')
       .update(regPatch)
-      .ilike('primary_contact_email', targetEmail);
+      .ilike('primary_contact_email', exactEscaped);
   }
 
   if (targetPhone) {
-    const variants = normalizePhoneVariants(targetPhone);
-    if (variants.length > 0) {
+    const phoneContacts = await findMatchingContactsByPhone(supabase, targetPhone);
+    if (phoneContacts.length > 0) {
+      const contactIds = phoneContacts.map((c) => c.id);
       const { data } = await supabase
         .from('contacts')
         .update(contactPatch)
-        .in('phone', variants)
+        .in('id', contactIds)
         .select('id, email, phone, email_opt_in, sms_opt_in');
       if (data && data.length > 0) {
         matchedContact = matchedContact ?? data[0];
         updatedContacts = Math.max(updatedContacts, data.length);
       }
+    }
 
+    const regIds = await findMatchingRegistrationIdsByPhone(supabase, targetPhone);
+    if (regIds.length > 0) {
       await supabase
         .from('event_registrations')
         .update(regPatch)
-        .in('primary_contact_phone', variants);
+        .in('id', regIds);
     }
   }
 
@@ -268,13 +388,17 @@ export default async function handler(
         .maybeSingle();
       contact = data;
     }
-    if (!contact && email) {
+    if (!contact && email && isValidStrictEmail(email)) {
       const { data } = await supabase
         .from('contacts')
         .select('id, email, phone, email_opt_in, sms_opt_in')
-        .ilike('email', email)
+        .ilike('email', escapeLikeExact(email))
         .maybeSingle();
       contact = data;
+    }
+    if (!contact && phone) {
+      const phoneMatches = await findMatchingContactsByPhone(supabase, phone);
+      contact = phoneMatches[0] ?? null;
     }
 
     sendJson(res, 200, {
@@ -356,6 +480,18 @@ export default async function handler(
       return;
     }
 
+    const identifier = parsedSelf.data.identifier.trim();
+    const isEmail = isValidStrictEmail(identifier);
+    const isPhone = !isEmail && /^\+?[\d\s()-]{7,20}$/.test(identifier) && canonicalizePhoneDigits(identifier).length >= 7;
+
+    if (!isEmail && !isPhone) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Please enter a valid email address or telephone number (e.g. +233...).',
+      });
+      return;
+    }
+
     const guard = await verifyPublicFormGuard(
       req,
       extractGuardPayload('unsubscribe_self_service', body)
@@ -369,18 +505,6 @@ export default async function handler(
         code: guard.code,
         error: guard.error,
         ...(guard.retryAfterSeconds ? { retry_after_seconds: guard.retryAfterSeconds } : {}),
-      });
-      return;
-    }
-
-    const identifier = parsedSelf.data.identifier.trim();
-    const isEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(identifier);
-    const isPhone = /^\+?[\d\s()-]{7,20}$/.test(identifier);
-
-    if (!isEmail && !isPhone) {
-      sendJson(res, 400, {
-        ok: false,
-        error: 'Please enter a valid email address or telephone number (e.g. +233...).',
       });
       return;
     }

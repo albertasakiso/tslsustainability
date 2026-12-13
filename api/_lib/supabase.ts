@@ -149,11 +149,11 @@ export async function verifyAdminRequest(
 
 /**
  * Verifies a Supabase Bearer JWT and confirms either `super_admin` role OR
- * an explicit grant in `public.role_permissions` for `permissionKey`.
+ * an explicit grant in `public.role_permissions` for ANY of `permissionKeys`.
  */
-export async function verifyPermissionRequest(
+export async function verifyAnyPermissionRequest(
   req: VercelRequest,
-  permissionKey: string
+  permissionKeys: readonly string[]
 ): Promise<AdminAuthResult> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) {
@@ -200,20 +200,19 @@ export async function verifyPermissionRequest(
       };
     }
 
-    // Check `role_permissions` table introduced by migration 005
     const untyped = supabase as unknown as SupabaseClient;
-    const { data: permRow, error: permErr } = await untyped
+    const { data: permRows, error: permErr } = await untyped
       .from('role_permissions')
       .select('permission')
       .eq('role', profile.role)
-      .eq('permission', permissionKey)
-      .maybeSingle();
+      .in('permission', [...permissionKeys])
+      .limit(1);
 
-    if (permErr || !permRow) {
+    if (permErr || !Array.isArray(permRows) || permRows.length === 0) {
       return {
         ok: false,
         status: 403,
-        error: `Missing required permission "${permissionKey}" for role "${profile.role}".`,
+        error: `Missing required permission (${permissionKeys.join(' or ')}) for role "${profile.role}".`,
       };
     }
 
@@ -231,6 +230,13 @@ export async function verifyPermissionRequest(
     const message = err instanceof Error ? err.message : 'Permission verification failed.';
     return { ok: false, status: 500, error: message };
   }
+}
+
+export async function verifyPermissionRequest(
+  req: VercelRequest,
+  permissionKey: string
+): Promise<AdminAuthResult> {
+  return verifyAnyPermissionRequest(req, [permissionKey]);
 }
 
 export function sendCalendar(
@@ -397,28 +403,60 @@ export function assertBodyWithinLimit(
   req: VercelRequest,
   maxBytes = MAX_JSON_BODY_BYTES
 ): { ok: true } | { ok: false; error: string } {
+  const errMsg = `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`;
+  if ((req as { rawBodyTooLarge?: boolean }).rawBodyTooLarge) {
+    return { ok: false, error: errMsg };
+  }
   const contentLengthRaw = req.headers['content-length'];
   const contentLength =
     typeof contentLengthRaw === 'string' ? Number(contentLengthRaw) : NaN;
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    return {
-      ok: false,
-      error: `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`,
-    };
+    return { ok: false, error: errMsg };
   }
   if (typeof req.body === 'string' && Buffer.byteLength(req.body, 'utf8') > maxBytes) {
-    return {
-      ok: false,
-      error: `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`,
-    };
+    return { ok: false, error: errMsg };
   }
   if (Buffer.isBuffer(req.body) && req.body.byteLength > maxBytes) {
-    return {
-      ok: false,
-      error: `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`,
-    };
+    return { ok: false, error: errMsg };
+  }
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    try {
+      const serializedBytes = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+      if (serializedBytes > maxBytes) {
+        return { ok: false, error: errMsg };
+      }
+    } catch {
+      return { ok: false, error: 'Request payload could not be serialized.' };
+    }
   }
   return { ok: true };
+}
+
+/**
+ * Escapes PostgreSQL LIKE/ILIKE metacharacters so user input matches literally.
+ */
+export function escapeLikeExact(input: string): string {
+  return input.replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * Validates that a callback URL targets the canonical site origin (or localhost in dev).
+ */
+export function isAllowedCallbackUrl(candidate: string, siteUrl: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const siteOrigin = new URL(siteUrl).origin;
+    if (parsed.origin === siteOrigin) return true;
+    const isLocal =
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '[::1]';
+    if (isLocal && process.env.VERCEL_ENV !== 'production') return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export type ParseBodyResult<T> =

@@ -153,8 +153,62 @@ function interpolateCertificateBody(
     .replace(/\{\{?\s*(certificate_id|certificate_code)\s*\}?\}/gi, vars.certificate_id);
 }
 
+interface LoadedPdfImage {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+async function loadImageForPdf(url: string | null | undefined): Promise<LoadedPdfImage | null> {
+  const trimmed = (url ?? '').trim();
+  if (!trimmed || typeof window === 'undefined' || typeof document === 'undefined') {
+    return null;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = (result: LoadedPdfImage | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => finish(null), 4000);
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const natW = img.naturalWidth || img.width;
+        const natH = img.naturalHeight || img.height;
+        if (!natW || !natH) {
+          finish(null);
+          return;
+        }
+        const maxDim = 600;
+        const scale = Math.min(1, maxDim / Math.max(natW, natH));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(natW * scale));
+        canvas.height = Math.max(1, Math.round(natH * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL('image/png');
+        finish({ dataUrl, width: canvas.width, height: canvas.height });
+      } catch {
+        // Cross-origin tainted canvas — fall back cleanly to text header
+        finish(null);
+      }
+    };
+    img.onerror = () => finish(null);
+    img.src = trimmed;
+  });
+}
+
 export function CertificatesManager() {
-  const { actor, notify } = useAdmin();
+  const { actor, hasPermission, notify } = useAdmin();
+  const canManageCerts = hasPermission('certificates.manage');
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab: CertTab = searchParams.get('tab') === 'issued' ? 'issued' : 'designer';
   const fid = useId();
@@ -210,7 +264,7 @@ export function CertificatesManager() {
     setForm({
       id: tpl.id,
       name: tpl.name,
-      program_type: tpl.program_type ?? '',
+      program_type: tpl.program_type || 'General Programme',
       description: tpl.description ?? '',
       orientation: tpl.orientation,
       primary_color: tpl.primary_color || '#0C6460',
@@ -231,48 +285,56 @@ export function CertificatesManager() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [tplRes, issRes, evRes, attRes] = await Promise.all([
-      supabase.from('certificate_templates').select('*').order('is_default', { ascending: false }),
-      supabase.from('issued_certificates').select('*').order('created_at', { ascending: false }),
-      supabase
-        .from('events')
-        .select('id, title, end_date, program_id, certificate_template_id')
-        .order('start_date', { ascending: false }),
-      supabase.from('registration_attendees').select('*'),
-    ]);
+    try {
+      const [tplRes, issRes, evRes, attRes] = await Promise.all([
+        supabase.from('certificate_templates').select('*').order('is_default', { ascending: false }),
+        supabase.from('issued_certificates').select('*').order('created_at', { ascending: false }),
+        supabase
+          .from('events')
+          .select('id, title, end_date, program_id, certificate_template_id')
+          .order('start_date', { ascending: false }),
+        supabase.from('registration_attendees').select('*'),
+      ]);
 
-    const tplData = tplRes.data ?? [];
-    setTemplates(tplData);
-    setIssued(issRes.data ?? []);
-    setEvents(evRes.data ?? []);
-    setAttendees(attRes.data ?? []);
+      const firstErr = tplRes.error || issRes.error || evRes.error || attRes.error;
+      if (firstErr) {
+        notify('error', firstErr.message);
+      }
 
-    setForm((prev) => {
-      if (prev.id || tplData.length === 0) return prev;
-      const def = tplData.find((t) => t.is_default) ?? tplData[0];
-      return {
-        id: def.id,
-        name: def.name,
-        program_type: def.program_type ?? '',
-        description: def.description ?? '',
-        orientation: def.orientation,
-        primary_color: def.primary_color || '#0C6460',
-        secondary_color: def.secondary_color || '#024526',
-        accent_color: def.accent_color || '#B45309',
-        border_style: def.border_style || 'executive_double_gold',
-        background_pattern: def.background_pattern || 'subtle_botanical_grid',
-        logo_url: def.logo_url ?? '',
-        partner_logo_url: def.partner_logo_url ?? '',
-        title_text: def.title_text ?? 'Certificate of Completion',
-        subtitle_text: def.subtitle_text ?? '',
-        body_template: def.body_template ?? DEFAULT_BODY,
-        signatories: parseSignatories(def.signatories),
-        show_qr_verification: def.show_qr_verification,
-        is_default: def.is_default,
-      };
-    });
-    setLoading(false);
-  }, []);
+      const tplData = tplRes.data ?? [];
+      if (!tplRes.error) setTemplates(tplData);
+      if (!issRes.error) setIssued(issRes.data ?? []);
+      if (!evRes.error) setEvents(evRes.data ?? []);
+      if (!attRes.error) setAttendees(attRes.data ?? []);
+
+      setForm((prev) => {
+        if (prev.id || tplData.length === 0) return prev;
+        const def = tplData.find((t) => t.is_default) ?? tplData[0];
+        return {
+          id: def.id,
+          name: def.name,
+          program_type: def.program_type || 'General Programme',
+          description: def.description ?? '',
+          orientation: def.orientation,
+          primary_color: def.primary_color || '#0C6460',
+          secondary_color: def.secondary_color || '#024526',
+          accent_color: def.accent_color || '#B45309',
+          border_style: def.border_style || 'executive_double_gold',
+          background_pattern: def.background_pattern || 'subtle_botanical_grid',
+          logo_url: def.logo_url ?? '',
+          partner_logo_url: def.partner_logo_url ?? '',
+          title_text: def.title_text ?? 'Certificate of Completion',
+          subtitle_text: def.subtitle_text ?? '',
+          body_template: def.body_template ?? DEFAULT_BODY,
+          signatories: parseSignatories(def.signatories),
+          show_qr_verification: def.show_qr_verification,
+          is_default: def.is_default,
+        };
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
 
   useEffect(() => {
     void loadAll();
@@ -319,24 +381,31 @@ export function CertificatesManager() {
   // --- Template Designer CRUD, Duplicate & Set Default ---
   const handleSaveTemplate = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to edit certificate templates.');
+      return;
+    }
     if (!form.name.trim()) {
       notify('error', 'Template name is required.');
       return;
     }
     setSavingTemplate(true);
+    const previousDefaultId = templates.find((t) => t.is_default && t.id !== form.id)?.id ?? null;
+    let clearedPreviousDefault = false;
     try {
-      if (form.is_default) {
+      if (form.is_default && previousDefaultId) {
         const clearQ = supabase
           .from('certificate_templates')
           .update({ is_default: false })
           .eq('is_default', true);
-        if (form.id) await clearQ.neq('id', form.id);
-        else await clearQ;
+        const { error: clearErr } = form.id ? await clearQ.neq('id', form.id) : await clearQ;
+        if (clearErr) throw clearErr;
+        clearedPreviousDefault = true;
       }
 
       const payload = {
         name: form.name.trim(),
-        program_type: form.program_type.trim() || null,
+        program_type: form.program_type.trim() || 'General Programme',
         description: form.description.trim() || null,
         orientation: form.orientation,
         primary_color: form.primary_color,
@@ -387,6 +456,12 @@ export function CertificatesManager() {
       notify('success', `Saved certificate template "${payload.name}".`);
       await loadAll();
     } catch (err) {
+      if (clearedPreviousDefault && previousDefaultId) {
+        await supabase
+          .from('certificate_templates')
+          .update({ is_default: true })
+          .eq('id', previousDefaultId);
+      }
       notify('error', err instanceof Error ? err.message : 'Unable to save certificate template.');
     } finally {
       setSavingTemplate(false);
@@ -394,13 +469,17 @@ export function CertificatesManager() {
   };
 
   const handleDuplicateTemplate = async () => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to duplicate certificate templates.');
+      return;
+    }
     const baseName = form.name.trim() || 'Certificate Template';
     const copyName = `${baseName} (Copy)`;
     setSavingTemplate(true);
     try {
       const payload = {
         name: copyName,
-        program_type: form.program_type.trim() || null,
+        program_type: form.program_type.trim() || 'General Programme',
         description: form.description.trim() || null,
         orientation: form.orientation,
         primary_color: form.primary_color,
@@ -443,6 +522,10 @@ export function CertificatesManager() {
   };
 
   const handleSetDefaultTemplate = async () => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to change the default template.');
+      return;
+    }
     if (!form.id) {
       setForm((p) => ({ ...p, is_default: true }));
       notify('info', 'Marked as default. Save the template to apply.');
@@ -450,11 +533,18 @@ export function CertificatesManager() {
     }
     if (form.is_default) return;
     setSavingTemplate(true);
+    const previousDefaultId = templates.find((t) => t.is_default && t.id !== form.id)?.id ?? null;
+    let clearedPreviousDefault = false;
     try {
-      await supabase
-        .from('certificate_templates')
-        .update({ is_default: false })
-        .eq('is_default', true);
+      if (previousDefaultId) {
+        const { error: clearErr } = await supabase
+          .from('certificate_templates')
+          .update({ is_default: false })
+          .eq('is_default', true)
+          .neq('id', form.id);
+        if (clearErr) throw clearErr;
+        clearedPreviousDefault = true;
+      }
       const { error } = await supabase
         .from('certificate_templates')
         .update({ is_default: true })
@@ -471,6 +561,12 @@ export function CertificatesManager() {
       notify('success', `"${form.name}" is now the default certificate template.`);
       await loadAll();
     } catch (err) {
+      if (clearedPreviousDefault && previousDefaultId) {
+        await supabase
+          .from('certificate_templates')
+          .update({ is_default: true })
+          .eq('id', previousDefaultId);
+      }
       notify('error', err instanceof Error ? err.message : 'Unable to set default template.');
     } finally {
       setSavingTemplate(false);
@@ -478,6 +574,10 @@ export function CertificatesManager() {
   };
 
   const handleDeleteTemplate = async () => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to delete certificate templates.');
+      return;
+    }
     if (!deleteTplTarget) return;
     if (deleteTplTarget.is_default) {
       notify(
@@ -488,11 +588,17 @@ export function CertificatesManager() {
     }
     setSavingTemplate(true);
     try {
-      const { error } = await supabase
+      const { data: deleted, error } = await supabase
         .from('certificate_templates')
         .delete()
-        .eq('id', deleteTplTarget.id);
+        .eq('id', deleteTplTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deleted || deleted.length === 0) {
+        throw new Error(
+          'Certificate template could not be deleted. Your role may lack permission or the template was already removed.'
+        );
+      }
       await logAudit(actor, {
         action: 'certificate_template.delete',
         entityType: 'certificate_templates',
@@ -519,6 +625,10 @@ export function CertificatesManager() {
   }, [attendees, bulkEventId]);
 
   const openIssueModal = (mode: 'individual' | 'bulk' = 'bulk') => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to issue certificates.');
+      return;
+    }
     const defTpl = templates.find((t) => t.is_default)?.id ?? templates[0]?.id ?? '';
     setIndForm({
       recipient_name: '',
@@ -541,6 +651,10 @@ export function CertificatesManager() {
 
   const handleIssueIndividual = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to issue certificates.');
+      return;
+    }
     if (!indForm.recipient_name.trim() || !indForm.program_title.trim()) {
       notify('error', 'Recipient name and program title are required.');
       return;
@@ -561,7 +675,7 @@ export function CertificatesManager() {
           recipient_email: indForm.recipient_email.trim().toLowerCase() || null,
           organization: indForm.organization.trim() || null,
           program_title: indForm.program_title.trim(),
-          completion_date: indForm.completion_date || null,
+          completion_date: indForm.completion_date || new Date().toISOString().slice(0, 10),
           issue_date: new Date().toISOString().slice(0, 10),
           status: 'valid',
           rendered_metadata: {
@@ -590,6 +704,10 @@ export function CertificatesManager() {
   };
 
   const handleBulkIssue = async () => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to bulk-issue certificates.');
+      return;
+    }
     const ev = events.find((e) => e.id === bulkEventId);
     if (!ev || eligibleBulkAttendees.length === 0) {
       notify('info', 'No eligible checked-in delegates pending certificates for this event.');
@@ -603,6 +721,7 @@ export function CertificatesManager() {
       const templateId = bulkTemplateId || ev.certificate_template_id || null;
 
       let count = 0;
+      const failures: string[] = [];
       for (const att of eligibleBulkAttendees) {
         const code = generateCode('TSL-CERT', 6);
         const { error: insErr } = await supabase.from('issued_certificates').insert({
@@ -623,23 +742,43 @@ export function CertificatesManager() {
             bulk_batch: true,
           } as Json,
         });
-        if (!insErr) {
-          await supabase
-            .from('registration_attendees')
-            .update({ certificate_issued: true, certificate_code: code })
-            .eq('id', att.id);
-          count += 1;
+        if (insErr) {
+          failures.push(`${att.full_name}: ${insErr.message}`);
+          continue;
         }
+        const { error: attUpdErr } = await supabase
+          .from('registration_attendees')
+          .update({ certificate_issued: true, certificate_code: code })
+          .eq('id', att.id);
+        if (attUpdErr) {
+          failures.push(`${att.full_name} (delegate status sync): ${attUpdErr.message}`);
+        }
+        count += 1;
       }
 
-      await logAudit(actor, {
-        action: 'certificates.bulk_issue',
-        entityType: 'issued_certificates',
-        entityId: ev.id,
-        summary: `Bulk issued ${count} certificate(s) for "${ev.title}"`,
-        metadata: { count, event_id: ev.id },
-      });
-      notify('success', `Issued ${count} certificate(s) for checked-in delegates.`);
+      if (count > 0) {
+        await logAudit(actor, {
+          action: 'certificates.bulk_issue',
+          entityType: 'issued_certificates',
+          entityId: ev.id,
+          summary: `Bulk issued ${count} certificate(s) for "${ev.title}"`,
+          metadata: { count, failed: failures.length, event_id: ev.id },
+        });
+      }
+
+      if (failures.length > 0 && count === 0) {
+        notify('error', `Bulk issuance failed for ${failures.length} delegate(s): ${failures[0]}`);
+        return;
+      }
+
+      if (failures.length > 0) {
+        notify(
+          'error',
+          `Issued ${count} certificate(s), but ${failures.length} delegate(s) failed: ${failures[0]}`
+        );
+      } else {
+        notify('success', `Issued ${count} certificate(s) for checked-in delegates.`);
+      }
       setIssueOpen(false);
       await loadAll();
     } catch (err) {
@@ -660,55 +799,140 @@ export function CertificatesManager() {
     const w = doc.internal.pageSize.getWidth();
     const h = doc.internal.pageSize.getHeight();
     const primary = tpl?.primary_color || '#0C6460';
+    const secondary = tpl?.secondary_color || '#024526';
     const accent = tpl?.accent_color || '#B45309';
+    const borderStyle = tpl?.border_style || 'executive_double_gold';
+    const bgPattern = tpl?.background_pattern || 'subtle_botanical_grid';
 
-    doc.setFillColor('#FFFFFF');
+    // 1. Background surface & optional subtle pattern
+    doc.setFillColor(bgPattern === 'ivory_parchment' ? '#FCFBF6' : '#FFFFFF');
     doc.rect(0, 0, w, h, 'F');
-    doc.setDrawColor(primary);
-    doc.setLineWidth(2.4);
-    doc.rect(10, 10, w - 20, h - 20);
+    if (bgPattern === 'subtle_botanical_grid') {
+      doc.setFillColor('#DDECEB');
+      for (let gx = 20; gx <= w - 20; gx += 14) {
+        for (let gy = 20; gy <= h - 20; gy += 14) {
+          doc.circle(gx, gy, 0.35, 'F');
+        }
+      }
+    }
+
+    // 2. Border frame honoring border_style & secondary_color
+    if (borderStyle === 'executive_double_gold') {
+      doc.setDrawColor(primary);
+      doc.setLineWidth(2.6);
+      doc.rect(9, 9, w - 18, h - 18);
+      doc.setDrawColor(secondary);
+      doc.setLineWidth(0.45);
+      doc.rect(12.5, 12.5, w - 25, h - 25);
+      doc.setDrawColor(accent);
+      doc.setLineWidth(1.0);
+      doc.rect(15, 15, w - 30, h - 30);
+    } else if (borderStyle === 'classic_teal_frame') {
+      doc.setDrawColor(primary);
+      doc.setLineWidth(2.8);
+      doc.rect(10, 10, w - 20, h - 20);
+      doc.setDrawColor(secondary);
+      doc.setLineWidth(1.0);
+      doc.rect(14.5, 14.5, w - 29, h - 29);
+    } else {
+      // modern_minimal
+      doc.setDrawColor(primary);
+      doc.setLineWidth(1.1);
+      doc.rect(12, 12, w - 24, h - 24);
+      doc.setFillColor(secondary);
+      doc.rect(12, 12, w - 24, 3.2, 'F');
+    }
+
+    // 3. Best-effort CORS-loaded primary & partner logos (with graceful text fallback)
+    const [primaryLogo, partnerLogo] = await Promise.all([
+      loadImageForPdf(tpl?.logo_url),
+      loadImageForPdf(tpl?.partner_logo_url),
+    ]);
+
+    let cursorY = orientation === 'portrait' ? 30 : 25;
+    const fitLogo = (img: LoadedPdfImage, maxW: number, maxH: number) => {
+      const ratio = Math.min(maxW / img.width, maxH / img.height);
+      return { lw: img.width * ratio, lh: img.height * ratio };
+    };
+
+    if (primaryLogo && partnerLogo) {
+      const pDim = fitLogo(primaryLogo, 44, 14);
+      const sDim = fitLogo(partnerLogo, 44, 14);
+      const gap = 10;
+      const totalW = pDim.lw + gap + sDim.lw;
+      const startX = (w - totalW) / 2;
+      doc.addImage(primaryLogo.dataUrl, 'PNG', startX, cursorY - 6, pDim.lw, pDim.lh);
+      doc.addImage(partnerLogo.dataUrl, 'PNG', startX + pDim.lw + gap, cursorY - 6, sDim.lw, sDim.lh);
+      cursorY += Math.max(pDim.lh, sDim.lh) + 8;
+    } else if (primaryLogo) {
+      const pDim = fitLogo(primaryLogo, 50, 15);
+      doc.addImage(primaryLogo.dataUrl, 'PNG', (w - pDim.lw) / 2, cursorY - 6, pDim.lw, pDim.lh);
+      cursorY += pDim.lh + 8;
+    } else {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(secondary);
+      doc.text('TSL SUSTAINABILITY ACADEMY', w / 2, cursorY + 2, { align: 'center' });
+      if (partnerLogo) {
+        const sDim = fitLogo(partnerLogo, 38, 12);
+        doc.addImage(partnerLogo.dataUrl, 'PNG', (w - sDim.lw) / 2, cursorY + 5, sDim.lw, sDim.lh);
+        cursorY += sDim.lh + 12;
+      } else {
+        cursorY += 12;
+      }
+    }
+
+    // 4. Wrapped multi-line title & subtitle (safe on Portrait & Landscape A4)
+    const maxTextWidth = w - (orientation === 'portrait' ? 46 : 56);
+    const titleFontSize = orientation === 'portrait' ? 23 : 27;
+    doc.setFont('times', 'bold');
+    doc.setFontSize(titleFontSize);
+    doc.setTextColor('#0F172A');
+    const titleLines = doc.splitTextToSize(
+      tpl?.title_text || 'Certificate of Executive Completion',
+      maxTextWidth
+    ) as string[];
+    cursorY += 5;
+    doc.text(titleLines, w / 2, cursorY, { align: 'center' });
+    cursorY += titleLines.length * (titleFontSize * 0.42) + 2;
+
+    const subtitleText =
+      tpl?.subtitle_text || 'ESG Advisory & IFRS S1 / S2 Sustainability Reporting';
+    if (subtitleText) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(secondary);
+      const subtitleLines = doc.splitTextToSize(subtitleText, maxTextWidth) as string[];
+      doc.text(subtitleLines, w / 2, cursorY, { align: 'center' });
+      cursorY += subtitleLines.length * 5.2 + 3;
+    }
+
     doc.setDrawColor(accent);
     doc.setLineWidth(0.8);
-    doc.rect(14, 14, w - 28, h - 28);
+    doc.line(w / 2 - 36, cursorY, w / 2 + 36, cursorY);
+    cursorY += orientation === 'portrait' ? 16 : 13;
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.setTextColor(primary);
-    doc.text('TSL SUSTAINABILITY ACADEMY', w / 2, 28, { align: 'center' });
-
+    // 5. Recipient Name & Organization
+    const nameFontSize = orientation === 'portrait' ? 25 : 29;
     doc.setFont('times', 'bold');
-    doc.setFontSize(28);
-    doc.setTextColor('#0F172A');
-    doc.text(tpl?.title_text || 'Certificate of Executive Completion', w / 2, 46, {
-      align: 'center',
-    });
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(11);
-    doc.setTextColor('#475569');
-    doc.text(
-      tpl?.subtitle_text || 'ESG Advisory & IFRS S1 / S2 Sustainability Reporting',
-      w / 2,
-      55,
-      { align: 'center' }
-    );
-
-    doc.setDrawColor(accent);
-    doc.setLineWidth(0.7);
-    doc.line(w / 2 - 40, 62, w / 2 + 40, 62);
-
-    doc.setFont('times', 'bold');
-    doc.setFontSize(30);
+    doc.setFontSize(nameFontSize);
     doc.setTextColor(primary);
-    doc.text(cert.recipient_name, w / 2, 82, { align: 'center' });
+    const nameLines = doc.splitTextToSize(cert.recipient_name, maxTextWidth) as string[];
+    doc.text(nameLines, w / 2, cursorY, { align: 'center' });
+    cursorY += nameLines.length * (nameFontSize * 0.42) + 2;
 
     if (cert.organization) {
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(12);
-      doc.setTextColor('#334155');
-      doc.text(cert.organization, w / 2, 91, { align: 'center' });
+      doc.setFontSize(11.5);
+      doc.setTextColor(secondary);
+      const orgLines = doc.splitTextToSize(cert.organization, maxTextWidth) as string[];
+      doc.text(orgLines, w / 2, cursorY, { align: 'center' });
+      cursorY += orgLines.length * 5.5 + 7;
+    } else {
+      cursorY += 6;
     }
 
+    // 6. Interpolated Body Paragraph
     const bodyText = interpolateCertificateBody(tpl?.body_template || DEFAULT_BODY, {
       participant_name: cert.recipient_name,
       program_title: cert.program_title,
@@ -717,28 +941,36 @@ export function CertificatesManager() {
       certificate_id: cert.certificate_code,
     });
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(12);
+    doc.setFontSize(11.5);
     doc.setTextColor('#1E293B');
-    const wrapped = doc.splitTextToSize(bodyText, w - 70);
-    doc.text(wrapped, w / 2, 106, { align: 'center' });
+    const wrappedBody = doc.splitTextToSize(bodyText, w - (orientation === 'portrait' ? 52 : 68));
+    doc.text(wrappedBody, w / 2, cursorY, { align: 'center' });
 
+    // 7. Signatories & Verification QR Seal (non-overlapping layout for Portrait & Landscape)
     const sigs = tpl ? parseSignatories(tpl.signatories) : [];
-    const sigY = h - 44;
+    const showQr = tpl?.show_qr_verification !== false;
+    const sigY = h - (orientation === 'portrait' ? 54 : 44);
     if (sigs.length > 0) {
-      const span = (w - 90) / sigs.length;
+      const sigLeft = 24;
+      const sigRight = showQr ? w - 50 : w - 24;
+      const span = (sigRight - sigLeft) / sigs.length;
+      const maxSigWidth = Math.max(36, span - 8);
       sigs.forEach((sig, i) => {
-        const cx = 45 + span * i + span / 2;
-        doc.setDrawColor('#94A3B8');
-        doc.setLineWidth(0.4);
-        doc.line(cx - 28, sigY, cx + 28, sigY);
+        const cx = sigLeft + span * i + span / 2;
+        const lineHalf = Math.min(28, maxSigWidth / 2);
+        doc.setDrawColor(secondary);
+        doc.setLineWidth(0.45);
+        doc.line(cx - lineHalf, sigY, cx + lineHalf, sigY);
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(10);
+        doc.setFontSize(9.5);
         doc.setTextColor('#0F172A');
-        doc.text(sig.name, cx, sigY + 6, { align: 'center' });
+        const sigNameLines = doc.splitTextToSize(sig.name, maxSigWidth) as string[];
+        doc.text(sigNameLines, cx, sigY + 5.5, { align: 'center' });
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8.5);
+        doc.setFontSize(8);
         doc.setTextColor('#475569');
-        doc.text(sig.role, cx, sigY + 11, { align: 'center' });
+        const sigRoleLines = doc.splitTextToSize(sig.role, maxSigWidth) as string[];
+        doc.text(sigRoleLines, cx, sigY + 5.5 + sigNameLines.length * 4.5, { align: 'center' });
       });
     }
 
@@ -747,10 +979,10 @@ export function CertificatesManager() {
         ? window.location.origin
         : 'https://tslsustainability.com';
     const verifyUrl = `${origin}/verify/${cert.certificate_code}`;
-    if (tpl?.show_qr_verification !== false) {
+    if (showQr) {
       try {
         const qrImg = await QRCode.toDataURL(verifyUrl, { width: 160, margin: 1 });
-        doc.addImage(qrImg, 'PNG', w - 42, h - 46, 22, 22);
+        doc.addImage(qrImg, 'PNG', w - 42, h - 48, 22, 22);
       } catch {
         // Skip QR if generation fails
       }
@@ -801,6 +1033,10 @@ export function CertificatesManager() {
   };
 
   const handleConfirmStatusMutation = async () => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to update certificate status.');
+      return;
+    }
     if (!statusConfirm || statusConfirm.rows.length === 0) return;
     setMutatingStatus(true);
     try {
@@ -852,28 +1088,76 @@ export function CertificatesManager() {
   };
 
   const handleConfirmDeleteCerts = async () => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to delete issued certificates.');
+      return;
+    }
     if (!deleteCertsConfirm || deleteCertsConfirm.rows.length === 0) return;
     setMutatingStatus(true);
     try {
       const ids = deleteCertsConfirm.rows.map((r) => r.id);
-      const codes = deleteCertsConfirm.rows.map((r) => r.certificate_code);
-      const { error } = await supabase.from('issued_certificates').delete().in('id', ids);
+      const { data: deleted, error } = await supabase
+        .from('issued_certificates')
+        .delete()
+        .in('id', ids)
+        .select('id, attendee_id, certificate_code');
       if (error) throw error;
+      if (!deleted || deleted.length === 0) {
+        throw new Error(
+          'No issued certificates were deleted. Your role may lack delete permission or the record was already removed.'
+        );
+      }
 
-      const isBulk = ids.length > 1;
+      const deletedIdSet = new Set(deleted.map((d) => d.id));
+      const deletedCodes = deleted.map((d) => d.certificate_code);
+
+      // Reset registration_attendees.certificate_issued/code for delegates with no other valid cert
+      const candidateAttendeeIds = Array.from(
+        new Set(
+          deleted
+            .map((d) => d.attendee_id)
+            .filter((attId): attId is string => Boolean(attId))
+        )
+      );
+      const attendeeIdsToReset = candidateAttendeeIds.filter(
+        (attId) =>
+          !issued.some(
+            (c) => c.attendee_id === attId && !deletedIdSet.has(c.id) && c.status === 'valid'
+          )
+      );
+      if (attendeeIdsToReset.length > 0) {
+        const { error: resetErr } = await supabase
+          .from('registration_attendees')
+          .update({ certificate_issued: false, certificate_code: null })
+          .in('id', attendeeIdsToReset);
+        if (resetErr) {
+          notify(
+            'error',
+            `Deleted certificate(s), but could not reset attendee issuance flag: ${resetErr.message}`
+          );
+        }
+      }
+
+      const isBulk = deleted.length > 1;
       await logAudit(actor, {
         action: isBulk ? 'certificates.bulk_delete' : 'certificate.delete',
         entityType: 'issued_certificates',
-        entityId: isBulk ? null : ids[0],
+        entityId: isBulk ? null : deleted[0].id,
         summary: isBulk
-          ? `Deleted ${ids.length} issued certificate record(s)`
-          : `Deleted issued certificate ${codes[0]}`,
-        metadata: { count: ids.length, certificate_codes: codes },
+          ? `Deleted ${deleted.length} issued certificate record(s)`
+          : `Deleted issued certificate ${deletedCodes[0]}`,
+        metadata: {
+          count: deleted.length,
+          certificate_codes: deletedCodes,
+          reset_attendee_ids: attendeeIdsToReset,
+        },
       });
 
       notify(
         'success',
-        isBulk ? `Deleted ${ids.length} certificate(s).` : `Deleted certificate ${codes[0]}.`
+        isBulk
+          ? `Deleted ${deleted.length} certificate(s).`
+          : `Deleted certificate ${deletedCodes[0]}.`
       );
       deleteCertsConfirm.clearSelection?.();
       setDeleteCertsConfirm(null);
@@ -980,36 +1264,40 @@ export function CertificatesManager() {
               <Copy className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             )}
           </button>
-          {r.status === 'valid' ? (
-            <button
-              type="button"
-              onClick={() => setStatusConfirm({ rows: [r], targetStatus: 'revoked' })}
-              aria-label={`Revoke certificate ${r.certificate_code}`}
-              title="Revoke certificate"
-              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              <ShieldAlert className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setStatusConfirm({ rows: [r], targetStatus: 'valid' })}
-              aria-label={`Reinstate certificate ${r.certificate_code}`}
-              title="Reinstate certificate"
-              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-emerald-800 bg-white border border-emerald-200 rounded-lg hover:bg-emerald-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </button>
+          {canManageCerts && (
+            <>
+              {r.status === 'valid' ? (
+                <button
+                  type="button"
+                  onClick={() => setStatusConfirm({ rows: [r], targetStatus: 'revoked' })}
+                  aria-label={`Revoke certificate ${r.certificate_code}`}
+                  title="Revoke certificate"
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <ShieldAlert className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setStatusConfirm({ rows: [r], targetStatus: 'valid' })}
+                  aria-label={`Reinstate certificate ${r.certificate_code}`}
+                  title="Reinstate certificate"
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-emerald-800 bg-white border border-emerald-200 rounded-lg hover:bg-emerald-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDeleteCertsConfirm({ rows: [r] })}
+                aria-label={`Delete certificate ${r.certificate_code}`}
+                title="Delete certificate record"
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+              >
+                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            onClick={() => setDeleteCertsConfirm({ rows: [r] })}
-            aria-label={`Delete certificate ${r.certificate_code}`}
-            title="Delete certificate record"
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-          >
-            <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
         </div>
       ),
     },
@@ -1061,25 +1349,30 @@ export function CertificatesManager() {
           eyebrow="Credentialing & Verification"
           title="Certificates Designer & Verification Registry"
           description="Configure branded executive completion certificate templates, issue verifiable credentials to checked-in delegates, and audit public verification status."
+          badge={
+            !canManageCerts ? <AdminStatusPill label="Read-Only Access" tone="slate" /> : undefined
+          }
           actions={
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => openIssueModal('bulk')}
-                className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-              >
-                <Users className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Bulk Issue Checked-In
-              </button>
-              <button
-                type="button"
-                onClick={() => openIssueModal('individual')}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-              >
-                <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Issue Certificate
-              </button>
-            </div>
+            canManageCerts ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openIssueModal('bulk')}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Users className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Bulk Issue Checked-In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openIssueModal('individual')}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Issue Certificate
+                </button>
+              </div>
+            ) : undefined
           }
         />
 
@@ -1173,38 +1466,40 @@ export function CertificatesManager() {
               description="Select a saved layout to edit, duplicate a baseline design, or designate the default credential template."
               padding="sm"
               actions={
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={savingTemplate}
-                    onClick={() => void handleDuplicateTemplate()}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <CopyPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Duplicate Template
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingTemplate || form.is_default}
-                    onClick={() => void handleSetDefaultTemplate()}
-                    className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                      form.is_default
-                        ? 'bg-emerald-50 text-emerald-900 border-emerald-200 cursor-default'
-                        : 'bg-amber-50 text-[#92400E] border-amber-200 hover:bg-amber-100'
-                    }`}
-                  >
-                    <Star className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    {form.is_default ? 'Active Default' : 'Set as Default'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setForm(EMPTY_TEMPLATE)}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    New Template
-                  </button>
-                </div>
+                canManageCerts ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingTemplate}
+                      onClick={() => void handleDuplicateTemplate()}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <CopyPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      Duplicate Template
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingTemplate || form.is_default}
+                      onClick={() => void handleSetDefaultTemplate()}
+                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                        form.is_default
+                          ? 'bg-emerald-50 text-emerald-900 border-emerald-200 cursor-default'
+                          : 'bg-amber-50 text-[#92400E] border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      <Star className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {form.is_default ? 'Active Default' : 'Set as Default'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setForm(EMPTY_TEMPLATE)}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      New Template
+                    </button>
+                  </div>
+                ) : undefined
               }
             >
               <div className="flex flex-wrap items-center gap-2">
@@ -1246,6 +1541,15 @@ export function CertificatesManager() {
                 description="All changes preview live on the adjacent A4 canvas."
               >
                 <form onSubmit={(e) => void handleSaveTemplate(e)} className="space-y-4">
+                  {!canManageCerts && (
+                    <div
+                      role="status"
+                      className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700"
+                    >
+                      You have read-only access to certificate templates. Editing, creating, or issuing certificates requires the <code className="font-mono">certificates.manage</code> permission.
+                    </div>
+                  )}
+                  <fieldset disabled={!canManageCerts || savingTemplate} className="space-y-4 disabled:opacity-75">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="sm:col-span-2">
                       <label
@@ -1412,7 +1716,7 @@ export function CertificatesManager() {
                       folder="certificates"
                       aspectHint="logo"
                       hint="Displayed in the certificate header. Transparent PNG recommended; converted to WebP automatically."
-                      disabled={savingTemplate}
+                      disabled={!canManageCerts || savingTemplate}
                     />
                     <AdminImageUploader
                       label="Partner Logo (Optional)"
@@ -1421,7 +1725,7 @@ export function CertificatesManager() {
                       folder="certificates"
                       aspectHint="logo"
                       hint="Optional co-branding or accreditation body crest shown beside the primary logo."
-                      disabled={savingTemplate}
+                      disabled={!canManageCerts || savingTemplate}
                     />
                   </div>
 
@@ -1578,32 +1882,35 @@ export function CertificatesManager() {
                       Default Template
                     </label>
                   </div>
+                  </fieldset>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
-                    {form.id ? (
+                  {canManageCerts && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+                      {form.id ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = templates.find((t) => t.id === form.id);
+                            if (target) setDeleteTplTarget(target);
+                          }}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-red-700 hover:bg-red-50 rounded-lg"
+                        >
+                          <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Delete Template
+                        </button>
+                      ) : (
+                        <span />
+                      )}
                       <button
-                        type="button"
-                        onClick={() => {
-                          const target = templates.find((t) => t.id === form.id);
-                          if (target) setDeleteTplTarget(target);
-                        }}
-                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-red-700 hover:bg-red-50 rounded-lg"
+                        type="submit"
+                        disabled={savingTemplate}
+                        className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       >
-                        <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        Delete Template
+                        <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        {savingTemplate ? 'Saving…' : 'Save Template'}
                       </button>
-                    ) : (
-                      <span />
-                    )}
-                    <button
-                      type="submit"
-                      disabled={savingTemplate}
-                      className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                    >
-                      <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      {savingTemplate ? 'Saving…' : 'Save Template'}
-                    </button>
-                  </div>
+                    </div>
+                  )}
                 </form>
               </AdminSectionCard>
 
@@ -1617,6 +1924,7 @@ export function CertificatesManager() {
                   <CertificatePreviewCanvas
                     orientation={form.orientation}
                     primaryColor={form.primary_color}
+                    secondaryColor={form.secondary_color}
                     accentColor={form.accent_color}
                     borderStyle={form.border_style}
                     backgroundPattern={form.background_pattern}
@@ -1670,55 +1978,69 @@ export function CertificatesManager() {
               ]}
               dateAccessor={(r) => r.issue_date}
               dateFilterLabel="Issue Date"
+              enableSelection={canManageCerts}
               csvFilename="tsl-issued-certificates.csv"
-              bulkActions={issuedBulkActions}
+              bulkActions={canManageCerts ? issuedBulkActions : undefined}
               toolbarExtra={
-                <button
-                  type="button"
-                  onClick={() => openIssueModal('bulk')}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <Users className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  Bulk Issue Checked-In
-                </button>
+                canManageCerts ? (
+                  <button
+                    type="button"
+                    onClick={() => openIssueModal('bulk')}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Users className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Bulk Issue Checked-In
+                  </button>
+                ) : undefined
               }
             />
           </div>
         )}
       </div>
 
-      {/* PRINT-ONLY CERTIFICATE SHEET */}
+      {/* PRINT-ONLY CERTIFICATE SHEET (honors Portrait vs Landscape A4 cleanly) */}
       {printCert && (
-        <div className="hidden print:block print-certificate-sheet">
-          <CertificatePreviewCanvas
-            orientation={printCert.template.orientation}
-            primaryColor={printCert.template.primary_color || '#0C6460'}
-            accentColor={printCert.template.accent_color || '#B45309'}
-            borderStyle={printCert.template.border_style || 'executive_double_gold'}
-            backgroundPattern={printCert.template.background_pattern || 'subtle_botanical_grid'}
-            logoUrl={printCert.template.logo_url || ''}
-            partnerLogoUrl={printCert.template.partner_logo_url || ''}
-            titleText={printCert.template.title_text || 'Certificate of Completion'}
-            subtitleText={printCert.template.subtitle_text || ''}
-            recipientName={printCert.cert.recipient_name}
-            organization={printCert.cert.organization || ''}
-            bodyText={interpolateCertificateBody(
-              printCert.template.body_template || DEFAULT_BODY,
-              {
-                participant_name: printCert.cert.recipient_name,
-                program_title: printCert.cert.program_title,
-                organization: printCert.cert.organization || '',
-                date: formatDate(printCert.cert.completion_date || printCert.cert.issue_date),
-                certificate_id: printCert.cert.certificate_code,
-              }
-            )}
-            signatories={parseSignatories(printCert.template.signatories)}
-            showQr={printCert.template.show_qr_verification}
-            qrUrl={printCert.qrUrl}
-            certificateCode={printCert.cert.certificate_code}
-            forPrint
-          />
-        </div>
+        <>
+          <style media="print">{`@page certificate-active { size: A4 ${printCert.template.orientation === 'portrait' ? 'portrait' : 'landscape'}; margin: 0; }`}</style>
+          <div
+            className="hidden print:block print-certificate-sheet"
+            style={{
+              page: 'certificate-active',
+              inlineSize: printCert.template.orientation === 'portrait' ? '210mm' : '297mm',
+              blockSize: printCert.template.orientation === 'portrait' ? '297mm' : '210mm',
+            }}
+          >
+            <CertificatePreviewCanvas
+              orientation={printCert.template.orientation}
+              primaryColor={printCert.template.primary_color || '#0C6460'}
+              secondaryColor={printCert.template.secondary_color || '#024526'}
+              accentColor={printCert.template.accent_color || '#B45309'}
+              borderStyle={printCert.template.border_style || 'executive_double_gold'}
+              backgroundPattern={printCert.template.background_pattern || 'subtle_botanical_grid'}
+              logoUrl={printCert.template.logo_url || ''}
+              partnerLogoUrl={printCert.template.partner_logo_url || ''}
+              titleText={printCert.template.title_text || 'Certificate of Completion'}
+              subtitleText={printCert.template.subtitle_text || ''}
+              recipientName={printCert.cert.recipient_name}
+              organization={printCert.cert.organization || ''}
+              bodyText={interpolateCertificateBody(
+                printCert.template.body_template || DEFAULT_BODY,
+                {
+                  participant_name: printCert.cert.recipient_name,
+                  program_title: printCert.cert.program_title,
+                  organization: printCert.cert.organization || '',
+                  date: formatDate(printCert.cert.completion_date || printCert.cert.issue_date),
+                  certificate_id: printCert.cert.certificate_code,
+                }
+              )}
+              signatories={parseSignatories(printCert.template.signatories)}
+              showQr={printCert.template.show_qr_verification}
+              qrUrl={printCert.qrUrl}
+              certificateCode={printCert.cert.certificate_code}
+              forPrint
+            />
+          </div>
+        </>
       )}
 
       {/* ISSUE CERTIFICATES MODAL */}
@@ -2082,6 +2404,7 @@ export function CertificatesManager() {
 function CertificatePreviewCanvas({
   orientation,
   primaryColor,
+  secondaryColor = '#024526',
   accentColor,
   borderStyle,
   backgroundPattern,
@@ -2100,6 +2423,7 @@ function CertificatePreviewCanvas({
 }: {
   orientation: 'landscape' | 'portrait';
   primaryColor: string;
+  secondaryColor?: string;
   accentColor: string;
   borderStyle: string;
   backgroundPattern: string;
@@ -2146,7 +2470,7 @@ function CertificatePreviewCanvas({
             borderStyle === 'executive_double_gold'
               ? `2px solid ${accentColor}`
               : borderStyle === 'classic_teal_frame'
-                ? `2px solid ${primaryColor}`
+                ? `2px solid ${secondaryColor}`
                 : '1px solid #E2E8F0',
         }}
       >
@@ -2164,7 +2488,7 @@ function CertificatePreviewCanvas({
             ) : (
               <span
                 className="text-[11px] font-bold tracking-[0.2em] uppercase"
-                style={{ color: primaryColor }}
+                style={{ color: secondaryColor }}
               >
                 TSL Sustainability Academy
               </span>
@@ -2187,7 +2511,10 @@ function CertificatePreviewCanvas({
             {titleText || 'Certificate of Executive Completion'}
           </p>
           {subtitleText && (
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+            <p
+              className="text-[11px] font-semibold uppercase tracking-wider"
+              style={{ color: secondaryColor }}
+            >
               {subtitleText}
             </p>
           )}
@@ -2205,7 +2532,10 @@ function CertificatePreviewCanvas({
             {recipientName}
           </p>
           {organization && (
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+            <p
+              className="text-[11px] font-semibold uppercase tracking-wide"
+              style={{ color: secondaryColor }}
+            >
               {organization}
             </p>
           )}

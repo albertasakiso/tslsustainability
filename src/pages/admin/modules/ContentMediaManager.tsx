@@ -243,6 +243,7 @@ export function ContentMediaManager() {
   } | null>(null);
   const [checkingDeleteRefs, setCheckingDeleteRefs] = useState(false);
   const [deleteActiveRefs, setDeleteActiveRefs] = useState<MediaReferenceRow[]>([]);
+  const [deleteRefCheckError, setDeleteRefCheckError] = useState<string | null>(null);
   const [forceDeleteAck, setForceDeleteAck] = useState(false);
   const [forceDeletePhrase, setForceDeletePhrase] = useState('');
 
@@ -276,46 +277,62 @@ export function ContentMediaManager() {
         .eq('is_active', true),
     ]);
 
-    const nextAlbums = albRes.data ?? [];
-    const nextMedia = medRes.data ?? [];
-    setArticles(newsRes.data ?? []);
-    setAlbums(nextAlbums);
-    setMediaItems(nextMedia);
-    setCareers(carRes.data ?? []);
-    setApplications(appRes.data ?? []);
-    setInquiries(inqRes.data ?? []);
-    setStaff(staffRes.data ?? []);
+    if (newsRes.error) notify('error', `News articles: ${newsRes.error.message}`);
+    else setArticles(newsRes.data ?? []);
 
-    // Compute live frontend usage references across all 11 tables via check_media_references RPC
-    const uniqueUrls = Array.from(
-      new Set(
-        [
-          ...nextAlbums.map((a) => a.cover_image_url),
-          ...nextMedia.map((m) => m.image_url),
-        ]
-          .map((u) => (u ?? '').trim())
-          .filter(Boolean)
-      )
-    );
-    if (uniqueUrls.length > 0) {
-      const { data: refRows, error: refErr } = await supabase.rpc('check_media_references', {
-        p_urls: uniqueUrls,
-      });
-      if (!refErr && Array.isArray(refRows)) {
-        const map = new Map<string, MediaReferenceRow[]>();
-        for (const r of refRows as MediaReferenceRow[]) {
-          const existing = map.get(r.url) ?? [];
-          existing.push(r);
-          map.set(r.url, existing);
+    if (albRes.error) notify('error', `Gallery albums: ${albRes.error.message}`);
+    else setAlbums(albRes.data ?? []);
+
+    if (medRes.error) notify('error', `Gallery media: ${medRes.error.message}`);
+    else setMediaItems(medRes.data ?? []);
+
+    if (carRes.error) notify('error', `Career openings: ${carRes.error.message}`);
+    else setCareers(carRes.data ?? []);
+
+    if (appRes.error) notify('error', `Career applications: ${appRes.error.message}`);
+    else setApplications(appRes.data ?? []);
+
+    if (inqRes.error) notify('error', `Inquiries: ${inqRes.error.message}`);
+    else setInquiries(inqRes.data ?? []);
+
+    if (!staffRes.error) setStaff(staffRes.data ?? []);
+
+    // Compute live frontend usage references across all tables via check_media_references RPC
+    if (!albRes.error && !medRes.error) {
+      const nextAlbums = albRes.data ?? [];
+      const nextMedia = medRes.data ?? [];
+      const uniqueUrls = Array.from(
+        new Set(
+          [
+            ...nextAlbums.map((a) => a.cover_image_url),
+            ...nextMedia.map((m) => m.image_url),
+          ]
+            .map((u) => (u ?? '').trim())
+            .filter(Boolean)
+        )
+      );
+      if (uniqueUrls.length > 0) {
+        const { data: refRows, error: refErr } = await supabase.rpc('check_media_references', {
+          p_urls: uniqueUrls,
+        });
+        if (refErr) {
+          notify('error', `Media usage verification: ${refErr.message}`);
+        } else if (Array.isArray(refRows)) {
+          const map = new Map<string, MediaReferenceRow[]>();
+          for (const r of refRows as MediaReferenceRow[]) {
+            const existing = map.get(r.url) ?? [];
+            existing.push(r);
+            map.set(r.url, existing);
+          }
+          setMediaRefMap(map);
         }
-        setMediaRefMap(map);
+      } else {
+        setMediaRefMap(new Map());
       }
-    } else {
-      setMediaRefMap(new Map());
     }
 
     setLoading(false);
-  }, []);
+  }, [notify]);
 
   useEffect(() => {
     void loadAll();
@@ -353,6 +370,10 @@ export function ContentMediaManager() {
 
   // --- News CRUD & Inline Toggles ---
   const openCreateNews = () => {
+    if (!canManageMedia) {
+      notify('error', 'Your account has read-only access to News & Media.');
+      return;
+    }
     setNewsForm({
       id: '',
       title: '',
@@ -457,6 +478,10 @@ export function ContentMediaManager() {
 
   // --- Gallery CRUD ---
   const openCreateAlbum = () => {
+    if (!canManageMedia) {
+      notify('error', 'Your account has read-only access to Image Galleries.');
+      return;
+    }
     setAlbumForm({
       id: '',
       title: '',
@@ -643,6 +668,10 @@ export function ContentMediaManager() {
 
   // --- Careers CRUD ---
   const openCreateCareer = () => {
+    if (!canManageCareers) {
+      notify('error', 'Your account has read-only access to Career Openings.');
+      return;
+    }
     setCareerForm({
       id: '',
       title: '',
@@ -841,11 +870,20 @@ export function ContentMediaManager() {
     [mediaItems, mediaRefMap]
   );
 
+  const resetDeleteGuardState = useCallback(() => {
+    setForceDeleteAck(false);
+    setForceDeletePhrase('');
+    setDeleteActiveRefs([]);
+    setDeleteRefCheckError(null);
+    setCheckingDeleteRefs(false);
+  }, []);
+
   const runLiveDeleteReferenceCheck = useCallback(
     async (table: DeletableTable, ids: string[]) => {
       setForceDeleteAck(false);
       setForceDeletePhrase('');
       setDeleteActiveRefs([]);
+      setDeleteRefCheckError(null);
       if (table !== 'gallery_media' && table !== 'gallery_albums') {
         setCheckingDeleteRefs(false);
         return;
@@ -888,26 +926,36 @@ export function ContentMediaManager() {
       try {
         const { data, error } = await supabase.rpc('check_media_references', { p_urls: urls });
         if (error) {
-          // Fall back to cached map on transient RPC error
-          const fallbackRaw: MediaReferenceRow[] = [];
-          for (const u of urls) fallbackRaw.push(...(mediaRefMap.get(u) ?? []));
-          setDeleteActiveRefs(dedupeExternalMediaRefs(fallbackRaw, excludeMedia, excludeAlbums));
+          // Fail closed: block deletion until active frontend references can be verified
+          setDeleteRefCheckError(
+            error.message || 'Unable to verify active frontend usage across website tables.'
+          );
+          setDeleteActiveRefs([]);
         } else {
           const liveRefs = dedupeExternalMediaRefs(
             (data ?? []) as MediaReferenceRow[],
             excludeMedia,
             excludeAlbums
           );
+          setDeleteRefCheckError(null);
           setDeleteActiveRefs(liveRefs);
         }
+      } catch (err) {
+        setDeleteRefCheckError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to verify active frontend usage across website tables.'
+        );
+        setDeleteActiveRefs([]);
       } finally {
         setCheckingDeleteRefs(false);
       }
     },
-    [albums, mediaItems, mediaRefMap]
+    [albums, mediaItems]
   );
 
   const requestSingleDelete = (table: DeletableTable, id: string, label: string) => {
+    resetDeleteGuardState();
     setDeleteConfirm({ table, id, label });
     void runLiveDeleteReferenceCheck(table, [id]);
   };
@@ -918,16 +966,18 @@ export function ContentMediaManager() {
     entityLabel: string,
     clear: () => void
   ) => {
+    resetDeleteGuardState();
     setBulkDeleteConfirm({ table, ids, entityLabel, clear });
     void runLiveDeleteReferenceCheck(table, ids);
   };
 
   const isMediaDeleteBlocked =
     checkingDeleteRefs ||
+    Boolean(deleteRefCheckError) ||
     (deleteActiveRefs.length > 0 &&
       (!isSuperAdmin || !forceDeleteAck || forceDeletePhrase.trim() !== 'FORCE DELETE'));
 
-  // --- Single & Bulk Deletes ---
+  // --- Single & Bulk Deletes (verified non-zero affected rows) ---
   const handleConfirmDelete = async () => {
     if (!deleteConfirm) return;
     const isMediaTable =
@@ -935,11 +985,17 @@ export function ContentMediaManager() {
     if (isMediaTable && isMediaDeleteBlocked) return;
     setBusy(true);
     try {
-      const { error } = await supabase
+      const { data: deletedRows, error } = await supabase
         .from(deleteConfirm.table)
         .delete()
-        .eq('id', deleteConfirm.id);
+        .eq('id', deleteConfirm.id)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          `Unable to delete “${deleteConfirm.label}”. Your account may lack delete permission for this record.`
+        );
+      }
       const hadOverride = isMediaTable && deleteActiveRefs.length > 0;
       await logAudit(actor, {
         action: hadOverride
@@ -974,7 +1030,7 @@ export function ContentMediaManager() {
         setSelectedInquiry(null);
       }
       setDeleteConfirm(null);
-      setDeleteActiveRefs([]);
+      resetDeleteGuardState();
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Delete failed.');
@@ -1027,11 +1083,18 @@ export function ContentMediaManager() {
     if (isMediaTable && isMediaDeleteBlocked) return;
     setBusy(true);
     try {
-      const { error } = await supabase
+      const { data: deletedRows, error } = await supabase
         .from(bulkDeleteConfirm.table)
         .delete()
-        .in('id', bulkDeleteConfirm.ids);
+        .in('id', bulkDeleteConfirm.ids)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          `Bulk delete removed 0 ${bulkDeleteConfirm.entityLabel} records. Your account may lack delete permission.`
+        );
+      }
+      const deletedIds = deletedRows.map((r) => r.id);
       const hadOverride = isMediaTable && deleteActiveRefs.length > 0;
       await logAudit(actor, {
         action: hadOverride
@@ -1039,11 +1102,11 @@ export function ContentMediaManager() {
           : `${bulkDeleteConfirm.table}.bulk_delete`,
         entityType: bulkDeleteConfirm.table,
         summary: hadOverride
-          ? `Super Admin force-deleted ${bulkDeleteConfirm.ids.length} ${bulkDeleteConfirm.entityLabel}(s) despite ${deleteActiveRefs.length} active frontend reference(s)`
-          : `Deleted ${bulkDeleteConfirm.ids.length} ${bulkDeleteConfirm.entityLabel}(s)`,
+          ? `Super Admin force-deleted ${deletedIds.length} ${bulkDeleteConfirm.entityLabel}(s) despite ${deleteActiveRefs.length} active frontend reference(s)`
+          : `Deleted ${deletedIds.length} ${bulkDeleteConfirm.entityLabel}(s)`,
         metadata: {
-          count: bulkDeleteConfirm.ids.length,
-          ids: bulkDeleteConfirm.ids,
+          count: deletedIds.length,
+          ids: deletedIds,
           ...(hadOverride
             ? {
                 force_override: true,
@@ -1060,11 +1123,11 @@ export function ContentMediaManager() {
       });
       notify(
         'success',
-        `Deleted ${bulkDeleteConfirm.ids.length} ${bulkDeleteConfirm.entityLabel}${bulkDeleteConfirm.ids.length === 1 ? '' : 's'}.`
+        `Deleted ${deletedIds.length} ${bulkDeleteConfirm.entityLabel}${deletedIds.length === 1 ? '' : 's'}.`
       );
       bulkDeleteConfirm.clear();
       setBulkDeleteConfirm(null);
-      setDeleteActiveRefs([]);
+      resetDeleteGuardState();
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Bulk delete failed.');
@@ -1198,43 +1261,47 @@ export function ContentMediaManager() {
       align: 'right',
       render: (r) => (
         <div className="inline-flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setNewsForm({
-                id: r.id,
-                title: r.title,
-                slug: r.slug,
-                category: r.category ?? 'Insights',
-                author_name: r.author_name ?? '',
-                author_role: r.author_role ?? '',
-                excerpt: r.excerpt ?? '',
-                body: r.body ?? '',
-                cover_image_url: r.cover_image_url ?? '',
-                cover_image_alt: r.cover_image_alt ?? '',
-                tags: (r.tags ?? []).join(', '),
-                published_at: toLocalDateTimeInput(r.published_at),
-                seo_title: r.seo_title ?? '',
-                seo_description: r.seo_description ?? '',
-                is_featured: r.is_featured,
-                is_published: r.is_published,
-              });
-              setNewsOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
-          {canManageMedia && (
-            <button
-              type="button"
-              onClick={() => setDeleteConfirm({ table: 'news_articles', id: r.id, label: r.title })}
-              aria-label={`Delete article ${r.title}`}
-              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-            >
-              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </button>
+          {canManageMedia ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewsForm({
+                    id: r.id,
+                    title: r.title,
+                    slug: r.slug,
+                    category: r.category ?? 'Insights',
+                    author_name: r.author_name ?? '',
+                    author_role: r.author_role ?? '',
+                    excerpt: r.excerpt ?? '',
+                    body: r.body ?? '',
+                    cover_image_url: r.cover_image_url ?? '',
+                    cover_image_alt: r.cover_image_alt ?? '',
+                    tags: (r.tags ?? []).join(', '),
+                    published_at: toLocalDateTimeInput(r.published_at),
+                    seo_title: r.seo_title ?? '',
+                    seo_description: r.seo_description ?? '',
+                    is_featured: r.is_featured,
+                    is_published: r.is_published,
+                  });
+                  setNewsOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Edit
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteConfirm({ table: 'news_articles', id: r.id, label: r.title })}
+                aria-label={`Delete article ${r.title}`}
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+              >
+                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
+          ) : (
+            <span className="text-xs font-medium text-slate-500 px-2">Read-only</span>
           )}
         </div>
       ),
@@ -1449,28 +1516,30 @@ export function ContentMediaManager() {
             <ImageIcon className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
             Photos
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setAlbumForm({
-                id: r.id,
-                title: r.title,
-                slug: r.slug,
-                category: r.category ?? 'Events',
-                location: r.location ?? '',
-                event_date: r.event_date ?? '',
-                cover_image_url: r.cover_image_url ?? '',
-                description: r.description ?? '',
-                sort_order: r.sort_order ?? 0,
-                is_published: r.is_published,
-              });
-              setAlbumOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
+          {canManageMedia && (
+            <button
+              type="button"
+              onClick={() => {
+                setAlbumForm({
+                  id: r.id,
+                  title: r.title,
+                  slug: r.slug,
+                  category: r.category ?? 'Events',
+                  location: r.location ?? '',
+                  event_date: r.event_date ?? '',
+                  cover_image_url: r.cover_image_url ?? '',
+                  description: r.description ?? '',
+                  sort_order: r.sort_order ?? 0,
+                  is_published: r.is_published,
+                });
+                setAlbumOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Edit
+            </button>
+          )}
           {canManageMedia && (
             <button
               type="button"
@@ -1823,40 +1892,44 @@ export function ContentMediaManager() {
       align: 'right',
       render: (r) => (
         <div className="inline-flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setCareerForm({
-                id: r.id,
-                title: r.title,
-                slug: r.slug,
-                department: r.department ?? '',
-                location: r.location ?? '',
-                employment_type: r.employment_type ?? 'Full-time',
-                summary: r.summary ?? '',
-                description: r.description ?? '',
-                requirements: asStringArray(r.requirements),
-                deadline: r.deadline ?? '',
-                is_published: r.is_published,
-              });
-              setCareerOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
-          {canManageCareers && (
-            <button
-              type="button"
-              onClick={() =>
-                setDeleteConfirm({ table: 'career_openings', id: r.id, label: r.title })
-              }
-              aria-label={`Delete opening ${r.title}`}
-              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-            >
-              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </button>
+          {canManageCareers ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setCareerForm({
+                    id: r.id,
+                    title: r.title,
+                    slug: r.slug,
+                    department: r.department ?? '',
+                    location: r.location ?? '',
+                    employment_type: r.employment_type ?? 'Full-time',
+                    summary: r.summary ?? '',
+                    description: r.description ?? '',
+                    requirements: asStringArray(r.requirements),
+                    deadline: r.deadline ?? '',
+                    is_published: r.is_published,
+                  });
+                  setCareerOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Edit
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setDeleteConfirm({ table: 'career_openings', id: r.id, label: r.title })
+                }
+                aria-label={`Delete opening ${r.title}`}
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+              >
+                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
+          ) : (
+            <span className="text-xs font-medium text-slate-500 px-2">Read-only</span>
           )}
         </div>
       ),
@@ -4063,7 +4136,7 @@ export function ContentMediaManager() {
         open={Boolean(deleteConfirm)}
         onClose={() => {
           setDeleteConfirm(null);
-          setDeleteActiveRefs([]);
+          resetDeleteGuardState();
         }}
         onConfirm={handleConfirmDelete}
         busy={busy}
@@ -4088,6 +4161,39 @@ export function ContentMediaManager() {
             {checkingDeleteRefs ? (
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700">
                 Checking live frontend references across all website tables…
+              </div>
+            ) : deleteRefCheckError ? (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-red-50 border border-red-300 space-y-2.5"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle
+                    className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <div className="text-xs text-red-950">
+                    <p className="font-bold">
+                      Unable to verify active frontend usage — click Retry
+                    </p>
+                    <p className="mt-0.5 leading-relaxed">
+                      Deletion stays blocked until reference checks succeed so live website imagery is not broken ({deleteRefCheckError}).
+                    </p>
+                  </div>
+                </div>
+                {deleteConfirm && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runLiveDeleteReferenceCheck(deleteConfirm.table, [deleteConfirm.id])
+                    }
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-900 bg-white border border-red-300 rounded-lg hover:bg-red-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Retry Verification
+                  </button>
+                )}
               </div>
             ) : deleteActiveRefs.length > 0 ? (
               <div className="space-y-3">
@@ -4122,12 +4228,15 @@ export function ContentMediaManager() {
                             </span>
                           </p>
                           <p className="font-mono text-slate-600 truncate" translate="no">
-                            {ref.entity_type}.{ref.field_name}
+                            {formatRefEntityType(ref.entity_type)} · {ref.field_name}
                           </p>
                         </div>
                         <Link
                           to={ref.admin_route || '/admin'}
-                          onClick={() => setDeleteConfirm(null)}
+                          onClick={() => {
+                            setDeleteConfirm(null);
+                            resetDeleteGuardState();
+                          }}
                           className="inline-flex items-center min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] hover:underline shrink-0"
                         >
                           Replace
@@ -4193,7 +4302,7 @@ export function ContentMediaManager() {
         open={Boolean(bulkDeleteConfirm)}
         onClose={() => {
           setBulkDeleteConfirm(null);
-          setDeleteActiveRefs([]);
+          resetDeleteGuardState();
         }}
         onConfirm={handleConfirmBulkDelete}
         busy={busy}
@@ -4219,6 +4328,42 @@ export function ContentMediaManager() {
             {checkingDeleteRefs ? (
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700">
                 Checking live frontend references for selected items…
+              </div>
+            ) : deleteRefCheckError ? (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-red-50 border border-red-300 space-y-2.5"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle
+                    className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <div className="text-xs text-red-950">
+                    <p className="font-bold">
+                      Unable to verify active frontend usage — click Retry
+                    </p>
+                    <p className="mt-0.5 leading-relaxed">
+                      Bulk deletion stays blocked until reference checks succeed so live website imagery is not broken ({deleteRefCheckError}).
+                    </p>
+                  </div>
+                </div>
+                {bulkDeleteConfirm && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runLiveDeleteReferenceCheck(
+                        bulkDeleteConfirm.table,
+                        bulkDeleteConfirm.ids
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-900 bg-white border border-red-300 rounded-lg hover:bg-red-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Retry Verification
+                  </button>
+                )}
               </div>
             ) : deleteActiveRefs.length > 0 ? (
               <div className="space-y-3">
@@ -4253,12 +4398,15 @@ export function ContentMediaManager() {
                             </span>
                           </p>
                           <p className="font-mono text-slate-600 truncate" translate="no">
-                            {ref.entity_type}.{ref.field_name}
+                            {formatRefEntityType(ref.entity_type)} · {ref.field_name}
                           </p>
                         </div>
                         <Link
                           to={ref.admin_route || '/admin'}
-                          onClick={() => setBulkDeleteConfirm(null)}
+                          onClick={() => {
+                            setBulkDeleteConfirm(null);
+                            resetDeleteGuardState();
+                          }}
                           className="inline-flex items-center min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] hover:underline shrink-0"
                         >
                           Replace

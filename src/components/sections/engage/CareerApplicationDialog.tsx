@@ -452,9 +452,9 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
             <p className="text-xs font-semibold tracking-[0.14em] text-emerald-200 uppercase">
               TSL Sustainability Recruitment
             </p>
-            <h1 id={headingId} className="mt-1 text-lg font-bold text-white sm:text-xl">
+            <h2 id={headingId} className="mt-1 text-lg font-bold text-white sm:text-xl">
               {submittedRef ? 'Application Confirmed' : `Apply for ${role?.title ?? 'Open Position'}`}
-            </h1>
+            </h2>
             {role && !submittedRef ? (
               <p className="mt-1 text-xs text-emerald-100">
                 {[role.department, role.location, role.employment_type].filter(Boolean).join(' · ')}

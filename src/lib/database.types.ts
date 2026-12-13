@@ -1554,6 +1554,13 @@ export interface Database {
           admin_route: string;
         }[];
       };
+      admin_set_role_permissions: {
+        Args: {
+          p_role: string;
+          p_permissions: string[];
+        };
+        Returns: Json;
+      };
     };
     Enums: {
       [_ in never]: never;

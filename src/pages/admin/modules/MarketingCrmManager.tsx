@@ -69,8 +69,17 @@ function formatSourceLabel(raw: string): string {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+function parseCsvOptInFlag(raw: string | undefined): boolean | null {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (['false', '0', 'no', 'n', 'off'].includes(normalized)) return false;
+  if (['true', '1', 'yes', 'y', 'on'].includes(normalized)) return true;
+  return null;
+}
+
 export function MarketingCrmManager() {
-  const { actor, notify } = useAdmin();
+  const { actor, hasPermission, notify } = useAdmin();
+  const canManageMarketing = hasPermission('marketing.manage');
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab: CrmTab = searchParams.get('tab') === 'campaigns' ? 'campaigns' : 'contacts';
   const fid = useId();
@@ -125,6 +134,11 @@ export function MarketingCrmManager() {
     target_source: '',
   });
   const [prefilledSegmentNote, setPrefilledSegmentNote] = useState<string | null>(null);
+  const [pendingSelectedSegment, setPendingSelectedSegment] = useState<{
+    segmentTag: string;
+    contacts: ContactRow[];
+    clearSelection: () => void;
+  } | null>(null);
   const [testRecipient, setTestRecipient] = useState('');
   const [sendingTest, setSendingTest] = useState(false);
   const [launchTarget, setLaunchTarget] = useState<CampaignRow | null>(null);
@@ -141,27 +155,41 @@ export function MarketingCrmManager() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [conRes, campRes, delRes, evRes, regRes, provRes] = await Promise.all([
-      supabase.from('contacts').select('*').order('created_at', { ascending: false }),
-      supabase.from('marketing_campaigns').select('*').order('created_at', { ascending: false }),
-      supabase
-        .from('campaign_deliveries')
-        .select('*')
-        .order('sent_at', { ascending: false })
-        .limit(200),
-      supabase.from('events').select('id, title').order('start_date', { ascending: false }),
-      supabase.from('event_registrations').select('event_id, primary_contact_email'),
-      fetchAdminNotificationProviders(),
-    ]);
+    try {
+      const [conRes, campRes, delRes, evRes, regRes, provRes] = await Promise.all([
+        supabase.from('contacts').select('*').order('created_at', { ascending: false }),
+        supabase.from('marketing_campaigns').select('*').order('created_at', { ascending: false }),
+        supabase
+          .from('campaign_deliveries')
+          .select('*')
+          .order('sent_at', { ascending: false })
+          .limit(200),
+        supabase.from('events').select('id, title').order('start_date', { ascending: false }),
+        supabase.from('event_registrations').select('event_id, primary_contact_email'),
+        fetchAdminNotificationProviders(),
+      ]);
 
-    setContacts(conRes.data ?? []);
-    setCampaigns(campRes.data ?? []);
-    setDeliveries(delRes.data ?? []);
-    setEvents(evRes.data ?? []);
-    setRegEmails(regRes.data ?? []);
-    setProviders(provRes.data ?? []);
-    setLoading(false);
-  }, []);
+      const firstErr =
+        conRes.error?.message ||
+        campRes.error?.message ||
+        delRes.error?.message ||
+        evRes.error?.message ||
+        regRes.error?.message ||
+        provRes.error;
+      if (firstErr) {
+        notify('error', firstErr);
+      }
+
+      if (!conRes.error) setContacts(conRes.data ?? []);
+      if (!campRes.error) setCampaigns(campRes.data ?? []);
+      if (!delRes.error) setDeliveries(delRes.data ?? []);
+      if (!evRes.error) setEvents(evRes.data ?? []);
+      if (!regRes.error) setRegEmails(regRes.data ?? []);
+      if (!provRes.error) setProviders(provRes.data ?? []);
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
 
   useEffect(() => {
     void loadAll();
@@ -222,6 +250,10 @@ export function MarketingCrmManager() {
   // --- Contact CRUD & Bulk Operations ---
   const handleSaveContact = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to manage CRM contacts.');
+      return;
+    }
     if (!contactForm.full_name.trim()) {
       notify('error', 'Contact full name is required.');
       return;
@@ -279,6 +311,10 @@ export function MarketingCrmManager() {
   };
 
   const toggleContactOptIn = async (row: ContactRow, field: 'email_opt_in' | 'sms_opt_in') => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to modify contact consent.');
+      return;
+    }
     const nextValue = field === 'email_opt_in' ? !row.email_opt_in : !row.sms_opt_in;
     const patch =
       field === 'email_opt_in' ? { email_opt_in: nextValue } : { sms_opt_in: nextValue };
@@ -304,6 +340,10 @@ export function MarketingCrmManager() {
     value: boolean,
     clearSelection: () => void
   ) => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to modify contact consent.');
+      return;
+    }
     const ids = rows.map((r) => r.id);
     if (ids.length === 0) return;
     const patch = field === 'email_opt_in' ? { email_opt_in: value } : { sms_opt_in: value };
@@ -327,6 +367,10 @@ export function MarketingCrmManager() {
 
   const handleConfirmBulkAddTag = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to modify contact tags.');
+      return;
+    }
     if (!bulkTagState) return;
     const newTags = bulkTagInput
       .split(',')
@@ -340,22 +384,42 @@ export function MarketingCrmManager() {
     setSaving(true);
     try {
       let updated = 0;
+      const failures: string[] = [];
       for (const contact of bulkTagState.rows) {
         const merged = Array.from(new Set([...(contact.tags ?? []), ...newTags]));
         const { error } = await supabase
           .from('contacts')
           .update({ tags: merged })
           .eq('id', contact.id);
-        if (!error) updated += 1;
+        if (error) {
+          failures.push(`${contact.full_name}: ${error.message}`);
+        } else {
+          updated += 1;
+        }
       }
 
-      await logAudit(actor, {
-        action: 'contacts.bulk_add_tag',
-        entityType: 'contacts',
-        summary: `Added tag(s) [${newTags.join(', ')}] to ${updated} contact(s)`,
-        metadata: { tags: newTags, count: updated },
-      });
-      notify('success', `Assigned tag(s) "${newTags.join(', ')}" to ${updated} contact(s).`);
+      if (updated > 0) {
+        await logAudit(actor, {
+          action: 'contacts.bulk_add_tag',
+          entityType: 'contacts',
+          summary: `Added tag(s) [${newTags.join(', ')}] to ${updated} contact(s)`,
+          metadata: { tags: newTags, count: updated, failed: failures.length },
+        });
+      }
+
+      if (failures.length > 0 && updated === 0) {
+        notify('error', `Failed to apply tags: ${failures[0]}`);
+        return;
+      }
+      if (failures.length > 0) {
+        notify(
+          'error',
+          `Assigned tags to ${updated} contact(s), but ${failures.length} failed (${failures[0]}).`
+        );
+      } else {
+        notify('success', `Assigned tag(s) "${newTags.join(', ')}" to ${updated} contact(s).`);
+      }
+
       bulkTagState.clearSelection();
       setBulkTagState(null);
       setBulkTagInput('');
@@ -371,36 +435,29 @@ export function MarketingCrmManager() {
     rows: ContactRow[],
     clearSelection: () => void
   ) => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to launch marketing campaigns.');
+      return;
+    }
     if (rows.length === 0) return;
 
-    // Assign a deterministic segment tag so /api/notifications targets this exact cohort
+    // Defer writing the segment tag to contacts until the campaign is actually saved/launched
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const suffix = Math.random().toString(36).slice(2, 6);
     const segmentTag = `selected-${stamp}-${suffix}`;
 
-    let taggedCount = 0;
-    for (const c of rows) {
-      const merged = Array.from(new Set([...(c.tags ?? []), segmentTag]));
-      const { error } = await supabase.from('contacts').update({ tags: merged }).eq('id', c.id);
-      if (!error) taggedCount += 1;
-    }
-
-    await logAudit(actor, {
-      action: 'contacts.bulk_prepare_campaign_segment',
-      entityType: 'contacts',
-      summary: `Tagged ${taggedCount} selected contact(s) with "${segmentTag}" for targeted campaign`,
-      metadata: { segment_tag: segmentTag, count: taggedCount },
-    });
-
     const emailReach = rows.filter((c) => c.email_opt_in && Boolean(c.email)).length;
     const smsReach = rows.filter((c) => c.sms_opt_in && Boolean(c.phone)).length;
 
-    await loadAll();
-    clearSelection();
+    setPendingSelectedSegment({
+      segmentTag,
+      contacts: rows,
+      clearSelection,
+    });
 
     setCampForm({
       id: '',
-      title: `Selected Contacts Outreach (${taggedCount})`,
+      title: `Selected Contacts Outreach (${rows.length})`,
       channel: emailReach > 0 && smsReach > 0 ? 'both' : smsReach > 0 ? 'sms' : 'email',
       subject: 'TSL Sustainability Academy Update',
       body_template:
@@ -410,59 +467,168 @@ export function MarketingCrmManager() {
       target_source: '',
     });
     setPrefilledSegmentNote(
-      `Segment tag "${segmentTag}" was applied to ${taggedCount} selected contact(s) (${emailReach} Email opt-in, ${smsReach} SMS opt-in).`
+      `Targeting ${rows.length} selected contact(s) (${emailReach} Email opt-in, ${smsReach} SMS opt-in). Segment tag "${segmentTag}" will only be applied when you save or launch this campaign.`
     );
     setTab('campaigns');
     setCampOpen(true);
-    notify('info', `Campaign composer pre-filled for ${taggedCount} selected contact(s).`);
+    notify('info', `Campaign composer pre-filled for ${rows.length} selected contact(s).`);
   };
 
   // --- CSV Import ---
   const parsedCsvPreview = useMemo(() => parseCsvText(csvText), [csvText]);
 
   const handleImportCsv = async () => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to import CRM contacts.');
+      return;
+    }
     if (parsedCsvPreview.length === 0) {
       notify('error', 'Paste or upload a valid CSV with at least one data row.');
       return;
     }
     setImporting(true);
     try {
-      let imported = 0;
-      for (const row of parsedCsvPreview) {
-        const fullName = row.full_name || row.name || row.delegate || '';
+      // Load current contacts so CSV imports never re-subscribe opted-out records or wipe existing tags
+      const { data: existingRows, error: existingErr } = await supabase
+        .from('contacts')
+        .select('id, email, full_name, phone, organization, job_title, tags, email_opt_in, sms_opt_in');
+      if (existingErr) throw existingErr;
+
+      const existingByEmail = new Map<
+        string,
+        Pick<
+          ContactRow,
+          | 'id'
+          | 'email'
+          | 'full_name'
+          | 'phone'
+          | 'organization'
+          | 'job_title'
+          | 'tags'
+          | 'email_opt_in'
+          | 'sms_opt_in'
+        >
+      >();
+      (existingRows ?? []).forEach((c) => {
+        const key = (c.email ?? '').trim().toLowerCase();
+        if (key) existingByEmail.set(key, c);
+      });
+
+      let createdCount = 0;
+      let updatedCount = 0;
+      const rowErrors: string[] = [];
+
+      for (let i = 0; i < parsedCsvPreview.length; i += 1) {
+        const row = parsedCsvPreview[i];
+        const fullName = (row.full_name || row.name || row.delegate || '').trim();
         const email = (row.email || '').trim().toLowerCase();
         const phone = (row.phone || row.mobile || row.telephone || '').trim();
         if (!fullName && !email && !phone) continue;
 
-        const tags = (row.tags || '')
+        const csvTags = (row.tags || '')
           .split(/[;|,]/)
           .map((t) => t.trim())
           .filter(Boolean);
 
-        const record = {
-          full_name: fullName || email.split('@')[0] || 'Imported Contact',
-          email: email || null,
-          phone: phone || null,
-          organization: row.organization || row.company || null,
-          job_title: row.job_title || row.role || null,
-          source: 'manual_import' as const,
-          tags: tags.length > 0 ? tags : ['imported'],
-          email_opt_in: row.email_opt_in !== 'false',
-          sms_opt_in: row.sms_opt_in !== 'false',
-        };
+        const parsedEmailOptIn = parseCsvOptInFlag(row.email_opt_in);
+        const parsedSmsOptIn = parseCsvOptInFlag(row.sms_opt_in);
+        const existing = email ? existingByEmail.get(email) : undefined;
 
-        const { error } = email
-          ? await supabase.from('contacts').upsert(record, { onConflict: 'email' })
-          : await supabase.from('contacts').insert(record);
-        if (!error) imported += 1;
+        if (existing) {
+          // Act 843 compliance: never re-opt-in an existing opted-out contact via CSV import,
+          // and always preserve existing tags while merging any new CSV tags.
+          const mergedTags = Array.from(new Set([...(existing.tags ?? []), ...csvTags]));
+          const nextEmailOptIn =
+            existing.email_opt_in === false
+              ? false
+              : parsedEmailOptIn === false
+                ? false
+                : existing.email_opt_in;
+          const nextSmsOptIn =
+            existing.sms_opt_in === false
+              ? false
+              : parsedSmsOptIn === false
+                ? false
+                : existing.sms_opt_in;
+
+          const updatePayload = {
+            full_name: fullName || existing.full_name,
+            phone: phone || existing.phone,
+            organization: (row.organization || row.company || '').trim() || existing.organization,
+            job_title: (row.job_title || row.role || '').trim() || existing.job_title,
+            tags: mergedTags.length > 0 ? mergedTags : ['imported'],
+            email_opt_in: nextEmailOptIn,
+            sms_opt_in: nextSmsOptIn,
+          };
+
+          const { error } = await supabase
+            .from('contacts')
+            .update(updatePayload)
+            .eq('id', existing.id);
+          if (error) {
+            rowErrors.push(`Row ${i + 2} (${email}): ${error.message}`);
+          } else {
+            updatedCount += 1;
+            existingByEmail.set(email, { ...existing, ...updatePayload });
+          }
+        } else {
+          const insertPayload = {
+            full_name: fullName || email.split('@')[0] || 'Imported Contact',
+            email: email || null,
+            phone: phone || null,
+            organization: (row.organization || row.company || '').trim() || null,
+            job_title: (row.job_title || row.role || '').trim() || null,
+            source: 'manual_import' as const,
+            tags: csvTags.length > 0 ? csvTags : ['imported'],
+            email_opt_in: parsedEmailOptIn ?? true,
+            sms_opt_in: parsedSmsOptIn ?? true,
+          };
+
+          const { data: inserted, error } = await supabase
+            .from('contacts')
+            .insert(insertPayload)
+            .select(
+              'id, email, full_name, phone, organization, job_title, tags, email_opt_in, sms_opt_in'
+            )
+            .single();
+          if (error) {
+            rowErrors.push(`Row ${i + 2} (${email || fullName || phone}): ${error.message}`);
+          } else {
+            createdCount += 1;
+            if (email && inserted) {
+              existingByEmail.set(email, inserted);
+            }
+          }
+        }
       }
 
-      await logAudit(actor, {
-        action: 'contacts.csv_import',
-        entityType: 'contacts',
-        summary: `Imported ${imported} CRM contact(s) via CSV`,
-      });
-      notify('success', `Imported ${imported} contact(s) into CRM.`);
+      const totalProcessed = createdCount + updatedCount;
+      if (totalProcessed > 0) {
+        await logAudit(actor, {
+          action: 'contacts.csv_import',
+          entityType: 'contacts',
+          summary: `Imported ${createdCount} new and updated ${updatedCount} existing CRM contact(s) via CSV`,
+          metadata: { created: createdCount, updated: updatedCount, failed: rowErrors.length },
+        });
+      }
+
+      if (rowErrors.length > 0 && totalProcessed === 0) {
+        notify('error', `CSV import failed (${rowErrors.length} error(s)): ${rowErrors[0]}`);
+        return;
+      }
+
+      if (rowErrors.length > 0) {
+        notify(
+          'error',
+          `Imported ${createdCount} new and updated ${updatedCount} contact(s), but ${rowErrors.length} row(s) failed: ${rowErrors[0]}`
+        );
+      } else {
+        notify(
+          'success',
+          `Imported ${createdCount} new and updated ${updatedCount} existing contact(s) into CRM.`
+        );
+      }
+
       setCsvText('');
       setImportOpen(false);
       await loadAll();
@@ -475,20 +641,64 @@ export function MarketingCrmManager() {
 
   // --- Campaign Save, Test & Launch ---
   const saveCampaignRecord = async (): Promise<CampaignRow | null> => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to save or launch campaigns.');
+      return null;
+    }
     if (!campForm.title.trim() || !campForm.body_template.trim()) {
       notify('error', 'Campaign title and message body are required.');
       return null;
     }
+    const targetTagsList = campForm.target_tags
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    // Apply deferred segment tag to selected contacts ONLY when campaign is actually saved/launched
+    if (
+      pendingSelectedSegment &&
+      targetTagsList.some(
+        (t) => t.toLowerCase() === pendingSelectedSegment.segmentTag.toLowerCase()
+      )
+    ) {
+      const segmentTag = pendingSelectedSegment.segmentTag;
+      let taggedCount = 0;
+      const tagErrors: string[] = [];
+      for (const c of pendingSelectedSegment.contacts) {
+        const merged = Array.from(new Set([...(c.tags ?? []), segmentTag]));
+        const { error } = await supabase.from('contacts').update({ tags: merged }).eq('id', c.id);
+        if (error) {
+          tagErrors.push(`${c.full_name}: ${error.message}`);
+        } else {
+          taggedCount += 1;
+        }
+      }
+      if (taggedCount === 0 && tagErrors.length > 0) {
+        throw new Error(`Unable to tag selected contacts for campaign: ${tagErrors[0]}`);
+      }
+      if (tagErrors.length > 0) {
+        notify(
+          'error',
+          `Tagged ${taggedCount} contact(s), but ${tagErrors.length} failed: ${tagErrors[0]}`
+        );
+      }
+      await logAudit(actor, {
+        action: 'contacts.bulk_prepare_campaign_segment',
+        entityType: 'contacts',
+        summary: `Tagged ${taggedCount} selected contact(s) with "${segmentTag}" for targeted campaign`,
+        metadata: { segment_tag: segmentTag, count: taggedCount, failed: tagErrors.length },
+      });
+      pendingSelectedSegment.clearSelection();
+      setPendingSelectedSegment(null);
+    }
+
     const payload = {
       title: campForm.title.trim(),
       channel: campForm.channel,
       subject: campForm.subject.trim() || null,
       body_template: campForm.body_template,
       target_event_id: campForm.target_event_id || null,
-      target_tags: campForm.target_tags
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean),
+      target_tags: targetTagsList,
       target_source: campForm.target_source || null,
       created_by: actor.id,
     };
@@ -535,6 +745,7 @@ export function MarketingCrmManager() {
       notify('success', `Saved campaign "${saved.title}".`);
       setCampOpen(false);
       setPrefilledSegmentNote(null);
+      setPendingSelectedSegment(null);
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to save campaign.');
@@ -550,6 +761,7 @@ export function MarketingCrmManager() {
       if (!saved) return;
       setCampOpen(false);
       setPrefilledSegmentNote(null);
+      setPendingSelectedSegment(null);
       await loadAll();
       setLaunchTarget(saved);
     } catch (err) {
@@ -560,6 +772,10 @@ export function MarketingCrmManager() {
   };
 
   const handleSendTestMessage = async () => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to dispatch test messages.');
+      return;
+    }
     const recipient = testRecipient.trim();
     if (!recipient) {
       notify('error', 'Enter a test email address or phone number first.');
@@ -590,6 +806,10 @@ export function MarketingCrmManager() {
   };
 
   const handleLaunchCampaign = async () => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to launch campaigns.');
+      return;
+    }
     if (!launchTarget) return;
     setLaunching(true);
     const res = await callAdminApi<{
@@ -622,28 +842,39 @@ export function MarketingCrmManager() {
   };
 
   const handleConfirmDelete = async () => {
+    if (!canManageMarketing) {
+      notify('error', 'You do not have permission to delete CRM records.');
+      return;
+    }
     if (!deleteTarget || deleteTarget.ids.length === 0) return;
     setSaving(true);
     try {
-      const { error } = await supabase
+      const { data: deleted, error } = await supabase
         .from(deleteTarget.table)
         .delete()
-        .in('id', deleteTarget.ids);
+        .in('id', deleteTarget.ids)
+        .select('id');
       if (error) throw error;
-      const isBulk = deleteTarget.ids.length > 1;
+      if (!deleted || deleted.length === 0) {
+        throw new Error(
+          'No records were deleted. Your role may lack delete permission or the record was already removed.'
+        );
+      }
+      const deletedIds = deleted.map((d) => d.id);
+      const isBulk = deletedIds.length > 1;
       await logAudit(actor, {
         action: isBulk ? `${deleteTarget.table}.bulk_delete` : `${deleteTarget.table}.delete`,
         entityType: deleteTarget.table,
-        entityId: isBulk ? null : deleteTarget.ids[0],
+        entityId: isBulk ? null : deletedIds[0],
         summary: isBulk
-          ? `Deleted ${deleteTarget.ids.length} record(s) from ${deleteTarget.table}`
+          ? `Deleted ${deletedIds.length} record(s) from ${deleteTarget.table}`
           : `Deleted ${deleteTarget.label}`,
-        metadata: { count: deleteTarget.ids.length, ids: deleteTarget.ids },
+        metadata: { count: deletedIds.length, ids: deletedIds },
       });
       notify(
         'success',
         isBulk
-          ? `Deleted ${deleteTarget.ids.length} record(s).`
+          ? `Deleted ${deletedIds.length} record(s).`
           : `Deleted "${deleteTarget.label}".`
       );
       deleteTarget.clearSelection?.();
@@ -663,6 +894,11 @@ export function MarketingCrmManager() {
       .map((t) => t.trim().toLowerCase())
       .filter(Boolean);
 
+    const pendingContactIds = pendingSelectedSegment
+      ? new Set(pendingSelectedSegment.contacts.map((c) => c.id))
+      : null;
+    const pendingTagLower = pendingSelectedSegment?.segmentTag.toLowerCase() ?? null;
+
     const eventEmailSet = campForm.target_event_id
       ? new Set(
           regEmails
@@ -673,8 +909,14 @@ export function MarketingCrmManager() {
 
     const filtered = contacts.filter((c) => {
       if (campForm.target_source && c.source !== campForm.target_source) return false;
-      if (tags.length > 0 && !(c.tags ?? []).some((t) => tags.includes(t.toLowerCase()))) {
-        return false;
+      if (tags.length > 0) {
+        const contactTags = (c.tags ?? []).map((t) => t.toLowerCase());
+        if (pendingContactIds && pendingTagLower && pendingContactIds.has(c.id)) {
+          contactTags.push(pendingTagLower);
+        }
+        if (!contactTags.some((t) => tags.includes(t))) {
+          return false;
+        }
       }
       if (eventEmailSet) {
         if (!c.email || !eventEmailSet.has(c.email.toLowerCase())) return false;
@@ -687,7 +929,14 @@ export function MarketingCrmManager() {
       email: filtered.filter((c) => c.email_opt_in && Boolean(c.email)).length,
       sms: filtered.filter((c) => c.sms_opt_in && Boolean(c.phone)).length,
     };
-  }, [contacts, regEmails, campForm.target_source, campForm.target_tags, campForm.target_event_id]);
+  }, [
+    contacts,
+    regEmails,
+    campForm.target_source,
+    campForm.target_tags,
+    campForm.target_event_id,
+    pendingSelectedSegment,
+  ]);
 
   // --- Columns & Bulk Actions ---
   const contactColumns: TableColumn<ContactRow>[] = [
@@ -761,80 +1010,95 @@ export function MarketingCrmManager() {
       className: 'px-3',
       exportValue: (r) =>
         `Email:${r.email_opt_in ? 'Yes' : 'No'} / SMS:${r.sms_opt_in ? 'Yes' : 'No'}`,
-      render: (r) => (
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => void toggleContactOptIn(r, 'email_opt_in')}
-            aria-label={`Toggle email opt-in for ${r.full_name} (currently ${
-              r.email_opt_in ? 'opted in' : 'opted out'
-            })`}
-            className={`min-h-[44px] px-2.5 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-              r.email_opt_in
-                ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
-                : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
-            }`}
-          >
-            Email
-          </button>
-          <button
-            type="button"
-            onClick={() => void toggleContactOptIn(r, 'sms_opt_in')}
-            aria-label={`Toggle SMS opt-in for ${r.full_name} (currently ${
-              r.sms_opt_in ? 'opted in' : 'opted out'
-            })`}
-            className={`min-h-[44px] px-2.5 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-              r.sms_opt_in
-                ? 'bg-sky-50 text-sky-900 border-sky-200 hover:bg-sky-100'
-                : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
-            }`}
-          >
-            SMS
-          </button>
-        </div>
-      ),
+      render: (r) =>
+        canManageMarketing ? (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void toggleContactOptIn(r, 'email_opt_in')}
+              aria-label={`Toggle email opt-in for ${r.full_name} (currently ${
+                r.email_opt_in ? 'opted in' : 'opted out'
+              })`}
+              className={`min-h-[44px] px-2.5 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                r.email_opt_in
+                  ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                  : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+              }`}
+            >
+              Email
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleContactOptIn(r, 'sms_opt_in')}
+              aria-label={`Toggle SMS opt-in for ${r.full_name} (currently ${
+                r.sms_opt_in ? 'opted in' : 'opted out'
+              })`}
+              className={`min-h-[44px] px-2.5 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                r.sms_opt_in
+                  ? 'bg-sky-50 text-sky-900 border-sky-200 hover:bg-sky-100'
+                  : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+              }`}
+            >
+              SMS
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1">
+            <AdminStatusPill
+              label={r.email_opt_in ? 'Email On' : 'Email Off'}
+              tone={r.email_opt_in ? 'emerald' : 'slate'}
+            />
+            <AdminStatusPill
+              label={r.sms_opt_in ? 'SMS On' : 'SMS Off'}
+              tone={r.sms_opt_in ? 'sky' : 'slate'}
+            />
+          </div>
+        ),
     },
     {
       key: 'actions',
       label: 'Actions',
       align: 'right',
       className: 'px-3',
-      render: (r) => (
-        <div className="inline-flex items-center justify-end gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              setContactForm({
-                id: r.id,
-                full_name: r.full_name,
-                email: r.email ?? '',
-                phone: r.phone ?? '',
-                organization: r.organization ?? '',
-                job_title: r.job_title ?? '',
-                source: r.source,
-                tags: (r.tags ?? []).join(', '),
-                email_opt_in: r.email_opt_in,
-                sms_opt_in: r.sms_opt_in,
-              });
-              setContactOpen(true);
-            }}
-            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              setDeleteTarget({ table: 'contacts', ids: [r.id], label: r.full_name })
-            }
-            aria-label={`Delete contact ${r.full_name}`}
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-          >
-            <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
-        </div>
-      ),
+      render: (r) =>
+        canManageMarketing ? (
+          <div className="inline-flex items-center justify-end gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setContactForm({
+                  id: r.id,
+                  full_name: r.full_name,
+                  email: r.email ?? '',
+                  phone: r.phone ?? '',
+                  organization: r.organization ?? '',
+                  job_title: r.job_title ?? '',
+                  source: r.source,
+                  tags: (r.tags ?? []).join(', '),
+                  email_opt_in: r.email_opt_in,
+                  sms_opt_in: r.sms_opt_in,
+                });
+                setContactOpen(true);
+              }}
+              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              Edit
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDeleteTarget({ table: 'contacts', ids: [r.id], label: r.full_name })
+              }
+              aria-label={`Delete contact ${r.full_name}`}
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+            >
+              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        ) : (
+          <span className="text-xs text-slate-500">Read-only</span>
+        ),
     },
   ];
 
@@ -967,6 +1231,9 @@ export function MarketingCrmManager() {
       align: 'right',
       className: 'px-3',
       render: (r) => {
+        if (!canManageMarketing) {
+          return <span className="text-xs text-slate-500">Read-only</span>;
+        }
         const isDraft = r.status === 'draft';
         return (
           <div className="inline-flex items-center justify-end gap-1">
@@ -982,6 +1249,7 @@ export function MarketingCrmManager() {
               type="button"
               onClick={() => {
                 setPrefilledSegmentNote(null);
+                setPendingSelectedSegment(null);
                 setCampForm({
                   id: r.id,
                   title: r.title,
@@ -1107,8 +1375,11 @@ export function MarketingCrmManager() {
         eyebrow="Audience & Communications"
         title="Participant CRM & Marketing Campaigns"
         description="Maintain opt-in delegate lists, organize segment tags, import and export contacts, and dispatch targeted Email and SMS campaigns."
+        badge={
+          !canManageMarketing ? <AdminStatusPill label="Read-Only Access" tone="slate" /> : undefined
+        }
         actions={
-          activeTab === 'contacts' ? (
+          !canManageMarketing ? undefined : activeTab === 'contacts' ? (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -1146,6 +1417,7 @@ export function MarketingCrmManager() {
               type="button"
               onClick={() => {
                 setPrefilledSegmentNote(null);
+                setPendingSelectedSegment(null);
                 setCampForm({
                   id: '',
                   title: '',
@@ -1292,8 +1564,9 @@ export function MarketingCrmManager() {
             ]}
             dateAccessor={(r) => r.created_at}
             dateFilterLabel="Added"
+            enableSelection={canManageMarketing}
             csvFilename="tsl-crm-contacts.csv"
-            bulkActions={contactBulkActions}
+            bulkActions={canManageMarketing ? contactBulkActions : undefined}
           />
         </div>
       ) : (
@@ -1396,8 +1669,9 @@ export function MarketingCrmManager() {
             ]}
             dateAccessor={(r) => r.created_at}
             dateFilterLabel="Created"
+            enableSelection={canManageMarketing}
             csvFilename="tsl-marketing-campaigns.csv"
-            bulkActions={campaignBulkActions}
+            bulkActions={canManageMarketing ? campaignBulkActions : undefined}
           />
 
           <AdminSectionCard
@@ -1775,6 +2049,7 @@ export function MarketingCrmManager() {
         onClose={() => {
           setCampOpen(false);
           setPrefilledSegmentNote(null);
+          setPendingSelectedSegment(null);
         }}
         title={campForm.id ? 'Edit Campaign' : 'Compose Email / SMS Campaign'}
         size="lg"
@@ -1785,6 +2060,7 @@ export function MarketingCrmManager() {
               onClick={() => {
                 setCampOpen(false);
                 setPrefilledSegmentNote(null);
+                setPendingSelectedSegment(null);
               }}
               className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >

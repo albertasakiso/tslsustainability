@@ -107,19 +107,29 @@ function loadLocalEnvIntoProcess(rootDir: string): void {
   }
 }
 
-async function readRawBody(req: IncomingMessage): Promise<string> {
+async function readRawBody(
+  req: IncomingMessage
+): Promise<{ text: string; tooLarge: boolean }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     const maxBytes = 1_048_576;
+    let tooLarge = false;
     req.on('data', (chunk: Buffer | string) => {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
       totalBytes += buf.byteLength;
       if (totalBytes <= maxBytes) {
         chunks.push(buf);
+      } else {
+        tooLarge = true;
       }
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () =>
+      resolve({
+        text: tooLarge ? '' : Buffer.concat(chunks).toString('utf8'),
+        tooLarge,
+      })
+    );
     req.on('error', reject);
   });
 }
@@ -217,11 +227,15 @@ function localApiDevPlugin(): Plugin {
           }
 
           let body: unknown = undefined;
+          let rawBody = '';
+          let rawBodyTooLarge = false;
           const method = (req.method || 'GET').toUpperCase();
           if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-            const rawBody = await readRawBody(req);
+            const readRes = await readRawBody(req);
+            rawBody = readRes.text;
+            rawBodyTooLarge = readRes.tooLarge;
             const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
-            if (rawBody && contentType.includes('application/json')) {
+            if (!rawBodyTooLarge && rawBody && contentType.includes('application/json')) {
               try {
                 body = JSON.parse(rawBody);
               } catch {
@@ -232,7 +246,13 @@ function localApiDevPlugin(): Plugin {
             }
           }
 
-          const vercelReq = Object.assign(req, { query, body, cookies: {} });
+          const vercelReq = Object.assign(req, {
+            query,
+            body,
+            rawBody,
+            rawBodyTooLarge,
+            cookies: {},
+          });
           const vercelRes = Object.assign(res, {
             status(code: number) {
               res.statusCode = code;
@@ -302,12 +322,15 @@ function localApiDevPlugin(): Plugin {
               'Allow: /',
               'Disallow: /admin',
               'Disallow: /admin/',
+              'Disallow: /unsubscribe',
               'Disallow: /api/admin-users',
               'Disallow: /api/admin-*',
               'Disallow: /api/payments',
               'Disallow: /api/notifications',
               'Disallow: /api/public-submit',
               'Disallow: /api/captcha',
+              'Disallow: /api/unsubscribe',
+              'Disallow: /api/consent',
               '',
               'Sitemap: https://tslsustainability.com/sitemap.xml',
               '',

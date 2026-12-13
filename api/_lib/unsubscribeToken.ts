@@ -7,12 +7,20 @@ export interface UnsubscribeTokenPayload {
   iat: number;
 }
 
+export const UNSUBSCRIBE_TOKEN_MAX_AGE_SECONDS = 90 * 24 * 60 * 60; // 90 days
+
 function getSigningSecret(): string {
-  return (
+  const secret = (
     process.env.UNSUBSCRIBE_HMAC_SECRET ||
     process.env.SUPABASE_SECRET_KEY ||
-    'tsl-sustainability-unsubscribe-fallback-secret'
-  );
+    ''
+  ).trim();
+  if (!secret) {
+    throw new Error(
+      'Server configuration missing: UNSUBSCRIBE_HMAC_SECRET or SUPABASE_SECRET_KEY must be set.'
+    );
+  }
+  return secret;
 }
 
 function signSegment(encodedPayload: string): string {
@@ -69,13 +77,25 @@ export function verifyUnsubscribeToken(
       return { valid: false, error: 'Opt-out token contains no recipient identifier.' };
     }
 
+    const iat = typeof parsed.iat === 'number' && Number.isFinite(parsed.iat) ? parsed.iat : 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (iat <= 0 || iat > nowSec + 300) {
+      return { valid: false, error: 'Opt-out token has an invalid issuance timestamp.' };
+    }
+    if (nowSec - iat > UNSUBSCRIBE_TOKEN_MAX_AGE_SECONDS) {
+      return {
+        valid: false,
+        error: 'This opt-out link has expired (links remain valid for 90 days). Use the self-service form below to update your preferences immediately.',
+      };
+    }
+
     return {
       valid: true,
       payload: {
         email: typeof parsed.email === 'string' ? parsed.email.trim().toLowerCase() : null,
         phone: typeof parsed.phone === 'string' ? parsed.phone.trim() : null,
         contactId: typeof parsed.contactId === 'string' ? parsed.contactId.trim() : null,
-        iat: typeof parsed.iat === 'number' ? parsed.iat : 0,
+        iat,
       },
     };
   } catch {

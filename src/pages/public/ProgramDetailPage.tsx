@@ -476,31 +476,37 @@ export function ProgramDetailPage() {
                               </h3>
                               <dl className="flex flex-wrap gap-x-5 gap-y-1.5 pt-1 text-xs text-slate-600">
                                 <div className="flex items-center gap-1.5">
-                                  <Calendar
-                                    className="h-3.5 w-3.5 text-[#0C6460]"
-                                    strokeWidth={1.75}
-                                    aria-hidden="true"
-                                  />
-                                  <dt className="visually-hidden">Dates</dt>
-                                  <dd>{formatDateRange(ev.start_date, ev.end_date)}</dd>
-                                </div>
-                                <div className="flex items-center gap-1.5 tabular-nums">
-                                  <Clock
-                                    className="h-3.5 w-3.5 text-[#0C6460]"
-                                    strokeWidth={1.75}
-                                    aria-hidden="true"
-                                  />
-                                  <dt className="visually-hidden">Daily hours</dt>
-                                  <dd>{formatTimeRange(ev.start_date, ev.end_date)}</dd>
-                                </div>
-                                {ev.location_name ? (
-                                  <div className="flex items-center gap-1.5">
-                                    <MapPin
+                                  <dt className="inline-flex items-center">
+                                    <Calendar
                                       className="h-3.5 w-3.5 text-[#0C6460]"
                                       strokeWidth={1.75}
                                       aria-hidden="true"
                                     />
-                                    <dt className="visually-hidden">Venue</dt>
+                                    <span className="visually-hidden">Dates</span>
+                                  </dt>
+                                  <dd>{formatDateRange(ev.start_date, ev.end_date)}</dd>
+                                </div>
+                                <div className="flex items-center gap-1.5 tabular-nums">
+                                  <dt className="inline-flex items-center">
+                                    <Clock
+                                      className="h-3.5 w-3.5 text-[#0C6460]"
+                                      strokeWidth={1.75}
+                                      aria-hidden="true"
+                                    />
+                                    <span className="visually-hidden">Daily hours</span>
+                                  </dt>
+                                  <dd>{formatTimeRange(ev.start_date, ev.end_date)}</dd>
+                                </div>
+                                {ev.location_name ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <dt className="inline-flex items-center">
+                                      <MapPin
+                                        className="h-3.5 w-3.5 text-[#0C6460]"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="visually-hidden">Venue</span>
+                                    </dt>
                                     <dd>{ev.location_name}</dd>
                                   </div>
                                 ) : null}

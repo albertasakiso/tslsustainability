@@ -198,6 +198,8 @@ export function usePublicFormGuard(options?: { active?: boolean }): PublicFormGu
   // so legitimate visitors opening a dialog or retrying a CAPTCHA never trip timing checks.
   const startedAtRef = useRef<number>(Date.now());
   const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const [mode, setMode] = useState<CaptchaMode>('svg_math');
   const [requireCaptcha, setRequireCaptcha] = useState<boolean>(true);
@@ -216,10 +218,17 @@ export function usePublicFormGuard(options?: { active?: boolean }): PublicFormGu
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      fetchSeqRef.current += 1;
+      abortRef.current?.abort();
     };
   }, []);
 
   const fetchChallenge = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setLoadError(null);
     setChallengeAnswer('');
@@ -230,17 +239,18 @@ export function usePublicFormGuard(options?: { active?: boolean }): PublicFormGu
         method: 'GET',
         cache: 'no-store',
         headers: { Accept: 'application/json' },
+        signal: controller.signal,
       });
 
       const contentType = response.headers.get('content-type') ?? '';
       if (!response.ok || !contentType.includes('application/json')) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
         setLoadError('Unable to load security verification challenge. Click refresh to retry.');
         return;
       }
 
       const data = (await response.json()) as CaptchaApiResponse;
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
 
       if (data.ok === false) {
         setLoadError(data.error || 'Unable to load security verification challenge.');
@@ -254,11 +264,12 @@ export function usePublicFormGuard(options?: { active?: boolean }): PublicFormGu
       setChallengeId(data.challenge_id ?? '');
       setSvgDataUri(data.svg_data_uri ?? '');
       setPrompt(data.prompt ?? 'Enter the numeric result shown in the verification image.');
-    } catch {
-      if (!mountedRef.current) return;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
       setLoadError('Network issue loading security challenge. Click refresh to try again.');
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === fetchSeqRef.current) {
         setLoading(false);
       }
     }

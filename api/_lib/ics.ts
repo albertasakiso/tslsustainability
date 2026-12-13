@@ -87,6 +87,10 @@ function foldIcsLine(line: string): string {
   return chunks.join('\r\n');
 }
 
+function sanitizeSingleLine(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
 function buildVEventLines(ev: CalendarEventInput, includeAttendees: boolean): string[] {
   const dtStamp = formatIcsUtc(ev.updatedAt || new Date());
   const dtStart = formatIcsUtc(ev.startDate);
@@ -101,7 +105,7 @@ function buildVEventLines(ev: CalendarEventInput, includeAttendees: boolean): st
 
   const lines: string[] = [
     'BEGIN:VEVENT',
-    `UID:${ev.uid}`,
+    `UID:${sanitizeSingleLine(ev.uid)}`,
     `DTSTAMP:${dtStamp}`,
     `DTSTART:${dtStart}`,
     `DTEND:${dtEnd}`,
@@ -115,7 +119,7 @@ function buildVEventLines(ev: CalendarEventInput, includeAttendees: boolean): st
     lines.push(`LOCATION:${escapeIcsText(ev.location)}`);
   }
   if (ev.url) {
-    lines.push(`URL:${ev.url}`);
+    lines.push(`URL:${sanitizeSingleLine(ev.url)}`);
   }
   if (ev.categories && ev.categories.length > 0) {
     lines.push(`CATEGORIES:${ev.categories.map((c) => escapeIcsText(c)).join(',')}`);
@@ -127,7 +131,7 @@ function buildVEventLines(ev: CalendarEventInput, includeAttendees: boolean): st
 
   if (ev.organizerEmail) {
     const orgName = sanitizeParam(ev.organizerName || 'TSL Sustainability & TSL Academy');
-    lines.push(`ORGANIZER;CN="${orgName}":mailto:${ev.organizerEmail}`);
+    lines.push(`ORGANIZER;CN="${orgName}":mailto:${sanitizeSingleLine(ev.organizerEmail)}`);
   }
 
   if (includeAttendees && ev.attendees && ev.attendees.length > 0) {
@@ -135,7 +139,7 @@ function buildVEventLines(ev: CalendarEventInput, includeAttendees: boolean): st
       if (!att.email) continue;
       const cn = sanitizeParam(att.name || att.email);
       lines.push(
-        `ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN="${cn}":mailto:${att.email}`
+        `ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN="${cn}":mailto:${sanitizeSingleLine(att.email)}`
       );
     }
   }
@@ -173,7 +177,7 @@ export function buildIcsCalendar(options: {
   events: CalendarEventInput[];
 }): string {
   const calName = options.calendarName || 'TSL Sustainability & TSL Academy Events';
-  const tz = options.timezone || 'Africa/Accra';
+  const tz = sanitizeSingleLine(options.timezone || 'Africa/Accra');
   const includeAttendees = options.method === 'REQUEST';
 
   const headerLines = [

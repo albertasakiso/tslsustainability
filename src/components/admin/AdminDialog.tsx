@@ -37,16 +37,22 @@ export function AdminDialog({
   children,
 }: AdminDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const closingProgrammaticallyRef = useRef(false);
   const titleId = useId();
   const descId = useId();
+
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
 
     if (open && !dlg.open) {
+      closingProgrammaticallyRef.current = false;
       dlg.showModal();
     } else if (!open && dlg.open) {
+      closingProgrammaticallyRef.current = true;
       dlg.close();
     }
   }, [open]);
@@ -57,7 +63,11 @@ export function AdminDialog({
 
     const handleClose = () => {
       dlg.returnValue = '';
-      onClose();
+      if (closingProgrammaticallyRef.current) {
+        closingProgrammaticallyRef.current = false;
+        return;
+      }
+      onCloseRef.current();
     };
 
     const handleCancel = (event: Event) => {
@@ -108,7 +118,7 @@ export function AdminDialog({
       dlg.removeEventListener('cancel', handleCancel);
       cleanupPointerFallback?.();
     };
-  }, [lightDismiss, onClose]);
+  }, [lightDismiss]);
 
   const extraAttrs = {
     closedby: lightDismiss ? 'any' : 'none',
@@ -119,18 +129,18 @@ export function AdminDialog({
       ref={dialogRef}
       aria-labelledby={titleId}
       aria-describedby={description ? descId : undefined}
-      className={`p-0 overflow-hidden bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-2xl ${SIZE_CLASSES[size]} open:flex open:flex-col`}
+      className={`no-print p-0 overflow-hidden bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-2xl ${SIZE_CLASSES[size]} open:flex open:flex-col`}
       style={{ maxInlineSize: 'calc(100vw - 2rem)' }}
       {...extraAttrs}
     >
       <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-slate-200 bg-slate-50/90 shrink-0">
         <div className="min-w-0">
-          <h1
+          <h2
             id={titleId}
             className="text-lg font-semibold text-slate-900 leading-snug tracking-tight"
           >
             {title}
-          </h1>
+          </h2>
           {description && (
             <p id={descId} className="text-sm text-slate-600 mt-0.5">
               {description}
@@ -139,9 +149,13 @@ export function AdminDialog({
         </div>
         <button
           type="button"
-          onClick={() => dialogRef.current?.close()}
+          disabled={!lightDismiss}
+          onClick={() => {
+            if (!lightDismiss) return;
+            dialogRef.current?.close();
+          }}
           aria-label="Close dialog"
-          className="inline-flex items-center justify-center w-11 h-11 -mr-2 -mt-1 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          className="inline-flex items-center justify-center w-11 h-11 -mr-2 -mt-1 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors shrink-0 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
         >
           <X className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
         </button>

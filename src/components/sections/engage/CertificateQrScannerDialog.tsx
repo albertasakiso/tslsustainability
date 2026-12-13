@@ -36,10 +36,14 @@ export function CertificateQrScannerDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const scannerRef = useRef<import('html5-qrcode').Html5Qrcode | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const isOpenRef = useRef(open);
+  const startSeqRef = useRef(0);
   const titleId = useId();
   const fileInputId = useId();
   const cameraSelectId = useId();
   const regionId = useId().replace(/:/g, '-');
+
+  isOpenRef.current = open;
 
   const [cameraState, setCameraState] = useState<'idle' | 'starting' | 'scanning' | 'unavailable'>(
     'idle'
@@ -51,6 +55,7 @@ export function CertificateQrScannerDialog({
   const [liveStatus, setLiveStatus] = useState('');
 
   const stopCamera = useCallback(async () => {
+    startSeqRef.current += 1;
     const instance = scannerRef.current;
     scannerRef.current = null;
     if (!instance) return;
@@ -69,6 +74,7 @@ export function CertificateQrScannerDialog({
   }, []);
 
   const handleClose = useCallback(() => {
+    isOpenRef.current = false;
     void stopCamera();
     onClose();
   }, [stopCamera, onClose]);
@@ -77,8 +83,10 @@ export function CertificateQrScannerDialog({
 
   const startScanner = useCallback(
     async (preferredCameraId?: string) => {
-      if (typeof window === 'undefined') return;
+      if (typeof window === 'undefined' || !isOpenRef.current) return;
       await stopCamera();
+      if (!isOpenRef.current) return;
+      const seq = ++startSeqRef.current;
 
       if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
         setCameraState('unavailable');
@@ -95,6 +103,8 @@ export function CertificateQrScannerDialog({
 
       try {
         const { Html5Qrcode } = await import('html5-qrcode');
+        if (!isOpenRef.current || seq !== startSeqRef.current) return;
+
         const regionEl = document.getElementById(`tsl-qr-reader-${regionId}`);
         if (!regionEl) return;
 
@@ -102,12 +112,14 @@ export function CertificateQrScannerDialog({
         let cameraList: CameraOption[] = [];
         try {
           const devices = await Html5Qrcode.getCameras();
+          if (!isOpenRef.current || seq !== startSeqRef.current) return;
           cameraList = devices.map((d, idx) => ({
             id: d.id,
             label: d.label || `Camera ${idx + 1}`,
           }));
           setCameras(cameraList);
         } catch {
+          if (!isOpenRef.current || seq !== startSeqRef.current) return;
           // Proceed with facingMode constraint even if enumeration is restricted
         }
 
@@ -135,6 +147,7 @@ export function CertificateQrScannerDialog({
             aspectRatio: 1.333,
           },
           (decodedText) => {
+            if (!isOpenRef.current || seq !== startSeqRef.current) return;
             const extracted = extractCertificateCode(decodedText);
             if (extracted.length >= 4) {
               setLiveStatus(`QR code read: ${extracted}. Verifying certificate…`);
@@ -147,10 +160,29 @@ export function CertificateQrScannerDialog({
           }
         );
 
+        // If dialog closed or another start superseded while scanner.start() was awaiting permission/stream, stop immediately
+        if (!isOpenRef.current || seq !== startSeqRef.current) {
+          try {
+            if (scanner.isScanning) await scanner.stop();
+          } catch {
+            // ignore
+          }
+          try {
+            scanner.clear();
+          } catch {
+            // ignore
+          }
+          if (scannerRef.current === scanner) {
+            scannerRef.current = null;
+          }
+          return;
+        }
+
         setCameraState('scanning');
         setLiveStatus('Camera active. Position the certificate QR code inside the frame.');
       } catch {
         await stopCamera();
+        if (!isOpenRef.current || seq !== startSeqRef.current) return;
         setCameraState('unavailable');
         setErrorMessage(
           'Camera permission was declined or no camera was detected. You can upload an image of the certificate QR code or enter the code manually.'
@@ -250,9 +282,9 @@ export function CertificateQrScannerDialog({
           <div className="flex items-center gap-3">
             <QrCode className="h-5 w-5 shrink-0 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
             <div>
-              <h1 id={titleId} className="text-base font-bold text-white sm:text-lg">
+              <h2 id={titleId} className="text-base font-bold text-white sm:text-lg">
                 Scan Certificate QR Code
-              </h1>
+              </h2>
               <p className="text-xs text-emerald-100">
                 Hold the printed or digital certificate QR seal within view.
               </p>

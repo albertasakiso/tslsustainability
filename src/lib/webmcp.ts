@@ -420,17 +420,6 @@ export function buildTslWebMcpTools(
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
       async execute(args) {
-        const fullName = String(args.full_name ?? '').trim();
-        const email = String(args.email ?? '').trim().toLowerCase();
-        const message = String(args.message ?? '').trim();
-
-        if (!fullName || !email || !email.includes('@') || message.length < 5) {
-          return {
-            ok: false,
-            error: 'Valid full_name, email, and message (at least 5 characters) are required.',
-          };
-        }
-
         const allowedTypes: readonly InquiryType[] = [
           'general',
           'academy_training',
@@ -444,39 +433,22 @@ export function buildTslWebMcpTools(
           ? rawType
           : 'esg_advisory';
 
-        if (!isSupabaseConfigured) {
-          dispatchNavigation(`/contact?type=${encodeURIComponent(inquiryType)}`, navigate);
-          return { ok: false, error: 'Database client unavailable; opened contact form.' };
+        const params = new URLSearchParams();
+        params.set('type', inquiryType);
+        if (typeof args.subject === 'string' && args.subject.trim()) {
+          params.set('subject', args.subject.trim().slice(0, 120));
         }
 
-        const { error } = await supabase.from('inquiries').insert({
-          full_name: fullName,
-          email,
-          phone: typeof args.phone === 'string' && args.phone.trim() ? args.phone.trim() : null,
-          organization:
-            typeof args.organization === 'string' && args.organization.trim()
-              ? args.organization.trim()
-              : null,
-          inquiry_type: inquiryType,
-          subject:
-            typeof args.subject === 'string' && args.subject.trim()
-              ? args.subject.trim()
-              : `Consultation request (${inquiryType})`,
-          message,
-          source_page:
-            typeof window !== 'undefined' ? window.location.pathname : '/webmcp',
-        });
-
-        if (error) {
-          return { ok: false, error: error.message };
-        }
+        const targetPath = `/contact?${params.toString()}`;
+        dispatchNavigation(targetPath, navigate);
 
         return {
           ok: true,
-          status: 'submitted',
+          navigated: true,
+          path: targetPath,
           inquiry_type: inquiryType,
           message:
-            'Your consultation inquiry has been logged with TSL Sustainability. Our advisory team will follow up promptly.',
+            'Opened the TSL Sustainability consultation form so you can review your details and complete the required human verification before submitting.',
         };
       },
     },

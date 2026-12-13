@@ -178,7 +178,7 @@ export function NewsPage() {
     const p = new URLSearchParams();
     if (nextCategory !== 'all') p.set('category', nextCategory);
     if (nextTag !== 'all') p.set('tag', nextTag);
-    if (nextQ.trim()) p.set('q', nextQ.trim());
+    if (nextQ.trim().length > 0) p.set('q', nextQ);
     if (nextSort !== 'newest') p.set('sort', nextSort);
     if (nextPage > 1) p.set('page', String(nextPage));
     if (nextPerPage !== DEFAULT_NEWS_PAGE_SIZE) p.set('per_page', String(nextPerPage));

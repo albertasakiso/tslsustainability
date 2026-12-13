@@ -48,7 +48,7 @@ interface SubmittedConfirmation {
 }
 
 export function ContactPage() {
-  const { settings, getSection } = useCms();
+  const { settings, services, getSection } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const { notify } = useToast();
   const errorSummaryRef = useRef<HTMLDivElement>(null);
@@ -64,6 +64,42 @@ export function ContactPage() {
         : 'general';
 
   const prefilledService = searchParams.get('service') || '';
+  const prefilledSubject = searchParams.get('subject') || '';
+
+  const rfpScopeOptions = useMemo(() => {
+    const defaults = [
+      'IFRS S1 & S2 Readiness & Reporting',
+      'Scope 1 & 2 GHG Emissions Accounting',
+      'ISSA 5000 Limited Assurance Readiness',
+      'ESG Strategy & Board Governance',
+      'Supply Chain Sustainability & Due Diligence',
+      'Green & Sustainable Finance Counsel',
+    ];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const pushUnique = (val: string) => {
+      const trimmed = val.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(trimmed);
+    };
+    for (const s of services) pushUnique(s.title);
+    for (const d of defaults) pushUnique(d);
+    if (prefilledService) pushUnique(prefilledService);
+    return list;
+  }, [services, prefilledService]);
+
+  const matchedPrefilledScope = useMemo(() => {
+    if (!prefilledService) return '';
+    const needle = prefilledService.trim().toLowerCase();
+    return (
+      rfpScopeOptions.find((opt) => opt.toLowerCase() === needle) ??
+      rfpScopeOptions.find((opt) => opt.toLowerCase().includes(needle)) ??
+      prefilledService.trim()
+    );
+  }, [prefilledService, rfpScopeOptions]);
 
   const nameId = useId();
   const emailId = useId();
@@ -82,7 +118,9 @@ export function ContactPage() {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [organization, setOrganization] = useState('');
-  const [subject, setSubject] = useState(prefilledService ? `RFP: ${prefilledService}` : '');
+  const [subject, setSubject] = useState(
+    prefilledSubject || (prefilledService ? `RFP: ${prefilledService}` : '')
+  );
   const [message, setMessage] = useState('');
   const [guardError, setGuardError] = useState<string | null>(null);
   const formGuard = usePublicFormGuard({ active: true });
@@ -92,7 +130,7 @@ export function ContactPage() {
   const [orgType, setOrgType] = useState('Listed Entity / SPIE (2027 Mandatory)');
   const [exchangeListing, setExchangeListing] = useState('Ghana Stock Exchange (GSE)');
   const [rfpScope, setRfpScope] = useState(
-    prefilledService || 'IFRS S1 & S2 Readiness & Reporting'
+    matchedPrefilledScope || rfpScopeOptions[0] || 'IFRS S1 & S2 Readiness & Reporting'
   );
 
   // Academy training request fields
@@ -107,11 +145,17 @@ export function ContactPage() {
   const [liveStatus, setLiveStatus] = useState('');
 
   useEffect(() => {
-    if (prefilledService) {
-      setRfpScope(prefilledService);
-      setSubject(`RFP: ${prefilledService}`);
+    if (matchedPrefilledScope) {
+      setRfpScope(matchedPrefilledScope);
+      setSubject((prev) => prev || `RFP: ${matchedPrefilledScope}`);
     }
-  }, [prefilledService]);
+  }, [matchedPrefilledScope]);
+
+  useEffect(() => {
+    if (prefilledSubject) {
+      setSubject(prefilledSubject);
+    }
+  }, [prefilledSubject]);
 
   const isDirty = Boolean(
     !confirmation &&
@@ -670,24 +714,11 @@ export function ContactPage() {
               onChange={(e) => setRfpScope(e.target.value)}
               className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
             >
-              <option value="IFRS S1 & S2 Readiness & Reporting">
-                IFRS S1 &amp; S2 Readiness &amp; Reporting
-              </option>
-              <option value="Scope 1 & 2 GHG Emissions Accounting">
-                Scope 1 &amp; 2 GHG Emissions Accounting
-              </option>
-              <option value="ISSA 5000 Limited Assurance Readiness">
-                ISSA 5000 Limited Assurance Readiness
-              </option>
-              <option value="ESG Strategy & Board Governance">
-                ESG Strategy &amp; Board Governance
-              </option>
-              <option value="Supply Chain Sustainability & Due Diligence">
-                Supply Chain Sustainability &amp; Due Diligence
-              </option>
-              <option value="Green & Sustainable Finance Counsel">
-                Green &amp; Sustainable Finance Counsel
-              </option>
+              {rfpScopeOptions.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
             </select>
           </div>
         </fieldset>

@@ -154,7 +154,9 @@ export function App() {
               <Route path="/news/:slug" element={<LazyPublic><ArticleDetailPage /></LazyPublic>} />
               <Route path="/blog" element={<Navigate to="/insights" replace />} />
               <Route path="/gallery" element={<LazyPublic><GalleryPage /></LazyPublic>} />
+              <Route path="/gallery/:slug" element={<LazyPublic><GalleryPage /></LazyPublic>} />
               <Route path="/careers" element={<LazyPublic><CareersPage /></LazyPublic>} />
+              <Route path="/careers/:slug" element={<LazyPublic><CareersPage /></LazyPublic>} />
               <Route path="/contact" element={<LazyPublic><ContactPage /></LazyPublic>} />
               <Route path="/request" element={<Navigate to="/contact?tab=rfp" replace />} />
               <Route path="/register" element={<Navigate to="/events" replace />} />

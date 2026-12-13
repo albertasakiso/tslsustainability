@@ -198,10 +198,16 @@ function CallbackRequestDialog({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     setGuardError(null);
-    if (!fullName.trim() || !phone.trim() || !email.trim()) {
+    const cleanedEmail = email.trim().toLowerCase();
+    if (!fullName.trim() || !phone.trim() || !cleanedEmail) {
       setError('Enter your full name, telephone number, and work email address.');
+      return;
+    }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanedEmail)) {
+      setError('Enter a valid work email address, such as name@organization.com.');
       return;
     }
     const captchaErr = formGuard.validateBeforeSubmit();
@@ -268,9 +274,9 @@ function CallbackRequestDialog({
             <p className="text-xs font-semibold tracking-[0.12em] text-emerald-200 uppercase">
               Direct Advisory &amp; Nominations Desk
             </p>
-            <h1 id={headingId} className="mt-1 text-lg font-bold">
+            <h2 id={headingId} className="mt-1 text-lg font-bold">
               Request an Immediate Callback
-            </h1>
+            </h2>
           </div>
           <button
             type="button"
@@ -418,8 +424,9 @@ function CallbackRequestDialog({
                 </button>
                 <button
                   type="submit"
+                  disabled={submitting}
                   aria-busy={submitting}
-                  className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#0C6460] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#024526]"
+                  className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#0C6460] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#024526] disabled:opacity-60"
                 >
                   {submitting ? (
                     <Loader2 className="h-4 w-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />

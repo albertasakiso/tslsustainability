@@ -201,9 +201,15 @@ export function EventsPage() {
 
   // Handle gateway redirect callbacks landing on /events/payment-callback
   useEffect(() => {
-    const reference = searchParams.get('reference') || searchParams.get('trxref');
+    const reference =
+      searchParams.get('reference') ||
+      searchParams.get('trxref') ||
+      searchParams.get('tx_ref') ||
+      searchParams.get('session_id');
+    const transactionId = searchParams.get('transaction_id');
+    const sessionId = searchParams.get('session_id');
     const provider = searchParams.get('provider');
-    if (!reference) return;
+    if (!reference && !transactionId) return;
 
     let cancelled = false;
     async function verifyCallback() {
@@ -213,24 +219,32 @@ export function EventsPage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'verify',
-            reference,
+            reference: reference || undefined,
+            transaction_id: transactionId || sessionId || undefined,
             provider_key: provider || undefined,
           }),
         });
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
-          message?: string;
+          verified?: boolean;
+          status?: string;
           payment_status?: string;
+          message?: string;
+          error?: string;
         };
+        const isVerified = Boolean(res.ok && data.ok && data.verified === true);
+        const displayRef = reference || transactionId || '';
+        const statusLabel = data.status ?? data.payment_status ?? (isVerified ? 'paid' : 'unverified');
         if (!cancelled) {
           setCallbackStatus({
             checked: true,
-            ok: Boolean(data.ok),
-            message:
-              data.message ||
-              (data.ok
-                ? `Payment reference ${reference} verified (${data.payment_status ?? 'confirmed'}).`
-                : `Could not confirm payment reference ${reference}.`),
+            ok: isVerified,
+            message: isVerified
+              ? data.message ||
+                `Payment reference ${displayRef} verified (${statusLabel}). Your registration is confirmed.`
+              : data.error ||
+                data.message ||
+                `Payment reference ${displayRef} has not been confirmed yet (status: ${statusLabel}).`,
           });
         }
       } catch {
@@ -239,7 +253,7 @@ export function EventsPage() {
             checked: true,
             ok: false,
             message:
-              'Unable to contact payment verification right now. Please check your confirmation email.',
+              'Unable to contact payment verification right now. Please check your confirmation email or contact our finance desk.',
           });
         }
       }

@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 /**
  * Modern Web Guidance compliant native <dialog> helper:
@@ -15,6 +15,10 @@ export function useModalDialog(
   options: { lightDismiss?: boolean; preventClose?: boolean } = {}
 ): void {
   const { lightDismiss = true, preventClose = false } = options;
+  const onCloseRef = useRef(onClose);
+  const closingProgrammaticallyRef = useRef(false);
+
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -22,30 +26,37 @@ export function useModalDialog(
 
     if (open) {
       if (!dialog.open) {
+        closingProgrammaticallyRef.current = false;
         dialog.removeAttribute('data-closing');
         dialog.showModal();
       }
     } else if (dialog.open) {
+      const closeProgrammatically = () => {
+        if (!dialog.open) return;
+        closingProgrammaticallyRef.current = true;
+        dialog.close();
+      };
+
       const supportsDiscreteExit =
         typeof CSS !== 'undefined' &&
         typeof CSS.supports === 'function' &&
         CSS.supports('overlay', 'auto');
 
       if (supportsDiscreteExit || dialog.getAnimations().length === 0) {
-        dialog.close();
+        closeProgrammatically();
       } else {
         dialog.setAttribute('data-closing', 'true');
         const anims = dialog.getAnimations({ subtree: true });
         if (anims.length === 0) {
           dialog.removeAttribute('data-closing');
-          dialog.close();
+          closeProgrammatically();
         } else {
           void Promise.race([
             Promise.allSettled(anims.map((a) => a.finished)),
             new Promise((resolve) => window.setTimeout(resolve, 260)),
           ]).then(() => {
             dialog.removeAttribute('data-closing');
-            if (dialog.open) dialog.close();
+            closeProgrammatically();
           });
         }
       }
@@ -58,7 +69,11 @@ export function useModalDialog(
 
     const handleClose = () => {
       dialog.returnValue = '';
-      onClose();
+      if (closingProgrammaticallyRef.current) {
+        closingProgrammaticallyRef.current = false;
+        return;
+      }
+      onCloseRef.current();
     };
 
     const handleCancel = (e: Event) => {
@@ -111,7 +126,7 @@ export function useModalDialog(
       dialog.removeEventListener('close', handleClose);
       dialog.removeEventListener('cancel', handleCancel);
     };
-  }, [dialogRef, onClose, lightDismiss, preventClose]);
+  }, [dialogRef, lightDismiss, preventClose]);
 }
 
 export function getClosedByProps(mode: 'any' | 'closerequest' | 'none'): Record<string, unknown> {

@@ -116,6 +116,12 @@ export function VerifyCertificatePage() {
     if (initialCode) {
       setCodeInput(initialCode);
       void runVerification(initialCode);
+    } else {
+      setCodeInput('');
+      setSearchedCode('');
+      setRecord(null);
+      setError(null);
+      setLiveStatus('');
     }
   }, [initialCode, runVerification]);
 

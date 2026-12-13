@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useRef,
   useState,
@@ -72,6 +73,14 @@ export function AdminImageUploader({
   const [previewError, setPreviewError] = useState(false);
   const [lastUpload, setLastUpload] = useState<UploadedMediaItem | null>(null);
   const [showUrlInput, setShowUrlInput] = useState(false);
+  const lastUploadedUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setPreviewError(false);
+    if (value !== lastUploadedUrlRef.current) {
+      setLastUpload(null);
+    }
+  }, [value]);
 
   const isContain = aspectHint === 'logo' || aspectHint === 'poster';
   const effectiveMaxWidth = maxWidth ?? (aspectHint === 'logo' ? 1200 : 1920);
@@ -99,6 +108,7 @@ export function AdminImageUploader({
         maxHeight: effectiveMaxWidth,
         quality: 0.85,
       });
+      lastUploadedUrlRef.current = uploaded.url;
       setLastUpload(uploaded);
       onChange(uploaded.url, uploaded);
     } catch (err) {
@@ -137,6 +147,7 @@ export function AdminImageUploader({
   };
 
   const handleClear = () => {
+    lastUploadedUrlRef.current = null;
     setError(null);
     setLastUpload(null);
     setPreviewError(false);
@@ -384,39 +395,46 @@ export function AdminMultiImageUploader({
     const uploaded: UploadedMediaItem[] = [];
     const nextErrors: string[] = [];
 
-    for (let i = 0; i < files.length; i += 1) {
-      const file = files[i];
-      setProgress({ current: i + 1, total: files.length, fileName: file.name });
-      try {
-        const item = await uploadImageAsWebp(file, folder, {
-          maxWidth,
-          maxHeight: maxWidth,
-          quality: 0.85,
-        });
-        uploaded.push(item);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Upload failed';
-        nextErrors.push(`${file.name}: ${msg}`);
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        setProgress({ current: i + 1, total: files.length, fileName: file.name });
+        try {
+          const item = await uploadImageAsWebp(file, folder, {
+            maxWidth,
+            maxHeight: maxWidth,
+            quality: 0.85,
+          });
+          uploaded.push(item);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Upload failed';
+          nextErrors.push(`${file.name}: ${msg}`);
+        }
       }
-    }
 
-    setProgress(null);
-    setErrors(nextErrors);
+      if (uploaded.length > 0) {
+        const totalOrig = uploaded.reduce((sum, item) => sum + item.originalBytes, 0);
+        const totalWebp = uploaded.reduce((sum, item) => sum + item.webpBytes, 0);
+        try {
+          await onUploaded(uploaded);
+          setSummary({
+            count: uploaded.length,
+            originalBytes: totalOrig,
+            webpBytes: totalWebp,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to save uploaded images.';
+          nextErrors.push(msg);
+        }
+      }
 
-    if (uploaded.length > 0) {
-      const totalOrig = uploaded.reduce((sum, item) => sum + item.originalBytes, 0);
-      const totalWebp = uploaded.reduce((sum, item) => sum + item.webpBytes, 0);
-      setSummary({
-        count: uploaded.length,
-        originalBytes: totalOrig,
-        webpBytes: totalWebp,
-      });
-      await onUploaded(uploaded);
-    }
-
-    setUploading(false);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+      setErrors(nextErrors);
+    } finally {
+      setProgress(null);
+      setUploading(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
     }
   };
 

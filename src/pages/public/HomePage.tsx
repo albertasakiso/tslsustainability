@@ -110,6 +110,7 @@ export function HomePage() {
 
   async function handleNewsletterSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (nlSubmitting) return;
     setNlGuardError(null);
     const cleanEmail = nlEmail.trim().toLowerCase();
     if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {

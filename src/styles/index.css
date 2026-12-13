@@ -688,6 +688,8 @@ html[data-a11y-motion="reduce"] .tsl-back-to-top {
   footer,
   nav,
   aside,
+  dialog:not([data-printable="true"]),
+  dialog:not([data-printable="true"])::backdrop,
   .no-print,
   [data-no-print="true"] {
     display: none !important;

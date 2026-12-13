@@ -25,7 +25,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
-import type { Json, TableRow, TableUpdate } from '../../../lib/database.types';
+import type { TableRow } from '../../../lib/database.types';
 import { useAdmin } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
@@ -276,7 +276,10 @@ export function SystemConfigManager() {
   const canManageSettings = isSuperAdmin || hasPermission('settings.manage');
   const canManageFinance = isSuperAdmin || hasPermission('finance.manage');
   const canManageMarketing = isSuperAdmin || hasPermission('marketing.manage');
+  const canEditPayments = canManageFinance || canManageSettings;
+  const canEditNotifs = canManageMarketing || canManageSettings;
   const canManageAntiAbuse = isSuperAdmin || actor.role === 'admin';
+  const canViewAudit = isSuperAdmin || hasPermission('audit.view');
 
   const fid = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -286,6 +289,7 @@ export function SystemConfigManager() {
   const [notifProviders, setNotifProviders] = useState<AdminNotificationProviderViewRow[]>([]);
   const [secretStatusMap, setSecretStatusMap] = useState<Record<string, string[]>>({});
   const [settingsRow, setSettingsRow] = useState<SiteSettingsRow | null>(null);
+  const [settingsLoadError, setSettingsLoadError] = useState(false);
   const [audits, setAudits] = useState<AuditLogRow[]>([]);
   const [inspectAudit, setInspectAudit] = useState<AuditLogRow | null>(null);
   const [copiedFeed, setCopiedFeed] = useState(false);
@@ -365,11 +369,13 @@ export function SystemConfigManager() {
       fetchAdminNotificationProviders(),
       supabase.rpc('admin_get_provider_secret_status'),
       supabase.from('site_settings').select('*').limit(1).maybeSingle(),
-      supabase
-        .from('audit_logs')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(500),
+      canViewAudit
+        ? supabase
+            .from('audit_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(500)
+        : Promise.resolve({ data: [] as AuditLogRow[], error: null }),
       canManageAntiAbuse
         ? callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
             action: 'get_anti_abuse_status',
@@ -383,6 +389,9 @@ export function SystemConfigManager() {
             .limit(500)
         : Promise.resolve({ data: [] as AntiAbuseLogRow[], error: null }),
     ]);
+
+    if (payRes.error) notify('error', `Payment providers: ${payRes.error}`);
+    if (notifRes.error) notify('error', `Notification providers: ${notifRes.error}`);
 
     setPaymentProviders(payRes.data);
     setNotifProviders(notifRes.data);
@@ -432,7 +441,11 @@ export function SystemConfigManager() {
     }
     setSecretStatusMap(secMap);
 
-    if (setRes.data) {
+    if (setRes.error) {
+      setSettingsLoadError(true);
+      notify('error', `Site settings: ${setRes.error.message}`);
+    } else if (setRes.data) {
+      setSettingsLoadError(false);
       const s = setRes.data;
       setSettingsRow(s);
       setMaintMode(s.maintenance_mode);
@@ -445,18 +458,22 @@ export function SystemConfigManager() {
       setMaintEnd(toLocalDateTimeInput(s.maintenance_scheduled_end));
       setBannerActive(s.downtime_banner_active);
       setBannerText(s.downtime_banner_text ?? '');
+    } else {
+      setSettingsLoadError(false);
     }
 
     if (canManageAntiAbuse) {
       if (aaApiRes.ok && aaApiRes.data?.settings) {
         hydrateAntiAbuseState(aaApiRes.data);
       } else {
-        const { data: fallbackRow } = await supabase
+        const { data: fallbackRow, error: aaFbErr } = await supabase
           .from('email_anti_abuse_settings')
           .select('*')
           .eq('id', 1)
           .maybeSingle();
-        if (fallbackRow) {
+        if (aaFbErr) {
+          notify('error', `Anti-abuse settings: ${aaFbErr.message}`);
+        } else if (fallbackRow) {
           hydrateAntiAbuseState({
             ok: true,
             settings: fallbackRow,
@@ -469,12 +486,24 @@ export function SystemConfigManager() {
           });
         }
       }
-      setAntiAbuseLogs(aaLogsRes.data ?? []);
+      if (aaLogsRes.error) {
+        notify('error', `Anti-abuse logs: ${aaLogsRes.error.message}`);
+      } else {
+        setAntiAbuseLogs(aaLogsRes.data ?? []);
+      }
     }
 
-    setAudits(audRes.data ?? []);
+    if (canViewAudit) {
+      if (audRes.error) {
+        notify('error', `Audit logs: ${audRes.error.message}`);
+      } else {
+        setAudits(audRes.data ?? []);
+      }
+    } else {
+      setAudits([]);
+    }
     setLoading(false);
-  }, [canManageAntiAbuse, hydrateAntiAbuseState]);
+  }, [canManageAntiAbuse, canViewAudit, hydrateAntiAbuseState, notify]);
 
   useEffect(() => {
     void loadAll();
@@ -507,12 +536,12 @@ export function SystemConfigManager() {
     setTab(tabs[nextIdx].key);
   };
 
-  // --- Save & Test Payment Provider ---
+  // --- Save & Test Payment Provider (strictly server-side via /api/payments to preserve sibling secrets) ---
   const savePaymentProvider = async (
     provider: AdminPaymentProviderViewRow,
     overrideDefault?: boolean
   ) => {
-    if (!canManageFinance && !canManageSettings) {
+    if (!canEditPayments) {
       notify('error', 'Your account does not have permission to update payment providers.');
       return;
     }
@@ -529,86 +558,62 @@ export function SystemConfigManager() {
     );
 
     setBusyKey(`pay-save-${key}`);
-    const apiRes = await callAdminApi('/api/payments', {
-      action: 'save_provider_config',
-      provider_key: key,
-      is_active: nextDefault ? true : meta.is_active,
-      is_default: nextDefault,
-      mode: meta.mode,
-      public_config: payPublicDrafts[key] ?? {},
-      secret_config: nonEmptySecrets,
-    });
-
-    if (apiRes.ok) {
-      setPaySecretDrafts((prev) => ({ ...prev, [key]: {} }));
-      notify('success', `Saved configuration for ${provider.display_name}.`);
-      setBusyKey(null);
-      await loadAll();
-      return;
-    }
-
     try {
-      if (nextDefault) {
-        await supabase
-          .from('payment_providers')
-          .update({ is_default: false })
-          .eq('is_default', true)
-          .neq('id', provider.id);
-      }
-      const updatePayload: TableUpdate<'payment_providers'> = {
+      const apiRes = await callAdminApi('/api/payments', {
+        action: 'save_provider_config',
+        provider_key: key,
         is_active: nextDefault ? true : meta.is_active,
         is_default: nextDefault,
         mode: meta.mode,
-        public_config: {
-          ...asRecord(provider.public_config),
-          ...(payPublicDrafts[key] ?? {}),
-        } as Json,
-        ...(Object.keys(nonEmptySecrets).length > 0
-          ? { secret_config: nonEmptySecrets as Json }
-          : {}),
-      };
-      const { error } = await supabase
-        .from('payment_providers')
-        .update(updatePayload)
-        .eq('id', provider.id);
-      if (error) throw error;
-      await logAudit(actor, {
-        action: 'payment_provider.update',
-        entityType: 'payment_providers',
-        entityId: provider.id,
-        summary: `Updated ${provider.display_name} (${meta.mode})`,
+        public_config: payPublicDrafts[key] ?? {},
+        secret_config: nonEmptySecrets,
       });
+
+      if (!apiRes.ok) {
+        notify(
+          'error',
+          apiRes.error ||
+            `Unable to save ${provider.display_name} via /api/payments. Verify the server API is reachable so stored secrets remain protected.`
+        );
+        return;
+      }
+
       setPaySecretDrafts((prev) => ({ ...prev, [key]: {} }));
-      notify('success', `Saved ${provider.display_name}.`);
+      notify('success', `Saved configuration for ${provider.display_name}.`);
       await loadAll();
-    } catch (err) {
-      notify('error', apiRes.error || (err instanceof Error ? err.message : 'Save failed.'));
     } finally {
       setBusyKey(null);
     }
   };
 
   const testPaymentProvider = async (provider: AdminPaymentProviderViewRow) => {
-    setBusyKey(`pay-test-${provider.provider_key}`);
-    const res = await callAdminApi<{ status?: string; message?: string }>('/api/payments', {
-      action: 'test_provider',
-      provider_key: provider.provider_key,
-    });
-    setBusyKey(null);
-    if (res.ok) {
-      notify('success', res.data?.message || `${provider.display_name} connection passed.`);
-    } else {
-      notify('error', res.data?.message || res.error || 'Provider connection test failed.');
+    if (!canEditPayments) {
+      notify('error', 'Your account does not have permission to test payment providers.');
+      return;
     }
-    await loadAll();
+    setBusyKey(`pay-test-${provider.provider_key}`);
+    try {
+      const res = await callAdminApi<{ status?: string; message?: string }>('/api/payments', {
+        action: 'test_provider',
+        provider_key: provider.provider_key,
+      });
+      if (res.ok) {
+        notify('success', res.data?.message || `${provider.display_name} connection passed.`);
+      } else {
+        notify('error', res.data?.message || res.error || 'Provider connection test failed.');
+      }
+      await loadAll();
+    } finally {
+      setBusyKey(null);
+    }
   };
 
-  // --- Save & Test Notification Provider (Email & SMS) ---
+  // --- Save & Test Notification Provider (strictly server-side via /api/notifications to preserve sibling secrets) ---
   const saveNotifProvider = async (
     provider: AdminNotificationProviderViewRow,
     overrideDefault?: boolean
   ) => {
-    if (!canManageMarketing && !canManageSettings) {
+    if (!canEditNotifs) {
       notify('error', 'Your account does not have permission to update notification providers.');
       return;
     }
@@ -642,84 +647,58 @@ export function SystemConfigManager() {
     }
 
     setBusyKey(`notif-save-${key}`);
-    const apiRes = await callAdminApi('/api/notifications', {
-      action: 'save_provider_config',
-      provider_key: key,
-      is_active: nextDefault ? true : meta.is_active,
-      is_default: nextDefault,
-      sender_name: meta.sender_name,
-      sender_address_or_id: meta.sender_address_or_id,
-      public_config: normalizedPub,
-      secret_config: nonEmptySecrets,
-    });
-
-    if (apiRes.ok) {
-      setNotifSecretDrafts((prev) => ({ ...prev, [key]: {} }));
-      notify('success', `Saved configuration for ${provider.display_name}.`);
-      setBusyKey(null);
-      await loadAll();
-      return;
-    }
-
     try {
-      if (nextDefault) {
-        await supabase
-          .from('notification_providers')
-          .update({ is_default: false })
-          .eq('channel', provider.channel)
-          .eq('is_default', true)
-          .neq('id', provider.id);
-      }
-      const updatePayload: TableUpdate<'notification_providers'> = {
+      const apiRes = await callAdminApi('/api/notifications', {
+        action: 'save_provider_config',
+        provider_key: key,
         is_active: nextDefault ? true : meta.is_active,
         is_default: nextDefault,
-        sender_name: meta.sender_name.trim() || null,
-        sender_address_or_id: meta.sender_address_or_id.trim() || null,
-        public_config: {
-          ...asRecord(provider.public_config),
-          ...normalizedPub,
-        } as Json,
-        ...(Object.keys(nonEmptySecrets).length > 0
-          ? { secret_config: nonEmptySecrets as Json }
-          : {}),
-      };
-      const { error } = await supabase
-        .from('notification_providers')
-        .update(updatePayload)
-        .eq('id', provider.id);
-      if (error) throw error;
-      await logAudit(actor, {
-        action: 'notification_provider.update',
-        entityType: 'notification_providers',
-        entityId: provider.id,
-        summary: `Updated ${provider.display_name}`,
+        sender_name: meta.sender_name,
+        sender_address_or_id: meta.sender_address_or_id,
+        public_config: normalizedPub,
+        secret_config: nonEmptySecrets,
       });
+
+      if (!apiRes.ok) {
+        notify(
+          'error',
+          apiRes.error ||
+            `Unable to save ${provider.display_name} via /api/notifications. Verify the server API is reachable so stored secrets remain protected.`
+        );
+        return;
+      }
+
       setNotifSecretDrafts((prev) => ({ ...prev, [key]: {} }));
-      notify('success', `Saved ${provider.display_name}.`);
+      notify('success', `Saved configuration for ${provider.display_name}.`);
       await loadAll();
-    } catch (err) {
-      notify('error', apiRes.error || (err instanceof Error ? err.message : 'Save failed.'));
     } finally {
       setBusyKey(null);
     }
   };
 
   const testNotifProvider = async (provider: AdminNotificationProviderViewRow) => {
+    if (!canEditNotifs) {
+      notify('error', 'Your account does not have permission to test notification providers.');
+      return;
+    }
     const key = provider.provider_key;
     const recipient = (testRecipients[key] ?? '').trim();
     setBusyKey(`notif-test-${key}`);
-    const res = await callAdminApi<{ status?: string; message?: string }>('/api/notifications', {
-      action: 'test_provider',
-      provider_key: key,
-      ...(recipient ? { test_recipient: recipient } : {}),
-    });
-    setBusyKey(null);
-    if (res.ok) {
-      notify('success', res.data?.message || `${provider.display_name} connection passed.`);
-    } else {
-      notify('error', res.data?.message || res.error || 'Provider test failed.');
+    try {
+      const res = await callAdminApi<{ status?: string; message?: string }>('/api/notifications', {
+        action: 'test_provider',
+        provider_key: key,
+        ...(recipient ? { test_recipient: recipient } : {}),
+      });
+      if (res.ok) {
+        notify('success', res.data?.message || `${provider.display_name} connection passed.`);
+      } else {
+        notify('error', res.data?.message || res.error || 'Provider test failed.');
+      }
+      await loadAll();
+    } finally {
+      setBusyKey(null);
     }
-    await loadAll();
   };
 
   // --- Save Anti-Abuse Policy & Master Kill Switch ---
@@ -773,10 +752,35 @@ export function SystemConfigManager() {
       return;
     }
 
-    const maxSub = Math.max(1, Math.min(1000, Math.round(Number(aaRateLimitMax) || 5)));
-    const winMin = Math.max(1, Math.min(1440, Math.round(Number(aaRateLimitWindowMin) || 15)));
-    const minFill = Math.max(0, Math.min(60000, Math.round(Number(aaMinFillMs) || 2500)));
-    const dailyCap = Math.max(1, Math.min(100000, Math.round(Number(aaDailyCap) || 250)));
+    const parsedMaxSub = Number(aaRateLimitMax);
+    const maxSub = Math.max(
+      1,
+      Math.min(1000, Math.round(Number.isFinite(parsedMaxSub) && parsedMaxSub > 0 ? parsedMaxSub : 5))
+    );
+    const parsedWinMin = Number(aaRateLimitWindowMin);
+    const winMin = Math.max(
+      1,
+      Math.min(
+        1440,
+        Math.round(Number.isFinite(parsedWinMin) && parsedWinMin > 0 ? parsedWinMin : 15)
+      )
+    );
+    const parsedMinFill = Number(aaMinFillMs);
+    const minFill = Math.max(
+      0,
+      Math.min(
+        60000,
+        Math.round(Number.isFinite(parsedMinFill) && parsedMinFill >= 0 ? parsedMinFill : 2500)
+      )
+    );
+    const parsedDailyCap = Number(aaDailyCap);
+    const dailyCap = Math.max(
+      1,
+      Math.min(
+        100000,
+        Math.round(Number.isFinite(parsedDailyCap) && parsedDailyCap > 0 ? parsedDailyCap : 250)
+      )
+    );
 
     setSavingAntiAbuse(true);
     try {
@@ -813,7 +817,12 @@ export function SystemConfigManager() {
       return;
     }
     if (!settingsRow) {
-      notify('error', 'Site settings row is not initialised yet.');
+      notify(
+        'error',
+        settingsLoadError
+          ? 'Site settings could not be loaded. Refresh before saving maintenance changes.'
+          : 'Site settings row is not initialised yet.'
+      );
       return;
     }
     setSavingMaint(true);
@@ -1142,7 +1151,7 @@ export function SystemConfigManager() {
 
   const renderNotifCards = (channel: 'sms' | 'email') => {
     const list = notifProviders.filter((p) => p.channel === channel);
-    const canEditNotif = canManageMarketing || canManageSettings;
+    const canEditNotif = canEditNotifs;
 
     return (
       <div className="space-y-5">
@@ -1240,7 +1249,7 @@ export function SystemConfigManager() {
                     </div>
                     <button
                       type="button"
-                      disabled={busyKey === `notif-test-${key}`}
+                      disabled={!canEditNotif || busyKey === `notif-test-${key}`}
                       onClick={() => void testNotifProvider(prov)}
                       className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                     >
@@ -1796,7 +1805,7 @@ export function SystemConfigManager() {
               const pubFields = PAYMENT_PUBLIC_FIELDS[key] ?? [];
               const secFields = PAYMENT_SECRET_FIELDS[key] ?? [];
               const configuredSecrets = secretStatusMap[`payment:${key}`] ?? [];
-              const canEditPay = canManageFinance || canManageSettings;
+              const canEditPay = canEditPayments;
 
               return (
                 <AdminSectionCard
@@ -1869,7 +1878,7 @@ export function SystemConfigManager() {
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          disabled={busyKey === `pay-test-${key}`}
+                          disabled={!canEditPay || busyKey === `pay-test-${key}`}
                           onClick={() => void testPaymentProvider(prov)}
                           className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                         >
@@ -2407,7 +2416,10 @@ export function SystemConfigManager() {
                         max={60000}
                         step={100}
                         value={aaMinFillMs}
-                        onChange={(e) => setAaMinFillMs(Number(e.target.value))}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setAaMinFillMs(raw === '' ? 0 : Number(raw));
+                        }}
                         className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       />
                     </div>
@@ -2770,56 +2782,68 @@ export function SystemConfigManager() {
             </div>
           </AdminSectionCard>
 
-          <AdminSectionCard
-            title={`Administrative Audit Logs (${formatNumber(audits.length)})`}
-            description="Filter security events, account governance changes, bulk actions, provider tests, and CMS updates."
-            icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-          >
-            <AdminDataTable
-              caption="Administrative Audit Logs"
-              data={audits}
-              columns={auditColumns}
-              getRowId={(l) => l.id}
-              loading={loading}
-              enableSelection={false}
-              searchPlaceholder="Search action, entity, actor email, summary…"
-              searchAccessor={(l) =>
-                `${l.action} ${l.entity_type} ${l.actor_email ?? ''} ${l.summary ?? ''}`
-              }
-              filters={[
-                {
-                  key: 'category',
-                  label: 'Action Category',
-                  options: [
-                    { value: 'sign_in', label: 'Sign-In Events' },
-                    { value: 'password_changed', label: 'Password Changes & Resets' },
-                    { value: 'user_invited', label: 'User Invitations & Accounts' },
-                    { value: 'role_changed', label: 'Role & Permission Changes' },
-                    { value: 'bulk_action', label: 'Bulk Actions' },
-                    { value: 'cms', label: 'CMS & Site Settings' },
-                    { value: 'events', label: 'Events & Certificates' },
-                    { value: 'providers', label: 'Payment & Notification Providers' },
-                    { value: 'compliance', label: 'Compliance & Content' },
-                  ],
-                  predicate: (l, v) => classifyAuditAction(l).key === v,
-                },
-                {
-                  key: 'entity',
-                  label: 'Entity',
-                  options: Array.from(new Set(audits.map((a) => a.entity_type))).map((e) => ({
-                    value: e,
-                    label: e,
-                  })),
-                  predicate: (l, v) => l.entity_type === v,
-                },
-              ]}
-              dateAccessor={(l) => l.created_at}
-              dateFilterLabel="Date"
-              defaultSortKey="created_at"
-              defaultSortDir="desc"
-              csvFilename="tsl-audit-logs.csv"
-            />
-          </AdminSectionCard>
+          {!canViewAudit ? (
+            <AdminSectionCard
+              title="Audit Log Access Restricted"
+              description="Reading administrative security and operational audit logs requires the audit.view permission."
+              icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              <p className="text-sm text-slate-700">
+                Contact a Super Administrator if your role requires access to the system audit trail.
+              </p>
+            </AdminSectionCard>
+          ) : (
+            <AdminSectionCard
+              title={`Administrative Audit Logs (${formatNumber(audits.length)})`}
+              description="Filter security events, account governance changes, bulk actions, provider tests, and CMS updates."
+              icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              <AdminDataTable
+                caption="Administrative Audit Logs"
+                data={audits}
+                columns={auditColumns}
+                getRowId={(l) => l.id}
+                loading={loading}
+                enableSelection={false}
+                searchPlaceholder="Search action, entity, actor email, summary…"
+                searchAccessor={(l) =>
+                  `${l.action} ${l.entity_type} ${l.actor_email ?? ''} ${l.summary ?? ''}`
+                }
+                filters={[
+                  {
+                    key: 'category',
+                    label: 'Action Category',
+                    options: [
+                      { value: 'sign_in', label: 'Sign-In Events' },
+                      { value: 'password_changed', label: 'Password Changes & Resets' },
+                      { value: 'user_invited', label: 'User Invitations & Accounts' },
+                      { value: 'role_changed', label: 'Role & Permission Changes' },
+                      { value: 'bulk_action', label: 'Bulk Actions' },
+                      { value: 'cms', label: 'CMS & Site Settings' },
+                      { value: 'events', label: 'Events & Certificates' },
+                      { value: 'providers', label: 'Payment & Notification Providers' },
+                      { value: 'compliance', label: 'Compliance & Content' },
+                    ],
+                    predicate: (l, v) => classifyAuditAction(l).key === v,
+                  },
+                  {
+                    key: 'entity',
+                    label: 'Entity',
+                    options: Array.from(new Set(audits.map((a) => a.entity_type))).map((e) => ({
+                      value: e,
+                      label: e,
+                    })),
+                    predicate: (l, v) => l.entity_type === v,
+                  },
+                ]}
+                dateAccessor={(l) => l.created_at}
+                dateFilterLabel="Date"
+                defaultSortKey="created_at"
+                defaultSortDir="desc"
+                csvFilename="tsl-audit-logs.csv"
+              />
+            </AdminSectionCard>
+          )}
         </div>
       )}
 

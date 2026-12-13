@@ -4,7 +4,7 @@ import {
   loadAntiAbuseSettings,
   resolveCaptchaRuntime,
 } from './_lib/antiAbuse';
-import { applyCors, sendJson } from './_lib/supabase';
+import { applyCors, checkRateLimit, getClientIp, sendJson } from './_lib/supabase';
 
 export default async function handler(
   req: VercelRequest,
@@ -14,6 +14,23 @@ export default async function handler(
 
   if (req.method !== 'GET') {
     sendJson(res, 405, { ok: false, error: 'Method not allowed. Use GET.' });
+    return;
+  }
+
+  const rl = checkRateLimit(`captcha:${getClientIp(req)}`, 30, 60_000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+    sendJson(
+      res,
+      429,
+      {
+        ok: false,
+        code: 'rate_limited',
+        error: 'Too many security challenge requests. Please wait a moment before refreshing.',
+        retry_after_seconds: rl.retryAfterSeconds,
+      },
+      'no-store'
+    );
     return;
   }
 

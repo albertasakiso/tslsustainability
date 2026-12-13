@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -68,8 +68,9 @@ interface PartnerItem extends Record<string, unknown> {
 
 export function EventDetailPage() {
   const { slug } = useParams<{ slug: string }>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { events, programs, loading, openEventRegistration } = useCms();
+  const consumedRegisterRef = useRef<string | null>(null);
 
   const [selectedSpeaker, setSelectedSpeaker] = useState<EventSpeakerProfile | null>(null);
   const [callbackStatus, setCallbackStatus] = useState<{
@@ -83,22 +84,33 @@ export function EventDetailPage() {
     ? programs.find((p) => p.id === event.program_id)
     : undefined;
 
-  // Auto-open registration modal when navigated with ?register=1 (from WebMCP or Ad links)
+  // Auto-open registration modal once when navigated with ?register=1 (from WebMCP or Ad links)
   useEffect(() => {
     if (
       event &&
       searchParams.get('register') === '1' &&
+      consumedRegisterRef.current !== event.id &&
       (event.status === 'registration_open' || event.status === 'published')
     ) {
+      consumedRegisterRef.current = event.id;
       openEventRegistration(event);
+      const next = new URLSearchParams(searchParams);
+      next.delete('register');
+      setSearchParams(next, { replace: true });
     }
-  }, [event?.id, searchParams, openEventRegistration]);
+  }, [event, searchParams, setSearchParams, openEventRegistration]);
 
-  // Verify returning payment gateway callback if ?reference=... present
+  // Verify returning payment gateway callback if payment params present
   useEffect(() => {
-    const reference = searchParams.get('reference') || searchParams.get('trxref');
+    const reference =
+      searchParams.get('reference') ||
+      searchParams.get('trxref') ||
+      searchParams.get('tx_ref') ||
+      searchParams.get('session_id');
+    const transactionId = searchParams.get('transaction_id');
+    const sessionId = searchParams.get('session_id');
     const provider = searchParams.get('provider');
-    if (!reference) return;
+    if (!reference && !transactionId) return;
 
     let cancelled = false;
     async function verifyPayment() {
@@ -108,24 +120,32 @@ export function EventDetailPage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'verify',
-            reference,
+            reference: reference || undefined,
+            transaction_id: transactionId || sessionId || undefined,
             provider_key: provider || undefined,
           }),
         });
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
-          message?: string;
+          verified?: boolean;
+          status?: string;
           payment_status?: string;
+          message?: string;
+          error?: string;
         };
+        const isVerified = Boolean(res.ok && data.ok && data.verified === true);
+        const displayRef = reference || transactionId || '';
+        const statusLabel = data.status ?? data.payment_status ?? (isVerified ? 'paid' : 'unverified');
         if (!cancelled) {
           setCallbackStatus({
             checked: true,
-            ok: Boolean(data.ok),
-            message:
-              data.message ||
-              (data.ok
-                ? `Payment reference ${reference} verified (${data.payment_status ?? 'confirmed'}).`
-                : `Could not confirm payment reference ${reference}.`),
+            ok: isVerified,
+            message: isVerified
+              ? data.message ||
+                `Payment reference ${displayRef} verified (${statusLabel}). Your registration is confirmed.`
+              : data.error ||
+                data.message ||
+                `Payment reference ${displayRef} has not been confirmed yet (status: ${statusLabel}).`,
           });
         }
       } catch {
@@ -133,7 +153,8 @@ export function EventDetailPage() {
           setCallbackStatus({
             checked: true,
             ok: false,
-            message: 'Unable to contact payment verification endpoint right now.',
+            message:
+              'Unable to contact payment verification endpoint right now. Please check your confirmation email or contact our finance desk.',
           });
         }
       }
@@ -177,7 +198,10 @@ export function EventDetailPage() {
     if (!event || !quoteSingle || !quoteGroup) return [];
     const items: AccordionItem[] = [];
 
-    if (event.regular_price !== null && event.regular_price > 0) {
+    const isPaidEvent = event.require_payment !== false && quoteSingle.totalAmount > 0;
+    const isOnlineCheckoutAvailable = isPaidEvent && event.online_payment_enabled !== false;
+
+    if (isPaidEvent) {
       items.push({
         id: 'faq-billing',
         title: 'Can our organization settle delegate fees by corporate bank transfer or proforma invoice?',
@@ -185,14 +209,16 @@ export function EventDetailPage() {
           <p>
             Yes. Select Bank Transfer / Corporate Proforma Invoice during online registration to
             generate an immediate proforma invoice bearing your invoice number and registration
-            reference for procurement approval, EFT, or cheque settlement. Online settlement via
-            Paystack (Mobile Money and Visa/Mastercard) is also available.
+            reference for procurement approval, EFT, or cheque settlement.
+            {isOnlineCheckoutAvailable
+              ? ' Online settlement via Paystack (Mobile Money and Visa/Mastercard) is also available.'
+              : ' For this session, fees are settled via Bank Transfer / Corporate Proforma Invoice rather than online card checkout.'}
           </p>
         ),
       });
     }
 
-    if (event.group_discount_percent > 0 && event.regular_price && event.regular_price > 0) {
+    if (event.group_discount_percent > 0 && isPaidEvent) {
       items.push({
         id: 'faq-group',
         title: `How does the ${event.group_discount_percent}% corporate group reduction apply?`,
@@ -204,8 +230,8 @@ export function EventDetailPage() {
             <strong className="tabular-nums">
               {formatCurrency(quoteGroup.effectivePerSeat, quoteGroup.currency)}
             </strong>{' '}
-            per participant. Each nominated delegate still receives an individual QR check-in pass
-            and lanyard badge.
+            per participant. Each nominated delegate still receives an individual QR check-in pass,
+            6-digit check-in PIN, and lanyard badge.
           </p>
         ),
       });
@@ -216,10 +242,13 @@ export function EventDetailPage() {
       title: 'What do delegates receive immediately after completing registration?',
       content: (
         <p>
-          Registrants receive a registration code, a proforma invoice, printable physical name
-          badges, and individual QR check-in passes. A confirmation email with an embedded calendar
-          invitation (.ics) is also dispatched so the dates sync directly with Google Calendar,
-          Outlook, or Apple Calendar.
+          Registrants immediately receive on-screen a registration code,{' '}
+          {isPaidEvent ? 'proforma invoice, ' : ''}printable physical name badges, individual QR
+          check-in passes with a 6-digit check-in PIN, and direct Google Calendar, Outlook, and
+          Apple Calendar (.ics) sync links.{' '}
+          {isPaidEvent
+            ? 'Official email receipts and calendar invitations are dispatched automatically after online payment verification or upon manual confirmation by our Accra coordination desk.'
+            : 'Official follow-up correspondence is issued by our Accra coordination desk.'}
         </p>
       ),
     });
@@ -734,87 +763,79 @@ export function EventDetailPage() {
                   </div>
 
                   <dl className="mt-4 space-y-3 border-t border-slate-200 pt-4 text-sm text-slate-700">
-                    <div className="flex items-start gap-2.5">
-                      <Calendar
-                        className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                      <div>
-                        <dt className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
-                          Dates
-                        </dt>
-                        <dd className="font-semibold text-slate-900">
-                          {formatDateRange(event.start_date, event.end_date)}
-                        </dd>
-                      </div>
-                    </div>
-
-                    <div className="flex items-start gap-2.5">
-                      <Clock
-                        className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                      <div>
-                        <dt className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
-                          Daily Hours
-                        </dt>
-                        <dd className="tabular-nums">
-                          {formatTimeRange(event.start_date, event.end_date)}
-                        </dd>
-                      </div>
-                    </div>
-
-                    {event.location_name ? (
-                      <div className="flex items-start gap-2.5">
-                        <MapPin
-                          className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
+                    <div>
+                      <dt className="flex items-center gap-2 text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                        <Calendar
+                          className="h-4 w-4 shrink-0 text-[#0C6460]"
                           strokeWidth={1.75}
                           aria-hidden="true"
                         />
-                        <div>
-                          <dt className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
-                            Venue
-                          </dt>
-                          <dd className="font-medium text-slate-900">{event.location_name}</dd>
-                        </div>
+                        <span>Dates</span>
+                      </dt>
+                      <dd className="mt-0.5 pl-6 font-semibold text-slate-900">
+                        {formatDateRange(event.start_date, event.end_date)}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="flex items-center gap-2 text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                        <Clock
+                          className="h-4 w-4 shrink-0 text-[#0C6460]"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <span>Daily Hours</span>
+                      </dt>
+                      <dd className="mt-0.5 pl-6 tabular-nums">
+                        {formatTimeRange(event.start_date, event.end_date)}
+                      </dd>
+                    </div>
+
+                    {event.location_name ? (
+                      <div>
+                        <dt className="flex items-center gap-2 text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                          <MapPin
+                            className="h-4 w-4 shrink-0 text-[#0C6460]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Venue</span>
+                        </dt>
+                        <dd className="mt-0.5 pl-6 font-medium text-slate-900">
+                          {event.location_name}
+                        </dd>
                       </div>
                     ) : null}
 
                     {remainingSeats !== null && canRegister ? (
-                      <div className="flex items-start gap-2.5">
-                        <Users
-                          className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
-                          strokeWidth={1.75}
-                          aria-hidden="true"
-                        />
-                        <div>
-                          <dt className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
-                            Capacity
-                          </dt>
-                          <dd className="font-semibold text-slate-900 tabular-nums">
-                            {remainingSeats} of {event.capacity} seats remaining
-                          </dd>
-                        </div>
+                      <div>
+                        <dt className="flex items-center gap-2 text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                          <Users
+                            className="h-4 w-4 shrink-0 text-[#0C6460]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Capacity</span>
+                        </dt>
+                        <dd className="mt-0.5 pl-6 font-semibold text-slate-900 tabular-nums">
+                          {remainingSeats} of {event.capacity} seats remaining
+                        </dd>
                       </div>
                     ) : null}
 
                     {event.registration_deadline && canRegister ? (
-                      <div className="flex items-start gap-2.5">
-                        <Clock
-                          className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
-                          strokeWidth={1.75}
-                          aria-hidden="true"
-                        />
-                        <div>
-                          <dt className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
-                            Nominations Close
-                          </dt>
-                          <dd className="font-semibold text-[#B45309]">
-                            {formatDate(event.registration_deadline)}
-                          </dd>
-                        </div>
+                      <div>
+                        <dt className="flex items-center gap-2 text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                          <Clock
+                            className="h-4 w-4 shrink-0 text-[#B45309]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Nominations Close</span>
+                        </dt>
+                        <dd className="mt-0.5 pl-6 font-semibold text-[#B45309]">
+                          {formatDate(event.registration_deadline)}
+                        </dd>
                       </div>
                     ) : null}
                   </dl>

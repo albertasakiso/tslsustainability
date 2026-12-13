@@ -86,6 +86,7 @@ interface RegistrationConfirmation {
     full_name: string;
     email: string;
     ticket_qr_code: string;
+    checkin_pin?: string | null;
     organization?: string;
     job_title?: string;
   }[];
@@ -181,6 +182,7 @@ export function EventRegistrationModal({
 
   const [providers, setProviders] = useState<PublicPaymentProvider[]>(FALLBACK_PROVIDERS);
   const [selectedProvider, setSelectedProvider] = useState<PaymentProviderKey>('paystack');
+  const userSelectedProviderRef = useRef(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -195,7 +197,18 @@ export function EventRegistrationModal({
   const open = Boolean(event);
   const regGuard = usePublicFormGuard({ active: open && step !== 'confirmation' });
 
-  const requirePayment = event ? event.require_payment !== false : true;
+  const participantCount = bookingType === 'group' ? Math.max(2, attendees.length) : 1;
+
+  const quote = useMemo(() => {
+    if (!event) return null;
+    return calculateEventPricing(event, participantCount);
+  }, [event, participantCount]);
+
+  const requirePayment = Boolean(
+    event &&
+      event.require_payment !== false &&
+      (quote ? quote.totalAmount > 0 : Number(event.regular_price ?? 0) > 0)
+  );
   const onlinePaymentEnabled =
     requirePayment && (event ? event.online_payment_enabled !== false : true);
   const allowedProviderKeys = useMemo(
@@ -228,9 +241,11 @@ export function EventRegistrationModal({
   useEffect(() => {
     if (!requirePayment || availableProviders.length === 0) return;
     const stillValid = availableProviders.some((p) => p.provider_key === selectedProvider);
-    if (!stillValid) {
+    if (!stillValid || !userSelectedProviderRef.current) {
       const def = availableProviders.find((p) => p.is_default) ?? availableProviders[0];
-      if (def) setSelectedProvider(def.provider_key);
+      if (def && def.provider_key !== selectedProvider) {
+        setSelectedProvider(def.provider_key);
+      }
     }
   }, [requirePayment, availableProviders, selectedProvider]);
 
@@ -239,9 +254,10 @@ export function EventRegistrationModal({
     lightDismiss: !hasUnsavedDetails,
   });
 
-  // Reset form state whenever the active event changes
+  // Reset form state whenever the modal opens or active event changes
   useEffect(() => {
     if (!event) return;
+    userSelectedProviderRef.current = false;
     setStep('details');
     setBookingType('individual');
     setAttendanceMode(event.delivery_mode === 'virtual' ? 'virtual' : 'in_person');
@@ -260,7 +276,7 @@ export function EventRegistrationModal({
     setConfirmation(null);
     setQrMap({});
     setPrintView('pass');
-  }, [event?.id, event?.delivery_mode]);
+  }, [event?.id, event?.delivery_mode, open]);
 
   // Scroll modal body to top when advancing between steps
   useEffect(() => {
@@ -301,8 +317,6 @@ export function EventRegistrationModal({
             : {},
       }));
       setProviders(mapped);
-      const def = mapped.find((p) => p.is_default) ?? mapped[0];
-      if (def) setSelectedProvider(def.provider_key);
     }
     void loadProviders();
     return () => {
@@ -334,13 +348,6 @@ export function EventRegistrationModal({
       cancelled = true;
     };
   }, [confirmation]);
-
-  const participantCount = bookingType === 'group' ? Math.max(2, attendees.length) : 1;
-
-  const quote = useMemo(() => {
-    if (!event) return null;
-    return calculateEventPricing(event, participantCount);
-  }, [event, participantCount]);
 
   function switchBookingType(nextType: BookingType) {
     setBookingType(nextType);
@@ -414,9 +421,12 @@ export function EventRegistrationModal({
 
     if (bookingType === 'group') {
       const namedCount = attendees.filter((a) => a.full_name.trim().length > 1).length;
-      if (namedCount < 2) {
+      if (attendees.length < 2 || namedCount < 2) {
         errors.attendees =
           'Enter full names for at least 2 participants for a corporate group booking.';
+      } else if (namedCount < attendees.length) {
+        errors.attendees =
+          'Enter a full name for every listed delegate row (or remove unused rows) so your quoted seat count and invoice total match exactly.';
       }
     }
 
@@ -432,6 +442,7 @@ export function EventRegistrationModal({
 
   async function handleStep1Submit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setErrorMessage(null);
     setGuardError(null);
     if (!validateStep1()) return;
@@ -454,7 +465,7 @@ export function EventRegistrationModal({
   }
 
   async function handleFinalizeRegistration() {
-    if (!event) return;
+    if (!event || submitting) return;
     setErrorMessage(null);
     setGuardError(null);
 
@@ -577,11 +588,11 @@ export function EventRegistrationModal({
           }
         } catch {
           regResult.paymentInit = {
-            ok: true,
+            ok: false,
             configured: false,
             provider_key: effectiveProvider,
             message:
-              'Your registration and proforma invoice are recorded. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
+              'Your registration and proforma invoice are recorded, though online checkout could not be reached. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
           };
         }
       }
@@ -652,6 +663,7 @@ export function EventRegistrationModal({
   return (
     <dialog
       ref={dialogRef}
+      data-printable="true"
       aria-labelledby={headingId}
       style={{ maxInlineSize: 'min(56rem, calc(100vw - 1.5rem))' }}
       className="w-full p-0"
@@ -664,9 +676,9 @@ export function EventRegistrationModal({
             <p className="text-xs font-semibold tracking-[0.12em] text-emerald-200 uppercase">
               <span translate="no">TSL Academy</span> · Official Registration &amp; Ticketing
             </p>
-            <h1 id={headingId} className="mt-1 text-lg font-bold text-white sm:text-xl">
+            <h2 id={headingId} className="mt-1 text-lg font-bold text-white sm:text-xl">
               {event.title}
-            </h1>
+            </h2>
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-emerald-100/90">
               <span className="inline-flex items-center gap-1.5">
                 <Calendar className="h-4 w-4 text-amber-300" strokeWidth={1.75} aria-hidden="true" />
@@ -1397,7 +1409,10 @@ export function EventRegistrationModal({
                           type="radio"
                           name="payment_provider"
                           checked={selected}
-                          onChange={() => setSelectedProvider(provider.provider_key)}
+                          onChange={() => {
+                            userSelectedProviderRef.current = true;
+                            setSelectedProvider(provider.provider_key);
+                          }}
                           className="mt-1 h-4 w-4"
                         />
                         <div className="min-w-0 flex-1">
@@ -1656,6 +1671,14 @@ export function EventRegistrationModal({
                         <p className="mt-2 font-mono text-xs font-semibold text-slate-700">
                           {att.ticket_qr_code}
                         </p>
+                        {att.checkin_pin ? (
+                          <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#0C6460]/30 bg-[#EFFDFC] px-2.5 py-1 font-mono text-xs font-bold text-[#024526] tabular-nums">
+                            <span className="font-sans text-[10px] font-semibold tracking-wider text-[#0C6460] uppercase">
+                              Check-In PIN
+                            </span>
+                            <span>{att.checkin_pin}</span>
+                          </p>
+                        ) : null}
                         <p className="mt-1 text-xs text-slate-500">
                           {formatDateRange(event.start_date, event.end_date)}
                         </p>
@@ -1863,6 +1886,11 @@ export function EventRegistrationModal({
                             <p className="mt-1.5 font-mono text-[10px] font-semibold text-slate-500">
                               {att.ticket_qr_code}
                             </p>
+                            {att.checkin_pin ? (
+                              <p className="mt-1 inline-flex items-center gap-1 rounded-md border border-[#0C6460]/25 bg-[#EFFDFC] px-2 py-0.5 font-mono text-[11px] font-bold text-[#024526] tabular-nums">
+                                PIN: {att.checkin_pin}
+                              </p>
+                            ) : null}
                           </div>
                         ) : null}
                       </div>

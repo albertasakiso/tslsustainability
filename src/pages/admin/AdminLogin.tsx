@@ -21,12 +21,16 @@ interface AdminLoginProps {
   externalError?: string | null;
   unauthorizedUser?: { email: string; role: string } | null;
   onSignOutUnauthorized?: () => Promise<void>;
+  onAuthDenied?: (message: string) => void;
+  onClearExternalError?: () => void;
 }
 
 export function AdminLogin({
   externalError,
   unauthorizedUser,
   onSignOutUnauthorized,
+  onAuthDenied,
+  onClearExternalError,
 }: AdminLoginProps) {
   const emailId = useId();
   const passwordId = useId();
@@ -42,7 +46,9 @@ export function AdminLogin({
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMessage(null);
+    onClearExternalError?.();
 
     const trimmedEmail = email.trim().toLowerCase();
     if (!trimmedEmail || !password) {
@@ -72,19 +78,23 @@ export function AdminLogin({
         .maybeSingle();
 
       if (profErr) {
+        const msg = `Unable to verify staff role permissions: ${profErr.message}`;
+        onAuthDenied?.(msg);
+        setErrorMessage(msg);
         await supabase.auth.signOut();
-        setErrorMessage(`Unable to verify staff role permissions: ${profErr.message}`);
         return;
       }
 
       if (!profile || !profile.is_active || !isAdminRole(profile.role)) {
-        await supabase.auth.signOut();
         const roleLabel = profile?.role
           ? ROLE_LABELS[profile.role] ?? profile.role
           : 'Unassigned';
-        setErrorMessage(
-          `Access denied for role "${roleLabel}". An active staff account (${ADMIN_ROLES.map((r) => ROLE_LABELS[r]).join(', ')}) is required.`
-        );
+        const msg = !profile?.is_active && profile
+          ? `Your account (${trimmedEmail}) has been deactivated. Contact a Super Administrator for assistance.`
+          : `Access denied for role "${roleLabel}". An active staff account (${ADMIN_ROLES.map((r) => ROLE_LABELS[r]).join(', ')}) is required.`;
+        onAuthDenied?.(msg);
+        setErrorMessage(msg);
+        await supabase.auth.signOut();
         return;
       }
 

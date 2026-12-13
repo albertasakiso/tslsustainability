@@ -121,9 +121,9 @@ export function GalleryLightbox({
                 aria-hidden="true"
               />
               <div className="min-w-0">
-                <h1 id={titleId} className="truncate text-sm font-bold text-white sm:text-base">
+                <h2 id={titleId} className="truncate text-sm font-bold text-white sm:text-base">
                   {currentPhoto.title || 'TSL Sustainability Archive Photograph'}
-                </h1>
+                </h2>
                 {albumTitle ? (
                   <p className="truncate text-xs text-slate-300">{albumTitle}</p>
                 ) : null}

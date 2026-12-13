@@ -75,6 +75,61 @@
   to = "/api/unsubscribe"
   status = 200
 
+[[redirects]]
+  from = "/api/public-submit"
+  to = "/api/public-submit"
+  status = 200
+
+[[redirects]]
+  from = "/api/captcha"
+  to = "/api/captcha"
+  status = 200
+
+[[redirects]]
+  from = "/api/payments"
+  to = "/api/payments"
+  status = 200
+
+[[redirects]]
+  from = "/api/notifications"
+  to = "/api/notifications"
+  status = 200
+
+[[redirects]]
+  from = "/api/admin-users"
+  to = "/api/admin-users"
+  status = 200
+
+[[redirects]]
+  from = "/api/consent"
+  to = "/api/consent"
+  status = 200
+
+[[redirects]]
+  from = "/api/calendar"
+  to = "/api/calendar"
+  status = 200
+
+[[redirects]]
+  from = "/api/robots"
+  to = "/api/robots"
+  status = 200
+
+[[redirects]]
+  from = "/api/sitemap"
+  to = "/api/sitemap"
+  status = 200
+
+[[redirects]]
+  from = "/api/llms"
+  to = "/api/llms"
+  status = 200
+
+[[redirects]]
+  from = "/api/ucp"
+  to = "/api/ucp"
+  status = 200
+
 # SPA fallback for all client-side routes
 [[redirects]]
   from = "/*"

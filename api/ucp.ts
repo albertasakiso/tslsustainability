@@ -110,7 +110,7 @@ export default async function handler(
       supabase
         .from('events')
         .select(
-          'id, slug, title, subtitle, category, delivery_mode, start_date, end_date, registration_deadline, timezone, location_name, summary, capacity, registered_count, regular_price, early_bird_price, early_bird_deadline, group_discount_min_qty, group_discount_percent, currency, cover_image_url, status, is_featured'
+          'id, slug, title, subtitle, category, delivery_mode, start_date, end_date, registration_deadline, timezone, location_name, summary, capacity, registered_count, regular_price, early_bird_price, early_bird_deadline, group_discount_min_qty, group_discount_percent, currency, require_payment, online_payment_enabled, allowed_payment_providers, payment_instructions, cover_image_url, status, is_featured'
         )
         .in('status', ['registration_open', 'published', 'sold_out'])
         .order('start_date', { ascending: true }),
@@ -140,20 +140,29 @@ export default async function handler(
     const now = Date.now();
 
     const events = (eventsRes.data ?? []).map((ev) => {
+      const isFreeEvent = ev.require_payment === false;
       const earlyBirdActive = Boolean(
-        ev.early_bird_price != null &&
+        !isFreeEvent &&
+          ev.early_bird_price != null &&
           ev.early_bird_deadline &&
           new Date(ev.early_bird_deadline).getTime() >= now
       );
-      const effectivePrice = earlyBirdActive
-        ? Number(ev.early_bird_price)
-        : Number(ev.regular_price ?? 0);
+      const effectivePrice = isFreeEvent
+        ? 0
+        : earlyBirdActive
+          ? Number(ev.early_bird_price)
+          : Number(ev.regular_price ?? 0);
       const groupUnitPrice =
-        ev.group_discount_percent > 0
+        !isFreeEvent && ev.group_discount_percent > 0
           ? Number(
               (effectivePrice * (1 - Number(ev.group_discount_percent) / 100)).toFixed(2)
             )
           : effectivePrice;
+      const paymentMode = isFreeEvent
+        ? 'free'
+        : ev.online_payment_enabled === false
+          ? 'invoice_only'
+          : 'online_and_invoice';
 
       return {
         id: ev.id,
@@ -179,14 +188,20 @@ export default async function handler(
         },
         pricing: {
           currency: ev.currency,
-          regular_price: Number(ev.regular_price ?? 0),
-          early_bird_price: ev.early_bird_price != null ? Number(ev.early_bird_price) : null,
-          early_bird_deadline: ev.early_bird_deadline,
+          require_payment: ev.require_payment !== false,
+          online_payment_enabled: ev.online_payment_enabled !== false,
+          payment_mode: paymentMode,
+          allowed_payment_providers: ev.allowed_payment_providers ?? null,
+          payment_instructions: ev.payment_instructions ?? null,
+          regular_price: isFreeEvent ? 0 : Number(ev.regular_price ?? 0),
+          early_bird_price:
+            !isFreeEvent && ev.early_bird_price != null ? Number(ev.early_bird_price) : null,
+          early_bird_deadline: !isFreeEvent ? ev.early_bird_deadline : null,
           early_bird_active: earlyBirdActive,
           effective_unit_price: effectivePrice,
           group_tier: {
             min_participants: ev.group_discount_min_qty,
-            discount_percent: Number(ev.group_discount_percent),
+            discount_percent: isFreeEvent ? 0 : Number(ev.group_discount_percent),
             unit_price_after_discount: groupUnitPrice,
           },
         },

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Calendar,
@@ -103,12 +103,14 @@ function getMasonryAspect(photo: GalleryMediaRow, index: number): {
 
 export function GalleryPage() {
   const { albums, media, loading } = useCms();
+  const { slug: routeAlbumSlug } = useParams<{ slug?: string }>();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [showAllTopics, setShowAllTopics] = useState(false);
   const photoButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const archiveTopRef = useRef<HTMLDivElement>(null);
 
-  const albumSlug = searchParams.get('album') || '';
+  const albumSlug = searchParams.get('album') || routeAlbumSlug || '';
   const viewMode = searchParams.get('view') || '';
   const selectedCategory = searchParams.get('category') || 'all';
   const selectedTag = searchParams.get('tag') || '';
@@ -307,7 +309,7 @@ export function GalleryPage() {
     (patch: Record<string, string | null>, replace = true) => {
       const next = new URLSearchParams(searchParams);
       for (const [key, val] of Object.entries(patch)) {
-        if (!val || val === 'all') next.delete(key);
+        if (!val || (key !== 'q' && val === 'all')) next.delete(key);
         else next.set(key, val);
       }
       setSearchParams(next, { replace });
@@ -333,22 +335,34 @@ export function GalleryPage() {
 
   const openAlbum = useCallback(
     (slug: string) => {
+      if (routeAlbumSlug) {
+        navigate(`/gallery?album=${encodeURIComponent(slug)}`, { replace: false });
+        return;
+      }
       const next = new URLSearchParams();
       next.set('album', slug);
       setSearchParams(next, { replace: false });
     },
-    [setSearchParams]
+    [navigate, routeAlbumSlug, setSearchParams]
   );
 
   const openAllPhotos = useCallback(() => {
+    if (routeAlbumSlug) {
+      navigate('/gallery?view=all', { replace: false });
+      return;
+    }
     const next = new URLSearchParams();
     next.set('view', 'all');
     setSearchParams(next, { replace: false });
-  }, [setSearchParams]);
+  }, [navigate, routeAlbumSlug, setSearchParams]);
 
   const backToAlbums = useCallback(() => {
+    if (routeAlbumSlug) {
+      navigate('/gallery', { replace: false });
+      return;
+    }
     setSearchParams({}, { replace: false });
-  }, [setSearchParams]);
+  }, [navigate, routeAlbumSlug, setSearchParams]);
 
   const handleOpenLightbox = useCallback(
     (photoId: string) => {
@@ -459,17 +473,18 @@ export function GalleryPage() {
         label: 'Album',
         value: activeAlbum?.slug || 'all',
         onChange: (val) => {
+          const next = new URLSearchParams(searchParams);
+          next.delete('page');
           if (val === 'all') {
-            const next = new URLSearchParams(searchParams);
             next.delete('album');
-            next.delete('page');
             next.set('view', 'all');
-            setSearchParams(next, { replace: true });
           } else {
-            const next = new URLSearchParams(searchParams);
             next.set('album', val);
             next.delete('view');
-            next.delete('page');
+          }
+          if (routeAlbumSlug) {
+            navigate(`/gallery?${next.toString()}`, { replace: true });
+          } else {
             setSearchParams(next, { replace: true });
           }
         },
@@ -498,7 +513,7 @@ export function GalleryPage() {
       });
     }
     return filters;
-  }, [albums, activeAlbum, media.length, mediaByAlbum, availableTags, selectedTag, searchParams, setSearchParams, updateParams]);
+  }, [albums, activeAlbum, media.length, mediaByAlbum, availableTags, selectedTag, searchParams, setSearchParams, updateParams, routeAlbumSlug, navigate]);
 
   const heroTitle = activeAlbum
     ? activeAlbum.title

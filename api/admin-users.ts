@@ -4,12 +4,14 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import {
   applyCors,
+  assertBodyWithinLimit,
+  escapeLikeExact,
   getAdminSupabase,
   getSiteUrl,
   logAuditEvent,
   parseBody,
   sendJson,
-  verifyPermissionRequest,
+  verifyAnyPermissionRequest,
   type VerifiedAdmin,
 } from './_lib/supabase';
 
@@ -514,6 +516,31 @@ async function performDelete(
   return { ok: true, status: 200, message: `Permanently deleted ${target.email}.`, mode: 'hard' };
 }
 
+async function getProfileByEmail(email: string): Promise<ProfileRecord | null> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return null;
+  const { data } = await db()
+    .from('user_profiles')
+    .select('*')
+    .ilike('email', escapeLikeExact(normalized))
+    .maybeSingle();
+  return (data as ProfileRecord | null) ?? null;
+}
+
+function peekActionFromRequest(req: VercelRequest): string {
+  try {
+    const raw =
+      typeof req.body === 'string' && req.body.trim()
+        ? (JSON.parse(req.body) as Record<string, unknown>)
+        : req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+    return typeof raw.action === 'string' ? raw.action.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -525,7 +552,18 @@ export default async function handler(
     return;
   }
 
-  const auth = await verifyPermissionRequest(req, 'users.manage');
+  const sizeCheck = assertBodyWithinLimit(req);
+  if (!sizeCheck.ok) {
+    sendJson(res, 413, { ok: false, error: sizeCheck.error });
+    return;
+  }
+
+  const peekAction = peekActionFromRequest(req);
+  const isReadOnlyAction = peekAction === 'list' || peekAction === 'get';
+  const auth = await verifyAnyPermissionRequest(
+    req,
+    isReadOnlyAction ? ['users.view', 'users.manage'] : ['users.manage']
+  );
   if (!auth.ok) {
     sendJson(res, auth.status, { ok: false, error: auth.error });
     return;
@@ -533,7 +571,7 @@ export default async function handler(
 
   const parsed = parseBody(req, adminUsersSchema);
   if (!parsed.ok) {
-    sendJson(res, 400, { ok: false, error: parsed.error, issues: parsed.issues });
+    sendJson(res, parsed.status ?? 400, { ok: false, error: parsed.error, issues: parsed.issues });
     return;
   }
 
@@ -864,27 +902,27 @@ export default async function handler(
       }
 
       case 'send_password_reset': {
-        let email = payload.email?.toLowerCase();
-        let targetId = payload.user_id ?? null;
-
+        let target: ProfileRecord | null = null;
         if (payload.user_id) {
-          const target = await getProfileById(payload.user_id);
-          if (!target) {
-            sendJson(res, 404, { ok: false, error: 'User profile not found.' });
-            return;
-          }
-          if (target.role === 'super_admin' && actor.role !== 'super_admin') {
-            sendJson(res, 403, {
-              ok: false,
-              error: 'Only super_admin can trigger password resets for super_admin accounts.',
-            });
-            return;
-          }
-          email = target.email.toLowerCase();
-          targetId = target.id;
+          target = await getProfileById(payload.user_id);
+        } else if (payload.email) {
+          target = await getProfileByEmail(payload.email);
         }
 
-        const out = await performSendReset(actor, email!, targetId);
+        if (!target) {
+          sendJson(res, 404, { ok: false, error: 'User profile not found.' });
+          return;
+        }
+
+        if (target.role === 'super_admin' && actor.role !== 'super_admin') {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'Only super_admin can trigger password resets for super_admin accounts.',
+          });
+          return;
+        }
+
+        const out = await performSendReset(actor, target.email.toLowerCase(), target.id);
         sendJson(res, out.status, out);
         return;
       }
@@ -1184,53 +1222,10 @@ export default async function handler(
           return;
         }
 
-        const { data: roleRow, error: roleErr } = await db()
-          .from('roles')
-          .select('role')
-          .eq('role', payload.role)
-          .maybeSingle();
-
-        if (roleErr || !roleRow) {
-          sendJson(res, 404, { ok: false, error: `Role "${payload.role}" not found.` });
-          return;
-        }
-
-        // Build authoritative catalog of valid permissions + descriptions
-        const { data: allPermRows, error: permLoadErr } = await db()
-          .from('role_permissions')
-          .select('role, permission, description');
-
-        if (permLoadErr) {
-          sendJson(res, 500, { ok: false, error: permLoadErr.message });
-          return;
-        }
-
-        const permDescriptions = new Map<string, string>(
-          Object.entries(KNOWN_PERMISSION_DESCRIPTIONS)
-        );
-        const existingRowsForRole: {
-          role: string;
-          permission: string;
-          description: string | null;
-        }[] = [];
-
-        for (const row of (allPermRows ?? []) as {
-          role: string;
-          permission: string;
-          description: string | null;
-        }[]) {
-          if (row.permission && !permDescriptions.has(row.permission)) {
-            permDescriptions.set(row.permission, row.description || row.permission);
-          } else if (row.permission && row.description && row.role === 'super_admin') {
-            permDescriptions.set(row.permission, row.description);
-          }
-          if (row.role === payload.role) {
-            existingRowsForRole.push(row);
-          }
-        }
-
         const nextPerms = Array.from(new Set(payload.permissions));
-        const unknownPerms = nextPerms.filter((p) => !permDescriptions.has(p));
+        const unknownPerms = nextPerms.filter(
+          (p) => !(p in KNOWN_PERMISSION_DESCRIPTIONS)
+        );
         if (unknownPerms.length > 0) {
           sendJson(res, 400, {
             ok: false,
@@ -1239,52 +1234,39 @@ export default async function handler(
           return;
         }
 
-        const prevSet = new Set(existingRowsForRole.map((r) => r.permission));
-        const nextSet = new Set(nextPerms);
-        const added = nextPerms.filter((p) => !prevSet.has(p));
-        const removed = existingRowsForRole
-          .map((r) => r.permission)
-          .filter((p) => !nextSet.has(p));
+        const { data: rpcResult, error: rpcErr } = await admin.rpc(
+          'admin_set_role_permissions',
+          {
+            p_role: payload.role,
+            p_permissions: nextPerms,
+          }
+        );
 
-        // Sequential delete + insert with rollback safety restoring previous snapshot if insert fails
-        const { error: delErr } = await db()
-          .from('role_permissions')
-          .delete()
-          .eq('role', payload.role);
-
-        if (delErr) {
-          sendJson(res, 500, { ok: false, error: `Failed clearing permissions: ${delErr.message}` });
+        if (rpcErr || !rpcResult || typeof rpcResult !== 'object' || Array.isArray(rpcResult)) {
+          const errCode = rpcErr?.code;
+          const status =
+            errCode === '42501'
+              ? 403
+              : errCode === 'P0002'
+                ? 404
+                : errCode === '22023'
+                  ? 400
+                  : 500;
+          sendJson(res, status, {
+            ok: false,
+            error: rpcErr?.message || 'Failed updating role permissions.',
+          });
           return;
         }
 
-        if (nextPerms.length > 0) {
-          const rowsToInsert = nextPerms.map((permission) => ({
-            role: payload.role,
-            permission,
-            description: permDescriptions.get(permission) ?? null,
-          }));
-
-          const { error: insErr } = await db().from('role_permissions').insert(rowsToInsert);
-          if (insErr) {
-            // Rollback safety: restore prior permission set
-            if (existingRowsForRole.length > 0) {
-              await db()
-                .from('role_permissions')
-                .insert(
-                  existingRowsForRole.map((r) => ({
-                    role: r.role,
-                    permission: r.permission,
-                    description: r.description,
-                  }))
-                );
-            }
-            sendJson(res, 500, {
-              ok: false,
-              error: `Failed saving permissions (previous state restored): ${insErr.message}`,
-            });
-            return;
-          }
-        }
+        const resultObj = rpcResult as {
+          permissions?: string[];
+          added?: string[];
+          removed?: string[];
+        };
+        const savedPerms = Array.isArray(resultObj.permissions) ? resultObj.permissions : nextPerms;
+        const added = Array.isArray(resultObj.added) ? resultObj.added : [];
+        const removed = Array.isArray(resultObj.removed) ? resultObj.removed : [];
 
         await logAuditEvent({
           actorId: actor.id,
@@ -1292,19 +1274,19 @@ export default async function handler(
           action: 'role_permissions_updated',
           entityType: 'role_permissions',
           entityId: payload.role,
-          summary: `Updated permissions for role ${payload.role} (+${added.length} / -${removed.length}, total ${nextPerms.length})`,
+          summary: `Updated permissions for role ${payload.role} (+${added.length} / -${removed.length}, total ${savedPerms.length})`,
           metadata: {
             role: payload.role,
             added,
             removed,
-            total: nextPerms.length,
+            total: savedPerms.length,
           },
         });
 
         sendJson(res, 200, {
           ok: true,
           role: payload.role,
-          permissions: nextPerms,
+          permissions: savedPerms,
           added,
           removed,
         });

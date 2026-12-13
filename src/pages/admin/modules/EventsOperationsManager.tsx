@@ -321,8 +321,31 @@ function formatStatusLabel(raw: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
+function getBadgePrintDimensions(tpl: BadgeTemplateRow): {
+  widthMm: number;
+  heightMm: number;
+  isLandscape: boolean;
+} {
+  const isLandscape = tpl.orientation === 'landscape';
+  const rawW = Number(tpl.width_mm);
+  const rawH = Number(tpl.height_mm);
+  let widthMm = Number.isFinite(rawW) && rawW > 0 ? rawW : isLandscape ? 125 : 90;
+  let heightMm = Number.isFinite(rawH) && rawH > 0 ? rawH : isLandscape ? 90 : 125;
+  if (isLandscape && widthMm < heightMm) {
+    [widthMm, heightMm] = [heightMm, widthMm];
+  } else if (!isLandscape && widthMm > heightMm) {
+    [widthMm, heightMm] = [heightMm, widthMm];
+  }
+  return { widthMm, heightMm, isLandscape };
+}
+
 export function EventsOperationsManager() {
-  const { actor, notify } = useAdmin();
+  const { actor, hasPermission, notify } = useAdmin();
+  const canManageEvents = hasPermission('events.manage');
+  const canManageRegistrations =
+    hasPermission('events.manage') || hasPermission('finance.manage');
+  const canCheckIn = hasPermission('events.checkin');
+  const canManageBadges = canManageEvents && canCheckIn;
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: EventsTab =
@@ -373,6 +396,7 @@ export function EventsOperationsManager() {
 
   // Check-in & QR Scanner state
   const [selectedEventId, setSelectedEventId] = useState<string>('');
+  const hasInitializedEventRef = useRef<boolean>(false);
   const [manualQuery, setManualQuery] = useState('');
   const [sessionLabel, setSessionLabel] = useState('Day 1 Main Session');
   const [cameraActive, setCameraActive] = useState(false);
@@ -385,7 +409,10 @@ export function EventsOperationsManager() {
   const [bulkCheckingIn, setBulkCheckingIn] = useState(false);
   const [undoCheckInTarget, setUndoCheckInTarget] = useState<AttendeeRow | null>(null);
   const [undoingCheckIn, setUndoingCheckIn] = useState(false);
+  const [pinCandidates, setPinCandidates] = useState<AttendeeRow[]>([]);
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const lastScanMapRef = useRef<Map<string, number>>(new Map());
+  const inFlightScanRef = useRef<Set<string>>(new Set());
   const scannerElementId = 'tsl-admin-qr-reader';
 
   // Badge Designer & Print Studio
@@ -398,42 +425,79 @@ export function EventsOperationsManager() {
   const [printQrMap, setPrintQrMap] = useState<Record<string, string>>({});
   const [printModalOpen, setPrintModalOpen] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    const [evRes, regRes, attRes, logRes, badgeRes, certRes, progRes] = await Promise.all([
-      supabase.from('events').select('*').order('start_date', { ascending: false }),
-      supabase.from('event_registrations').select('*').order('created_at', { ascending: false }),
-      supabase.from('registration_attendees').select('*').order('created_at', { ascending: false }),
-      supabase
-        .from('attendance_logs')
-        .select('*')
-        .order('recorded_at', { ascending: false })
-        .limit(500),
-      supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
-      supabase.from('certificate_templates').select('id, name').order('name', { ascending: true }),
-      supabase.from('academy_programs').select('id, title').order('title', { ascending: true }),
-    ]);
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) {
+        setLoading(true);
+      }
+      try {
+        const [evRes, regRes, attRes, logRes, badgeRes, certRes, progRes] = await Promise.all([
+          supabase.from('events').select('*').order('start_date', { ascending: false }),
+          supabase.from('event_registrations').select('*').order('created_at', { ascending: false }),
+          supabase.from('registration_attendees').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('attendance_logs')
+            .select('*')
+            .order('recorded_at', { ascending: false })
+            .limit(500),
+          supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
+          supabase.from('certificate_templates').select('id, name').order('name', { ascending: true }),
+          supabase.from('academy_programs').select('id, title').order('title', { ascending: true }),
+        ]);
 
-    const evData = evRes.data ?? [];
-    const badgeData = badgeRes.data ?? [];
-    setEvents(evData);
-    setRegistrations(regRes.data ?? []);
-    setAttendees(attRes.data ?? []);
-    setAttendanceLogs(logRes.data ?? []);
-    setBadgeTemplates(badgeData);
-    setCertTemplates(certRes.data ?? []);
-    setPrograms(progRes.data ?? []);
+        const firstErr =
+          evRes.error ||
+          regRes.error ||
+          attRes.error ||
+          logRes.error ||
+          badgeRes.error ||
+          certRes.error ||
+          progRes.error;
+        if (firstErr) {
+          notify('error', firstErr.message);
+        }
 
-    if (!selectedEventId && evData.length > 0) {
-      const openEvent = evData.find((e) => e.status === 'registration_open') ?? evData[0];
-      setSelectedEventId(openEvent.id);
-    }
-    if (!activeBadgeTemplateId && badgeData.length > 0) {
-      const def = badgeData.find((b) => b.is_default) ?? badgeData[0];
-      setActiveBadgeTemplateId(def.id);
-    }
-    setLoading(false);
-  }, [selectedEventId, activeBadgeTemplateId]);
+        const evData = evRes.data ?? [];
+        const badgeData = badgeRes.data ?? [];
+        if (!evRes.error) {
+          setEvents(evData);
+          const shouldAutoSelect = !hasInitializedEventRef.current;
+          hasInitializedEventRef.current = true;
+          setSelectedEventId((prev) => {
+            if (prev) {
+              return evData.some((e) => e.id === prev) ? prev : '';
+            }
+            if (!shouldAutoSelect) {
+              return '';
+            }
+            const openEvent =
+              evData.find((e) => e.status === 'registration_open') ??
+              evData.find((e) => e.status === 'published') ??
+              evData[0];
+            return openEvent?.id ?? '';
+          });
+        }
+        if (!regRes.error) setRegistrations(regRes.data ?? []);
+        if (!attRes.error) setAttendees(attRes.data ?? []);
+        if (!logRes.error) setAttendanceLogs(logRes.data ?? []);
+        if (!badgeRes.error) setBadgeTemplates(badgeData);
+        if (!certRes.error) setCertTemplates(certRes.data ?? []);
+        if (!progRes.error) setPrograms(progRes.data ?? []);
+
+        setActiveBadgeTemplateId((prev) => {
+          if (prev && badgeData.some((b) => b.id === prev)) return prev;
+          if (badgeData.length === 0) return '';
+          const def = badgeData.find((b) => b.is_default) ?? badgeData[0];
+          return def.id;
+        });
+      } finally {
+        if (!opts?.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void loadAll();
@@ -506,6 +570,7 @@ export function EventsOperationsManager() {
 
   const eventMap = useMemo(() => new Map(events.map((e) => [e.id, e])), [events]);
   const eventTitleMap = useMemo(() => new Map(events.map((e) => [e.id, e.title])), [events]);
+  const regMap = useMemo(() => new Map(registrations.map((r) => [r.id, r])), [registrations]);
 
   // Live KPI metrics derived strictly from database rows
   const kpis = useMemo(() => {
@@ -538,6 +603,10 @@ export function EventsOperationsManager() {
 
   // --- Event Catalogue CRUD & Bulk Mutations ---
   const openCreateEvent = () => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to create events.');
+      return;
+    }
     const defBadge = badgeTemplates.find((b) => b.is_default)?.id ?? '';
     setEventForm({
       ...EMPTY_EVENT_FORM,
@@ -548,6 +617,10 @@ export function EventsOperationsManager() {
   };
 
   const openEditEvent = (ev: EventRow) => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to edit events.');
+      return;
+    }
     setEventForm({
       id: ev.id,
       title: ev.title,
@@ -592,6 +665,10 @@ export function EventsOperationsManager() {
 
   const handleSaveEvent = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to save events.');
+      return;
+    }
     const startIso = fromLocalDateTimeInput(eventForm.start_date);
     const endIso = fromLocalDateTimeInput(eventForm.end_date);
     if (!eventForm.title.trim() || !startIso || !endIso) {
@@ -701,6 +778,10 @@ export function EventsOperationsManager() {
     label: string,
     clearSelection: () => void
   ) => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to update events.');
+      return;
+    }
     const ids = selectedRows.map((ev) => ev.id);
     if (ids.length === 0) return;
     const { error } = await supabase.from('events').update({ status }).in('id', ids);
@@ -716,15 +797,28 @@ export function EventsOperationsManager() {
     });
     notify('success', `Updated ${ids.length} event(s) to ${formatStatusLabel(status)}.`);
     clearSelection();
-    await loadAll();
+    await loadAll({ silent: true });
   };
 
   const handleDeleteEvent = async () => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to delete events.');
+      return;
+    }
     if (!deleteEventTarget) return;
     setSaving(true);
     try {
-      const { error } = await supabase.from('events').delete().eq('id', deleteEventTarget.id);
+      const { data: deleted, error } = await supabase
+        .from('events')
+        .delete()
+        .eq('id', deleteEventTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deleted || deleted.length === 0) {
+        throw new Error(
+          'Event could not be deleted. Your role may lack delete permission or the record was already removed.'
+        );
+      }
       await logAudit(actor, {
         action: 'event.delete',
         entityType: 'events',
@@ -733,7 +827,7 @@ export function EventsOperationsManager() {
       });
       notify('success', `Deleted event "${deleteEventTarget.title}".`);
       setDeleteEventTarget(null);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Delete failed.');
     } finally {
@@ -743,6 +837,10 @@ export function EventsOperationsManager() {
 
   // --- Payment Verification Override, Confirmations & Calendar Invites ---
   const handleSavePaymentOverride = async () => {
+    if (!canManageRegistrations) {
+      notify('error', 'You do not have permission to update registration payment status.');
+      return;
+    }
     if (!activeReg) return;
     setSaving(true);
     try {
@@ -766,7 +864,7 @@ export function EventsOperationsManager() {
         payment_status: overridePaymentStatus,
         status: overrideRegStatus,
       });
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to update registration.');
     } finally {
@@ -775,6 +873,10 @@ export function EventsOperationsManager() {
   };
 
   const handleSendConfirmation = async (reg: RegistrationRow) => {
+    if (!canManageRegistrations) {
+      notify('error', 'You do not have permission to dispatch registration confirmations.');
+      return;
+    }
     setSendingConfirm(true);
     const res = await callAdminApi('/api/notifications', {
       action: 'send_confirmation',
@@ -796,6 +898,10 @@ export function EventsOperationsManager() {
   };
 
   const handleSendCalendarInvite = async (reg: RegistrationRow) => {
+    if (!canManageRegistrations) {
+      notify('error', 'You do not have permission to dispatch calendar invites.');
+      return;
+    }
     setSendingInvite(true);
     const res = await callAdminApi('/api/notifications', {
       action: 'send_calendar_invite',
@@ -818,34 +924,79 @@ export function EventsOperationsManager() {
     }
   };
 
-  // --- QR Code Attendance Check-In & Bulk Check-In ---
+  // --- QR Code Attendance Check-In & Bulk Check-In (Sequential, Atomic, Immediate Logs) ---
   const performCheckIn = useCallback(
     async (
       attendee: AttendeeRow,
       method: 'qr_scan' | 'manual',
       action: 'check_in' | 'check_out' = 'check_in'
     ) => {
+      if (!canCheckIn) {
+        notify('error', 'You do not have permission to perform delegate check-ins.');
+        return;
+      }
+      setPinCandidates([]);
+      const parentReg = regMap.get(attendee.registration_id);
+      if (action === 'check_in' && parentReg?.status === 'cancelled') {
+        const msg = `Cannot check in ${attendee.full_name}: registration ${parentReg.registration_code} is cancelled.`;
+        setLastScannedBanner({ tone: 'error', text: msg });
+        notify('error', msg);
+        return;
+      }
+
       try {
         const nowIso = new Date().toISOString();
-        const { error: logErr } = await supabase.from('attendance_logs').insert({
-          event_id: attendee.event_id,
-          attendee_id: attendee.id,
-          session_label: sessionLabel.trim() || 'Main Session',
-          action,
-          method,
-          scanned_by: actor.id,
-          recorded_at: nowIso,
-        });
-        if (logErr) throw logErr;
+        const prevCheckedIn = attendee.checked_in;
+        const prevCheckedInAt = attendee.checked_in_at;
+        const nextCheckedIn = action === 'check_in';
+        const nextCheckedInAt = nextCheckedIn ? nowIso : null;
 
-        const { error: attErr } = await supabase
+        // Step 1: Update registration_attendees first and confirm affected row
+        const { data: updRows, error: attErr } = await supabase
           .from('registration_attendees')
           .update({
-            checked_in: action === 'check_in',
-            checked_in_at: action === 'check_in' ? nowIso : null,
+            checked_in: nextCheckedIn,
+            checked_in_at: nextCheckedInAt,
           })
-          .eq('id', attendee.id);
-        if (attErr) throw attErr;
+          .eq('id', attendee.id)
+          .select('id');
+        if (attErr || !updRows || updRows.length === 0) {
+          throw new Error(attErr?.message || 'Unable to update delegate check-in status.');
+        }
+
+        // Step 2: Insert attendance_logs; rollback attendee on failure
+        const { data: insertedLog, error: logErr } = await supabase
+          .from('attendance_logs')
+          .insert({
+            event_id: attendee.event_id,
+            attendee_id: attendee.id,
+            session_label: sessionLabel.trim() || 'Main Session',
+            action,
+            method,
+            scanned_by: actor.id,
+            recorded_at: nowIso,
+          })
+          .select('*')
+          .single();
+
+        if (logErr) {
+          await supabase
+            .from('registration_attendees')
+            .update({ checked_in: prevCheckedIn, checked_in_at: prevCheckedInAt })
+            .eq('id', attendee.id);
+          throw logErr;
+        }
+
+        setAttendees((prev) =>
+          prev.map((row) =>
+            row.id === attendee.id
+              ? { ...row, checked_in: nextCheckedIn, checked_in_at: nextCheckedInAt }
+              : row
+          )
+        );
+        if (insertedLog) {
+          setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
+        }
 
         await logAudit(actor, {
           action: `attendance.${action}`,
@@ -859,20 +1010,40 @@ export function EventsOperationsManager() {
         } successfully.`;
         setLastScannedBanner({ tone: 'success', text: msg });
         notify('success', msg);
-        await loadAll();
+        await loadAll({ silent: true });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Check-in failed.';
         setLastScannedBanner({ tone: 'error', text: errMsg });
         notify('error', errMsg);
       }
     },
-    [actor, loadAll, notify, sessionLabel]
+    [actor, canCheckIn, loadAll, notify, regMap, sessionLabel]
   );
 
   const handleBulkCheckInAttendees = async () => {
-    const targets = selectedEventAttendees.filter((a) => selectedAttendeeIds.has(a.id));
-    if (targets.length === 0) {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to perform bulk check-ins.');
+      return;
+    }
+    const chosen = selectedEventAttendees.filter((a) => selectedAttendeeIds.has(a.id));
+    if (chosen.length === 0) {
       notify('info', 'Select at least one delegate from the roster to check in.');
+      return;
+    }
+    const cancelledSkipped = chosen.filter(
+      (a) => regMap.get(a.registration_id)?.status === 'cancelled'
+    ).length;
+    const targets = chosen.filter(
+      (a) => !a.checked_in && regMap.get(a.registration_id)?.status !== 'cancelled'
+    );
+    if (targets.length === 0) {
+      notify(
+        cancelledSkipped > 0 ? 'error' : 'info',
+        cancelledSkipped > 0
+          ? `Blocked: ${cancelledSkipped} selected delegate(s) belong to cancelled registrations.`
+          : 'All selected delegates are already checked in.'
+      );
+      setSelectedAttendeeIds(new Set());
       return;
     }
 
@@ -880,6 +1051,17 @@ export function EventsOperationsManager() {
     try {
       const nowIso = new Date().toISOString();
       const label = sessionLabel.trim() || 'Main Session';
+      const ids = targets.map((att) => att.id);
+
+      const { data: updRows, error: attErr } = await supabase
+        .from('registration_attendees')
+        .update({ checked_in: true, checked_in_at: nowIso })
+        .in('id', ids)
+        .select('id');
+      if (attErr || !updRows || updRows.length === 0) {
+        throw new Error(attErr?.message || 'Bulk check-in failed to update delegates.');
+      }
+
       const logRows = targets.map((att) => ({
         event_id: att.event_id,
         attendee_id: att.id,
@@ -890,29 +1072,48 @@ export function EventsOperationsManager() {
         recorded_at: nowIso,
       }));
 
-      const { error: logErr } = await supabase.from('attendance_logs').insert(logRows);
-      if (logErr) throw logErr;
+      const { data: insertedLogs, error: logErr } = await supabase
+        .from('attendance_logs')
+        .insert(logRows)
+        .select('*');
+      if (logErr) {
+        await supabase
+          .from('registration_attendees')
+          .update({ checked_in: false, checked_in_at: null })
+          .in('id', ids);
+        throw logErr;
+      }
 
-      const ids = targets.map((att) => att.id);
-      const { error: attErr } = await supabase
-        .from('registration_attendees')
-        .update({ checked_in: true, checked_in_at: nowIso })
-        .in('id', ids);
-      if (attErr) throw attErr;
+      const idSet = new Set(ids);
+      setAttendees((prev) =>
+        prev.map((row) =>
+          idSet.has(row.id) ? { ...row, checked_in: true, checked_in_at: nowIso } : row
+        )
+      );
+      if (insertedLogs && insertedLogs.length > 0) {
+        setAttendanceLogs((prev) => [...(insertedLogs as AttendanceLogRow[]), ...prev]);
+      }
 
       await logAudit(actor, {
         action: 'attendance.bulk_check_in',
         entityType: 'registration_attendees',
         entityId: selectedEventId || null,
         summary: `Bulk checked in ${ids.length} delegate(s) for session "${label}"`,
-        metadata: { count: ids.length, session_label: label, attendee_ids: ids },
+        metadata: {
+          count: ids.length,
+          skipped_cancelled: cancelledSkipped,
+          session_label: label,
+          attendee_ids: ids,
+        },
       });
 
-      const msg = `Checked in ${ids.length} delegate(s) for ${label}.`;
+      const msg = `Checked in ${ids.length} delegate(s) for ${label}${
+        cancelledSkipped > 0 ? ` (${cancelledSkipped} cancelled skipped)` : ''
+      }.`;
       setLastScannedBanner({ tone: 'success', text: msg });
       notify('success', msg);
       setSelectedAttendeeIds(new Set());
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Bulk check-in failed.';
       setLastScannedBanner({ tone: 'error', text: errMsg });
@@ -923,29 +1124,104 @@ export function EventsOperationsManager() {
   };
 
   const handleQrDecoded = useCallback(
-    async (decodedText: string) => {
-      const code = decodedText.trim().toUpperCase();
-      const match = attendees.find((a) => a.ticket_qr_code.toUpperCase() === code);
-      if (!match) {
-        setLastScannedBanner({
-          tone: 'error',
-          text: `No delegate ticket matched QR code "${code}".`,
-        });
+    async (decodedText: string, method: 'qr_scan' | 'manual' = 'qr_scan') => {
+      if (!canCheckIn) {
+        notify('error', 'You do not have permission to perform delegate check-ins.');
         return;
       }
-      if (match.checked_in) {
-        setLastScannedBanner({
-          tone: 'success',
-          text: `${match.full_name} is already checked in (${formatDate(match.checked_in_at, true)}).`,
-        });
+      const trimmed = decodedText.trim();
+      if (!trimmed) return;
+      const code = trimmed.toUpperCase();
+      const digits = trimmed.replace(/\D+/g, '');
+
+      setPinCandidates([]);
+
+      // 1. Exact QR ticket code match
+      const byQr = attendees.find((a) => a.ticket_qr_code.toUpperCase() === code);
+      if (byQr) {
+        const parentReg = regMap.get(byQr.registration_id);
+        if (parentReg?.status === 'cancelled') {
+          const msg = `Registration Cancelled — ${byQr.full_name} (${parentReg.registration_code}) cannot be checked in.`;
+          setLastScannedBanner({ tone: 'error', text: msg });
+          notify('error', msg);
+          return;
+        }
+        if (byQr.checked_in) {
+          setLastScannedBanner({
+            tone: 'success',
+            text: `${byQr.full_name} is already checked in (${formatDate(byQr.checked_in_at, true)}).`,
+          });
+          return;
+        }
+        await performCheckIn(byQr, method, 'check_in');
         return;
       }
-      await performCheckIn(match, 'qr_scan', 'check_in');
+
+      // 2. 6-digit Feature-Phone PIN match with cross-event collision disambiguation
+      if (/^\d{6}$/.test(digits)) {
+        const pool = selectedEventId
+          ? attendees.filter((a) => a.event_id === selectedEventId)
+          : attendees;
+        const pinMatches = pool.filter((a) => a.checkin_pin === digits);
+        if (pinMatches.length === 1) {
+          const match = pinMatches[0];
+          const parentReg = regMap.get(match.registration_id);
+          if (parentReg?.status === 'cancelled') {
+            const msg = `Registration Cancelled — ${match.full_name} (${parentReg.registration_code}) cannot be checked in.`;
+            setLastScannedBanner({ tone: 'error', text: msg });
+            notify('error', msg);
+            return;
+          }
+          if (match.checked_in) {
+            setLastScannedBanner({
+              tone: 'success',
+              text: `${match.full_name} is already checked in (${formatDate(match.checked_in_at, true)}).`,
+            });
+            return;
+          }
+          await performCheckIn(match, method, 'check_in');
+          return;
+        }
+        if (pinMatches.length > 1) {
+          setPinCandidates(pinMatches);
+          setLastScannedBanner({
+            tone: 'error',
+            text: `PIN ${digits} matches ${pinMatches.length} events. Select the exact event and delegate below to check in.`,
+          });
+          return;
+        }
+        if (selectedEventId) {
+          const crossMatches = attendees.filter((a) => a.checkin_pin === digits);
+          if (crossMatches.length > 0) {
+            setPinCandidates(crossMatches);
+            setLastScannedBanner({
+              tone: 'error',
+              text: `PIN ${digits} belongs to another event. Confirm the delegate below if you intend to check them in.`,
+            });
+            return;
+          }
+        }
+      }
+
+      setLastScannedBanner({
+        tone: 'error',
+        text: `No delegate ticket matched QR code or 6-digit PIN "${code}".`,
+      });
     },
-    [attendees, performCheckIn]
+    [attendees, canCheckIn, notify, performCheckIn, regMap, selectedEventId]
   );
 
+  // Store latest QR decode callback in a ref so Html5Qrcode.start() never uses stale closures
+  const handleQrDecodedRef = useRef(handleQrDecoded);
+  useEffect(() => {
+    handleQrDecodedRef.current = handleQrDecoded;
+  }, [handleQrDecoded]);
+
   const startCamera = async () => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to activate the QR scanner.');
+      return;
+    }
     setCameraError(null);
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setCameraError(
@@ -964,7 +1240,19 @@ export function EventsOperationsManager() {
         { facingMode: 'environment' },
         { fps: 10, qrbox: { width: 220, height: 220 } },
         (decodedText) => {
-          void handleQrDecoded(decodedText);
+          const cleaned = decodedText.trim();
+          if (!cleaned) return;
+          const key = cleaned.toUpperCase();
+          const now = Date.now();
+          const prevTs = lastScanMapRef.current.get(key) ?? 0;
+          if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
+            return;
+          }
+          lastScanMapRef.current.set(key, now);
+          inFlightScanRef.current.add(key);
+          void handleQrDecodedRef.current(cleaned, 'qr_scan').finally(() => {
+            inFlightScanRef.current.delete(key);
+          });
         },
         () => {
           // Ignore per-frame non-match noise
@@ -983,11 +1271,19 @@ export function EventsOperationsManager() {
 
   // --- Badge Template CRUD ---
   const openCreateBadgeTemplate = () => {
+    if (!canManageBadges) {
+      notify('error', 'You do not have permission to create badge templates.');
+      return;
+    }
     setBadgeForm(EMPTY_BADGE_FORM);
     setBadgeModalOpen(true);
   };
 
   const openEditBadgeTemplate = (tpl: BadgeTemplateRow) => {
+    if (!canManageBadges) {
+      notify('error', 'You do not have permission to edit badge templates.');
+      return;
+    }
     setBadgeForm({
       id: tpl.id,
       name: tpl.name,
@@ -1010,19 +1306,26 @@ export function EventsOperationsManager() {
 
   const handleSaveBadgeTemplate = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageBadges) {
+      notify('error', 'You do not have permission to save badge templates.');
+      return;
+    }
     if (!badgeForm.name.trim()) return;
     setSaving(true);
+    const previousDefaultId =
+      badgeTemplates.find((b) => b.is_default && b.id !== badgeForm.id)?.id ?? null;
+    let clearedPreviousDefault = false;
     try {
-      if (badgeForm.is_default) {
+      if (badgeForm.is_default && previousDefaultId) {
         const clearQuery = supabase
           .from('badge_templates')
           .update({ is_default: false })
           .eq('is_default', true);
-        if (badgeForm.id) {
-          await clearQuery.neq('id', badgeForm.id);
-        } else {
-          await clearQuery;
-        }
+        const { error: clearErr } = badgeForm.id
+          ? await clearQuery.neq('id', badgeForm.id)
+          : await clearQuery;
+        if (clearErr) throw clearErr;
+        clearedPreviousDefault = true;
       }
 
       const payload = {
@@ -1072,8 +1375,14 @@ export function EventsOperationsManager() {
 
       notify('success', `Saved badge template "${payload.name}".`);
       setBadgeModalOpen(false);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
+      if (clearedPreviousDefault && previousDefaultId) {
+        await supabase
+          .from('badge_templates')
+          .update({ is_default: true })
+          .eq('id', previousDefaultId);
+      }
       notify('error', err instanceof Error ? err.message : 'Unable to save badge template.');
     } finally {
       setSaving(false);
@@ -1081,10 +1390,24 @@ export function EventsOperationsManager() {
   };
 
   const handleSetDefaultBadgeTemplate = async (tpl: BadgeTemplateRow) => {
+    if (!canManageBadges) {
+      notify('error', 'You do not have permission to update badge templates.');
+      return;
+    }
     if (tpl.is_default) return;
     setSaving(true);
+    const previousDefaultId = badgeTemplates.find((b) => b.is_default && b.id !== tpl.id)?.id ?? null;
+    let clearedPreviousDefault = false;
     try {
-      await supabase.from('badge_templates').update({ is_default: false }).eq('is_default', true);
+      if (previousDefaultId) {
+        const { error: clearErr } = await supabase
+          .from('badge_templates')
+          .update({ is_default: false })
+          .eq('is_default', true)
+          .neq('id', tpl.id);
+        if (clearErr) throw clearErr;
+        clearedPreviousDefault = true;
+      }
       const { error } = await supabase
         .from('badge_templates')
         .update({ is_default: true })
@@ -1097,8 +1420,14 @@ export function EventsOperationsManager() {
         summary: `Set "${tpl.name}" as default physical badge template`,
       });
       notify('success', `"${tpl.name}" is now the default badge template.`);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
+      if (clearedPreviousDefault && previousDefaultId) {
+        await supabase
+          .from('badge_templates')
+          .update({ is_default: true })
+          .eq('id', previousDefaultId);
+      }
       notify('error', err instanceof Error ? err.message : 'Unable to update default template.');
     } finally {
       setSaving(false);
@@ -1106,6 +1435,10 @@ export function EventsOperationsManager() {
   };
 
   const handleDeleteBadgeTemplate = async () => {
+    if (!canManageBadges) {
+      notify('error', 'You do not have permission to delete badge templates.');
+      return;
+    }
     if (!deleteBadgeTarget) return;
     if (deleteBadgeTarget.is_default) {
       notify(
@@ -1116,11 +1449,17 @@ export function EventsOperationsManager() {
     }
     setSaving(true);
     try {
-      const { error } = await supabase
+      const { data: deleted, error } = await supabase
         .from('badge_templates')
         .delete()
-        .eq('id', deleteBadgeTarget.id);
+        .eq('id', deleteBadgeTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deleted || deleted.length === 0) {
+        throw new Error(
+          'Badge template could not be deleted. Your role may lack permission or the template was already removed.'
+        );
+      }
       await logAudit(actor, {
         action: 'badge_template.delete',
         entityType: 'badge_templates',
@@ -1129,7 +1468,7 @@ export function EventsOperationsManager() {
       });
       notify('success', `Deleted badge template "${deleteBadgeTarget.name}".`);
       setDeleteBadgeTarget(null);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Delete failed.');
     } finally {
@@ -1144,6 +1483,10 @@ export function EventsOperationsManager() {
   );
 
   const openWalkInModal = () => {
+    if (!canManageRegistrations) {
+      notify('error', 'You do not have permission to register walk-in delegates.');
+      return;
+    }
     const preferredEvent = openWalkInEvents[0] ?? events[0];
     setWalkInForm({
       ...EMPTY_WALKIN_FORM,
@@ -1162,12 +1505,32 @@ export function EventsOperationsManager() {
 
   const walkInFeeEstimate = useMemo(() => {
     if (!selectedWalkInEvent) {
-      return { count: 1, unit: 0, discount: 0, total: 0, currency: 'GHS', earlyBird: false };
+      return {
+        count: 1,
+        unit: 0,
+        discount: 0,
+        total: 0,
+        currency: 'GHS',
+        earlyBird: false,
+        complimentary: false,
+      };
     }
     const count =
       walkInForm.booking_type === 'group' && walkInAttendees.length > 0
         ? walkInAttendees.length
         : 1;
+    const currency = selectedWalkInEvent.currency || 'GHS';
+    if (selectedWalkInEvent.require_payment === false) {
+      return {
+        count,
+        unit: 0,
+        discount: 0,
+        total: 0,
+        currency,
+        earlyBird: false,
+        complimentary: true,
+      };
+    }
     const nowMs = Date.now();
     const earlyBird =
       selectedWalkInEvent.early_bird_price !== null &&
@@ -1188,13 +1551,18 @@ export function EventsOperationsManager() {
       unit,
       discount,
       total: Math.max(subtotal - discount, 0),
-      currency: selectedWalkInEvent.currency || 'GHS',
+      currency,
       earlyBird,
+      complimentary: false,
     };
   }, [selectedWalkInEvent, walkInForm.booking_type, walkInAttendees.length]);
 
   const handleSubmitWalkIn = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageRegistrations) {
+      notify('error', 'You do not have permission to register walk-in delegates.');
+      return;
+    }
     if (
       !walkInForm.event_id ||
       !walkInForm.primary_contact_name.trim() ||
@@ -1249,8 +1617,9 @@ export function EventsOperationsManager() {
       }
 
       const result = rpcData as unknown as WalkInRegistrationResult;
+      const warnings: string[] = [];
 
-      // Optional front-desk immediate settlement (Paid / Waived)
+      // Optional front-desk immediate settlement (Paid / Waived) with explicit error checking
       if (walkInForm.initial_payment_status !== 'pending') {
         const { error: settleErr } = await supabase
           .from('event_registrations')
@@ -1261,38 +1630,51 @@ export function EventsOperationsManager() {
             payment_reference: walkInForm.payment_reference.trim() || `DESK-${result.registration_code}`,
           })
           .eq('id', result.registration_id);
-        if (!settleErr) {
+        if (settleErr) {
+          warnings.push(`Desk settlement update failed: ${settleErr.message}`);
+        } else {
           result.payment_status = walkInForm.initial_payment_status;
           result.status = 'confirmed';
         }
       }
 
-      // Optional immediate walk-in check-in on arrival
-      if (walkInForm.check_in_immediately) {
-        const { data: createdAtts } = await supabase
+      // Optional immediate walk-in check-in on arrival (sequential & atomic with explicit error checks)
+      if (walkInForm.check_in_immediately && canCheckIn) {
+        const { data: createdAtts, error: fetchAttErr } = await supabase
           .from('registration_attendees')
           .select('id, event_id')
           .eq('registration_id', result.registration_id);
-        if (createdAtts && createdAtts.length > 0) {
+        if (fetchAttErr) {
+          warnings.push(`Immediate check-in lookup failed: ${fetchAttErr.message}`);
+        } else if (createdAtts && createdAtts.length > 0) {
           const nowIso = new Date().toISOString();
-          await supabase.from('attendance_logs').insert(
-            createdAtts.map((a) => ({
-              event_id: a.event_id,
-              attendee_id: a.id,
-              session_label: sessionLabel.trim() || 'Front Desk Walk-In',
-              action: 'check_in' as const,
-              method: 'manual' as const,
-              scanned_by: actor.id,
-              recorded_at: nowIso,
-            }))
-          );
-          await supabase
+          const attIds = createdAtts.map((a) => a.id);
+          const { error: attUpdErr } = await supabase
             .from('registration_attendees')
             .update({ checked_in: true, checked_in_at: nowIso })
-            .in(
-              'id',
-              createdAtts.map((a) => a.id)
+            .in('id', attIds);
+          if (attUpdErr) {
+            warnings.push(`Immediate check-in update failed: ${attUpdErr.message}`);
+          } else {
+            const { error: logInsErr } = await supabase.from('attendance_logs').insert(
+              createdAtts.map((a) => ({
+                event_id: a.event_id,
+                attendee_id: a.id,
+                session_label: sessionLabel.trim() || 'Front Desk Walk-In',
+                action: 'check_in' as const,
+                method: 'manual' as const,
+                scanned_by: actor.id,
+                recorded_at: nowIso,
+              }))
             );
+            if (logInsErr) {
+              await supabase
+                .from('registration_attendees')
+                .update({ checked_in: false, checked_in_at: null })
+                .in('id', attIds);
+              warnings.push(`Immediate check-in log failed: ${logInsErr.message}`);
+            }
+          }
         }
       }
 
@@ -1306,16 +1688,24 @@ export function EventsOperationsManager() {
           invoice_number: result.invoice_number,
           participant_count: result.participant_count,
           payment_status: result.payment_status,
-          checked_in_immediately: walkInForm.check_in_immediately,
+          checked_in_immediately: walkInForm.check_in_immediately && canCheckIn,
+          warnings,
         },
       });
 
       setWalkInResult(result);
-      notify(
-        'success',
-        `Created registration ${result.registration_code} (${result.invoice_number}).`
-      );
-      await loadAll();
+      if (warnings.length > 0) {
+        notify(
+          'error',
+          `Created ${result.registration_code}, but encountered issue(s): ${warnings.join(' | ')}`
+        );
+      } else {
+        notify(
+          'success',
+          `Created registration ${result.registration_code} (${result.invoice_number}).`
+        );
+      }
+      await loadAll({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Walk-in registration failed.');
     } finally {
@@ -1326,6 +1716,14 @@ export function EventsOperationsManager() {
   // --- Cancel / Delete Registrations (Single & Bulk with ConfirmDialog + logAudit) ---
   const handleConfirmRegMutation = async () => {
     if (!regConfirmState || regConfirmState.rows.length === 0) return;
+    if (regConfirmState.action === 'cancel' && !canManageRegistrations) {
+      notify('error', 'You do not have permission to cancel registrations.');
+      return;
+    }
+    if (regConfirmState.action === 'delete' && !canManageEvents) {
+      notify('error', 'You do not have permission to delete registrations.');
+      return;
+    }
     setMutatingRegs(true);
     try {
       const ids = regConfirmState.rows.map((r) => r.id);
@@ -1356,29 +1754,43 @@ export function EventsOperationsManager() {
           setOverrideRegStatus('cancelled');
         }
       } else {
-        const { error } = await supabase.from('event_registrations').delete().in('id', ids);
+        const { data: deleted, error } = await supabase
+          .from('event_registrations')
+          .delete()
+          .in('id', ids)
+          .select('id, registration_code');
         if (error) throw error;
+        if (!deleted || deleted.length === 0) {
+          throw new Error(
+            'No registrations were deleted. Your role may lack delete permission or the record was already removed.'
+          );
+        }
+        const deletedIds = deleted.map((d) => d.id);
+        const deletedCodes = deleted.map((d) => d.registration_code);
+        const deletedBulk = deletedIds.length > 1;
         await logAudit(actor, {
-          action: isBulk ? 'event_registrations.bulk_delete' : 'event_registration.delete',
+          action: deletedBulk ? 'event_registrations.bulk_delete' : 'event_registration.delete',
           entityType: 'event_registrations',
-          entityId: isBulk ? null : ids[0],
-          summary: isBulk
-            ? `Permanently deleted ${ids.length} registration(s)`
-            : `Permanently deleted registration ${codes[0]}`,
-          metadata: { count: ids.length, registration_codes: codes },
+          entityId: deletedBulk ? null : deletedIds[0],
+          summary: deletedBulk
+            ? `Permanently deleted ${deletedIds.length} registration(s)`
+            : `Permanently deleted registration ${deletedCodes[0]}`,
+          metadata: { count: deletedIds.length, registration_codes: deletedCodes },
         });
         notify(
           'success',
-          isBulk ? `Deleted ${ids.length} registration(s).` : `Deleted registration ${codes[0]}.`
+          deletedBulk
+            ? `Deleted ${deletedIds.length} registration(s).`
+            : `Deleted registration ${deletedCodes[0]}.`
         );
-        if (activeReg && ids.includes(activeReg.id)) {
+        if (activeReg && deletedIds.includes(activeReg.id)) {
           setActiveReg(null);
         }
       }
 
       regConfirmState.clearSelection?.();
       setRegConfirmState(null);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to update registration(s).');
     } finally {
@@ -1397,6 +1809,10 @@ export function EventsOperationsManager() {
 
   // --- Batch Print Physical Badges ---
   const openBadgePrintSheet = async (targetAttendees: AttendeeRow[]) => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to print delegate badges.');
+      return;
+    }
     if (targetAttendees.length === 0) {
       notify('info', 'Select at least one delegate to print physical badges.');
       return;
@@ -1420,21 +1836,32 @@ export function EventsOperationsManager() {
   };
 
   const handlePrintNow = async () => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to print delegate badges.');
+      return;
+    }
     const ids = printAttendees.map((a) => a.id);
+    window.print();
     if (ids.length > 0) {
-      await supabase
+      const { error: printErr } = await supabase
         .from('registration_attendees')
         .update({ badge_printed: true, badge_printed_at: new Date().toISOString() })
         .in('id', ids);
+      if (printErr) {
+        notify(
+          'error',
+          `Print dialog opened, but failed to mark ${ids.length} badge(s) as printed: ${printErr.message}`
+        );
+        return;
+      }
       await logAudit(actor, {
         action: 'badges.batch_print',
         entityType: 'registration_attendees',
         summary: `Batch printed ${ids.length} physical delegate name badge(s)`,
         metadata: { count: ids.length, attendee_ids: ids },
       });
-      await loadAll();
+      await loadAll({ silent: true });
     }
-    window.print();
   };
 
   const activeBadgeTemplate =
@@ -1447,7 +1874,7 @@ export function EventsOperationsManager() {
     const q = manualQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter((a) =>
-      `${a.full_name} ${a.email ?? ''} ${a.organization ?? ''} ${a.ticket_qr_code}`
+      `${a.full_name} ${a.email ?? ''} ${a.organization ?? ''} ${a.ticket_qr_code} ${a.checkin_pin}`
         .toLowerCase()
         .includes(q)
     );
@@ -1477,7 +1904,9 @@ export function EventsOperationsManager() {
   };
 
   const selectUncheckedAttendees = () => {
-    const uncheckedIds = selectedEventAttendees.filter((a) => !a.checked_in).map((a) => a.id);
+    const uncheckedIds = selectedEventAttendees
+      .filter((a) => !a.checked_in && regMap.get(a.registration_id)?.status !== 'cancelled')
+      .map((a) => a.id);
     setSelectedAttendeeIds(new Set(uncheckedIds));
   };
 
@@ -1611,22 +2040,26 @@ export function EventsOperationsManager() {
                 <Link2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
               )}
             </button>
-            <button
-              type="button"
-              onClick={() => openEditEvent(ev)}
-              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-              Edit
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeleteEventTarget(ev)}
-              aria-label={`Delete event ${ev.title}`}
-              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-            >
-              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            {canManageEvents && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openEditEvent(ev)}
+                  className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeleteEventTarget(ev)}
+                  aria-label={`Delete event ${ev.title}`}
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                >
+                  <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </>
+            )}
           </div>
         );
       },
@@ -1761,143 +2194,166 @@ export function EventsOperationsManager() {
             className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            Manage
+            {canManageRegistrations ? 'Manage' : 'View'}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              const list = attendees.filter((a) => a.registration_id === r.id);
-              void openBadgePrintSheet(list);
-            }}
-            aria-label={`Print physical name badges for ${r.registration_code}`}
-            title="Print delegate badges"
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setRegConfirmState({ rows: [r], action: 'delete' })}
-            aria-label={`Delete registration ${r.registration_code}`}
-            title="Delete registration"
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-          >
-            <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
+          {canCheckIn && (
+            <button
+              type="button"
+              onClick={() => {
+                const list = attendees.filter((a) => a.registration_id === r.id);
+                void openBadgePrintSheet(list);
+              }}
+              aria-label={`Print physical name badges for ${r.registration_code}`}
+              title="Print delegate badges"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
+          {canManageEvents && (
+            <button
+              type="button"
+              onClick={() => setRegConfirmState({ rows: [r], action: 'delete' })}
+              aria-label={`Delete registration ${r.registration_code}`}
+              title="Delete registration"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+            >
+              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
         </div>
       ),
     },
   ];
 
   const registrationBulkActions: BulkAction<RegistrationRow>[] = [
-    {
-      label: 'Mark Confirmed',
-      variant: 'default',
-      icon: <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
-      onClick: async (selectedRegs, clear) => {
-        const ids = selectedRegs.map((r) => r.id);
-        const { error } = await supabase
-          .from('event_registrations')
-          .update({ status: 'confirmed' })
-          .in('id', ids);
-        if (error) {
-          notify('error', error.message);
-          return;
-        }
-        await logAudit(actor, {
-          action: 'event_registrations.bulk_confirm',
-          entityType: 'event_registrations',
-          summary: `Marked ${ids.length} registration(s) as confirmed`,
-          metadata: { count: ids.length, registration_ids: ids },
-        });
-        notify('success', `Marked ${ids.length} registration(s) as confirmed.`);
-        clear();
-        await loadAll();
-      },
-    },
-    {
-      label: 'Mark Paid',
-      variant: 'primary',
-      icon: <Wallet className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
-      onClick: async (selectedRegs, clear) => {
-        const ids = selectedRegs.map((r) => r.id);
-        const { error } = await supabase
-          .from('event_registrations')
-          .update({ payment_status: 'paid', status: 'confirmed' })
-          .in('id', ids);
-        if (error) {
-          notify('error', error.message);
-          return;
-        }
-        await logAudit(actor, {
-          action: 'event_registrations.bulk_mark_paid',
-          entityType: 'event_registrations',
-          summary: `Marked ${ids.length} registration(s) paid & confirmed`,
-          metadata: { count: ids.length, registration_ids: ids },
-        });
-        notify('success', `Marked ${ids.length} registration(s) paid and confirmed.`);
-        clear();
-        await loadAll();
-      },
-    },
-    {
-      label: 'Send Email + .ics Invite',
-      variant: 'primary',
-      icon: <Send className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
-      onClick: async (selectedRegs, clear) => {
-        let sent = 0;
-        let failed = 0;
-        for (const reg of selectedRegs) {
-          const res = await callAdminApi('/api/notifications', {
-            action: 'send_calendar_invite',
-            registration_id: reg.id,
-          });
-          if (res.ok) sent += 1;
-          else failed += 1;
-        }
-        await logAudit(actor, {
-          action: 'event_registrations.bulk_send_calendar_invite',
-          entityType: 'event_registrations',
-          summary: `Bulk sent confirmation email + .ics invite (${sent} sent, ${failed} failed)`,
-          metadata: { sent, failed, registration_ids: selectedRegs.map((r) => r.id) },
-        });
-        if (failed === 0) {
-          notify('success', `Sent confirmation email and .ics invite to ${sent} registration(s).`);
-          clear();
-        } else {
-          notify(
-            sent > 0 ? 'info' : 'error',
-            `Calendar invite dispatch completed: ${sent} sent, ${failed} failed.`
-          );
-        }
-      },
-    },
-    {
-      label: 'Print Selected Badges',
-      variant: 'default',
-      icon: <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
-      onClick: async (selectedRegs) => {
-        const regIds = new Set(selectedRegs.map((r) => r.id));
-        const matched = attendees.filter((a) => regIds.has(a.registration_id));
-        await openBadgePrintSheet(matched);
-      },
-    },
-    {
-      label: 'Cancel Selected',
-      variant: 'amber',
-      icon: <Ban className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
-      onClick: (selectedRegs, clear) => {
-        setRegConfirmState({ rows: selectedRegs, action: 'cancel', clearSelection: clear });
-      },
-    },
-    {
-      label: 'Delete Selected',
-      variant: 'danger',
-      icon: <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
-      onClick: (selectedRegs, clear) => {
-        setRegConfirmState({ rows: selectedRegs, action: 'delete', clearSelection: clear });
-      },
-    },
+    ...(canManageRegistrations
+      ? ([
+          {
+            label: 'Mark Confirmed',
+            variant: 'default',
+            icon: <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
+            onClick: async (selectedRegs, clear) => {
+              const ids = selectedRegs.map((r) => r.id);
+              const { error } = await supabase
+                .from('event_registrations')
+                .update({ status: 'confirmed' })
+                .in('id', ids);
+              if (error) {
+                notify('error', error.message);
+                return;
+              }
+              await logAudit(actor, {
+                action: 'event_registrations.bulk_confirm',
+                entityType: 'event_registrations',
+                summary: `Marked ${ids.length} registration(s) as confirmed`,
+                metadata: { count: ids.length, registration_ids: ids },
+              });
+              notify('success', `Marked ${ids.length} registration(s) as confirmed.`);
+              clear();
+              await loadAll({ silent: true });
+            },
+          },
+          {
+            label: 'Mark Paid',
+            variant: 'primary',
+            icon: <Wallet className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
+            onClick: async (selectedRegs, clear) => {
+              const ids = selectedRegs.map((r) => r.id);
+              const { error } = await supabase
+                .from('event_registrations')
+                .update({ payment_status: 'paid', status: 'confirmed' })
+                .in('id', ids);
+              if (error) {
+                notify('error', error.message);
+                return;
+              }
+              await logAudit(actor, {
+                action: 'event_registrations.bulk_mark_paid',
+                entityType: 'event_registrations',
+                summary: `Marked ${ids.length} registration(s) paid & confirmed`,
+                metadata: { count: ids.length, registration_ids: ids },
+              });
+              notify('success', `Marked ${ids.length} registration(s) paid and confirmed.`);
+              clear();
+              await loadAll({ silent: true });
+            },
+          },
+          {
+            label: 'Send Email + .ics Invite',
+            variant: 'primary',
+            icon: <Send className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
+            onClick: async (selectedRegs, clear) => {
+              let sent = 0;
+              let failed = 0;
+              for (const reg of selectedRegs) {
+                const res = await callAdminApi('/api/notifications', {
+                  action: 'send_calendar_invite',
+                  registration_id: reg.id,
+                });
+                if (res.ok) sent += 1;
+                else failed += 1;
+              }
+              await logAudit(actor, {
+                action: 'event_registrations.bulk_send_calendar_invite',
+                entityType: 'event_registrations',
+                summary: `Bulk sent confirmation email + .ics invite (${sent} sent, ${failed} failed)`,
+                metadata: { sent, failed, registration_ids: selectedRegs.map((r) => r.id) },
+              });
+              if (failed === 0) {
+                notify(
+                  'success',
+                  `Sent confirmation email and .ics invite to ${sent} registration(s).`
+                );
+                clear();
+              } else {
+                notify(
+                  sent > 0 ? 'info' : 'error',
+                  `Calendar invite dispatch completed: ${sent} sent, ${failed} failed.`
+                );
+              }
+            },
+          },
+        ] as BulkAction<RegistrationRow>[])
+      : []),
+    ...(canCheckIn
+      ? ([
+          {
+            label: 'Print Selected Badges',
+            variant: 'default',
+            icon: <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
+            onClick: async (selectedRegs) => {
+              const regIds = new Set(selectedRegs.map((r) => r.id));
+              const matched = attendees.filter((a) => regIds.has(a.registration_id));
+              await openBadgePrintSheet(matched);
+            },
+          },
+        ] as BulkAction<RegistrationRow>[])
+      : []),
+    ...(canManageRegistrations
+      ? ([
+          {
+            label: 'Cancel Selected',
+            variant: 'amber',
+            icon: <Ban className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
+            onClick: (selectedRegs, clear) => {
+              setRegConfirmState({ rows: selectedRegs, action: 'cancel', clearSelection: clear });
+            },
+          },
+        ] as BulkAction<RegistrationRow>[])
+      : []),
+    ...(canManageEvents
+      ? ([
+          {
+            label: 'Delete Selected',
+            variant: 'danger',
+            icon: <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />,
+            onClick: (selectedRegs, clear) => {
+              setRegConfirmState({ rows: selectedRegs, action: 'delete', clearSelection: clear });
+            },
+          },
+        ] as BulkAction<RegistrationRow>[])
+      : []),
   ];
 
   const attendeeMap = useMemo(() => new Map(attendees.map((a) => [a.id, a])), [attendees]);
@@ -1994,7 +2450,7 @@ export function EventsOperationsManager() {
       align: 'right',
       className: 'px-3',
       render: (row) =>
-        row.action === 'check_in' && row.attendee_row && row.attendee_checked_in ? (
+        canCheckIn && row.action === 'check_in' && row.attendee_row && row.attendee_checked_in ? (
           <button
             type="button"
             onClick={() => setUndoCheckInTarget(row.attendee_row)}
@@ -2015,6 +2471,10 @@ export function EventsOperationsManager() {
     [activeReg, attendees]
   );
 
+  const activeBadgePrintDim = activeBadgeTemplate
+    ? getBadgePrintDimensions(activeBadgeTemplate)
+    : null;
+
   return (
     <div className="space-y-6">
       <div className="no-print space-y-6">
@@ -2026,26 +2486,35 @@ export function EventsOperationsManager() {
           eyebrow="Academy & Events Operations"
           title="Events, Ticketing & Attendance Operations"
           description="Manage training cohorts, registration pricing tiers, delegate payments, live iCalendar feeds, QR attendance check-in, and physical lanyard badges."
+          badge={
+            !canManageEvents && !canManageRegistrations && !canCheckIn ? (
+              <AdminStatusPill label="Read-Only Access" tone="slate" />
+            ) : undefined
+          }
           actions={
             activeTab === 'catalog' ? (
-              <button
-                type="button"
-                onClick={openCreateEvent}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-              >
-                <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Create Event
-              </button>
+              canManageEvents ? (
+                <button
+                  type="button"
+                  onClick={openCreateEvent}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Create Event
+                </button>
+              ) : undefined
             ) : activeTab === 'registrations' ? (
-              <button
-                type="button"
-                onClick={openWalkInModal}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-              >
-                <UserPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Register Walk-In / Manual Delegate
-              </button>
-            ) : (
+              canManageRegistrations ? (
+                <button
+                  type="button"
+                  onClick={openWalkInModal}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <UserPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Register Walk-In / Manual Delegate
+                </button>
+              ) : undefined
+            ) : canManageBadges ? (
               <button
                 type="button"
                 onClick={openCreateBadgeTemplate}
@@ -2054,7 +2523,7 @@ export function EventsOperationsManager() {
                 <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                 New Badge Template
               </button>
-            )
+            ) : undefined
           }
         />
 
@@ -2252,8 +2721,9 @@ export function EventsOperationsManager() {
               ]}
               dateAccessor={(e) => e.start_date}
               dateFilterLabel="Start Date"
+              enableSelection={canManageEvents}
               csvFilename="tsl-events-catalogue.csv"
-              bulkActions={eventBulkActions}
+              bulkActions={canManageEvents ? eventBulkActions : undefined}
             />
           </div>
         )}
@@ -2305,17 +2775,20 @@ export function EventsOperationsManager() {
               ]}
               dateAccessor={(r) => r.created_at}
               dateFilterLabel="Booked"
+              enableSelection={registrationBulkActions.length > 0}
               csvFilename="tsl-event-registrations.csv"
-              bulkActions={registrationBulkActions}
+              bulkActions={registrationBulkActions.length > 0 ? registrationBulkActions : undefined}
               toolbarExtra={
-                <button
-                  type="button"
-                  onClick={openWalkInModal}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <UserPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  Walk-In Delegate
-                </button>
+                canManageRegistrations ? (
+                  <button
+                    type="button"
+                    onClick={openWalkInModal}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <UserPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Walk-In Delegate
+                  </button>
+                ) : undefined
               }
             />
           </div>
@@ -2339,6 +2812,7 @@ export function EventsOperationsManager() {
                       id={`${fid}-cevent`}
                       value={selectedEventId}
                       onChange={(e) => {
+                        hasInitializedEventRef.current = true;
                         setSelectedEventId(e.target.value);
                         setSelectedAttendeeIds(new Set());
                       }}
@@ -2397,21 +2871,63 @@ export function EventsOperationsManager() {
               <div
                 role="status"
                 aria-live="polite"
-                className={`p-4 rounded-xl border text-sm font-medium flex items-center justify-between gap-3 ${
+                className={`p-4 rounded-xl border text-sm font-medium space-y-3 ${
                   lastScannedBanner.tone === 'success'
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
                     : 'bg-red-50 border-red-200 text-red-950'
                 }`}
               >
-                <span>{lastScannedBanner.text}</span>
-                <button
-                  type="button"
-                  onClick={() => setLastScannedBanner(null)}
-                  aria-label="Dismiss scan status alert"
-                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 -mr-2 rounded-lg hover:bg-black/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                </button>
+                <div className="flex items-center justify-between gap-3">
+                  <span>{lastScannedBanner.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLastScannedBanner(null);
+                      setPinCandidates([]);
+                    }}
+                    aria-label="Dismiss scan status alert"
+                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 -mr-2 rounded-lg hover:bg-black/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                </div>
+
+                {pinCandidates.length > 0 && (
+                  <div className="pt-2 border-t border-red-200/80 grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {pinCandidates.map((cand) => {
+                      const candReg = regMap.get(cand.registration_id);
+                      const isCancelled = candReg?.status === 'cancelled';
+                      return (
+                        <div
+                          key={cand.id}
+                          className="rounded-lg bg-white border border-red-200 p-3 flex flex-wrap items-center justify-between gap-2 text-slate-900"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-900">{cand.full_name}</p>
+                            <p className="text-[11px] font-semibold text-[#0C6460] truncate">
+                              {eventTitleMap.get(cand.event_id) ?? 'Event'}
+                            </p>
+                            <p className="text-[11px] text-slate-600 font-mono" translate="no">
+                              PIN {cand.checkin_pin} · {cand.ticket_qr_code}
+                            </p>
+                          </div>
+                          {isCancelled ? (
+                            <AdminStatusPill label="Cancelled" tone="rose" />
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!canCheckIn}
+                              onClick={() => void performCheckIn(cand, 'manual', 'check_in')}
+                              className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg"
+                            >
+                              Check In
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2424,27 +2940,29 @@ export function EventsOperationsManager() {
                 description="Scan lanyard or digital ticket QR codes."
                 icon={<QrCode className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
                 actions={
-                  <button
-                    type="button"
-                    onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
-                    className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                      cameraActive
-                        ? 'bg-red-700 hover:bg-red-800 text-white'
-                        : 'bg-[#0C6460] hover:bg-[#094F4C] text-white'
-                    }`}
-                  >
-                    {cameraActive ? (
-                      <>
-                        <CameraOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        Stop Camera
-                      </>
-                    ) : (
-                      <>
-                        <Camera className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        Start Scanner
-                      </>
-                    )}
-                  </button>
+                  canCheckIn ? (
+                    <button
+                      type="button"
+                      onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
+                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                        cameraActive
+                          ? 'bg-red-700 hover:bg-red-800 text-white'
+                          : 'bg-[#0C6460] hover:bg-[#094F4C] text-white'
+                      }`}
+                    >
+                      {cameraActive ? (
+                        <>
+                          <CameraOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Stop Camera
+                        </>
+                      ) : (
+                        <>
+                          <Camera className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Start Scanner
+                        </>
+                      )}
+                    </button>
+                  ) : undefined
                 }
               >
                 <div className="space-y-4">
@@ -2478,12 +2996,12 @@ export function EventsOperationsManager() {
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
-                      if (manualQuery.trim()) void handleQrDecoded(manualQuery.trim());
+                      if (manualQuery.trim()) void handleQrDecoded(manualQuery.trim(), 'manual');
                     }}
                     className="flex flex-wrap sm:flex-nowrap gap-2"
                   >
                     <label htmlFor={`${fid}-manualqr`} className="visually-hidden">
-                      Ticket QR code or attendee lookup
+                      Ticket QR code, 6-digit PIN, or attendee lookup
                     </label>
                     <div className="relative flex-1 min-w-[180px]">
                       <Search
@@ -2498,16 +3016,18 @@ export function EventsOperationsManager() {
                         autoComplete="off"
                         value={manualQuery}
                         onChange={(e) => setManualQuery(e.target.value)}
-                        placeholder="Scan or type TSL-TKT-… or delegate name…"
+                        placeholder="Scan or type TSL-TKT-…, 6-digit PIN, or delegate name…"
                         className="w-full min-h-[44px] pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       />
                     </div>
-                    <button
-                      type="submit"
-                      className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                    >
-                      Scan Code
-                    </button>
+                    {canCheckIn && (
+                      <button
+                        type="submit"
+                        className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Scan Code
+                      </button>
+                    )}
                   </form>
 
                   {/* Recent Check-In Logs */}
@@ -2550,60 +3070,64 @@ export function EventsOperationsManager() {
                 description="Select delegates for bulk check-in or batch physical badge printing."
                 icon={<Users className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
                 actions={
-                  <button
-                    type="button"
-                    disabled={selectedEventAttendees.length === 0}
-                    onClick={() => {
-                      const chosen =
-                        selectedRosterCount > 0
-                          ? selectedEventAttendees.filter((a) => selectedAttendeeIds.has(a.id))
-                          : selectedEventAttendees;
-                      void openBadgePrintSheet(chosen);
-                    }}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    {selectedRosterCount > 0
-                      ? `Print Selected Badges (${selectedRosterCount})`
-                      : `Batch Print All (${selectedEventAttendees.length})`}
-                  </button>
+                  canCheckIn ? (
+                    <button
+                      type="button"
+                      disabled={selectedEventAttendees.length === 0}
+                      onClick={() => {
+                        const chosen =
+                          selectedRosterCount > 0
+                            ? selectedEventAttendees.filter((a) => selectedAttendeeIds.has(a.id))
+                            : selectedEventAttendees;
+                        void openBadgePrintSheet(chosen);
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {selectedRosterCount > 0
+                        ? `Print Selected Badges (${selectedRosterCount})`
+                        : `Batch Print All (${selectedEventAttendees.length})`}
+                    </button>
+                  ) : undefined
                 }
               >
                 <div className="space-y-3">
                   {/* Roster Selection & Bulk Check-In Toolbar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <button
-                        type="button"
-                        onClick={selectUncheckedAttendees}
-                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-1.5 font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      >
-                        <CheckSquare className="w-4 h-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-                        Select Unchecked
-                      </button>
-                      {selectedRosterCount > 0 && (
+                  {canCheckIn && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
                         <button
                           type="button"
-                          onClick={() => setSelectedAttendeeIds(new Set())}
-                          className="min-h-[44px] px-3 py-1.5 font-medium text-slate-600 hover:text-slate-900 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          onClick={selectUncheckedAttendees}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-1.5 font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                         >
-                          Clear ({selectedRosterCount})
+                          <CheckSquare className="w-4 h-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                          Select Unchecked
                         </button>
-                      )}
-                    </div>
+                        {selectedRosterCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedAttendeeIds(new Set())}
+                            className="min-h-[44px] px-3 py-1.5 font-medium text-slate-600 hover:text-slate-900 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            Clear ({selectedRosterCount})
+                          </button>
+                        )}
+                      </div>
 
-                    <button
-                      type="button"
-                      disabled={bulkCheckingIn || selectedRosterCount === 0}
-                      onClick={() => void handleBulkCheckInAttendees()}
-                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#022c22] rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                    >
-                      <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      {bulkCheckingIn
-                        ? 'Checking In…'
-                        : `Bulk Check-In Selected (${selectedRosterCount})`}
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        disabled={bulkCheckingIn || selectedRosterCount === 0}
+                        onClick={() => void handleBulkCheckInAttendees()}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#022c22] rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        {bulkCheckingIn
+                          ? 'Checking In…'
+                          : `Bulk Check-In Selected (${selectedRosterCount})`}
+                      </button>
+                    </div>
+                  )}
 
                   <div className="divide-y divide-slate-100 max-h-[440px] overflow-y-auto border border-slate-200 rounded-xl">
                     {selectedEventAttendees.length === 0 ? (
@@ -2615,6 +3139,7 @@ export function EventsOperationsManager() {
                     ) : (
                       selectedEventAttendees.map((att) => {
                         const checked = selectedAttendeeIds.has(att.id);
+                        const isCancelled = regMap.get(att.registration_id)?.status === 'cancelled';
                         return (
                           <div
                             key={att.id}
@@ -2623,20 +3148,26 @@ export function EventsOperationsManager() {
                             }`}
                           >
                             <div className="flex items-start gap-3 min-w-0 flex-1">
-                              <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 -ml-2 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleAttendeeSelection(att.id)}
-                                  aria-label={`Select delegate ${att.full_name}`}
-                                  className="w-4 h-4 rounded border-slate-400 accent-[#0C6460]"
-                                />
-                              </label>
+                              {canCheckIn && (
+                                <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 -ml-2 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={isCancelled}
+                                    onChange={() => toggleAttendeeSelection(att.id)}
+                                    aria-label={`Select delegate ${att.full_name}`}
+                                    className="w-4 h-4 rounded border-slate-400 accent-[#0C6460]"
+                                  />
+                                </label>
+                              )}
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <p className="text-sm font-semibold text-slate-900 truncate">
                                     {att.full_name}
                                   </p>
+                                  {isCancelled && (
+                                    <AdminStatusPill label="Cancelled" tone="rose" />
+                                  )}
                                   {att.checked_in && (
                                     <AdminStatusPill label="Checked In" tone="emerald" dot />
                                   )}
@@ -2653,33 +3184,43 @@ export function EventsOperationsManager() {
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => void openBadgePrintSheet([att])}
-                                aria-label={`Print badge for ${att.full_name}`}
-                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                              >
-                                <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (att.checked_in) {
-                                    setUndoCheckInTarget(att);
-                                  } else {
-                                    void performCheckIn(att, 'manual', 'check_in');
-                                  }
-                                }}
-                                className={`min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                                  att.checked_in
-                                    ? 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'
-                                    : 'bg-[#0C6460] text-white hover:bg-[#094F4C]'
-                                }`}
-                              >
-                                {att.checked_in ? 'Undo Check-In' : 'Check In'}
-                              </button>
-                            </div>
+                            {canCheckIn && (
+                              <div className="flex items-center gap-2 shrink-0">
+                                {isCancelled ? (
+                                  <span className="inline-flex items-center min-h-[44px] px-3 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg">
+                                    Cancelled
+                                  </span>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void openBadgePrintSheet([att])}
+                                      aria-label={`Print badge for ${att.full_name}`}
+                                      className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                    >
+                                      <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (att.checked_in) {
+                                          setUndoCheckInTarget(att);
+                                        } else {
+                                          void performCheckIn(att, 'manual', 'check_in');
+                                        }
+                                      }}
+                                      className={`min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                        att.checked_in
+                                          ? 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'
+                                          : 'bg-[#0C6460] text-white hover:bg-[#094F4C]'
+                                      }`}
+                                    >
+                                      {att.checked_in ? 'Undo Check-In' : 'Check In'}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
                           </div>
                         );
                       })
@@ -2747,14 +3288,16 @@ export function EventsOperationsManager() {
               description="Configure print-ready lanyard badge dimensions, palette, role ribbons, and check-in QR placement."
               icon={<IdCard className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
               actions={
-                <button
-                  type="button"
-                  onClick={openCreateBadgeTemplate}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  New Badge Template
-                </button>
+                canManageBadges ? (
+                  <button
+                    type="button"
+                    onClick={openCreateBadgeTemplate}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    New Badge Template
+                  </button>
+                ) : undefined
               }
             >
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -2797,49 +3340,51 @@ export function EventsOperationsManager() {
                               {tpl.show_role_ribbon ? 'On' : 'Off'}
                             </p>
                           </button>
-                          <div className="flex items-center gap-1.5">
-                            {!tpl.is_default && (
+                          {canManageBadges && (
+                            <div className="flex items-center gap-1.5">
+                              {!tpl.is_default && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => void handleSetDefaultBadgeTemplate(tpl)}
+                                  aria-label={`Set ${tpl.name} as default badge template`}
+                                  title="Set as default"
+                                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                >
+                                  <Star className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                disabled={saving}
-                                onClick={() => void handleSetDefaultBadgeTemplate(tpl)}
-                                aria-label={`Set ${tpl.name} as default badge template`}
-                                title="Set as default"
-                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                onClick={() => openEditBadgeTemplate(tpl)}
+                                className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                               >
-                                <Star className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                Edit
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => openEditBadgeTemplate(tpl)}
-                              className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                            >
-                              <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteBadgeTarget(tpl)}
-                              aria-label={
-                                tpl.is_default
-                                  ? `Delete badge template ${tpl.name} (protected default)`
-                                  : `Delete badge template ${tpl.name}`
-                              }
-                              title={
-                                tpl.is_default
-                                  ? 'Default template cannot be deleted until another default is set'
-                                  : `Delete ${tpl.name}`
-                              }
-                              className={`inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 ${
-                                tpl.is_default
-                                  ? 'text-slate-600 bg-slate-100 border-slate-200 hover:bg-slate-200 focus-visible:ring-[#0C6460]'
-                                  : 'text-red-700 bg-white border-red-200 hover:bg-red-50 focus-visible:ring-red-700'
-                              }`}
-                            >
-                              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                            </button>
-                          </div>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteBadgeTarget(tpl)}
+                                aria-label={
+                                  tpl.is_default
+                                    ? `Delete badge template ${tpl.name} (protected default)`
+                                    : `Delete badge template ${tpl.name}`
+                                }
+                                title={
+                                  tpl.is_default
+                                    ? 'Default template cannot be deleted until another default is set'
+                                    : `Delete ${tpl.name}`
+                                }
+                                className={`inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 ${
+                                  tpl.is_default
+                                    ? 'text-slate-600 bg-slate-100 border-slate-200 hover:bg-slate-200 focus-visible:ring-[#0C6460]'
+                                    : 'text-red-700 bg-white border-red-200 hover:bg-red-50 focus-visible:ring-red-700'
+                                }`}
+                              >
+                                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })
@@ -2881,11 +3426,26 @@ export function EventsOperationsManager() {
         )}
       </div>
 
-      {/* PRINT-ONLY PHYSICAL BADGE SHEET (Visible to browser print engine via @media print) */}
-      {printAttendees.length > 0 && activeBadgeTemplate && (
-        <div className="hidden print:grid print-badge-sheet">
+      {/* PRINT-ONLY PHYSICAL BADGE SHEET (honors orientation & mm dimensions) */}
+      {printAttendees.length > 0 && activeBadgeTemplate && activeBadgePrintDim && (
+        <div
+          className="hidden print:grid print-badge-sheet"
+          style={{
+            gridTemplateColumns:
+              activeBadgePrintDim.widthMm * 2 + 8 <= 194
+                ? `repeat(2, ${activeBadgePrintDim.widthMm}mm)`
+                : `repeat(1, ${activeBadgePrintDim.widthMm}mm)`,
+          }}
+        >
           {printAttendees.map((att) => (
-            <div key={att.id} className="print-badge-card">
+            <div
+              key={att.id}
+              className="print-badge-card"
+              style={{
+                inlineSize: `${activeBadgePrintDim.widthMm}mm`,
+                blockSize: `${activeBadgePrintDim.heightMm}mm`,
+              }}
+            >
               <BadgeCardVisual
                 template={activeBadgeTemplate}
                 fullName={att.full_name}
@@ -3695,15 +4255,17 @@ export function EventsOperationsManager() {
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={sendingInvite}
-                  onClick={() => void handleSendCalendarInvite(activeReg)}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <CalendarPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  {sendingInvite ? 'Sending Invite…' : 'Send Email + Calendar Invite (.ics)'}
-                </button>
+                {canManageRegistrations && (
+                  <button
+                    type="button"
+                    disabled={sendingInvite}
+                    onClick={() => void handleSendCalendarInvite(activeReg)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <CalendarPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {sendingInvite ? 'Sending Invite…' : 'Send Email + Calendar Invite (.ics)'}
+                  </button>
+                )}
                 <a
                   href={`/api/calendar?registration=${encodeURIComponent(activeReg.registration_code)}`}
                   download={`${activeReg.registration_code.toLowerCase()}.ics`}
@@ -3716,68 +4278,70 @@ export function EventsOperationsManager() {
             </div>
 
             {/* Payment & Registration Status Override */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 border border-slate-200 rounded-xl">
-              <div>
-                <label
-                  htmlFor={`${fid}-opay`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Payment Verification Override
-                </label>
-                <select
-                  id={`${fid}-opay`}
-                  value={overridePaymentStatus}
-                  onChange={(e) => setOverridePaymentStatus(e.target.value as PaymentStatus)}
-                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <option value="pending">Pending</option>
-                  <option value="paid">Paid (Verified)</option>
-                  <option value="partially_paid">Partially Paid</option>
-                  <option value="waived">Waived / Complimentary</option>
-                  <option value="refunded">Refunded</option>
-                  <option value="failed">Failed</option>
-                </select>
+            {canManageRegistrations && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 border border-slate-200 rounded-xl">
+                <div>
+                  <label
+                    htmlFor={`${fid}-opay`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Payment Verification Override
+                  </label>
+                  <select
+                    id={`${fid}-opay`}
+                    value={overridePaymentStatus}
+                    onChange={(e) => setOverridePaymentStatus(e.target.value as PaymentStatus)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <option value="pending">Pending</option>
+                    <option value="paid">Paid (Verified)</option>
+                    <option value="partially_paid">Partially Paid</option>
+                    <option value="waived">Waived / Complimentary</option>
+                    <option value="refunded">Refunded</option>
+                    <option value="failed">Failed</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${fid}-ost`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Registration Status
+                  </label>
+                  <select
+                    id={`${fid}-ost`}
+                    value={overrideRegStatus}
+                    onChange={(e) => setOverrideRegStatus(e.target.value as RegistrationStatus)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <option value="pending">Pending</option>
+                    <option value="confirmed">Confirmed</option>
+                    <option value="attended">Attended</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={sendingConfirm}
+                    onClick={() => void handleSendConfirmation(activeReg)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Mail className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {sendingConfirm ? 'Sending…' : 'Resend Email & SMS Confirmation'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSavePaymentOverride()}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {saving ? 'Updating…' : 'Apply Payment Override'}
+                  </button>
+                </div>
               </div>
-              <div>
-                <label
-                  htmlFor={`${fid}-ost`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Registration Status
-                </label>
-                <select
-                  id={`${fid}-ost`}
-                  value={overrideRegStatus}
-                  onChange={(e) => setOverrideRegStatus(e.target.value as RegistrationStatus)}
-                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <option value="pending">Pending</option>
-                  <option value="confirmed">Confirmed</option>
-                  <option value="attended">Attended</option>
-                  <option value="cancelled">Cancelled</option>
-                </select>
-              </div>
-              <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-2">
-                <button
-                  type="button"
-                  disabled={sendingConfirm}
-                  onClick={() => void handleSendConfirmation(activeReg)}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <Mail className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  {sendingConfirm ? 'Sending…' : 'Resend Email & SMS Confirmation'}
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleSavePaymentOverride()}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  {saving ? 'Updating…' : 'Apply Payment Override'}
-                </button>
-              </div>
-            </div>
+            )}
 
             {/* Attendee Roster */}
             <div className="space-y-2">
@@ -3785,7 +4349,7 @@ export function EventsOperationsManager() {
                 <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
                   Attendee Roster ({formatNumber(activeRegAttendees.length)})
                 </h2>
-                {activeRegAttendees.length > 0 && (
+                {canCheckIn && activeRegAttendees.length > 0 && activeReg.status !== 'cancelled' && (
                   <button
                     type="button"
                     onClick={() => void openBadgePrintSheet(activeRegAttendees)}
@@ -3824,19 +4388,21 @@ export function EventsOperationsManager() {
                           label={att.checked_in ? 'Checked In' : 'Not Checked In'}
                           tone={att.checked_in ? 'emerald' : 'slate'}
                         />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (att.checked_in) {
-                              setUndoCheckInTarget(att);
-                            } else {
-                              void performCheckIn(att, 'manual', 'check_in');
-                            }
-                          }}
-                          className="min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
-                        >
-                          {att.checked_in ? 'Undo' : 'Check In'}
-                        </button>
+                        {canCheckIn && activeReg.status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (att.checked_in) {
+                                setUndoCheckInTarget(att);
+                              } else {
+                                void performCheckIn(att, 'manual', 'check_in');
+                              }
+                            }}
+                            className="min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                          >
+                            {att.checked_in ? 'Undo' : 'Check In'}
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))
@@ -3845,31 +4411,35 @@ export function EventsOperationsManager() {
             </div>
 
             {/* Destructive Registration Actions (Cancel / Delete via ConfirmDialog) */}
-            <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-slate-600">
-                Administrative lifecycle actions are recorded in the audit log.
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                {activeReg.status !== 'cancelled' && (
-                  <button
-                    type="button"
-                    onClick={() => setRegConfirmState({ rows: [activeReg], action: 'cancel' })}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#92400E] bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <Ban className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Cancel Registration
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setRegConfirmState({ rows: [activeReg], action: 'delete' })}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-                >
-                  <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  Delete Registration
-                </button>
+            {(canManageRegistrations || canManageEvents) && (
+              <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-600">
+                  Administrative lifecycle actions are recorded in the audit log.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {canManageRegistrations && activeReg.status !== 'cancelled' && (
+                    <button
+                      type="button"
+                      onClick={() => setRegConfirmState({ rows: [activeReg], action: 'cancel' })}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#92400E] bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Ban className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      Cancel Registration
+                    </button>
+                  )}
+                  {canManageEvents && (
+                    <button
+                      type="button"
+                      onClick={() => setRegConfirmState({ rows: [activeReg], action: 'delete' })}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                    >
+                      <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      Delete Registration
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
       </AdminDialog>
@@ -3957,24 +4527,26 @@ export function EventsOperationsManager() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const matched = attendees.filter(
-                    (a) => a.registration_id === walkInResult.registration_id
-                  );
-                  if (matched.length > 0) {
-                    setWalkInOpen(false);
-                    void openBadgePrintSheet(matched);
-                  } else {
-                    notify('info', 'Reloading delegate records for badge printing…');
-                  }
-                }}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
-              >
-                <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Print Physical Name Badge(s)
-              </button>
+              {canCheckIn && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const matched = attendees.filter(
+                      (a) => a.registration_id === walkInResult.registration_id
+                    );
+                    if (matched.length > 0) {
+                      setWalkInOpen(false);
+                      void openBadgePrintSheet(matched);
+                    } else {
+                      notify('info', 'Reloading delegate records for badge printing…');
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
+                >
+                  <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Print Physical Name Badge(s)
+                </button>
+              )}
               <button
                 type="button"
                 disabled={sendingInvite}
@@ -4356,14 +4928,20 @@ export function EventsOperationsManager() {
                 <span>
                   Authoritative Fee Estimate ({walkInFeeEstimate.count} seat
                   {walkInFeeEstimate.count === 1 ? '' : 's'}
-                  {walkInFeeEstimate.earlyBird ? ', Early Bird' : ''}
+                  {walkInFeeEstimate.complimentary
+                    ? ', Payment Waived'
+                    : walkInFeeEstimate.earlyBird
+                      ? ', Early Bird'
+                      : ''}
                   {walkInFeeEstimate.discount > 0
                     ? `, Group -${formatCurrency(walkInFeeEstimate.discount, walkInFeeEstimate.currency)}`
                     : ''}
                   ):
                 </span>
                 <strong className="text-base text-[#024526]">
-                  {formatCurrency(walkInFeeEstimate.total, walkInFeeEstimate.currency)}
+                  {walkInFeeEstimate.complimentary
+                    ? `${walkInFeeEstimate.currency} 0 (Complimentary)`
+                    : formatCurrency(walkInFeeEstimate.total, walkInFeeEstimate.currency)}
                 </strong>
               </div>
             </fieldset>
@@ -4386,17 +4964,19 @@ export function EventsOperationsManager() {
             </div>
 
             <div className="flex flex-wrap gap-5">
-              <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={walkInForm.check_in_immediately}
-                  onChange={(e) =>
-                    setWalkInForm((p) => ({ ...p, check_in_immediately: e.target.checked }))
-                  }
-                  className="w-4 h-4 accent-[#0C6460]"
-                />
-                Mark checked in immediately on arrival
-              </label>
+              {canCheckIn && (
+                <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={walkInForm.check_in_immediately}
+                    onChange={(e) =>
+                      setWalkInForm((p) => ({ ...p, check_in_immediately: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-[#0C6460]"
+                  />
+                  Mark checked in immediately on arrival
+                </label>
+              )}
               <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
@@ -4786,12 +5366,15 @@ function BadgeCardVisual({
     >
       {/* Lanyard slot + header */}
       <div
-        className="px-4 py-3 flex flex-col items-center text-center"
+        className={`px-4 ${isLandscape ? 'py-2' : 'py-3'} flex flex-col items-center text-center`}
         style={{ backgroundColor: primaryBg, color: primaryInk }}
       >
         <div
-          className="w-12 h-2 rounded-full mb-2"
-          style={{ backgroundColor: primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)' }}
+          className="w-12 h-2 rounded-full mb-1.5"
+          style={{
+            backgroundColor:
+              primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)',
+          }}
           aria-hidden="true"
         />
         {template.logo_url ? (
@@ -4800,7 +5383,7 @@ function BadgeCardVisual({
             alt="TSL Sustainability"
             width={96}
             height={28}
-            className="h-7 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
+            className="h-6 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
           />
         ) : (
           <p className="text-[11px] font-bold tracking-widest uppercase">
@@ -4811,20 +5394,32 @@ function BadgeCardVisual({
       </div>
 
       {/* Delegate Identity */}
-      <div className="px-4 py-3 flex-1 flex flex-col items-center justify-center text-center gap-1">
-        <p className="text-lg font-bold text-slate-900 leading-tight">{fullName}</p>
-        {jobTitle && <p className="text-xs font-medium text-slate-600">{jobTitle}</p>}
-        {template.show_organization && organization && (
-          <p className="text-xs font-semibold text-[#0C6460]">{organization}</p>
-        )}
+      <div
+        className={`px-4 flex-1 flex ${
+          isLandscape
+            ? 'flex-row items-center justify-between text-left gap-3 py-2'
+            : 'flex-col items-center justify-center text-center gap-1 py-3'
+        }`}
+      >
+        <div className={isLandscape ? 'min-w-0 flex-1 space-y-0.5' : 'space-y-0.5'}>
+          <p className={`${isLandscape ? 'text-base' : 'text-lg'} font-bold text-slate-900 leading-tight`}>
+            {fullName}
+          </p>
+          {jobTitle && <p className="text-xs font-medium text-slate-600">{jobTitle}</p>}
+          {template.show_organization && organization && (
+            <p className="text-xs font-semibold text-[#0C6460]">{organization}</p>
+          )}
+        </div>
         {template.show_qr && qrDataUrl && (
-          <div className="mt-2 flex flex-col items-center">
+          <div className={`${isLandscape ? 'shrink-0' : 'mt-2'} flex flex-col items-center`}>
             <img
               src={qrDataUrl}
               alt={`Check-in QR code for ${fullName}`}
-              width={84}
-              height={84}
-              className="w-[84px] h-[84px] border border-slate-200 rounded p-0.5 bg-white"
+              width={isLandscape ? 68 : 84}
+              height={isLandscape ? 68 : 84}
+              className={`${
+                isLandscape ? 'w-[68px] h-[68px]' : 'w-[84px] h-[84px]'
+              } border border-slate-200 rounded p-0.5 bg-white`}
             />
             <span className="text-[10px] font-mono text-slate-600 mt-0.5" translate="no">
               {ticketCode}

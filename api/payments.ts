@@ -2,17 +2,19 @@ import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type { Json, PaymentProviderKey } from '../src/lib/database.types';
+import { dispatchVerifiedPaymentConfirmation } from './notifications';
 import {
   applyCors,
+  assertBodyWithinLimit,
   asStringRecord,
-  FINANCE_ROLES,
   getAdminSupabase,
   getQueryParam,
   getSiteUrl,
+  isAllowedCallbackUrl,
   logAuditEvent,
   parseBody,
   sendJson,
-  verifyAdminRequest,
+  verifyAnyPermissionRequest,
 } from './_lib/supabase';
 
 const providerKeyEnum = z.enum([
@@ -188,6 +190,40 @@ async function handleInitiate(
 
   const amount = Number(reg.total_amount ?? 0);
   const currency = (reg.currency || 'GHS').toUpperCase();
+
+  // Complimentary / 0-amount registrations settle immediately without invoking online gateways
+  if (amount <= 0) {
+    await supabase
+      .from('event_registrations')
+      .update({
+        payment_status: 'waived',
+        status: 'confirmed',
+        payment_provider: 'free_registration',
+      })
+      .eq('id', reg.id);
+
+    sendJson(res, 200, {
+      ok: true,
+      payment_required: false,
+      already_settled: true,
+      payment_status: 'waived',
+      payment_provider: 'free_registration',
+      registration_code: reg.registration_code,
+      payment_instructions: paymentInstructions,
+      message: 'No fee is due for this registration. Your seat is confirmed.',
+    });
+    return;
+  }
+
+  // Enforce same-origin callback_url to prevent open-redirect spoofing
+  if (payload.callback_url && !isAllowedCallbackUrl(payload.callback_url, siteUrl)) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'invalid_callback_url',
+      error: 'Invalid callback_url: redirect target must match the official TSL Sustainability domain.',
+    });
+    return;
+  }
 
   // Enforce per-event online_payment_enabled and allowed_payment_providers
   let requestedProviderKey: PaymentProviderKey | undefined = payload.provider_key;
@@ -407,11 +443,12 @@ async function handleInitiate(
     }
 
     const eventInfo = Array.isArray(reg.events) ? reg.events[0] : reg.events;
+    const stripeSep = callbackUrl.includes('?') ? '&' : '?';
     const form = new URLSearchParams();
     form.set('mode', 'payment');
     form.set('client_reference_id', reference);
     form.set('customer_email', reg.primary_contact_email);
-    form.set('success_url', `${callbackUrl}&session_id={CHECKOUT_SESSION_ID}`);
+    form.set('success_url', `${callbackUrl}${stripeSep}session_id={CHECKOUT_SESSION_ID}`);
     form.set('cancel_url', `${siteUrl}/events?cancelled=${encodeURIComponent(reg.registration_code)}`);
     form.set('line_items[0][price_data][currency]', currency.toLowerCase());
     form.set('line_items[0][price_data][unit_amount]', String(Math.round(amount * 100)));
@@ -648,7 +685,11 @@ async function handleVerify(
     .maybeSingle();
 
   if (!tx) {
-    sendJson(res, 404, { ok: false, error: 'Payment transaction reference not found.' });
+    sendJson(res, 404, {
+      ok: false,
+      verified: false,
+      error: 'Payment transaction reference not found.',
+    });
     return;
   }
 
@@ -657,8 +698,10 @@ async function handleVerify(
       ok: true,
       verified: true,
       status: 'succeeded',
+      payment_status: 'paid',
       reference: tx.external_reference,
       registration_id: tx.registration_id,
+      message: 'Payment already verified.',
     });
     return;
   }
@@ -676,16 +719,23 @@ async function handleVerify(
   }
 
   const sec = asStringRecord(provider.secret_config);
+  const txRef = (tx.external_reference || '').trim();
+  const txCurrency = (tx.currency || 'GHS').toUpperCase();
   let verified = false;
+  let gatewayStatus: 'succeeded' | 'pending' | 'failed' = 'pending';
   let gatewayPayload: unknown = {};
   let verifyMessage = 'Payment verification pending.';
 
   if (providerKey === 'bank_transfer') {
     sendJson(res, 200, {
-      ok: true,
+      ok: false,
       verified: false,
       status: 'pending',
+      payment_status: 'pending',
       reference: tx.external_reference,
+      registration_id: tx.registration_id,
+      error:
+        'Bank transfers are verified manually by TSL Finance once funds clear against your invoice reference.',
       message:
         'Bank transfers are verified manually by TSL Finance once funds clear against your invoice reference.',
     });
@@ -705,22 +755,45 @@ async function handleVerify(
     const data = (await resp.json().catch(() => ({}))) as {
       status?: boolean;
       message?: string;
-      data?: { status?: string; amount?: number; currency?: string };
+      data?: { status?: string; amount?: number; currency?: string; reference?: string };
     };
     gatewayPayload = data;
     const paidMajor = Number(data.data?.amount ?? 0) / 100;
+    const gwStatus = String(data.data?.status ?? '').toLowerCase();
+    const gwCurrency = String(data.data?.currency ?? '').toUpperCase();
+    const gwRef = String(data.data?.reference ?? '').trim();
+
     verified =
       resp.ok &&
       Boolean(data.status) &&
-      data.data?.status === 'success' &&
+      gwStatus === 'success' &&
+      gwRef.toUpperCase() === txRef.toUpperCase() &&
+      gwCurrency === txCurrency &&
       paidMajor + 0.01 >= Number(tx.amount);
-    verifyMessage = verified
-      ? 'Paystack payment verified.'
-      : data.message || `Paystack status: ${data.data?.status || 'unverified'}`;
+
+    if (verified) {
+      gatewayStatus = 'succeeded';
+      verifyMessage = 'Paystack payment verified.';
+    } else if (['failed', 'abandoned', 'reversed'].includes(gwStatus)) {
+      gatewayStatus = 'failed';
+      verifyMessage = `Paystack payment ${gwStatus}.`;
+    } else {
+      gatewayStatus = 'pending';
+      verifyMessage = data.message || `Paystack status: ${gwStatus || 'unverified'}`;
+    }
   } else if (providerKey === 'stripe') {
     const secretKey = resolveSecret('stripe', sec, 'secret_key');
     const rawMap = asStringRecord(tx.raw_payload);
-    const sessionId = payload.transaction_id || rawMap.stripe_session_id;
+    const storedSessionId = rawMap.stripe_session_id || '';
+    const sessionId = storedSessionId || payload.transaction_id || '';
+    if (storedSessionId && payload.transaction_id && payload.transaction_id !== storedSessionId) {
+      sendJson(res, 400, {
+        ok: false,
+        verified: false,
+        error: 'Stripe session_id does not match this payment transaction.',
+      });
+      return;
+    }
     if (!secretKey || !sessionId) {
       sendJson(res, 400, {
         ok: false,
@@ -733,19 +806,35 @@ async function handleVerify(
       { headers: { Authorization: `Bearer ${secretKey}` } }
     );
     const data = (await resp.json().catch(() => ({}))) as {
+      status?: string;
       payment_status?: string;
       amount_total?: number;
+      currency?: string;
+      client_reference_id?: string;
       error?: { message?: string };
     };
     gatewayPayload = data;
     const paidMajor = Number(data.amount_total ?? 0) / 100;
+    const gwCurrency = String(data.currency ?? '').toUpperCase();
+    const gwRef = String(data.client_reference_id ?? '').trim();
+
     verified =
       resp.ok &&
       data.payment_status === 'paid' &&
+      gwRef === txRef &&
+      gwCurrency === txCurrency &&
       paidMajor + 0.01 >= Number(tx.amount);
-    verifyMessage = verified
-      ? 'Stripe Checkout session verified as paid.'
-      : data.error?.message || `Stripe payment status: ${data.payment_status || 'unpaid'}`;
+
+    if (verified) {
+      gatewayStatus = 'succeeded';
+      verifyMessage = 'Stripe Checkout session verified as paid.';
+    } else if (data.status === 'expired') {
+      gatewayStatus = 'failed';
+      verifyMessage = 'Stripe Checkout session expired before payment.';
+    } else {
+      gatewayStatus = 'pending';
+      verifyMessage = data.error?.message || `Stripe payment status: ${data.payment_status || 'unpaid'}`;
+    }
   } else if (providerKey === 'flutterwave') {
     const secretKey = resolveSecret('flutterwave', sec, 'secret_key');
     if (!secretKey) {
@@ -761,17 +850,31 @@ async function handleVerify(
     const data = (await resp.json().catch(() => ({}))) as {
       status?: string;
       message?: string;
-      data?: { status?: string; amount?: number };
+      data?: { status?: string; amount?: number; currency?: string; tx_ref?: string };
     };
     gatewayPayload = data;
+    const gwStatus = String(data.data?.status ?? '').toLowerCase();
+    const gwCurrency = String(data.data?.currency ?? '').toUpperCase();
+    const gwRef = String(data.data?.tx_ref ?? '').trim();
+
     verified =
       resp.ok &&
       data.status === 'success' &&
-      data.data?.status === 'successful' &&
+      gwStatus === 'successful' &&
+      gwRef === txRef &&
+      gwCurrency === txCurrency &&
       Number(data.data?.amount ?? 0) + 0.01 >= Number(tx.amount);
-    verifyMessage = verified
-      ? 'Flutterwave payment verified.'
-      : data.message || `Flutterwave status: ${data.data?.status || 'unverified'}`;
+
+    if (verified) {
+      gatewayStatus = 'succeeded';
+      verifyMessage = 'Flutterwave payment verified.';
+    } else if (['failed', 'cancelled'].includes(gwStatus)) {
+      gatewayStatus = 'failed';
+      verifyMessage = `Flutterwave payment ${gwStatus}.`;
+    } else {
+      gatewayStatus = 'pending';
+      verifyMessage = data.message || `Flutterwave status: ${gwStatus || 'unverified'}`;
+    }
   } else if (providerKey === 'hubtel') {
     const clientId = resolveSecret('hubtel', sec, 'client_id');
     const clientSecret = resolveSecret('hubtel', sec, 'client_secret');
@@ -788,49 +891,255 @@ async function handleVerify(
     );
     const data = (await resp.json().catch(() => ({}))) as {
       responseCode?: string;
-      data?: { status?: string; amount?: number };
+      data?: { status?: string; amount?: number; currency?: string; clientReference?: string };
       message?: string;
     };
     gatewayPayload = data;
+    const gwStatus = String(data.data?.status ?? '').toLowerCase();
+    const gwCurrency = data.data?.currency ? String(data.data.currency).toUpperCase() : txCurrency;
+    const gwRef = data.data?.clientReference ? String(data.data.clientReference).trim() : txRef;
+
     verified =
       resp.ok &&
-      data.data?.status?.toLowerCase() === 'paid' &&
+      gwStatus === 'paid' &&
+      gwRef === txRef &&
+      gwCurrency === txCurrency &&
       Number(data.data?.amount ?? 0) + 0.01 >= Number(tx.amount);
-    verifyMessage = verified
-      ? 'Hubtel transaction verified as paid.'
-      : data.message || `Hubtel status: ${data.data?.status || 'pending'}`;
+
+    if (verified) {
+      gatewayStatus = 'succeeded';
+      verifyMessage = 'Hubtel transaction verified as paid.';
+    } else if (['failed', 'cancelled'].includes(gwStatus)) {
+      gatewayStatus = 'failed';
+      verifyMessage = `Hubtel transaction ${gwStatus}.`;
+    } else {
+      gatewayStatus = 'pending';
+      verifyMessage = data.message || `Hubtel status: ${gwStatus || 'pending'}`;
+    }
   }
 
   const nowIso = new Date().toISOString();
 
+  if (verified) {
+    // Atomic settlement transition: only the winning request dispatches verified confirmation email
+    const { data: transitioned } = await supabase
+      .from('payment_transactions')
+      .update({
+        status: 'succeeded',
+        verified_at: nowIso,
+        raw_payload: gatewayPayload as Json,
+      })
+      .eq('id', tx.id)
+      .neq('status', 'succeeded')
+      .select('id')
+      .maybeSingle();
+
+    let confirmationDispatched = false;
+    if (tx.registration_id) {
+      await supabase
+        .from('event_registrations')
+        .update({
+          payment_status: 'paid',
+          status: 'confirmed',
+          payment_provider: providerKey,
+          payment_reference: tx.external_reference,
+        })
+        .eq('id', tx.registration_id);
+
+      if (transitioned) {
+        const conf = await dispatchVerifiedPaymentConfirmation(tx.registration_id);
+        confirmationDispatched = conf.emailSent;
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      verified: true,
+      status: 'succeeded',
+      payment_status: 'paid',
+      reference: tx.external_reference,
+      registration_id: tx.registration_id,
+      message: verifyMessage,
+      confirmation_dispatched: confirmationDispatched,
+    });
+    return;
+  }
+
   await supabase
     .from('payment_transactions')
     .update({
-      status: verified ? 'succeeded' : 'pending',
-      verified_at: verified ? nowIso : null,
+      status: gatewayStatus,
+      verified_at: null,
       raw_payload: gatewayPayload as Json,
     })
-    .eq('id', tx.id);
+    .eq('id', tx.id)
+    .neq('status', 'succeeded');
 
-  if (verified && tx.registration_id) {
+  sendJson(res, 200, {
+    ok: false,
+    verified: false,
+    status: gatewayStatus,
+    payment_status: gatewayStatus === 'failed' ? 'failed' : 'pending',
+    reference: tx.external_reference,
+    registration_id: tx.registration_id,
+    error: verifyMessage,
+    message: verifyMessage,
+  });
+}
+
+async function handlePaystackWebhook(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const sigHeader = req.headers['x-paystack-signature'];
+  const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+  if (!signature || !signature.trim()) {
+    sendJson(res, 401, { ok: false, error: 'Missing x-paystack-signature header.' });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: provider } = await supabase
+    .from('payment_providers')
+    .select('*')
+    .eq('provider_key', 'paystack')
+    .maybeSingle();
+
+  const sec = asStringRecord(provider?.secret_config);
+  const webhookSecret =
+    resolveSecret('paystack', sec, 'webhook_secret') ||
+    resolveSecret('paystack', sec, 'secret_key');
+  if (!webhookSecret) {
+    sendJson(res, 503, { ok: false, error: 'Paystack webhook secret is not configured.' });
+    return;
+  }
+
+  const reqRawBody = (req as unknown as { rawBody?: unknown }).rawBody;
+  const rawBodyStr =
+    typeof reqRawBody === 'string'
+      ? reqRawBody
+      : typeof req.body === 'string'
+        ? req.body
+        : Buffer.isBuffer(req.body)
+          ? req.body.toString('utf8')
+          : JSON.stringify(req.body ?? {});
+
+  const expectedSig = crypto
+    .createHmac('sha512', webhookSecret)
+    .update(rawBodyStr, 'utf8')
+    .digest('hex');
+
+  const sigBuf = Buffer.from(signature.trim().toLowerCase(), 'utf8');
+  const expBuf = Buffer.from(expectedSig.toLowerCase(), 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    sendJson(res, 401, { ok: false, error: 'Invalid Paystack webhook signature.' });
+    return;
+  }
+
+  let eventPayload: {
+    event?: string;
+    data?: {
+      status?: string;
+      reference?: string;
+      amount?: number;
+      currency?: string;
+    };
+  };
+  try {
+    eventPayload =
+      typeof req.body === 'string'
+        ? (JSON.parse(req.body) as typeof eventPayload)
+        : ((req.body ?? {}) as typeof eventPayload);
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'Invalid JSON webhook body.' });
+    return;
+  }
+
+  if (eventPayload.event !== 'charge.success' || !eventPayload.data?.reference) {
+    sendJson(res, 200, { ok: true, ignored: true, event: eventPayload.event ?? 'unknown' });
+    return;
+  }
+
+  const ref = String(eventPayload.data.reference).trim();
+  const { data: tx } = await supabase
+    .from('payment_transactions')
+    .select('*')
+    .eq('external_reference', ref)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (!tx) {
+    sendJson(res, 200, { ok: true, ignored: true, reason: 'Transaction reference not found.' });
+    return;
+  }
+
+  const paidMajor = Number(eventPayload.data.amount ?? 0) / 100;
+  const gwCurrency = String(eventPayload.data.currency ?? '').toUpperCase();
+  const txCurrency = (tx.currency || 'GHS').toUpperCase();
+  const validCharge =
+    String(eventPayload.data.status ?? '').toLowerCase() === 'success' &&
+    gwCurrency === txCurrency &&
+    paidMajor + 0.01 >= Number(tx.amount);
+
+  if (!validCharge) {
+    sendJson(res, 200, {
+      ok: false,
+      verified: false,
+      error: 'Webhook charge amount, currency, or status did not match expected transaction.',
+    });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data: transitioned } = await supabase
+    .from('payment_transactions')
+    .update({
+      status: 'succeeded',
+      verified_at: nowIso,
+      raw_payload: eventPayload as unknown as Json,
+    })
+    .eq('id', tx.id)
+    .neq('status', 'succeeded')
+    .select('id')
+    .maybeSingle();
+
+  let confirmationDispatched = false;
+  if (tx.registration_id) {
     await supabase
       .from('event_registrations')
       .update({
         payment_status: 'paid',
         status: 'confirmed',
-        payment_provider: providerKey,
+        payment_provider: 'paystack',
         payment_reference: tx.external_reference,
       })
       .eq('id', tx.registration_id);
+
+    if (transitioned) {
+      const conf = await dispatchVerifiedPaymentConfirmation(tx.registration_id);
+      confirmationDispatched = conf.emailSent;
+      await logAuditEvent({
+        action: 'payment.webhook_settled',
+        entityType: 'payment_transactions',
+        entityId: tx.id,
+        summary: `Paystack webhook settled transaction ${ref} (${txCurrency} ${tx.amount})`,
+        metadata: {
+          provider_key: 'paystack',
+          reference: ref,
+          registration_id: tx.registration_id,
+          confirmation_dispatched: confirmationDispatched,
+        },
+      });
+    }
   }
 
   sendJson(res, 200, {
     ok: true,
-    verified,
-    status: verified ? 'succeeded' : 'pending',
-    reference: tx.external_reference,
-    registration_id: tx.registration_id,
-    message: verifyMessage,
+    verified: true,
+    reference: ref,
+    settled: Boolean(transitioned),
+    confirmation_dispatched: confirmationDispatched,
   });
 }
 
@@ -839,7 +1148,7 @@ async function handleTestProvider(
   payload: z.infer<typeof testProviderSchema>,
   res: VercelResponse
 ): Promise<void> {
-  const auth = await verifyAdminRequest(req, FINANCE_ROLES);
+  const auth = await verifyAnyPermissionRequest(req, ['finance.manage', 'settings.manage']);
   if (!auth.ok) {
     sendJson(res, auth.status, { ok: false, error: auth.error });
     return;
@@ -1007,7 +1316,7 @@ async function handleSaveProviderConfig(
   payload: z.infer<typeof saveProviderSchema>,
   res: VercelResponse
 ): Promise<void> {
-  const auth = await verifyAdminRequest(req, FINANCE_ROLES);
+  const auth = await verifyAnyPermissionRequest(req, ['finance.manage', 'settings.manage']);
   if (!auth.ok) {
     sendJson(res, auth.status, { ok: false, error: auth.error });
     return;
@@ -1110,9 +1419,24 @@ export default async function handler(
       return;
     }
 
+    const sizeCheck = assertBodyWithinLimit(req);
+    if (!sizeCheck.ok) {
+      sendJson(res, 413, { ok: false, error: sizeCheck.error });
+      return;
+    }
+
+    // Paystack HMAC-SHA512 server-to-server webhook handler
+    if (
+      Boolean(req.headers['x-paystack-signature']) ||
+      getQueryParam(req, 'action') === 'webhook'
+    ) {
+      await handlePaystackWebhook(req, res);
+      return;
+    }
+
     const parsed = parseBody(req, paymentRequestSchema);
     if (!parsed.ok) {
-      sendJson(res, 400, { ok: false, error: parsed.error, issues: parsed.issues });
+      sendJson(res, parsed.status ?? 400, { ok: false, error: parsed.error, issues: parsed.issues });
       return;
     }
 

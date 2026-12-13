@@ -98,6 +98,7 @@ export function ComplianceManager() {
     rawTab === 'consents' ? 'consents' : rawTab === 'opt-outs' ? 'opt-outs' : 'accessibility';
 
   const canManageAccessibility = isSuperAdmin || hasPermission('accessibility.manage');
+  const canViewConsents = isSuperAdmin || hasPermission('consent.view');
   const canDeleteFeedback = isSuperAdmin || actor.role === 'admin';
   const canViewOptOuts = isSuperAdmin || actor.role === 'admin';
   const fid = useId();
@@ -132,11 +133,13 @@ export function ComplianceManager() {
           .from('accessibility_feedback')
           .select('*')
           .order('created_at', { ascending: false }),
-        supabase
-          .from('cookie_consents')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(2000),
+        canViewConsents
+          ? supabase
+              .from('cookie_consents')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(2000)
+          : Promise.resolve({ data: [] as ConsentRow[], error: null }),
         canViewOptOuts
           ? supabase
               .from('opt_out_logs')
@@ -167,7 +170,7 @@ export function ComplianceManager() {
     } finally {
       setLoading(false);
     }
-  }, [canViewOptOuts, notify]);
+  }, [canViewConsents, canViewOptOuts, notify]);
 
   useEffect(() => {
     void loadData();
@@ -323,11 +326,17 @@ export function ComplianceManager() {
     if (!deleteTarget || !canDeleteFeedback) return;
     setDeleting(true);
     try {
-      const { error } = await supabase
+      const { data: deletedRows, error } = await supabase
         .from('accessibility_feedback')
         .delete()
-        .eq('id', deleteTarget.id);
+        .eq('id', deleteTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No accessibility report was deleted. Your account may lack delete permission.'
+        );
+      }
       await logAudit(actor, {
         action: 'accessibility_feedback.delete',
         entityType: 'accessibility_feedback',
@@ -353,20 +362,27 @@ export function ComplianceManager() {
     setDeleting(true);
     try {
       const ids = bulkDeleteState.rows.map((r) => r.id);
-      const { error } = await supabase
+      const { data: deletedRows, error } = await supabase
         .from('accessibility_feedback')
         .delete()
-        .in('id', ids);
+        .in('id', ids)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No accessibility reports were deleted. Your account may lack delete permission.'
+        );
+      }
+      const deletedIds = deletedRows.map((r) => r.id);
       await logAudit(actor, {
         action: 'accessibility_feedback.bulk_delete',
         entityType: 'accessibility_feedback',
-        summary: `Deleted ${ids.length} accessibility feedback report(s)`,
-        metadata: { count: ids.length, ids },
+        summary: `Deleted ${deletedIds.length} accessibility feedback report(s)`,
+        metadata: { count: deletedIds.length, ids: deletedIds },
       });
       notify(
         'success',
-        `Deleted ${ids.length} accessibility report${ids.length === 1 ? '' : 's'}.`
+        `Deleted ${deletedIds.length} accessibility report${deletedIds.length === 1 ? '' : 's'}.`
       );
       bulkDeleteState.clear();
       setBulkDeleteState(null);
@@ -960,7 +976,19 @@ export function ComplianceManager() {
       {/* TAB 2: ACT 843 COOKIE CONSENT LEDGER */}
       {activeTab === 'consents' && (
         <div role="tabpanel" aria-labelledby={`${fid}-tab-consents`} className="space-y-5">
-          <AdminKpiGrid columns={4} ariaLabel="Act 843 cookie consent metrics">
+          {!canViewConsents ? (
+            <AdminSectionCard
+              title="Consent Ledger Access Restricted"
+              description="The Ghana Data Protection Act, 2012 (Act 843) cookie consent audit ledger requires the consent.view permission."
+              icon={<Cookie className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              <p className="text-sm text-slate-700">
+                Contact a Super Administrator if your role needs access to statutory cookie consent records and compliance CSV exports.
+              </p>
+            </AdminSectionCard>
+          ) : (
+            <>
+              <AdminKpiGrid columns={4} ariaLabel="Act 843 cookie consent metrics">
             <AdminKpiCard
               label="Total Consent Records"
               value={formatNumber(consentStats.total)}
@@ -1070,6 +1098,8 @@ export function ComplianceManager() {
               emptyDescription="Visitor consent choices submitted from the public cookie preference dialog will appear here."
             />
           </AdminSectionCard>
+            </>
+          )}
         </div>
       )}
 

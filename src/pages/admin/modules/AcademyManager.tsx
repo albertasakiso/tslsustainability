@@ -173,6 +173,10 @@ export function AcademyManager() {
   }, [loadPrograms]);
 
   const openCreate = () => {
+    if (!canManage) {
+      notify('error', 'Your account has read-only access to TSL Academy programmes.');
+      return;
+    }
     setForm(EMPTY_FORM);
     setSlugTouched(false);
     setOutcomeDraft('');
@@ -180,6 +184,10 @@ export function AcademyManager() {
   };
 
   const openEdit = (row: ProgramRow) => {
+    if (!canManage) {
+      notify('error', 'Your account has read-only access to TSL Academy programmes.');
+      return;
+    }
     setForm({
       id: row.id,
       code: row.code ?? '',
@@ -327,14 +335,20 @@ export function AcademyManager() {
   };
 
   const handleDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !canManage) return;
     setDeleting(true);
     try {
-      const { error } = await supabase
+      const { data: deletedRows, error } = await supabase
         .from('academy_programs')
         .delete()
-        .eq('id', deleteTarget.id);
+        .eq('id', deleteTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No programme was deleted. Your account may lack permission to delete Academy programmes.'
+        );
+      }
       await logAudit(actor, {
         action: 'academy_program.delete',
         entityType: 'academy_programs',
@@ -352,19 +366,32 @@ export function AcademyManager() {
   };
 
   const handleBulkDelete = async () => {
-    if (!bulkDeleteState) return;
+    if (!bulkDeleteState || !canManage) return;
     setDeleting(true);
     try {
       const ids = bulkDeleteState.rows.map((r) => r.id);
-      const { error } = await supabase.from('academy_programs').delete().in('id', ids);
+      const { data: deletedRows, error } = await supabase
+        .from('academy_programs')
+        .delete()
+        .in('id', ids)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No programmes were deleted. Your account may lack permission to delete Academy programmes.'
+        );
+      }
+      const deletedIds = deletedRows.map((r) => r.id);
       await logAudit(actor, {
         action: 'academy_program.bulk_delete',
         entityType: 'academy_programs',
-        summary: `Deleted ${ids.length} TSL Academy program(s)`,
-        metadata: { count: ids.length, ids },
+        summary: `Deleted ${deletedIds.length} TSL Academy program(s)`,
+        metadata: { count: deletedIds.length, ids: deletedIds },
       });
-      notify('success', `Deleted ${ids.length} Academy program${ids.length === 1 ? '' : 's'}.`);
+      notify(
+        'success',
+        `Deleted ${deletedIds.length} Academy program${deletedIds.length === 1 ? '' : 's'}.`
+      );
       bulkDeleteState.clear();
       setBulkDeleteState(null);
       await loadPrograms();
@@ -518,14 +545,16 @@ export function AcademyManager() {
           >
             <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            onClick={() => openEdit(row)}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => openEdit(row)}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Edit
+            </button>
+          )}
           {canManage && (
             <button
               type="button"

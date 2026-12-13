@@ -50,6 +50,7 @@ interface OverviewMetrics {
   paidRegistrations: number;
   pendingRegistrations: number;
   waivedRegistrations: number;
+  otherRegistrations: number;
   totalAttendees: number;
   checkedInAttendees: number;
   paidRevenueGhs: number;
@@ -71,6 +72,7 @@ const INITIAL_METRICS: OverviewMetrics = {
   paidRegistrations: 0,
   pendingRegistrations: 0,
   waivedRegistrations: 0,
+  otherRegistrations: 0,
   totalAttendees: 0,
   checkedInAttendees: 0,
   paidRevenueGhs: 0,
@@ -163,6 +165,12 @@ export function DashboardOverview() {
         paidRegistrations: regs.filter((r) => r.payment_status === 'paid').length,
         pendingRegistrations: regs.filter((r) => r.payment_status === 'pending').length,
         waivedRegistrations: regs.filter((r) => r.payment_status === 'waived').length,
+        otherRegistrations: regs.filter(
+          (r) =>
+            r.payment_status !== 'paid' &&
+            r.payment_status !== 'pending' &&
+            r.payment_status !== 'waived'
+        ).length,
         totalAttendees: attendees.length,
         checkedInAttendees: attendees.filter((a) => a.checked_in).length,
         paidRevenueGhs,
@@ -239,7 +247,11 @@ export function DashboardOverview() {
       : 0;
   const waivedPct =
     metrics.totalRegistrations > 0
-      ? Math.max(0, 100 - paidPct - pendingPct)
+      ? Math.round((metrics.waivedRegistrations / metrics.totalRegistrations) * 100)
+      : 0;
+  const otherPct =
+    metrics.totalRegistrations > 0
+      ? Math.max(0, 100 - paidPct - pendingPct - waivedPct)
       : 0;
 
   return (
@@ -453,7 +465,14 @@ export function DashboardOverview() {
                     <div
                       className="h-full bg-slate-400"
                       style={{ width: `${waivedPct}%` }}
-                      title={`Waived / Other: ${metrics.waivedRegistrations}`}
+                      title={`Waived: ${metrics.waivedRegistrations}`}
+                    />
+                  )}
+                  {metrics.otherRegistrations > 0 && otherPct > 0 && (
+                    <div
+                      className="h-full bg-rose-500"
+                      style={{ width: `${otherPct}%` }}
+                      title={`Failed / Refunded: ${metrics.otherRegistrations}`}
                     />
                   )}
                 </div>
@@ -468,8 +487,15 @@ export function DashboardOverview() {
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2.5 h-2.5 rounded-full bg-slate-400" aria-hidden="true" />
-                    Waived / Other: <strong>{formatNumber(metrics.waivedRegistrations)}</strong>
+                    Waived: <strong>{formatNumber(metrics.waivedRegistrations)}</strong> ({waivedPct}%)
                   </span>
+                  {metrics.otherRegistrations > 0 && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-full bg-rose-500" aria-hidden="true" />
+                      Failed / Refunded: <strong>{formatNumber(metrics.otherRegistrations)}</strong> (
+                      {otherPct}%)
+                    </span>
+                  )}
                 </div>
               </div>
             )}

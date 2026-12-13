@@ -192,6 +192,7 @@ export function UnsubscribePage() {
 
   async function handleDirectSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingDirect) return;
     setDirectError(null);
     setGuardError(null);
 
@@ -579,13 +580,13 @@ export function UnsubscribePage() {
             ) : null}
 
             <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-6 text-sm font-semibold text-[#0C6460]">
-              <Link to="/privacy" className="hover:underline">
+              <Link to="/privacy" className="inline-flex min-h-11 items-center hover:underline">
                 Privacy Policy
               </Link>
-              <Link to="/cookies" className="hover:underline">
+              <Link to="/cookies" className="inline-flex min-h-11 items-center hover:underline">
                 Cookie Preferences
               </Link>
-              <Link to="/contact" className="hover:underline">
+              <Link to="/contact" className="inline-flex min-h-11 items-center hover:underline">
                 Contact Accra Office
               </Link>
             </div>

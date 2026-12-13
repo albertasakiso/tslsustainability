@@ -3,12 +3,15 @@ import { z } from 'zod';
 import type { InquiryType, Json } from '../src/lib/database.types';
 import {
   extractGuardPayload,
+  hashClientIp,
+  logAntiAbuseEvent,
   verifyPublicFormGuard,
 } from './_lib/antiAbuse';
 import {
   applyCors,
   assertBodyWithinLimit,
   getAdminSupabase,
+  getClientIp,
   sendJson,
 } from './_lib/supabase';
 
@@ -164,11 +167,46 @@ export default async function handler(
       ? (body.data as Record<string, unknown>)
       : body;
 
-  // 1. Validate form schema FIRST so malformed requests do not consume single-use CAPTCHA
-  //    or fail ambiguously before basic field checks — wait: check honeypot & schema safely.
+  // 1. Check honeypot trap BEFORE schema validation (zero DB quota consumption)
   const guardInput = extractGuardPayload(formType, body);
+  if (typeof guardInput.honeypot === 'string' && guardInput.honeypot.trim().length > 0) {
+    await logAntiAbuseEvent({
+      eventType: 'honeypot_triggered',
+      formType,
+      ipHash: hashClientIp(getClientIp(req)),
+      details: { honeypot_length: guardInput.honeypot.trim().length },
+    });
+    sendJson(res, 400, {
+      ok: false,
+      code: 'honeypot_triggered',
+      error: 'Submission blocked by automated anti-spam verification.',
+    });
+    return;
+  }
 
-  // Run full anti-abuse guard (honeypot -> timing -> persistent rate limit -> CAPTCHA)
+  // 2. Validate form schema BEFORE verifyPublicFormGuard so human field typos
+  //    return HTTP 400 without consuming single-use CAPTCHA or rate-limit quota.
+  const schemaMap: Record<PublicFormType, z.ZodTypeAny> = {
+    contact_inquiry: contactInquirySchema,
+    academy_inquiry: contactInquirySchema,
+    callback_request: callbackRequestSchema,
+    career_application: careerApplicationSchema,
+    newsletter_subscribe: newsletterSubscribeSchema,
+    accessibility_feedback: accessibilityFeedbackSchema,
+    event_registration: eventRegistrationSchema,
+  };
+  const preParsed = schemaMap[formType].safeParse(formPayload);
+  if (!preParsed.success) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'validation_failed',
+      error: preParsed.error.issues[0]?.message || 'Please check your form details and try again.',
+      issues: preParsed.error.issues,
+    });
+    return;
+  }
+
+  // 3. Run full anti-abuse guard (timing -> persistent rate limit -> single-use CAPTCHA)
   const guard = await verifyPublicFormGuard(req, guardInput);
   if (!guard.ok) {
     if (guard.retryAfterSeconds) {
@@ -188,17 +226,7 @@ export default async function handler(
   try {
     // 1 & 2. Contact / Academy Inquiry
     if (formType === 'contact_inquiry' || formType === 'academy_inquiry') {
-      const parsed = contactInquirySchema.safeParse(formPayload);
-      if (!parsed.success) {
-        sendJson(res, 400, {
-          ok: false,
-          error: parsed.error.issues[0]?.message || 'Invalid inquiry submission.',
-          issues: parsed.error.issues,
-        });
-        return;
-      }
-
-      const d = parsed.data;
+      const d = preParsed.data as z.infer<typeof contactInquirySchema>;
       const inquiryType: InquiryType =
         formType === 'academy_inquiry'
           ? 'academy_training'
@@ -222,7 +250,14 @@ export default async function handler(
         .single();
 
       if (error) {
-        sendJson(res, 500, { ok: false, error: error.message });
+        const status = error.code === '23503' ? 400 : 500;
+        sendJson(res, status, {
+          ok: false,
+          error:
+            error.code === '23503'
+              ? 'Referenced campaign or record was not found.'
+              : error.message,
+        });
         return;
       }
 
@@ -258,17 +293,7 @@ export default async function handler(
 
     // 3. Callback Request
     if (formType === 'callback_request') {
-      const parsed = callbackRequestSchema.safeParse(formPayload);
-      if (!parsed.success) {
-        sendJson(res, 400, {
-          ok: false,
-          error: parsed.error.issues[0]?.message || 'Invalid callback request.',
-          issues: parsed.error.issues,
-        });
-        return;
-      }
-
-      const d = parsed.data;
+      const d = preParsed.data as z.infer<typeof callbackRequestSchema>;
       const { data: inserted, error } = await supabase
         .from('inquiries')
         .insert({
@@ -289,7 +314,14 @@ export default async function handler(
         .single();
 
       if (error) {
-        sendJson(res, 500, { ok: false, error: error.message });
+        const status = error.code === '23503' ? 400 : 500;
+        sendJson(res, status, {
+          ok: false,
+          error:
+            error.code === '23503'
+              ? 'Referenced campaign was not found.'
+              : error.message,
+        });
         return;
       }
 
@@ -307,17 +339,7 @@ export default async function handler(
 
     // 4. Career Application
     if (formType === 'career_application') {
-      const parsed = careerApplicationSchema.safeParse(formPayload);
-      if (!parsed.success) {
-        sendJson(res, 400, {
-          ok: false,
-          error: parsed.error.issues[0]?.message || 'Invalid career application.',
-          issues: parsed.error.issues,
-        });
-        return;
-      }
-
-      const d = parsed.data;
+      const d = preParsed.data as z.infer<typeof careerApplicationSchema>;
       const { data: inserted, error } = await supabase
         .from('career_applications')
         .insert({
@@ -334,7 +356,14 @@ export default async function handler(
         .single();
 
       if (error) {
-        sendJson(res, 500, { ok: false, error: error.message });
+        const status = error.code === '23503' ? 400 : 500;
+        sendJson(res, status, {
+          ok: false,
+          error:
+            error.code === '23503'
+              ? 'Selected career opening was not found or is no longer active.'
+              : error.message,
+        });
         return;
       }
 
@@ -352,17 +381,7 @@ export default async function handler(
 
     // 5. Newsletter / Technical Briefings Subscription
     if (formType === 'newsletter_subscribe') {
-      const parsed = newsletterSubscribeSchema.safeParse(formPayload);
-      if (!parsed.success) {
-        sendJson(res, 400, {
-          ok: false,
-          error: parsed.error.issues[0]?.message || 'Please provide a valid email address.',
-          issues: parsed.error.issues,
-        });
-        return;
-      }
-
-      const d = parsed.data;
+      const d = preParsed.data as z.infer<typeof newsletterSubscribeSchema>;
       const { error } = await supabase.rpc('subscribe_newsletter', {
         p_email: d.email.toLowerCase(),
         p_full_name: d.full_name?.trim() || '',
@@ -386,17 +405,7 @@ export default async function handler(
 
     // 6. Accessibility Feedback
     if (formType === 'accessibility_feedback') {
-      const parsed = accessibilityFeedbackSchema.safeParse(formPayload);
-      if (!parsed.success) {
-        sendJson(res, 400, {
-          ok: false,
-          error: parsed.error.issues[0]?.message || 'Invalid accessibility feedback.',
-          issues: parsed.error.issues,
-        });
-        return;
-      }
-
-      const d = parsed.data;
+      const d = preParsed.data as z.infer<typeof accessibilityFeedbackSchema>;
       const { data: inserted, error } = await supabase
         .from('accessibility_feedback')
         .insert({
@@ -427,17 +436,7 @@ export default async function handler(
 
     // 7. Event Registration (respects per-event payment configuration via RPC)
     if (formType === 'event_registration') {
-      const parsed = eventRegistrationSchema.safeParse(formPayload);
-      if (!parsed.success) {
-        sendJson(res, 400, {
-          ok: false,
-          error: parsed.error.issues[0]?.message || 'Invalid event registration details.',
-          issues: parsed.error.issues,
-        });
-        return;
-      }
-
-      const d = parsed.data;
+      const d = preParsed.data as z.infer<typeof eventRegistrationSchema>;
       const { data: regData, error } = await supabase.rpc('create_event_registration', {
         p_event_id: d.event_id,
         p_booking_type: d.booking_type,

@@ -94,11 +94,29 @@ interface EnrichedAttendanceLog extends AttendanceLogRow {
 }
 
 interface ExpressBanner {
-  status: 'checked_in' | 'already_checked_in' | 'invalid';
+  status: 'checked_in' | 'already_checked_in' | 'invalid' | 'cancelled' | 'disambiguate';
   title: string;
   detail: string;
   attendee?: EnrichedAttendee;
   timestamp?: string;
+}
+
+function getBadgePrintDimensions(tpl: BadgeTemplateRow): {
+  widthMm: number;
+  heightMm: number;
+  isLandscape: boolean;
+} {
+  const isLandscape = tpl.orientation === 'landscape';
+  const rawW = Number(tpl.width_mm);
+  const rawH = Number(tpl.height_mm);
+  let widthMm = Number.isFinite(rawW) && rawW > 0 ? rawW : isLandscape ? 125 : 90;
+  let heightMm = Number.isFinite(rawH) && rawH > 0 ? rawH : isLandscape ? 90 : 125;
+  if (isLandscape && widthMm < heightMm) {
+    [widthMm, heightMm] = [heightMm, widthMm];
+  } else if (!isLandscape && widthMm > heightMm) {
+    [widthMm, heightMm] = [heightMm, widthMm];
+  }
+  return { widthMm, heightMm, isLandscape };
 }
 
 type SmsPassResponse = Record<string, unknown> & {
@@ -209,7 +227,8 @@ function playFeedbackChime(kind: 'success' | 'warning' | 'error', muted: boolean
 }
 
 export function AttendancePassManager() {
-  const { actor, notify } = useAdmin();
+  const { actor, hasPermission, notify } = useAdmin();
+  const canCheckIn = hasPermission('events.checkin');
   const [searchParams, setSearchParams] = useSearchParams();
   const fid = useId();
 
@@ -220,7 +239,8 @@ export function AttendancePassManager() {
   const tabRefs = useRef<Partial<Record<AttendanceTab, HTMLButtonElement | null>>>({});
   const expressInputRef = useRef<HTMLInputElement | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
-  const lastScanRef = useRef<{ value: string; ts: number }>({ value: '', ts: 0 });
+  const lastScanMapRef = useRef<Map<string, number>>(new Map());
+  const inFlightScanRef = useRef<Set<string>>(new Set());
   const scannerElementId = 'tsl-attendance-pass-qr-reader';
 
   const [loading, setLoading] = useState(true);
@@ -231,6 +251,7 @@ export function AttendancePassManager() {
   const [badgeTemplates, setBadgeTemplates] = useState<BadgeTemplateRow[]>([]);
 
   const [selectedEventId, setSelectedEventId] = useState<string>(() => searchParams.get('event') || '');
+  const hasInitializedEventRef = useRef<boolean>(Boolean(searchParams.get('event')));
   const [sessionPreset, setSessionPreset] = useState<(typeof SESSION_PRESETS)[number]>('Main Plenary');
   const [customSessionLabel, setCustomSessionLabel] = useState('');
   const [soundMuted, setSoundMuted] = useState(false);
@@ -272,6 +293,7 @@ export function AttendancePassManager() {
       const next = new URLSearchParams(prev);
       next.set('tab', tab);
       if (selectedEventId) next.set('event', selectedEventId);
+      else next.delete('event');
       return next;
     });
   };
@@ -290,58 +312,73 @@ export function AttendancePassManager() {
     }
   };
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [evRes, regRes, attRes, logRes, badgeRes] = await Promise.all([
-        supabase
-          .from('events')
-          .select('id, title, slug, start_date, end_date, location_name, status, badge_template_id')
-          .order('start_date', { ascending: false }),
-        supabase
-          .from('event_registrations')
-          .select('id, event_id, registration_code, payment_status, status, primary_contact_name, primary_contact_phone'),
-        supabase.from('registration_attendees').select('*').order('created_at', { ascending: false }),
-        supabase
-          .from('attendance_logs')
-          .select('*')
-          .order('recorded_at', { ascending: false })
-          .limit(500),
-        supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
-      ]);
-
-      const firstError =
-        evRes.error || regRes.error || attRes.error || logRes.error || badgeRes.error;
-      if (firstError) {
-        notify('error', firstError.message);
+  const loadData = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) {
+        setLoading(true);
       }
+      try {
+        const [evRes, regRes, attRes, logRes, badgeRes] = await Promise.all([
+          supabase
+            .from('events')
+            .select('id, title, slug, start_date, end_date, location_name, status, badge_template_id')
+            .order('start_date', { ascending: false }),
+          supabase
+            .from('event_registrations')
+            .select('id, event_id, registration_code, payment_status, status, primary_contact_name, primary_contact_phone'),
+          supabase.from('registration_attendees').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('attendance_logs')
+            .select('*')
+            .order('recorded_at', { ascending: false })
+            .limit(500),
+          supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
+        ]);
 
-      const evList = (evRes.data ?? []) as EventRow[];
-      const badgeList = (badgeRes.data ?? []) as BadgeTemplateRow[];
+        const firstError =
+          evRes.error || regRes.error || attRes.error || logRes.error || badgeRes.error;
+        if (firstError) {
+          notify('error', firstError.message);
+        }
 
-      setEvents(evList);
-      setRegistrations((regRes.data ?? []) as RegistrationRow[]);
-      setAttendees((attRes.data ?? []) as AttendeeRow[]);
-      setAttendanceLogs((logRes.data ?? []) as AttendanceLogRow[]);
-      setBadgeTemplates(badgeList);
+        const evList = (evRes.data ?? []) as EventRow[];
+        const badgeList = (badgeRes.data ?? []) as BadgeTemplateRow[];
 
-      setSelectedEventId((prev) => {
-        if (prev && evList.some((e) => e.id === prev)) return prev;
-        const preferred =
-          evList.find((e) => e.status === 'registration_open') ??
-          evList.find((e) => e.status === 'published') ??
-          evList[0];
-        return preferred?.id ?? '';
-      });
+        if (!evRes.error) {
+          setEvents(evList);
+          const shouldAutoSelect = !hasInitializedEventRef.current;
+          hasInitializedEventRef.current = true;
+          setSelectedEventId((prev) => {
+            if (prev) {
+              return evList.some((e) => e.id === prev) ? prev : '';
+            }
+            if (!shouldAutoSelect) {
+              return '';
+            }
+            const preferred =
+              evList.find((e) => e.status === 'registration_open') ??
+              evList.find((e) => e.status === 'published') ??
+              evList[0];
+            return preferred?.id ?? '';
+          });
+        }
+        if (!regRes.error) setRegistrations((regRes.data ?? []) as RegistrationRow[]);
+        if (!attRes.error) setAttendees((attRes.data ?? []) as AttendeeRow[]);
+        if (!logRes.error) setAttendanceLogs((logRes.data ?? []) as AttendanceLogRow[]);
+        if (!badgeRes.error) setBadgeTemplates(badgeList);
 
-      setActiveTemplateId((prev) => {
-        if (prev && badgeList.some((b) => b.id === prev)) return prev;
-        return badgeList[0]?.id ?? '';
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+        setActiveTemplateId((prev) => {
+          if (prev && badgeList.some((b) => b.id === prev)) return prev;
+          return badgeList[0]?.id ?? '';
+        });
+      } finally {
+        if (!opts?.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void loadData();
@@ -491,14 +528,37 @@ export function AttendancePassManager() {
     };
   }, [stopCamera]);
 
-  // Core Single Check-In Mutation
+  // Core Single Check-In Mutation (Sequential, Atomic, Immediate Attendance Log Sync)
   const performCheckIn = useCallback(
     async (
       att: EnrichedAttendee,
       method: 'qr_scan' | 'manual',
       opts?: { showBanner?: boolean }
     ) => {
+      if (!canCheckIn) {
+        notify('error', 'You do not have permission to perform delegate check-ins.');
+        return;
+      }
       const showBanner = opts?.showBanner ?? true;
+      setGroupCandidates([]);
+
+      if (att.registration_status === 'cancelled') {
+        playFeedbackChime('error', soundMuted);
+        if (showBanner) {
+          setExpressBanner({
+            status: 'cancelled',
+            title: `REGISTRATION CANCELLED — ${att.full_name}`,
+            detail: `${att.organization || att.event_title} · Booking ${att.registration_code} is cancelled and cannot be checked in.`,
+            attendee: att,
+          });
+        }
+        notify(
+          'error',
+          `Cannot check in ${att.full_name}: registration ${att.registration_code} is cancelled.`
+        );
+        return;
+      }
+
       if (att.checked_in) {
         playFeedbackChime('warning', soundMuted);
         if (showBanner) {
@@ -515,12 +575,24 @@ export function AttendancePassManager() {
       }
 
       const nowIso = new Date().toISOString();
-      const [attUpdate, logInsert] = await Promise.all([
-        supabase
-          .from('registration_attendees')
-          .update({ checked_in: true, checked_in_at: nowIso })
-          .eq('id', att.id),
-        supabase.from('attendance_logs').insert({
+
+      // Step 1: Update attendee check-in status and verify updated row
+      const { data: updRows, error: attErr } = await supabase
+        .from('registration_attendees')
+        .update({ checked_in: true, checked_in_at: nowIso })
+        .eq('id', att.id)
+        .select('id');
+
+      if (attErr || !updRows || updRows.length === 0) {
+        playFeedbackChime('error', soundMuted);
+        notify('error', attErr?.message || 'Check-in failed: unable to update delegate record.');
+        return;
+      }
+
+      // Step 2: Insert attendance log and return full row; rollback attendee on failure
+      const { data: insertedLog, error: logErr } = await supabase
+        .from('attendance_logs')
+        .insert({
           event_id: att.event_id,
           attendee_id: att.id,
           session_label: effectiveSessionLabel,
@@ -528,12 +600,17 @@ export function AttendancePassManager() {
           method,
           scanned_by: actor.id,
           recorded_at: nowIso,
-        }),
-      ]);
+        })
+        .select('*')
+        .single();
 
-      if (attUpdate.error || logInsert.error) {
+      if (logErr) {
+        await supabase
+          .from('registration_attendees')
+          .update({ checked_in: false, checked_in_at: null })
+          .eq('id', att.id);
         playFeedbackChime('error', soundMuted);
-        notify('error', (attUpdate.error || logInsert.error)?.message || 'Check-in failed.');
+        notify('error', logErr.message || 'Check-in failed while recording attendance log.');
         return;
       }
 
@@ -543,6 +620,9 @@ export function AttendancePassManager() {
           row.id === att.id ? { ...row, checked_in: true, checked_in_at: nowIso } : row
         )
       );
+      if (insertedLog) {
+        setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
+      }
 
       await logAudit(actor, {
         action: 'attendance.check_in',
@@ -568,14 +648,18 @@ export function AttendancePassManager() {
         });
       }
       notify('success', `Checked in ${att.full_name} (${effectiveSessionLabel}).`);
-      void loadData();
+      await loadData({ silent: true });
     },
-    [actor, effectiveSessionLabel, loadData, notify, soundMuted]
+    [actor, canCheckIn, effectiveSessionLabel, loadData, notify, soundMuted]
   );
 
   // Express Lookup (QR Code, 6-Digit PIN, Registration Code, Phone Number)
   const resolveAndProcessExpressCode = useCallback(
     async (rawInput: string, method: 'qr_scan' | 'manual') => {
+      if (!canCheckIn) {
+        notify('error', 'You do not have permission to perform delegate check-ins.');
+        return;
+      }
       const cleaned = rawInput.trim();
       if (!cleaned) return;
       const upper = cleaned.toUpperCase();
@@ -583,10 +667,9 @@ export function AttendancePassManager() {
 
       setGroupCandidates([]);
 
-      // Prefer active event pool, fall back to all attendees
-      const pool = scopedAttendees.length > 0 ? scopedAttendees : allEnrichedAttendees;
+      const pool = selectedEventId ? scopedAttendees : allEnrichedAttendees;
 
-      // 1. Exact QR ticket code match
+      // 1. Exact QR ticket code match (globally unique)
       const byQr =
         pool.find((a) => a.ticket_qr_code.toUpperCase() === upper) ??
         allEnrichedAttendees.find((a) => a.ticket_qr_code.toUpperCase() === upper);
@@ -595,14 +678,37 @@ export function AttendancePassManager() {
         return;
       }
 
-      // 2. Exact 6-digit Feature-Phone PIN match
+      // 2. Exact 6-digit Feature-Phone PIN match (with cross-event collision disambiguation)
       if (/^\d{6}$/.test(digits)) {
-        const byPin =
-          pool.find((a) => a.checkin_pin === digits) ??
-          allEnrichedAttendees.find((a) => a.checkin_pin === digits);
-        if (byPin) {
-          await performCheckIn(byPin, method);
+        const scopedPinMatches = pool.filter((a) => a.checkin_pin === digits);
+        if (scopedPinMatches.length === 1) {
+          await performCheckIn(scopedPinMatches[0], method);
           return;
+        }
+        if (scopedPinMatches.length > 1) {
+          setGroupCandidates(scopedPinMatches);
+          playFeedbackChime('warning', soundMuted);
+          setExpressBanner({
+            status: 'disambiguate',
+            title: `PIN ${digits} MATCHES ${scopedPinMatches.length} EVENTS`,
+            detail:
+              'Multiple events share this 6-digit PIN in All Events mode. Select the exact event and delegate below to check in.',
+          });
+          return;
+        }
+        if (selectedEventId) {
+          const crossEventMatches = allEnrichedAttendees.filter((a) => a.checkin_pin === digits);
+          if (crossEventMatches.length > 0) {
+            setGroupCandidates(crossEventMatches);
+            playFeedbackChime('warning', soundMuted);
+            setExpressBanner({
+              status: 'disambiguate',
+              title: `PIN ${digits} BELONGS TO ANOTHER EVENT`,
+              detail:
+                'No delegate in the active event desk matched this PIN. Confirm the exact event and delegate below if you intend to check them in.',
+            });
+            return;
+          }
         }
       }
 
@@ -615,7 +721,7 @@ export function AttendancePassManager() {
       if (byReg.length > 1) {
         setGroupCandidates(byReg);
         setExpressBanner({
-          status: 'already_checked_in',
+          status: 'disambiguate',
           title: `GROUP BOOKING ${upper} — ${byReg.length} DELEGATES`,
           detail: 'Select the arriving delegate below to check in or print their lanyard tag.',
         });
@@ -634,7 +740,7 @@ export function AttendancePassManager() {
         if (byPhone.length > 1) {
           setGroupCandidates(byPhone);
           setExpressBanner({
-            status: 'already_checked_in',
+            status: 'disambiguate',
             title: `${byPhone.length} MATCHING DELEGATES FOUND`,
             detail: `Multiple delegates match "${cleaned}". Select the arriving delegate below.`,
           });
@@ -650,27 +756,41 @@ export function AttendancePassManager() {
           'No delegate matched that QR code, 6-digit PIN, registration code, or phone number. Check the selected event or use the live quick-search list below.',
       });
     },
-    [allEnrichedAttendees, performCheckIn, scopedAttendees, soundMuted]
+    [allEnrichedAttendees, canCheckIn, notify, performCheckIn, scopedAttendees, selectedEventId, soundMuted]
   );
 
   const handleQrDecoded = useCallback(
     async (decodedText: string) => {
       const normalized = decodedText.trim();
       if (!normalized) return;
+      const key = normalized.toUpperCase();
       const now = Date.now();
-      if (
-        lastScanRef.current.value === normalized &&
-        now - lastScanRef.current.ts < 3500
-      ) {
+      const prevTs = lastScanMapRef.current.get(key) ?? 0;
+      if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
         return;
       }
-      lastScanRef.current = { value: normalized, ts: now };
-      await resolveAndProcessExpressCode(normalized, 'qr_scan');
+      lastScanMapRef.current.set(key, now);
+      inFlightScanRef.current.add(key);
+      try {
+        await resolveAndProcessExpressCode(normalized, 'qr_scan');
+      } finally {
+        inFlightScanRef.current.delete(key);
+      }
     },
     [resolveAndProcessExpressCode]
   );
 
+  // Store latest QR decode handler in a ref so Html5Qrcode.start() never invokes stale closures
+  const handleQrDecodedRef = useRef(handleQrDecoded);
+  useEffect(() => {
+    handleQrDecodedRef.current = handleQrDecoded;
+  }, [handleQrDecoded]);
+
   const startCamera = async () => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to activate the QR scanner.');
+      return;
+    }
     setCameraError(null);
     try {
       await stopCamera();
@@ -682,7 +802,7 @@ export function AttendancePassManager() {
         { facingMode: 'environment' },
         { fps: 10, qrbox: { width: 220, height: 220 } },
         (decodedText) => {
-          void handleQrDecoded(decodedText);
+          void handleQrDecodedRef.current(decodedText);
         },
         () => {
           // Ignore per-frame decode misses
@@ -725,18 +845,30 @@ export function AttendancePassManager() {
       .slice(0, 6);
   }, [expressQuery, groupCandidates, scopedAttendees]);
 
-  // Undo Check-In (<ConfirmDialog>)
+  // Undo Check-In (<ConfirmDialog>) — Sequential, Atomic, Clears Stale Banner
   const handleConfirmUndoCheckIn = async () => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to revert check-ins.');
+      return;
+    }
     if (!undoTarget) return;
     setUndoing(true);
     try {
       const nowIso = new Date().toISOString();
-      const [updRes, logRes] = await Promise.all([
-        supabase
-          .from('registration_attendees')
-          .update({ checked_in: false, checked_in_at: null })
-          .eq('id', undoTarget.id),
-        supabase.from('attendance_logs').insert({
+      const prevCheckedInAt = undoTarget.checked_in_at;
+
+      const { data: updRows, error: updErr } = await supabase
+        .from('registration_attendees')
+        .update({ checked_in: false, checked_in_at: null })
+        .eq('id', undoTarget.id)
+        .select('id');
+      if (updErr || !updRows || updRows.length === 0) {
+        throw new Error(updErr?.message || 'Unable to revert delegate check-in status.');
+      }
+
+      const { data: insertedLog, error: logErr } = await supabase
+        .from('attendance_logs')
+        .insert({
           event_id: undoTarget.event_id,
           attendee_id: undoTarget.id,
           session_label: effectiveSessionLabel,
@@ -744,11 +876,31 @@ export function AttendancePassManager() {
           method: 'manual',
           scanned_by: actor.id,
           recorded_at: nowIso,
-        }),
-      ]);
-      if (updRes.error || logRes.error) {
-        throw new Error((updRes.error || logRes.error)?.message || 'Unable to undo check-in.');
+        })
+        .select('*')
+        .single();
+
+      if (logErr) {
+        // Rollback attendee checked_in state if log insert fails
+        await supabase
+          .from('registration_attendees')
+          .update({ checked_in: true, checked_in_at: prevCheckedInAt })
+          .eq('id', undoTarget.id);
+        throw new Error(logErr.message || 'Unable to record check-out log.');
       }
+
+      setAttendees((prev) =>
+        prev.map((row) =>
+          row.id === undoTarget.id ? { ...row, checked_in: false, checked_in_at: null } : row
+        )
+      );
+      if (insertedLog) {
+        setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
+      }
+
+      // Clear stale express banner if it references the reverted delegate
+      setExpressBanner((prev) => (prev?.attendee?.id === undoTarget.id ? null : prev));
+
       await logAudit(actor, {
         action: 'attendance.undo_check_in',
         entityType: 'registration_attendees',
@@ -758,7 +910,7 @@ export function AttendancePassManager() {
       });
       notify('success', `Reverted check-in for ${undoTarget.full_name}.`);
       setUndoTarget(null);
-      await loadData();
+      await loadData({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to undo check-in.');
     } finally {
@@ -768,6 +920,10 @@ export function AttendancePassManager() {
 
   // Send Feature-Phone SMS Pass + 6-Digit PIN
   const handleSendSmsPass = async (att: EnrichedAttendee) => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to dispatch SMS passes.');
+      return;
+    }
     if (!att.phone) {
       notify('error', `${att.full_name} has no phone number on record.`);
       return;
@@ -814,22 +970,41 @@ export function AttendancePassManager() {
     }
   };
 
-  // Bulk Check-In
+  // Bulk Check-In (Sequential, Atomic, Blocks Cancelled Delegates)
   const handleBulkCheckIn = async (rows: EnrichedAttendee[], clearSelection: () => void) => {
-    const unchecked = rows.filter((r) => !r.checked_in);
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to perform bulk check-ins.');
+      return;
+    }
+    const cancelledCount = rows.filter((r) => r.registration_status === 'cancelled').length;
+    const unchecked = rows.filter((r) => !r.checked_in && r.registration_status !== 'cancelled');
     if (unchecked.length === 0) {
-      notify('info', 'All selected delegates are already checked in.');
+      notify(
+        cancelledCount > 0 ? 'error' : 'info',
+        cancelledCount > 0
+          ? `Blocked: ${cancelledCount} selected delegate(s) have cancelled registrations.`
+          : 'All selected delegates are already checked in.'
+      );
       clearSelection();
       return;
     }
     const nowIso = new Date().toISOString();
     const ids = unchecked.map((r) => r.id);
-    const [updRes, logRes] = await Promise.all([
-      supabase
-        .from('registration_attendees')
-        .update({ checked_in: true, checked_in_at: nowIso })
-        .in('id', ids),
-      supabase.from('attendance_logs').insert(
+
+    const { data: updRows, error: updErr } = await supabase
+      .from('registration_attendees')
+      .update({ checked_in: true, checked_in_at: nowIso })
+      .in('id', ids)
+      .select('id');
+
+    if (updErr || !updRows || updRows.length === 0) {
+      notify('error', updErr?.message || 'Bulk check-in failed.');
+      return;
+    }
+
+    const { data: insertedLogs, error: logErr } = await supabase
+      .from('attendance_logs')
+      .insert(
         unchecked.map((att) => ({
           event_id: att.event_id,
           attendee_id: att.id,
@@ -839,28 +1014,49 @@ export function AttendancePassManager() {
           scanned_by: actor.id,
           recorded_at: nowIso,
         }))
-      ),
-    ]);
+      )
+      .select('*');
 
-    if (updRes.error || logRes.error) {
-      notify('error', (updRes.error || logRes.error)?.message || 'Bulk check-in failed.');
+    if (logErr) {
+      await supabase
+        .from('registration_attendees')
+        .update({ checked_in: false, checked_in_at: null })
+        .in('id', ids);
+      notify('error', logErr.message || 'Bulk check-in failed while recording attendance logs.');
       return;
+    }
+
+    const idSet = new Set(ids);
+    setAttendees((prev) =>
+      prev.map((row) => (idSet.has(row.id) ? { ...row, checked_in: true, checked_in_at: nowIso } : row))
+    );
+    if (insertedLogs && insertedLogs.length > 0) {
+      setAttendanceLogs((prev) => [...(insertedLogs as AttendanceLogRow[]), ...prev]);
     }
 
     await logAudit(actor, {
       action: 'attendance.bulk_check_in',
       entityType: 'registration_attendees',
       summary: `Bulk checked in ${unchecked.length} delegates for ${effectiveSessionLabel}`,
-      metadata: { count: unchecked.length, session_label: effectiveSessionLabel, ids },
+      metadata: { count: unchecked.length, skipped_cancelled: cancelledCount, session_label: effectiveSessionLabel, ids },
     });
     playFeedbackChime('success', soundMuted);
-    notify('success', `Checked in ${unchecked.length} delegate${unchecked.length === 1 ? '' : 's'}.`);
+    notify(
+      'success',
+      `Checked in ${unchecked.length} delegate${unchecked.length === 1 ? '' : 's'}${
+        cancelledCount > 0 ? ` (${cancelledCount} cancelled skipped)` : ''
+      }.`
+    );
     clearSelection();
-    await loadData();
+    await loadData({ silent: true });
   };
 
   // Bulk Mark Badges Printed
   const handleMarkBadgesPrinted = async (rows: EnrichedAttendee[], clearSelection?: () => void) => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to update badge print status.');
+      return;
+    }
     const unprinted = rows.filter((r) => !r.badge_printed);
     if (unprinted.length === 0) {
       notify('info', 'All targeted delegates are already marked as printed.');
@@ -885,7 +1081,7 @@ export function AttendancePassManager() {
       });
       notify('success', `Marked ${unprinted.length} badge${unprinted.length === 1 ? '' : 's'} as printed.`);
       clearSelection?.();
-      await loadData();
+      await loadData({ silent: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to mark badges printed.');
     } finally {
@@ -896,6 +1092,10 @@ export function AttendancePassManager() {
 
   // Prepare Physical Tag Sheet Preview & Print
   const openBatchPrintTags = async (rows: EnrichedAttendee[]) => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to print delegate tags.');
+      return;
+    }
     if (rows.length === 0) {
       notify('info', 'No delegates available to print.');
       return;
@@ -916,21 +1116,32 @@ export function AttendancePassManager() {
   };
 
   const handlePrintNow = async () => {
+    if (!canCheckIn) {
+      notify('error', 'You do not have permission to print delegate tags.');
+      return;
+    }
     if (printAttendees.length === 0) return;
     window.print();
     const nowIso = new Date().toISOString();
     const ids = printAttendees.map((a) => a.id);
-    await supabase
+    const { error: printErr } = await supabase
       .from('registration_attendees')
       .update({ badge_printed: true, badge_printed_at: nowIso })
       .in('id', ids);
+    if (printErr) {
+      notify(
+        'error',
+        `Print dialog opened, but failed to mark ${ids.length} tag(s) as printed: ${printErr.message}`
+      );
+      return;
+    }
     await logAudit(actor, {
       action: 'attendance.print_tags',
       entityType: 'registration_attendees',
       summary: `Printed ${printAttendees.length} physical lanyard tag(s) (${activeBadgeTemplate.name})`,
       metadata: { count: printAttendees.length, template_id: activeBadgeTemplate.id },
     });
-    await loadData();
+    await loadData({ silent: true });
   };
 
   const copySnippet = async (key: string, text: string, label: string) => {
@@ -1011,11 +1222,15 @@ export function AttendancePassManager() {
         `${a.checked_in ? 'Checked In' : 'Pending'} | ${a.badge_printed ? 'Printed' : 'Unprinted'} | ${formatStatusLabel(a.payment_status)}`,
       render: (a) => (
         <div className="flex flex-wrap items-center gap-1 max-w-[190px]">
-          <AdminStatusPill
-            label={a.checked_in ? 'Checked In' : 'Awaiting'}
-            tone={a.checked_in ? 'emerald' : 'amber'}
-            dot={a.checked_in}
-          />
+          {a.registration_status === 'cancelled' ? (
+            <AdminStatusPill label="Cancelled" tone="rose" />
+          ) : (
+            <AdminStatusPill
+              label={a.checked_in ? 'Checked In' : 'Awaiting'}
+              tone={a.checked_in ? 'emerald' : 'amber'}
+              dot={a.checked_in}
+            />
+          )}
           <AdminStatusPill
             label={a.badge_printed ? 'Tag Printed' : 'Unprinted'}
             tone={a.badge_printed ? 'sky' : 'slate'}
@@ -1032,48 +1247,58 @@ export function AttendancePassManager() {
       label: 'Actions',
       align: 'right',
       className: 'px-3',
-      render: (a) => (
-        <div className="inline-flex items-center justify-end gap-1">
-          {a.checked_in ? (
+      render: (a) => {
+        const isCancelled = a.registration_status === 'cancelled';
+        return (
+          <div className="inline-flex items-center justify-end gap-1">
+            {canCheckIn &&
+              (isCancelled ? (
+                <span className="inline-flex items-center min-h-[44px] px-2.5 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg">
+                  Cancelled
+                </span>
+              ) : a.checked_in ? (
+                <button
+                  type="button"
+                  onClick={() => setUndoTarget(a)}
+                  className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Undo
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void performCheckIn(a, 'manual', { showBanner: false })}
+                  className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <UserCheck className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Check In
+                </button>
+              ))}
+            {canCheckIn && !isCancelled && (
+              <button
+                type="button"
+                disabled={sendingSmsId === a.id || !a.phone}
+                onClick={() => void handleSendSmsPass(a)}
+                aria-label={`Send SMS Pass and PIN to ${a.full_name}`}
+                title={a.phone ? `Send SMS Pass + PIN to ${a.phone}` : 'No phone number available'}
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 disabled:opacity-45 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <MessageSquare className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setUndoTarget(a)}
-              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              onClick={() => setViewPassAttendee(a)}
+              aria-label={`View event pass and PIN for ${a.full_name}`}
+              title="View Pass, PIN & Print Tag"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
-              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Undo
+              <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void performCheckIn(a, 'manual', { showBanner: false })}
-              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              <UserCheck className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Check In
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={sendingSmsId === a.id || !a.phone}
-            onClick={() => void handleSendSmsPass(a)}
-            aria-label={`Send SMS Pass and PIN to ${a.full_name}`}
-            title={a.phone ? `Send SMS Pass + PIN to ${a.phone}` : 'No phone number available'}
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 disabled:opacity-45 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <MessageSquare className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewPassAttendee(a)}
-            aria-label={`View event pass and PIN for ${a.full_name}`}
-            title="View Pass, PIN & Print Tag"
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
-        </div>
-      ),
+          </div>
+        );
+      },
     },
   ];
 
@@ -1173,7 +1398,7 @@ export function AttendancePassManager() {
       align: 'right',
       className: 'px-3',
       render: (l) =>
-        l.attendee_row && l.attendee_checked_in && l.action === 'check_in' ? (
+        canCheckIn && l.attendee_row && l.attendee_checked_in && l.action === 'check_in' ? (
           <button
             type="button"
             onClick={() => setUndoTarget(l.attendee_row)}
@@ -1207,6 +1432,8 @@ export function AttendancePassManager() {
     return `TSL Event Pass: ${viewPassAttendee.event_title} (${dateStr}, ${venueStr}). Reg: ${viewPassAttendee.registration_code} | Check-In PIN: ${viewPassAttendee.checkin_pin}. Present this PIN or your name at the front desk.`;
   }, [viewPassAttendee, eventMap]);
 
+  const badgePrintDim = getBadgePrintDimensions(activeBadgeTemplate);
+
   return (
     <div className="space-y-6">
       <div className="no-print space-y-6">
@@ -1214,6 +1441,9 @@ export function AttendancePassManager() {
           eyebrow="Events & Front-Desk Operations"
           title="Event Passes & Attendance"
           description="Check in delegates by QR scan, 6-digit feature-phone PIN, or phone number, dispatch SMS passes, print physical lanyard tags, and export session attendance registers."
+          badge={
+            !canCheckIn ? <AdminStatusPill label="Read-Only Access" tone="slate" /> : undefined
+          }
           breadcrumbs={[
             { label: 'Overview', to: '/admin' },
             { label: 'Events', to: '/admin/events' },
@@ -1229,13 +1459,15 @@ export function AttendancePassManager() {
                 <RefreshCw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                 Refresh
               </button>
-              <Link
-                to={kioskHref}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#024526] hover:bg-[#0C6460] rounded-lg shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-              >
-                <Maximize2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Launch Full-Screen Kiosk
-              </Link>
+              {canCheckIn && (
+                <Link
+                  to={kioskHref}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#024526] hover:bg-[#0C6460] rounded-lg shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <Maximize2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Launch Full-Screen Kiosk
+                </Link>
+              )}
             </>
           }
         />
@@ -1255,6 +1487,7 @@ export function AttendancePassManager() {
                 value={selectedEventId}
                 onChange={(e) => {
                   const val = e.target.value;
+                  hasInitializedEventRef.current = true;
                   setSelectedEventId(val);
                   setSearchParams((prev) => {
                     const next = new URLSearchParams(prev);
@@ -1468,8 +1701,9 @@ export function AttendancePassManager() {
                   predicate: (a, v) => a.payment_status === v,
                 },
               ]}
+              enableSelection={canCheckIn}
               csvFilename="tsl-event-attendance-passes.csv"
-              bulkActions={passBulkActions}
+              bulkActions={canCheckIn ? passBulkActions : undefined}
               emptyTitle="No delegate passes found"
               emptyDescription="No registered attendees match your selected event or filters."
             />
@@ -1479,6 +1713,14 @@ export function AttendancePassManager() {
         {/* TAB 2: QR SCANNER & EXPRESS CHECK-IN */}
         {activeTab === 'scanner' && (
           <div role="tabpanel" aria-labelledby={`${fid}-tab-scanner`} className="space-y-5">
+            {!canCheckIn && (
+              <div
+                role="status"
+                className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700"
+              >
+                You have read-only access to the attendance desk. Live QR scanning and delegate check-in require the <code className="font-mono">events.checkin</code> permission.
+              </div>
+            )}
             {expressBanner && (
               <div
                 role="status"
@@ -1486,9 +1728,10 @@ export function AttendancePassManager() {
                 className={`rounded-xl border-2 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 ${
                   expressBanner.status === 'checked_in'
                     ? 'bg-emerald-50 border-emerald-600 text-emerald-950'
-                    : expressBanner.status === 'already_checked_in'
+                    : expressBanner.status === 'already_checked_in' ||
+                        expressBanner.status === 'disambiguate'
                       ? 'bg-amber-50 border-amber-500 text-amber-950'
-                      : 'bg-rose-50 border-rose-500 text-rose-950'
+                      : 'bg-rose-50 border-rose-600 text-rose-950'
                 }`}
               >
                 <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -1498,7 +1741,8 @@ export function AttendancePassManager() {
                       strokeWidth={1.75}
                       aria-hidden="true"
                     />
-                  ) : expressBanner.status === 'already_checked_in' ? (
+                  ) : expressBanner.status === 'already_checked_in' ||
+                    expressBanner.status === 'disambiguate' ? (
                     <KeyRound
                       className="w-7 h-7 text-amber-700 shrink-0 mt-0.5"
                       strokeWidth={1.75}
@@ -1516,28 +1760,30 @@ export function AttendancePassManager() {
                     <p className="text-sm opacity-90 mt-0.5">{expressBanner.detail}</p>
                   </div>
                 </div>
-                {expressBanner.attendee && (
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void openBatchPrintTags([expressBanner.attendee!])}
-                      className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#0C6460] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                    >
-                      <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      Print Physical Tag
-                    </button>
-                    {expressBanner.status === 'already_checked_in' && (
+                {expressBanner.attendee &&
+                  expressBanner.status !== 'cancelled' &&
+                  canCheckIn && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setUndoTarget(expressBanner.attendee!)}
-                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-amber-950 bg-white border border-amber-400 rounded-lg hover:bg-amber-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        onClick={() => void openBatchPrintTags([expressBanner.attendee!])}
+                        className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#0C6460] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       >
-                        <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        Undo Check-In
+                        <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        Print Physical Tag
                       </button>
-                    )}
-                  </div>
-                )}
+                      {expressBanner.status === 'already_checked_in' && (
+                        <button
+                          type="button"
+                          onClick={() => setUndoTarget(expressBanner.attendee!)}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-amber-950 bg-white border border-amber-400 rounded-lg hover:bg-amber-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Undo Check-In
+                        </button>
+                      )}
+                    </div>
+                  )}
               </div>
             )}
 
@@ -1548,27 +1794,29 @@ export function AttendancePassManager() {
                 title="Live Camera QR Scanner"
                 description="Scan delegate confirmation emails, mobile passes, or printed lanyard QR codes."
                 actions={
-                  <button
-                    type="button"
-                    onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
-                    className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                      cameraActive
-                        ? 'text-rose-800 bg-rose-50 border border-rose-300 hover:bg-rose-100'
-                        : 'text-white bg-[#0C6460] hover:bg-[#094F4C]'
-                    }`}
-                  >
-                    {cameraActive ? (
-                      <>
-                        <CameraOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        Stop Camera
-                      </>
-                    ) : (
-                      <>
-                        <Camera className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        Start Camera
-                      </>
-                    )}
-                  </button>
+                  canCheckIn ? (
+                    <button
+                      type="button"
+                      onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
+                      className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                        cameraActive
+                          ? 'text-rose-800 bg-rose-50 border border-rose-300 hover:bg-rose-100'
+                          : 'text-white bg-[#0C6460] hover:bg-[#094F4C]'
+                      }`}
+                    >
+                      {cameraActive ? (
+                        <>
+                          <CameraOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Stop Camera
+                        </>
+                      ) : (
+                        <>
+                          <Camera className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Start Camera
+                        </>
+                      )}
+                    </button>
+                  ) : undefined
                 }
               >
                 <div className="space-y-3">
@@ -1622,76 +1870,100 @@ export function AttendancePassManager() {
                         type="text"
                         autoComplete="off"
                         spellCheck={false}
+                        disabled={!canCheckIn}
                         value={expressQuery}
                         onChange={(e) => setExpressQuery(e.target.value)}
-                        placeholder="Scan QR, enter 6-digit PIN (e.g. 482910), +233 phone, or reg code…"
-                        className="w-full min-h-[48px] pl-10 pr-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        placeholder={
+                          canCheckIn
+                            ? 'Scan QR, enter 6-digit PIN (e.g. 482910), +233 phone, or reg code…'
+                            : 'Check-in permission required…'
+                        }
+                        className="w-full min-h-[48px] pl-10 pr-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       />
                     </div>
                     <button
                       type="submit"
-                      className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      disabled={!canCheckIn}
+                      className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                     >
                       <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                       Check In
                     </button>
                   </div>
 
-                  {/* Instant Delegate Match Cards */}
+                  {/* Instant Delegate Match Cards (including Cross-Event PIN Disambiguation) */}
                   {expressQuickMatches.length > 0 ? (
                     <div className="space-y-2">
                       <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
                         Matching Delegates ({expressQuickMatches.length})
                       </p>
                       <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
-                        {expressQuickMatches.map((att) => (
-                          <div
-                            key={att.id}
-                            className="p-3 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <p className="text-sm font-bold text-slate-900">{att.full_name}</p>
-                                <span
-                                  className="inline-flex items-center px-2 py-0.5 rounded bg-[#EFFDFC] border border-[#0C6460]/25 font-mono text-xs font-bold text-[#024526] tabular-nums"
-                                  translate="no"
-                                >
-                                  PIN {att.checkin_pin}
-                                </span>
-                                <AdminStatusPill
-                                  label={att.checked_in ? 'Checked In' : 'Awaiting'}
-                                  tone={att.checked_in ? 'emerald' : 'amber'}
-                                />
+                        {expressQuickMatches.map((att) => {
+                          const isCancelled = att.registration_status === 'cancelled';
+                          return (
+                            <div
+                              key={att.id}
+                              className="p-3 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="text-sm font-bold text-slate-900">{att.full_name}</p>
+                                  <span
+                                    className="inline-flex items-center px-2 py-0.5 rounded bg-[#EFFDFC] border border-[#0C6460]/25 font-mono text-xs font-bold text-[#024526] tabular-nums"
+                                    translate="no"
+                                  >
+                                    PIN {att.checkin_pin}
+                                  </span>
+                                  {isCancelled ? (
+                                    <AdminStatusPill label="Cancelled" tone="rose" />
+                                  ) : (
+                                    <AdminStatusPill
+                                      label={att.checked_in ? 'Checked In' : 'Awaiting'}
+                                      tone={att.checked_in ? 'emerald' : 'amber'}
+                                    />
+                                  )}
+                                </div>
+                                <p className="text-xs font-semibold text-[#0C6460] mt-0.5 truncate">
+                                  {att.event_title}
+                                </p>
+                                <p className="text-xs text-slate-600 mt-0.5">
+                                  {att.organization || 'Individual'} · {att.phone || 'No phone'} ·{' '}
+                                  <span className="font-mono" translate="no">
+                                    {att.registration_code}
+                                  </span>
+                                </p>
                               </div>
-                              <p className="text-xs text-slate-600 mt-0.5">
-                                {att.organization || 'Individual'} · {att.phone || 'No phone'} ·{' '}
-                                <span className="font-mono" translate="no">
-                                  {att.registration_code}
-                                </span>
-                              </p>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isCancelled ? (
+                                  <span className="inline-flex items-center min-h-[44px] px-3 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg">
+                                    Check-In Blocked
+                                  </span>
+                                ) : canCheckIn ? (
+                                  <>
+                                    {!att.checked_in && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void performCheckIn(att, 'manual')}
+                                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                      >
+                                        <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                        Check In
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void openBatchPrintTags([att])}
+                                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                    >
+                                      <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                      Print Tag
+                                    </button>
+                                  </>
+                                ) : null}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {!att.checked_in && (
-                                <button
-                                  type="button"
-                                  onClick={() => void performCheckIn(att, 'manual')}
-                                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                                >
-                                  <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                                  Check In
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => void openBatchPrintTags([att])}
-                                className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                              >
-                                <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                                Print Tag
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   ) : (
@@ -1773,60 +2045,71 @@ export function AttendancePassManager() {
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 space-y-2.5">
-                  <button
-                    type="button"
-                    disabled={unprintedAttendees.length === 0}
-                    onClick={() => void openBatchPrintTags(unprintedAttendees)}
-                    className="w-full inline-flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      Print All Unprinted Tags
-                    </span>
-                    <span className="font-mono text-xs bg-white/15 px-2 py-0.5 rounded tabular-nums">
-                      {formatNumber(unprintedAttendees.length)}
-                    </span>
-                  </button>
+                  {!canCheckIn ? (
+                    <div
+                      role="status"
+                      className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700"
+                    >
+                      Printing physical tags and marking badges printed requires the <code className="font-mono">events.checkin</code> permission.
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={unprintedAttendees.length === 0}
+                        onClick={() => void openBatchPrintTags(unprintedAttendees)}
+                        className="w-full inline-flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Print All Unprinted Tags
+                        </span>
+                        <span className="font-mono text-xs bg-white/15 px-2 py-0.5 rounded tabular-nums">
+                          {formatNumber(unprintedAttendees.length)}
+                        </span>
+                      </button>
 
-                  <button
-                    type="button"
-                    disabled={checkedInAttendees.length === 0}
-                    onClick={() => void openBatchPrintTags(checkedInAttendees)}
-                    className="w-full inline-flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      Print All Checked-In Tags
-                    </span>
-                    <span className="font-mono text-xs bg-white px-2 py-0.5 rounded border border-[#0C6460]/20 tabular-nums">
-                      {formatNumber(checkedInAttendees.length)}
-                    </span>
-                  </button>
+                      <button
+                        type="button"
+                        disabled={checkedInAttendees.length === 0}
+                        onClick={() => void openBatchPrintTags(checkedInAttendees)}
+                        className="w-full inline-flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Print All Checked-In Tags
+                        </span>
+                        <span className="font-mono text-xs bg-white px-2 py-0.5 rounded border border-[#0C6460]/20 tabular-nums">
+                          {formatNumber(checkedInAttendees.length)}
+                        </span>
+                      </button>
 
-                  <button
-                    type="button"
-                    disabled={scopedAttendees.length === 0}
-                    onClick={() => void openBatchPrintTags(scopedAttendees)}
-                    className="w-full inline-flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <IdCard className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      Print All Event Tags
-                    </span>
-                    <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded tabular-nums">
-                      {formatNumber(scopedAttendees.length)}
-                    </span>
-                  </button>
+                      <button
+                        type="button"
+                        disabled={scopedAttendees.length === 0}
+                        onClick={() => void openBatchPrintTags(scopedAttendees)}
+                        className="w-full inline-flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <IdCard className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Print All Event Tags
+                        </span>
+                        <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded tabular-nums">
+                          {formatNumber(scopedAttendees.length)}
+                        </span>
+                      </button>
 
-                  <button
-                    type="button"
-                    disabled={unprintedAttendees.length === 0 || markingPrinted}
-                    onClick={() => setMarkAllPrintedConfirmOpen(true)}
-                    className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Batch Mark Unprinted Tags as Printed ({formatNumber(unprintedAttendees.length)})
-                  </button>
+                      <button
+                        type="button"
+                        disabled={unprintedAttendees.length === 0 || markingPrinted}
+                        onClick={() => setMarkAllPrintedConfirmOpen(true)}
+                        className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        Batch Mark Unprinted Tags as Printed ({formatNumber(unprintedAttendees.length)})
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2 text-xs text-slate-600">
@@ -1926,11 +2209,26 @@ export function AttendancePassManager() {
         )}
       </div>
 
-      {/* PRINT-ONLY PHYSICAL LANYARD BADGE SHEET */}
+      {/* PRINT-ONLY PHYSICAL LANYARD BADGE SHEET (honors orientation & mm dimensions) */}
       {printAttendees.length > 0 && (
-        <div className="hidden print:grid print-badge-sheet">
+        <div
+          className="hidden print:grid print-badge-sheet"
+          style={{
+            gridTemplateColumns:
+              badgePrintDim.widthMm * 2 + 8 <= 194
+                ? `repeat(2, ${badgePrintDim.widthMm}mm)`
+                : `repeat(1, ${badgePrintDim.widthMm}mm)`,
+          }}
+        >
           {printAttendees.map((att) => (
-            <div key={att.id} className="print-badge-card">
+            <div
+              key={att.id}
+              className="print-badge-card"
+              style={{
+                inlineSize: `${badgePrintDim.widthMm}mm`,
+                blockSize: `${badgePrintDim.heightMm}mm`,
+              }}
+            >
               <LanyardTagCard
                 template={activeBadgeTemplate}
                 fullName={att.full_name}
@@ -1968,27 +2266,31 @@ export function AttendancePassManager() {
               >
                 Close
               </button>
-              <button
-                type="button"
-                disabled={!viewPassAttendee.phone || sendingSmsId === viewPassAttendee.id}
-                onClick={() => void handleSendSmsPass(viewPassAttendee)}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 disabled:opacity-50 rounded-lg"
-              >
-                <MessageSquare className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                {sendingSmsId === viewPassAttendee.id ? 'Sending…' : 'Send SMS Pass + PIN'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = viewPassAttendee;
-                  setViewPassAttendee(null);
-                  void openBatchPrintTags([target]);
-                }}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
-              >
-                <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Print Physical Tag
-              </button>
+              {canCheckIn && viewPassAttendee.registration_status !== 'cancelled' && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!viewPassAttendee.phone || sendingSmsId === viewPassAttendee.id}
+                    onClick={() => void handleSendSmsPass(viewPassAttendee)}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 disabled:opacity-50 rounded-lg"
+                  >
+                    <MessageSquare className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {sendingSmsId === viewPassAttendee.id ? 'Sending…' : 'Send SMS Pass + PIN'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = viewPassAttendee;
+                      setViewPassAttendee(null);
+                      void openBatchPrintTags([target]);
+                    }}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
+                  >
+                    <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Print Physical Tag
+                  </button>
+                </>
+              )}
             </>
           ) : undefined
         }
@@ -2215,11 +2517,11 @@ function LanyardTagCard({
     >
       {/* Lanyard slot + Header */}
       <div
-        className="px-4 py-3 flex flex-col items-center text-center"
+        className={`px-4 ${isLandscape ? 'py-2' : 'py-3'} flex flex-col items-center text-center`}
         style={{ backgroundColor: primaryBg, color: primaryInk }}
       >
         <div
-          className="w-12 h-2 rounded-full mb-2"
+          className="w-12 h-2 rounded-full mb-1.5"
           style={{
             backgroundColor:
               primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)',
@@ -2232,7 +2534,7 @@ function LanyardTagCard({
             alt="TSL Sustainability"
             width={96}
             height={28}
-            className="h-7 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
+            className="h-6 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
           />
         ) : (
           <p className="text-[11px] font-bold tracking-widest uppercase">
@@ -2243,20 +2545,32 @@ function LanyardTagCard({
       </div>
 
       {/* Delegate Identity + QR + 6-Digit Feature-Phone PIN */}
-      <div className="px-4 py-2.5 flex-1 flex flex-col items-center justify-center text-center gap-1">
-        <p className="text-base font-bold text-slate-900 leading-tight">{fullName}</p>
-        {jobTitle && <p className="text-[11px] font-medium text-slate-600">{jobTitle}</p>}
-        {template.show_organization && organization && (
-          <p className="text-xs font-semibold text-[#0C6460]">{organization}</p>
-        )}
-        <div className="mt-1.5 flex items-center justify-center gap-2.5">
+      <div
+        className={`px-4 flex-1 flex ${
+          isLandscape
+            ? 'flex-row items-center justify-between text-left gap-3 py-2'
+            : 'flex-col items-center justify-center text-center gap-1 py-2.5'
+        }`}
+      >
+        <div className={isLandscape ? 'min-w-0 flex-1 space-y-0.5' : 'space-y-0.5'}>
+          <p className="text-base font-bold text-slate-900 leading-tight">{fullName}</p>
+          {jobTitle && <p className="text-[11px] font-medium text-slate-600">{jobTitle}</p>}
+          {template.show_organization && organization && (
+            <p className="text-xs font-semibold text-[#0C6460]">{organization}</p>
+          )}
+        </div>
+        <div
+          className={`${isLandscape ? 'shrink-0' : 'mt-1.5'} flex items-center justify-center gap-2.5`}
+        >
           {template.show_qr && qrDataUrl && (
             <img
               src={qrDataUrl}
               alt={`Check-in QR code for ${fullName}`}
-              width={78}
-              height={78}
-              className="w-[78px] h-[78px] border border-slate-200 rounded p-0.5 bg-white shrink-0"
+              width={isLandscape ? 64 : 78}
+              height={isLandscape ? 64 : 78}
+              className={`${
+                isLandscape ? 'w-[64px] h-[64px]' : 'w-[78px] h-[78px]'
+              } border border-slate-200 rounded p-0.5 bg-white shrink-0`}
             />
           )}
           <div className="text-left">

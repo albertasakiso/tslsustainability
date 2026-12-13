@@ -49,6 +49,7 @@ export function AccessibilityStatementPage() {
 
   async function handleFeedbackSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     setGuardError(null);
     const nextErrors: { pageUrl?: string; message?: string } = {};
@@ -303,7 +304,7 @@ export function AccessibilityStatementPage() {
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <a
                       href={`mailto:${email}?subject=Accessibility%20Feedback`}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0C6460] hover:underline"
+                      className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-[#0C6460] hover:underline"
                     >
                       <Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                       Or email {email}
@@ -323,13 +324,13 @@ export function AccessibilityStatementPage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-6 text-sm font-semibold text-[#0C6460]">
-              <Link to="/privacy" className="hover:underline">
+              <Link to="/privacy" className="inline-flex min-h-11 items-center hover:underline">
                 Privacy Policy
               </Link>
-              <Link to="/cookies" className="hover:underline">
+              <Link to="/cookies" className="inline-flex min-h-11 items-center hover:underline">
                 Cookie Policy
               </Link>
-              <Link to="/contact" className="hover:underline">
+              <Link to="/contact" className="inline-flex min-h-11 items-center hover:underline">
                 Contact Desk
               </Link>
             </div>

@@ -487,6 +487,7 @@ export function CmsManager() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingNavigation, setSavingNavigation] = useState(false);
   const [settingsRow, setSettingsRow] = useState<SiteSettingsRow | null>(null);
+  const [settingsLoadError, setSettingsLoadError] = useState(false);
   const [sections, setSections] = useState<CmsSectionRow[]>([]);
 
   // Site settings controlled state
@@ -548,7 +549,11 @@ export function CmsManager() {
           .order('sort_order', { ascending: true }),
       ]);
 
-      if (settingsRes.data) {
+      if (settingsRes.error) {
+        setSettingsLoadError(true);
+        notify('error', `Site settings: ${settingsRes.error.message}`);
+      } else if (settingsRes.data) {
+        setSettingsLoadError(false);
         const s = settingsRes.data;
         setSettingsRow(s);
         setOrgName(s.org_name || '');
@@ -596,12 +601,18 @@ export function CmsManager() {
         );
         setNavDirty(false);
       } else {
+        setSettingsLoadError(false);
+        setSettingsRow(null);
         setNavItemsDraft(getDefaultNavItemsDraft());
         setFooterColumnsDraft(getDefaultFooterColumnsDraft());
         setNavDirty(false);
       }
 
-      setSections(sectionsRes.data ?? []);
+      if (sectionsRes.error) {
+        notify('error', `Page sections: ${sectionsRes.error.message}`);
+      } else {
+        setSections(sectionsRes.data ?? []);
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to load CMS content.');
     } finally {
@@ -760,6 +771,14 @@ export function CmsManager() {
       cleanFooter.push({ title, links: cleanLinks });
     }
 
+    if (!settingsRow && settingsLoadError) {
+      notify(
+        'error',
+        'Site settings failed to load. Click Refresh before saving navigation changes.'
+      );
+      return;
+    }
+
     setSavingNavigation(true);
     try {
       const payload = {
@@ -839,6 +858,14 @@ export function CmsManager() {
         );
         return;
       }
+    }
+
+    if (!settingsRow && settingsLoadError) {
+      notify(
+        'error',
+        'Site settings failed to load. Click Refresh before saving global settings.'
+      );
+      return;
     }
 
     setSavingSettings(true);
@@ -949,6 +976,10 @@ export function CmsManager() {
   );
 
   const openCreateSection = () => {
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      return;
+    }
     const initial: SectionFormState = {
       ...EMPTY_SECTION,
       page_slug: activePageFilter !== 'all' ? activePageFilter : 'home',
@@ -977,6 +1008,10 @@ export function CmsManager() {
   };
 
   const openDuplicateSection = (row: CmsSectionRow) => {
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      return;
+    }
     const prettyJson = JSON.stringify(row.items ?? [], null, 2);
     const parsedStructured = tryParseStructuredItems(prettyJson);
     const uniqueKey = getUniqueSectionKey(row.page_slug, `${row.section_key}-copy`);
@@ -1006,6 +1041,10 @@ export function CmsManager() {
   };
 
   const openEditSection = (row: CmsSectionRow) => {
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      return;
+    }
     const prettyJson = JSON.stringify(row.items ?? [], null, 2);
     const parsedStructured = tryParseStructuredItems(prettyJson);
     setFormState({
@@ -1178,11 +1217,20 @@ export function CmsManager() {
   };
 
   const handleDeleteSection = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !canEdit) return;
     setDeleting(true);
     try {
-      const { error } = await supabase.from('cms_sections').delete().eq('id', deleteTarget.id);
+      const { data: deletedRows, error } = await supabase
+        .from('cms_sections')
+        .delete()
+        .eq('id', deleteTarget.id)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No CMS section was deleted. Your account may lack permission to delete CMS sections.'
+        );
+      }
       await logAudit(actor, {
         action: 'cms_section.delete',
         entityType: 'cms_sections',
@@ -1200,19 +1248,32 @@ export function CmsManager() {
   };
 
   const handleBulkDeleteSections = async () => {
-    if (!bulkDeleteState) return;
+    if (!bulkDeleteState || !canEdit) return;
     setDeleting(true);
     try {
       const ids = bulkDeleteState.rows.map((r) => r.id);
-      const { error } = await supabase.from('cms_sections').delete().in('id', ids);
+      const { data: deletedRows, error } = await supabase
+        .from('cms_sections')
+        .delete()
+        .in('id', ids)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        throw new Error(
+          'No CMS sections were deleted. Your account may lack permission to delete CMS sections.'
+        );
+      }
+      const deletedIds = deletedRows.map((r) => r.id);
       await logAudit(actor, {
         action: 'cms_section.bulk_delete',
         entityType: 'cms_sections',
-        summary: `Deleted ${ids.length} CMS section(s)`,
-        metadata: { count: ids.length, ids },
+        summary: `Deleted ${deletedIds.length} CMS section(s)`,
+        metadata: { count: deletedIds.length, ids: deletedIds },
       });
-      notify('success', `Deleted ${ids.length} CMS section${ids.length === 1 ? '' : 's'}.`);
+      notify(
+        'success',
+        `Deleted ${deletedIds.length} CMS section${deletedIds.length === 1 ? '' : 's'}.`
+      );
       bulkDeleteState.clear();
       setBulkDeleteState(null);
       await loadData();
@@ -1341,16 +1402,16 @@ export function CmsManager() {
       className: 'px-2.5',
       render: (row) => (
         <div className="inline-flex items-center gap-1 whitespace-nowrap">
-          <button
-            type="button"
-            onClick={() => openEditSection(row)}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
-          {canEdit && (
+          {canEdit ? (
             <>
+              <button
+                type="button"
+                onClick={() => openEditSection(row)}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Edit
+              </button>
               <button
                 type="button"
                 onClick={() => openDuplicateSection(row)}
@@ -1369,6 +1430,8 @@ export function CmsManager() {
                 <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
               </button>
             </>
+          ) : (
+            <span className="text-xs font-medium text-slate-500 px-2">Read-only</span>
           )}
         </div>
       ),

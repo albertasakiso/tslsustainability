@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowRight, Briefcase, Clock, MapPin } from 'lucide-react';
 import {
   Badge,
@@ -63,6 +63,8 @@ function parsePositivePage(raw: string | null): number {
 
 export function CareersPage() {
   const { careers, settings, loading } = useCms();
+  const { slug: routeRoleSlug } = useParams<{ slug?: string }>();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [applyingRole, setApplyingRole] = useState<CareerOpeningRow | null>(null);
   const resultsTopRef = useRef<HTMLDivElement>(null);
@@ -73,7 +75,7 @@ export function CareersPage() {
   const sortBy = parseCareerSort(searchParams.get('sort'));
   const pageSize = parseCareerPageSize(searchParams.get('per_page'));
   const rawPage = parsePositivePage(searchParams.get('page'));
-  const activeRoleSlug = searchParams.get('role') || '';
+  const activeRoleSlug = searchParams.get('role') || routeRoleSlug || '';
 
   const departmentCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -173,13 +175,24 @@ export function CareersPage() {
     (patch: Record<string, string | null>, replace = true) => {
       const next = new URLSearchParams(searchParams);
       for (const [key, val] of Object.entries(patch)) {
-        if (!val || val === 'all') next.delete(key);
+        if (!val || (key !== 'q' && val === 'all')) next.delete(key);
         else next.set(key, val);
       }
       setSearchParams(next, { replace });
     },
     [searchParams, setSearchParams]
   );
+
+  const closeRoleDrawer = useCallback(() => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('role');
+    if (routeRoleSlug) {
+      const qs = next.toString();
+      navigate(qs ? `/careers?${qs}` : '/careers', { replace: true });
+      return;
+    }
+    setSearchParams(next, { replace: true });
+  }, [navigate, routeRoleSlug, searchParams, setSearchParams]);
 
   const scrollToResultsTop = useCallback(() => {
     const el = resultsTopRef.current;
@@ -597,9 +610,9 @@ export function CareersPage() {
       <CareerRoleDrawer
         role={drawerRole}
         open={Boolean(drawerRole)}
-        onClose={() => updateParams({ role: null }, true)}
+        onClose={closeRoleDrawer}
         onApply={(role) => {
-          updateParams({ role: null }, true);
+          closeRoleDrawer();
           setApplyingRole(role);
         }}
       />

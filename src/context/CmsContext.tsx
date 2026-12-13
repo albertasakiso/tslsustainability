@@ -257,7 +257,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     try {
-      await Promise.all([
+      await Promise.allSettled([
         fetchSettings(),
         fetchSections(),
         fetchAds(),
@@ -269,6 +269,8 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
         fetchCareers(),
       ]);
       setLastUpdatedAt(new Date().toISOString());
+    } catch {
+      // Retain existing/fallback CMS state on transient network failure
     } finally {
       setLoading(false);
     }
@@ -408,10 +410,22 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     if (Array.isArray(raw) && raw.length > 0) {
       const normalized = raw
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item) => ({
-          label: String(item.label ?? ''),
-          path: String(item.path ?? item.href ?? '/'),
-        }))
+        .map((item): NavItemConfig => {
+          const rawChildren = Array.isArray(item.children)
+            ? item.children
+                .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+                .map((c) => ({
+                  label: String(c.label ?? ''),
+                  path: String(c.path ?? c.href ?? '/'),
+                }))
+                .filter(isPublicItem)
+            : undefined;
+          return {
+            label: String(item.label ?? ''),
+            path: String(item.path ?? item.href ?? '/'),
+            ...(rawChildren && rawChildren.length > 0 ? { children: rawChildren } : {}),
+          };
+        })
         .filter(isPublicItem);
       if (normalized.length > 0) return normalized;
     }

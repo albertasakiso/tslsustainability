@@ -126,15 +126,36 @@ function normalizePath(rawPath: string): string {
   return withLeading.replace(/\/+$/, '') || '/';
 }
 
-function normalizeImageUrl(url?: string | null): string | null {
+function normalizeImageUrl(url?: string | null, siteUrl?: string): string | null {
   if (!url || typeof url !== 'string') return null;
   const trimmed = url.trim();
   if (!trimmed) return null;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/assets/') || trimmed.startsWith('/fonts/')) {
+    return `${(siteUrl || getSiteUrl()).replace(/\/+$/, '')}${trimmed}`;
+  }
   if (trimmed.startsWith('/')) {
     return `${TSL_STORAGE_PUBLIC_BASE}${trimmed}`;
   }
   return null;
+}
+
+function formatEventListingFee(ev: {
+  require_payment?: boolean;
+  regular_price?: number | null;
+  early_bird_price?: number | null;
+  early_bird_deadline?: string | null;
+  currency?: string | null;
+}): string {
+  if (ev.require_payment === false) return 'Complimentary';
+  const earlyBirdActive = Boolean(
+    ev.early_bird_price != null &&
+      ev.early_bird_deadline &&
+      Date.parse(ev.early_bird_deadline) >= Date.now()
+  );
+  const price = earlyBirdActive ? ev.early_bird_price : ev.regular_price;
+  if (Number(price ?? 0) <= 0) return 'Complimentary';
+  return formatMoney(price, ev.currency || 'GHS');
 }
 
 function resolveOgImage(
@@ -714,6 +735,36 @@ export default async function handler(
       }
     }
 
+    // 6b. Explicit HTTP 404 for unknown entity detail slugs (prevent crawler soft-404s)
+    const DETAIL_PREFIXES = new Set([
+      'services',
+      'academy',
+      'events',
+      'insights',
+      'news',
+      'gallery',
+      'careers',
+    ]);
+    if (
+      !payload &&
+      segments.length >= 2 &&
+      DETAIL_PREFIXES.has(segments[0].toLowerCase()) &&
+      routePath !== '/events/payment-callback'
+    ) {
+      payload = {
+        status: 404,
+        title: `Page Not Found | ${orgName}`,
+        description: `The requested page (${routePath}) was not found on ${orgName}.`,
+        canonicalPath: routePath,
+        ogType: 'website',
+        imageUrl: siteDefaultOgImage,
+        imageAlt: orgName,
+        markdown: `# Page Not Found (404)\n\nThe requested resource \`${routePath}\` could not be found on ${orgName}.\n\n- [Home](${siteUrl}/)\n- [Services](${siteUrl}/services)\n- [TSL Academy](${siteUrl}/academy)\n- [Events](${siteUrl}/events)\n`,
+        bodyHtml: `<article><h1>Page Not Found</h1><p>The requested resource (<code>${escapeHtml(routePath)}</code>) could not be found.</p><p><a href="${escapeHtml(siteUrl)}/">Return to ${escapeHtml(orgName)}</a></p></article>`,
+        jsonLd: [orgLd],
+      };
+    }
+
     // 7. Core Pages & Directories
     // (/, /about, /services, /academy, /events, /insights, /news, /gallery, /careers, /esg, /contact, /verify)
     if (!payload) {
@@ -744,7 +795,7 @@ export default async function handler(
           supabase
             .from('events')
             .select(
-              'slug, title, start_date, location_name, regular_price, early_bird_price, currency, require_payment, online_payment_enabled, status, cover_image_url'
+              'slug, title, start_date, location_name, regular_price, early_bird_price, early_bird_deadline, currency, require_payment, online_payment_enabled, status, cover_image_url'
             )
             .in('status', ['registration_open', 'published'])
             .order('start_date', { ascending: true })
@@ -872,12 +923,12 @@ export default async function handler(
             '## Upcoming Workshops & Events',
             ...list.map(
               (ev) =>
-                `- [${ev.title}](${siteUrl}/events/${ev.slug}) — ${ev.location_name || 'Accra'} (${formatMoney(ev.early_bird_price ?? ev.regular_price, ev.currency)})`
+                `- [${ev.title}](${siteUrl}/events/${ev.slug}) — ${ev.location_name || 'Accra'} (${formatEventListingFee(ev)})`
             ),
             ''
           );
           htmlParts.push(
-            `<h2>Upcoming Events</h2><ul>${list.map((ev) => `<li><a href="${escapeHtml(siteUrl)}/events/${escapeHtml(ev.slug)}">${escapeHtml(ev.title)}</a> (${escapeHtml(formatMoney(ev.early_bird_price ?? ev.regular_price, ev.currency))})</li>`).join('')}</ul>`
+            `<h2>Upcoming Events</h2><ul>${list.map((ev) => `<li><a href="${escapeHtml(siteUrl)}/events/${escapeHtml(ev.slug)}">${escapeHtml(ev.title)}</a> (${escapeHtml(formatEventListingFee(ev))})</li>`).join('')}</ul>`
           );
         }
       }

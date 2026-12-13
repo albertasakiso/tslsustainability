@@ -1,14 +1,19 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import { enforcePersistentRateLimit } from './_lib/antiAbuse';
 import { loadPublicStaffDirectory } from './_lib/staffDirectory';
 import {
   applyCors,
+  assertBodyWithinLimit,
   getAdminSupabase,
   getQueryParam,
   getSiteUrl,
   sendJson,
 } from './_lib/supabase';
+
+const MAX_MCP_BATCH_SIZE = 10;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const SERVER_INFO = {
@@ -350,6 +355,7 @@ function buildAgentCard(siteUrl: string) {
 }
 
 async function executeTool(
+  req: VercelRequest,
   toolName: string,
   rawArgs: Record<string, unknown>
 ): Promise<{ isError?: boolean; data: unknown }> {
@@ -506,6 +512,12 @@ async function executeTool(
           data: { error: 'Provide either "slug" or "event_id".' },
         };
       }
+      if (!slug && !UUID_RE.test(eventId)) {
+        return {
+          isError: true,
+          data: { error: 'Parameter "event_id" must be a valid UUID.' },
+        };
+      }
 
       let query = supabase
         .from('events')
@@ -520,13 +532,19 @@ async function executeTool(
       if (error) return { isError: true, data: { error: error.message } };
       if (!data) return { isError: true, data: { error: 'Event not found.' } };
 
+      const isFreeEvent = data.require_payment === false;
       const now = Date.now();
       const earlyBirdActive = Boolean(
-        data.early_bird_price != null &&
+        !isFreeEvent &&
+          data.early_bird_price != null &&
           data.early_bird_deadline &&
           new Date(data.early_bird_deadline).getTime() >= now
       );
-      const effectiveUnitPrice = earlyBirdActive ? data.early_bird_price : data.regular_price;
+      const effectiveUnitPrice = isFreeEvent
+        ? 0
+        : earlyBirdActive
+          ? data.early_bird_price
+          : data.regular_price;
 
       return {
         data: {
@@ -616,6 +634,18 @@ async function executeTool(
               path: i.path.join('.'),
               message: i.message,
             })),
+          },
+        };
+      }
+
+      const rl = await enforcePersistentRateLimit(req, 'mcp_submit_inquiry');
+      if (!rl.allowed) {
+        return {
+          isError: true,
+          data: {
+            code: 'rate_limited',
+            error: rl.error,
+            retry_after_seconds: rl.retryAfterSeconds,
           },
         };
       }
@@ -747,6 +777,7 @@ async function readResource(uri: string): Promise<{
 }
 
 async function handleRpcMessage(
+  req: VercelRequest,
   msg: JsonRpcRequest
 ): Promise<Record<string, unknown> | null> {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || !msg.method) {
@@ -814,7 +845,7 @@ async function handleRpcMessage(
         };
       }
 
-      const outcome = await executeTool(toolName, rawArgs);
+      const outcome = await executeTool(req, toolName, rawArgs);
       return {
         jsonrpc: '2.0',
         id: msg.id ?? null,
@@ -948,6 +979,16 @@ export default async function handler(
     return;
   }
 
+  const sizeCheck = assertBodyWithinLimit(req);
+  if (!sizeCheck.ok) {
+    sendJson(res, 413, {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: sizeCheck.error },
+    });
+    return;
+  }
+
   let body: unknown = req.body;
   if (typeof body === 'string') {
     try {
@@ -971,8 +1012,20 @@ export default async function handler(
 
   try {
     if (Array.isArray(body)) {
+      if (body.length === 0 || body.length > MAX_MCP_BATCH_SIZE) {
+        sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message: `JSON-RPC batch must contain between 1 and ${MAX_MCP_BATCH_SIZE} requests.`,
+          },
+        });
+        return;
+      }
+
       const results = (
-        await Promise.all(body.map((item) => handleRpcMessage(item as JsonRpcRequest)))
+        await Promise.all(body.map((item) => handleRpcMessage(req, item as JsonRpcRequest)))
       ).filter((r): r is Record<string, unknown> => r !== null);
 
       if (results.length === 0) {
@@ -983,7 +1036,7 @@ export default async function handler(
       return;
     }
 
-    const result = await handleRpcMessage((body ?? {}) as JsonRpcRequest);
+    const result = await handleRpcMessage(req, (body ?? {}) as JsonRpcRequest);
     if (result === null) {
       res.status(202).end();
       return;

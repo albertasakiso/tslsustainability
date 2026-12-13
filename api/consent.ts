@@ -17,10 +17,16 @@ const cookieConsentSchema = z.object({
   anonymous_id: z.string().trim().min(4).max(128),
   categories: z.object({
     necessary: z.boolean().default(true),
+    preferences: z.boolean().optional(),
     analytics: z.boolean().default(false),
-    marketing: z.boolean().default(false),
+    external_media: z.boolean().optional(),
+    marketing: z.boolean().optional(),
+    receipt_id: z.string().trim().max(128).optional(),
+    gpc_detected: z.boolean().optional(),
   }),
-  policy_version: z.string().trim().min(1).max(32).default('2026-12'),
+  receipt_id: z.string().trim().max(128).optional(),
+  gpc_detected: z.boolean().optional(),
+  policy_version: z.string().trim().min(1).max(32).default('2026-12-v2'),
 });
 
 const accessibilityFeedbackSchema = z.object({
@@ -65,7 +71,7 @@ export default async function handler(
 
   const parsed = parseBody(req, consentRequestSchema);
   if (!parsed.ok) {
-    sendJson(res, 400, { ok: false, error: parsed.error, issues: parsed.issues });
+    sendJson(res, parsed.status ?? 400, { ok: false, error: parsed.error, issues: parsed.issues });
     return;
   }
 
@@ -120,19 +126,29 @@ export default async function handler(
     }
 
     const uaHash = hashUserAgent(String(req.headers['user-agent'] ?? ''));
+    const rawCats = parsed.data.categories;
+    const externalMedia = Boolean(rawCats.external_media ?? rawCats.marketing ?? false);
+    const receiptId = rawCats.receipt_id ?? parsed.data.receipt_id;
+    const gpcDetected = Boolean(rawCats.gpc_detected ?? parsed.data.gpc_detected ?? false);
+    const persistedCategories = {
+      necessary: true,
+      preferences: Boolean(rawCats.preferences ?? false),
+      analytics: Boolean(rawCats.analytics),
+      external_media: externalMedia,
+      marketing: Boolean(rawCats.marketing ?? externalMedia),
+      ...(receiptId ? { receipt_id: receiptId } : {}),
+      gpc_detected: gpcDetected,
+    };
+
     const { data, error } = await untyped
       .from('cookie_consents')
       .insert({
         anonymous_id: parsed.data.anonymous_id,
-        categories: {
-          necessary: true,
-          analytics: Boolean(parsed.data.categories.analytics),
-          marketing: Boolean(parsed.data.categories.marketing),
-        },
+        categories: persistedCategories,
         policy_version: parsed.data.policy_version,
         user_agent_hash: uaHash,
       })
-      .select('id, policy_version, created_at')
+      .select('id, policy_version, categories, created_at')
       .single();
 
     if (error) {
@@ -145,6 +161,7 @@ export default async function handler(
       type: 'cookie_consent',
       id: data?.id,
       policy_version: data?.policy_version,
+      categories: data?.categories ?? persistedCategories,
       created_at: data?.created_at,
     });
   } catch (err) {

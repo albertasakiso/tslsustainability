@@ -81,6 +81,7 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setSubmitError(null);
     setGuardError(null);
 
@@ -185,9 +186,9 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
             <p className="text-xs font-semibold tracking-wider text-emerald-200 uppercase">
               <span translate="no">TSL Academy</span> · Corporate &amp; Individual Enrolment
             </p>
-            <h1 id={headingId} className="mt-1 text-lg font-bold text-white">
+            <h2 id={headingId} className="mt-1 text-lg font-bold text-white">
               {program ? `Enquire: ${program.title}` : 'Request In-House or Corporate Training'}
-            </h1>
+            </h2>
           </div>
           <button
             type="button"

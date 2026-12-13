@@ -242,7 +242,7 @@ export function ServicesPage() {
     const params = new URLSearchParams();
     if (nextCategory && nextCategory !== 'all') params.set('category', nextCategory);
     if (nextFramework && nextFramework !== 'all') params.set('framework', nextFramework);
-    if (nextQ.trim()) params.set('q', nextQ.trim());
+    if (nextQ.trim().length > 0) params.set('q', nextQ);
     if (nextSort !== 'featured') params.set('sort', nextSort);
     if (nextPage > 1) params.set('page', String(nextPage));
     if (nextPerPage !== DEFAULT_SERVICE_PAGE_SIZE) params.set('per_page', String(nextPerPage));

@@ -17,12 +17,15 @@ const AI_CRAWLER_AGENTS = [
 const CORE_DISALLOW_PATHS = [
   '/admin',
   '/admin/',
+  '/unsubscribe',
   '/api/admin-users',
   '/api/admin-*',
   '/api/payments',
   '/api/notifications',
   '/api/public-submit',
   '/api/captcha',
+  '/api/unsubscribe',
+  '/api/consent',
 ];
 
 function parseExtraDisallow(raw: unknown): string[] {

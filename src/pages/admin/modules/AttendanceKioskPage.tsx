@@ -32,7 +32,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
-import type { PaymentStatus, TableRow } from '../../../lib/database.types';
+import type {
+  PaymentStatus,
+  RegistrationStatus,
+  TableRow,
+  UserRole,
+} from '../../../lib/database.types';
 import { useAdminOptional } from '../../../components/admin/AdminContext';
 import {
   formatDate,
@@ -56,16 +61,37 @@ interface KioskAttendee extends AttendeeRow {
   event_title: string;
   registration_code: string;
   payment_status: PaymentStatus;
+  registration_status: RegistrationStatus;
   phone_digits: string;
 }
 
 interface ArrivalCardState {
-  status: 'checked_in' | 'already_checked_in' | 'invalid';
+  status: 'checked_in' | 'already_checked_in' | 'invalid' | 'cancelled' | 'disambiguate';
   headline: string;
   subline: string;
   attendee?: KioskAttendee;
   sessionLabel?: string;
   recordedAt?: string;
+}
+
+const ROSTER_PREVIEW_LIMIT = 40;
+
+function getBadgePrintDimensions(tpl: BadgeTemplateRow): {
+  widthMm: number;
+  heightMm: number;
+  isLandscape: boolean;
+} {
+  const isLandscape = tpl.orientation === 'landscape';
+  const rawW = Number(tpl.width_mm);
+  const rawH = Number(tpl.height_mm);
+  let widthMm = Number.isFinite(rawW) && rawW > 0 ? rawW : isLandscape ? 125 : 90;
+  let heightMm = Number.isFinite(rawH) && rawH > 0 ? rawH : isLandscape ? 90 : 125;
+  if (isLandscape && widthMm < heightMm) {
+    [widthMm, heightMm] = [heightMm, widthMm];
+  } else if (!isLandscape && widthMm > heightMm) {
+    [widthMm, heightMm] = [heightMm, widthMm];
+  }
+  return { widthMm, heightMm, isLandscape };
 }
 
 type StationFilter = 'awaiting' | 'all' | 'checked_in';
@@ -219,10 +245,12 @@ export function AttendanceKioskPage() {
     id: '',
     email: '',
     full_name: 'Front-Desk Operator',
-    role: 'event_coordinator',
+    role: 'viewer',
   });
+  const [fallbackCanCheckIn, setFallbackCanCheckIn] = useState(false);
 
   const actor: AdminActor = adminCtx?.actor ?? fallbackActor;
+  const canCheckIn = adminCtx ? adminCtx.hasPermission('events.checkin') : fallbackCanCheckIn;
 
   const [toast, setToast] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(
     null
@@ -243,22 +271,56 @@ export function AttendanceKioskPage() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Resolve current staff actor if mounted outside AdminContext
+  // Resolve current staff actor and real RBAC permission if mounted outside AdminContext
   useEffect(() => {
     if (adminCtx) return;
-    void supabase.auth.getUser().then(({ data }) => {
-      if (data.user) {
-        setFallbackActor({
-          id: data.user.id,
-          email: data.user.email ?? '',
-          full_name:
-            (data.user.user_metadata?.full_name as string | undefined) ??
-            data.user.email ??
-            'Front-Desk Operator',
-          role: 'event_coordinator',
-        });
+    let active = true;
+    void (async () => {
+      const { data } = await supabase.auth.getUser();
+      const user = data.user;
+      if (!user || !active) return;
+
+      const { data: profile } = await supabase
+        .from('user_profiles')
+        .select('role, full_name, is_active')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (!active) return;
+      const resolvedRole = (profile?.role as UserRole | undefined) ?? 'viewer';
+      const isActiveStaff = profile?.is_active !== false;
+
+      setFallbackActor({
+        id: user.id,
+        email: user.email ?? '',
+        full_name:
+          profile?.full_name ||
+          (user.user_metadata?.full_name as string | undefined) ||
+          user.email ||
+          'Front-Desk Operator',
+        role: resolvedRole,
+      });
+
+      if (!isActiveStaff) {
+        setFallbackCanCheckIn(false);
+        return;
       }
-    });
+      if (resolvedRole === 'super_admin') {
+        setFallbackCanCheckIn(true);
+        return;
+      }
+      const { data: permRows } = await supabase
+        .from('role_permissions')
+        .select('permission')
+        .eq('role', resolvedRole)
+        .eq('permission', 'events.checkin');
+      if (active) {
+        setFallbackCanCheckIn(Boolean(permRows && permRows.length > 0));
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [adminCtx]);
 
   // Live Africa/Accra clock
@@ -298,6 +360,8 @@ export function AttendanceKioskPage() {
   const [badgeTemplates, setBadgeTemplates] = useState<BadgeTemplateRow[]>([]);
 
   const [selectedEventId, setSelectedEventId] = useState<string>(routeEventId || '');
+  const hasInitializedEventRef = useRef<boolean>(Boolean(routeEventId));
+  const prevRouteEventIdRef = useRef<string | undefined>(routeEventId);
   const [sessionPreset, setSessionPreset] =
     useState<(typeof SESSION_PRESETS)[number]>('Main Plenary');
   const [customSession, setCustomSession] = useState('');
@@ -307,9 +371,11 @@ export function AttendanceKioskPage() {
   const [scannerInput, setScannerInput] = useState('');
   const [stationSearch, setStationSearch] = useState('');
   const [stationFilter, setStationFilter] = useState<StationFilter>('awaiting');
+  const [showAllRoster, setShowAllRoster] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [arrivalCard, setArrivalCard] = useState<ArrivalCardState | null>(null);
+  const [pinDisambiguation, setPinDisambiguation] = useState<KioskAttendee[]>([]);
   const [busyAttendeeId, setBusyAttendeeId] = useState<string | null>(null);
 
   // Instant Physical Tag Printing
@@ -320,7 +386,8 @@ export function AttendanceKioskPage() {
 
   const handheldInputRef = useRef<HTMLInputElement | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
-  const lastScanRef = useRef<{ value: string; ts: number }>({ value: '', ts: 0 });
+  const lastScanMapRef = useRef<Map<string, number>>(new Map());
+  const inFlightScanRef = useRef<Set<string>>(new Set());
   const scannerElementId = 'tsl-kiosk-qr-reader';
 
   const effectiveSessionLabel = useMemo(() => {
@@ -351,32 +418,41 @@ export function AttendanceKioskPage() {
       }
 
       const evList = (evRes.data ?? []) as EventRow[];
-      setEvents(evList);
-      setRegistrations((regRes.data ?? []) as RegistrationRow[]);
-      setAttendees((attRes.data ?? []) as AttendeeRow[]);
-      setBadgeTemplates((badgeRes.data ?? []) as BadgeTemplateRow[]);
-
-      setSelectedEventId((prev) => {
-        if (routeEventId && evList.some((e) => e.id === routeEventId)) return routeEventId;
-        if (prev && evList.some((e) => e.id === prev)) return prev;
-        const preferred =
-          evList.find((e) => e.status === 'registration_open') ??
-          evList.find((e) => e.status === 'published') ??
-          evList[0];
-        return preferred?.id ?? '';
-      });
+      if (!evRes.error) {
+        setEvents(evList);
+        const shouldAutoSelect = !hasInitializedEventRef.current;
+        hasInitializedEventRef.current = true;
+        setSelectedEventId((prev) => {
+          if (prev) {
+            return evList.some((e) => e.id === prev) ? prev : '';
+          }
+          if (!shouldAutoSelect) {
+            return '';
+          }
+          const preferred =
+            evList.find((e) => e.status === 'registration_open') ??
+            evList.find((e) => e.status === 'published') ??
+            evList[0];
+          return preferred?.id ?? '';
+        });
+      }
+      if (!regRes.error) setRegistrations((regRes.data ?? []) as RegistrationRow[]);
+      if (!attRes.error) setAttendees((attRes.data ?? []) as AttendeeRow[]);
+      if (!badgeRes.error) setBadgeTemplates((badgeRes.data ?? []) as BadgeTemplateRow[]);
     } finally {
       setLoading(false);
     }
-  }, [routeEventId, showNotice]);
+  }, [showNotice]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (routeEventId) {
-      setSelectedEventId(routeEventId);
+    if (routeEventId !== prevRouteEventIdRef.current) {
+      prevRouteEventIdRef.current = routeEventId;
+      hasInitializedEventRef.current = true;
+      setSelectedEventId(routeEventId || '');
     }
   }, [routeEventId]);
 
@@ -399,6 +475,7 @@ export function AttendanceKioskPage() {
         event_title: ev?.title ?? 'TSL Sustainability Event',
         registration_code: reg?.registration_code ?? '—',
         payment_status: reg?.payment_status ?? 'pending',
+        registration_status: reg?.status ?? 'pending',
         phone_digits: normalizeDigits(phone),
       };
     });
@@ -431,16 +508,31 @@ export function AttendanceKioskPage() {
   // Print Single Physical Tag directly from Kiosk
   const printSingleTag = useCallback(
     async (att: KioskAttendee) => {
+      if (!canCheckIn) {
+        showNotice('error', 'You do not have permission to print tags or modify check-in state.');
+        return;
+      }
+      if (att.registration_status === 'cancelled') {
+        showNotice('error', `Cannot print tag: registration ${att.registration_code} is cancelled.`);
+        return;
+      }
       try {
         const qrDataUrl = await QRCode.toDataURL(att.ticket_qr_code, { width: 160, margin: 1 });
         setPrintTarget({ attendee: att, qrDataUrl });
         await new Promise((resolve) => setTimeout(resolve, 120));
         window.print();
         const nowIso = new Date().toISOString();
-        await supabase
+        const { error: printErr } = await supabase
           .from('registration_attendees')
           .update({ badge_printed: true, badge_printed_at: nowIso })
           .eq('id', att.id);
+        if (printErr) {
+          showNotice(
+            'error',
+            `Print dialog opened, but failed to mark tag as printed: ${printErr.message}`
+          );
+          return;
+        }
         setAttendees((prev) =>
           prev.map((row) =>
             row.id === att.id ? { ...row, badge_printed: true, badge_printed_at: nowIso } : row
@@ -457,18 +549,38 @@ export function AttendanceKioskPage() {
         showNotice('error', err instanceof Error ? err.message : 'Unable to print lanyard tag.');
       }
     },
-    [activeTemplate.id, actor, showNotice]
+    [activeTemplate.id, actor, canCheckIn, showNotice]
   );
 
-  // Core Kiosk Check-In Action
+  // Core Kiosk Check-In Action (Sequential & Atomic)
   const checkInAttendee = useCallback(
     async (
       att: KioskAttendee,
       method: 'qr_scan' | 'manual',
       opts?: { printAfter?: boolean }
     ) => {
+      if (!canCheckIn) {
+        showNotice('error', 'You do not have permission to perform delegate check-ins.');
+        return;
+      }
+      setPinDisambiguation([]);
       setBusyAttendeeId(att.id);
       try {
+        if (att.registration_status === 'cancelled') {
+          playKioskChime('error', soundMuted);
+          setArrivalCard({
+            status: 'cancelled',
+            headline: `Registration Cancelled — ${att.full_name}`,
+            subline: `${att.organization || att.event_title} · Booking ${att.registration_code} is cancelled and cannot be checked in.`,
+            attendee: att,
+          });
+          showNotice(
+            'error',
+            `Blocked check-in: ${att.full_name} (${att.registration_code}) is cancelled.`
+          );
+          return;
+        }
+
         if (att.checked_in) {
           playKioskChime('warning', soundMuted);
           setArrivalCard({
@@ -486,12 +598,27 @@ export function AttendanceKioskPage() {
         }
 
         const nowIso = new Date().toISOString();
-        const [updRes, logRes] = await Promise.all([
-          supabase
-            .from('registration_attendees')
-            .update({ checked_in: true, checked_in_at: nowIso })
-            .eq('id', att.id),
-          supabase.from('attendance_logs').insert({
+
+        // Step 1: Update attendee check-in status and confirm row updated
+        const { data: updRows, error: updErr } = await supabase
+          .from('registration_attendees')
+          .update({ checked_in: true, checked_in_at: nowIso })
+          .eq('id', att.id)
+          .select('id');
+
+        if (updErr || !updRows || updRows.length === 0) {
+          playKioskChime('error', soundMuted);
+          showNotice(
+            'error',
+            updErr?.message || 'Check-in failed: unable to update delegate record.'
+          );
+          return;
+        }
+
+        // Step 2: Insert attendance log; rollback attendee status if log insert fails
+        const { error: logErr } = await supabase
+          .from('attendance_logs')
+          .insert({
             event_id: att.event_id,
             attendee_id: att.id,
             session_label: effectiveSessionLabel,
@@ -499,12 +626,17 @@ export function AttendanceKioskPage() {
             method,
             scanned_by: actor.id || null,
             recorded_at: nowIso,
-          }),
-        ]);
+          })
+          .select('id')
+          .single();
 
-        if (updRes.error || logRes.error) {
+        if (logErr) {
+          await supabase
+            .from('registration_attendees')
+            .update({ checked_in: false, checked_in_at: null })
+            .eq('id', att.id);
           playKioskChime('error', soundMuted);
-          showNotice('error', (updRes.error || logRes.error)?.message || 'Check-in failed.');
+          showNotice('error', logErr.message || 'Check-in failed while recording attendance log.');
           return;
         }
 
@@ -545,18 +677,25 @@ export function AttendanceKioskPage() {
         setBusyAttendeeId(null);
       }
     },
-    [actor, effectiveSessionLabel, printSingleTag, showNotice, soundMuted]
+    [actor, canCheckIn, effectiveSessionLabel, printSingleTag, showNotice, soundMuted]
   );
 
   // Resolve QR / Handheld / Feature-Phone PIN input
   const resolveCode = useCallback(
     async (raw: string, method: 'qr_scan' | 'manual') => {
+      if (!canCheckIn) {
+        showNotice('error', 'You do not have permission to perform delegate check-ins.');
+        return;
+      }
       const cleaned = raw.trim();
       if (!cleaned) return;
       const upper = cleaned.toUpperCase();
       const digits = normalizeDigits(cleaned);
-      const pool = scopedAttendees.length > 0 ? scopedAttendees : allKioskAttendees;
+      const pool = selectedEventId ? scopedAttendees : allKioskAttendees;
 
+      setPinDisambiguation([]);
+
+      // 1. Exact QR ticket code match (globally unique)
       const byQr =
         pool.find((a) => a.ticket_qr_code.toUpperCase() === upper) ??
         allKioskAttendees.find((a) => a.ticket_qr_code.toUpperCase() === upper);
@@ -565,16 +704,41 @@ export function AttendanceKioskPage() {
         return;
       }
 
+      // 2. 6-Digit Feature-Phone PIN match (with cross-event collision disambiguation)
       if (/^\d{6}$/.test(digits)) {
-        const byPin =
-          pool.find((a) => a.checkin_pin === digits) ??
-          allKioskAttendees.find((a) => a.checkin_pin === digits);
-        if (byPin) {
-          await checkInAttendee(byPin, method);
+        const scopedPinMatches = pool.filter((a) => a.checkin_pin === digits);
+        if (scopedPinMatches.length === 1) {
+          await checkInAttendee(scopedPinMatches[0], method);
           return;
+        }
+        if (scopedPinMatches.length > 1) {
+          setPinDisambiguation(scopedPinMatches);
+          playKioskChime('warning', soundMuted);
+          setArrivalCard({
+            status: 'disambiguate',
+            headline: `PIN ${digits} Matches ${scopedPinMatches.length} Events`,
+            subline:
+              'Multiple events share this 6-digit PIN in All Events mode. Select the arriving delegate and event below.',
+          });
+          return;
+        }
+        if (selectedEventId) {
+          const crossEventMatches = allKioskAttendees.filter((a) => a.checkin_pin === digits);
+          if (crossEventMatches.length > 0) {
+            setPinDisambiguation(crossEventMatches);
+            playKioskChime('warning', soundMuted);
+            setArrivalCard({
+              status: 'disambiguate',
+              headline: `PIN ${digits} Found in Another Event`,
+              subline:
+                'This PIN is not registered in the currently selected event desk. Confirm below if you intend to check them in.',
+            });
+            return;
+          }
         }
       }
 
+      // 3. Registration code match
       const byReg = pool.filter((a) => a.registration_code.toUpperCase() === upper);
       if (byReg.length === 1) {
         await checkInAttendee(byReg[0], method);
@@ -587,6 +751,7 @@ export function AttendanceKioskPage() {
         return;
       }
 
+      // 4. Phone number match
       if (digits.length >= 4) {
         const byPhone = pool.filter(
           (a) => a.phone_digits && (a.phone_digits === digits || a.phone_digits.endsWith(digits))
@@ -611,8 +776,14 @@ export function AttendanceKioskPage() {
           'Verify the QR code or 6-digit PIN, or search the delegate by name or phone number on the Feature-Phone Check-In Station.',
       });
     },
-    [allKioskAttendees, checkInAttendee, scopedAttendees, showNotice, soundMuted]
+    [allKioskAttendees, canCheckIn, checkInAttendee, scopedAttendees, selectedEventId, showNotice, soundMuted]
   );
+
+  // Keep latest scan resolver in a ref so Html5Qrcode never calls stale state closures
+  const resolveCodeRef = useRef(resolveCode);
+  useEffect(() => {
+    resolveCodeRef.current = resolveCode;
+  }, [resolveCode]);
 
   const handleHandheldSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -648,6 +819,10 @@ export function AttendanceKioskPage() {
   }, [stopCamera]);
 
   const startCamera = async () => {
+    if (!canCheckIn) {
+      showNotice('error', 'You do not have permission to activate the check-in scanner.');
+      return;
+    }
     setCameraError(null);
     try {
       await stopCamera();
@@ -660,15 +835,18 @@ export function AttendanceKioskPage() {
         { fps: 10, qrbox: { width: 230, height: 230 } },
         (decodedText) => {
           const cleaned = decodedText.trim();
+          if (!cleaned) return;
+          const key = cleaned.toUpperCase();
           const now = Date.now();
-          if (
-            !cleaned ||
-            (lastScanRef.current.value === cleaned && now - lastScanRef.current.ts < 3500)
-          ) {
+          const prevTs = lastScanMapRef.current.get(key) ?? 0;
+          if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
             return;
           }
-          lastScanRef.current = { value: cleaned, ts: now };
-          void resolveCode(cleaned, 'qr_scan');
+          lastScanMapRef.current.set(key, now);
+          inFlightScanRef.current.add(key);
+          void resolveCodeRef.current(cleaned, 'qr_scan').finally(() => {
+            inFlightScanRef.current.delete(key);
+          });
         },
         () => {
           // Ignore per-frame decode misses
@@ -703,6 +881,13 @@ export function AttendanceKioskPage() {
     });
   }, [scopedAttendees, stationFilter, stationSearch]);
 
+  const isRosterTruncated =
+    !showAllRoster && filteredStationAttendees.length > ROSTER_PREVIEW_LIMIT;
+  const visibleStationAttendees = isRosterTruncated
+    ? filteredStationAttendees.slice(0, ROSTER_PREVIEW_LIMIT)
+    : filteredStationAttendees;
+
+  const badgePrintDim = getBadgePrintDimensions(activeTemplate);
   const ribbonBg = activeTemplate.accent_color || '#B45309';
   const ribbonInk = getAccessibleInkColor(ribbonBg);
   const exitHref = selectedEventId
@@ -739,8 +924,11 @@ export function AttendanceKioskPage() {
                   value={selectedEventId}
                   onChange={(e) => {
                     const nextId = e.target.value;
+                    hasInitializedEventRef.current = true;
                     setSelectedEventId(nextId);
                     setArrivalCard(null);
+                    setPinDisambiguation([]);
+                    setShowAllRoster(false);
                     navigate(nextId ? `/admin/kiosk/${nextId}` : '/admin/kiosk', { replace: true });
                   }}
                   className="min-h-[44px] w-full sm:w-auto max-w-full sm:max-w-[280px] px-3 py-1.5 text-sm font-medium bg-emerald-950/90 text-white border border-emerald-600/70 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
@@ -911,6 +1099,20 @@ export function AttendanceKioskPage() {
           </div>
         )}
 
+        {/* READ-ONLY RBAC BANNER */}
+        {!canCheckIn && (
+          <div className="px-4 sm:px-6 pt-4">
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-500/70 bg-amber-950/90 px-4 py-3 text-sm text-amber-100 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                <strong className="text-white">Read-Only Kiosk Mode:</strong> Your role does not hold the <code className="font-mono text-amber-200">events.checkin</code> permission. Live scanning, check-in, and tag printing controls are disabled.
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* HIGH-VISIBILITY ARRIVAL CONFIRMATION CARD */}
         {arrivalCard && (
           <section
@@ -919,106 +1121,165 @@ export function AttendanceKioskPage() {
             className="px-4 sm:px-6 pt-4"
           >
             <div
-              className={`rounded-2xl border-2 p-5 sm:p-6 shadow-lg flex flex-wrap items-center justify-between gap-5 ${
+              className={`rounded-2xl border-2 p-5 sm:p-6 shadow-lg space-y-4 ${
                 arrivalCard.status === 'checked_in'
                   ? 'bg-emerald-50 border-emerald-500 text-slate-950'
-                  : arrivalCard.status === 'already_checked_in'
+                  : arrivalCard.status === 'already_checked_in' || arrivalCard.status === 'disambiguate'
                     ? 'bg-amber-50 border-amber-500 text-slate-950'
-                    : 'bg-rose-50 border-rose-500 text-slate-950'
+                    : 'bg-rose-50 border-rose-600 text-slate-950'
               }`}
             >
-              <div className="flex items-start gap-4 min-w-0 flex-1">
-                {arrivalCard.status === 'checked_in' ? (
-                  <CheckCircle2
-                    className="w-10 h-10 text-emerald-700 shrink-0 mt-0.5"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                ) : arrivalCard.status === 'already_checked_in' ? (
-                  <KeyRound
-                    className="w-10 h-10 text-amber-700 shrink-0 mt-0.5"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <XCircle
-                    className="w-10 h-10 text-rose-700 shrink-0 mt-0.5"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                )}
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider ${
-                        arrivalCard.status === 'checked_in'
-                          ? 'bg-emerald-700 text-white'
+              <div className="flex flex-wrap items-center justify-between gap-5">
+                <div className="flex items-start gap-4 min-w-0 flex-1">
+                  {arrivalCard.status === 'checked_in' ? (
+                    <CheckCircle2
+                      className="w-10 h-10 text-emerald-700 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : arrivalCard.status === 'already_checked_in' || arrivalCard.status === 'disambiguate' ? (
+                    <KeyRound
+                      className="w-10 h-10 text-amber-700 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <XCircle
+                      className="w-10 h-10 text-rose-700 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider ${
+                          arrivalCard.status === 'checked_in'
+                            ? 'bg-emerald-700 text-white'
+                            : arrivalCard.status === 'already_checked_in' || arrivalCard.status === 'disambiguate'
+                              ? 'bg-amber-700 text-white'
+                              : 'bg-rose-700 text-white'
+                        }`}
+                      >
+                        {arrivalCard.status === 'checked_in'
+                          ? 'Checked In'
                           : arrivalCard.status === 'already_checked_in'
-                            ? 'bg-amber-700 text-white'
-                            : 'bg-rose-700 text-white'
-                      }`}
-                    >
-                      {arrivalCard.status === 'checked_in'
-                        ? 'Checked In'
-                        : arrivalCard.status === 'already_checked_in'
-                          ? 'Already Checked In'
-                          : 'Invalid Pass'}
-                    </span>
-                    {arrivalCard.attendee && (
-                      <>
-                        <span
-                          className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider"
-                          style={{ backgroundColor: ribbonBg, color: ribbonInk }}
-                        >
-                          Accredited Delegate
-                        </span>
-                        <span
-                          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white border border-slate-300 font-mono text-xs font-bold text-[#024526] tracking-wider tabular-nums"
-                          translate="no"
-                        >
-                          PIN {arrivalCard.attendee.checkin_pin}
-                        </span>
-                      </>
+                            ? 'Already Checked In'
+                            : arrivalCard.status === 'disambiguate'
+                              ? 'Select Event'
+                              : arrivalCard.status === 'cancelled'
+                                ? 'Registration Cancelled'
+                                : 'Invalid Pass'}
+                      </span>
+                      {arrivalCard.attendee && (
+                        <>
+                          {arrivalCard.status !== 'cancelled' && (
+                            <span
+                              className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider"
+                              style={{ backgroundColor: ribbonBg, color: ribbonInk }}
+                            >
+                              Accredited Delegate
+                            </span>
+                          )}
+                          <span
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white border border-slate-300 font-mono text-xs font-bold text-[#024526] tracking-wider tabular-nums"
+                            translate="no"
+                          >
+                            PIN {arrivalCard.attendee.checkin_pin}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <h2 className="text-xl sm:text-2xl font-bold text-slate-950 leading-tight">
+                      {arrivalCard.headline}
+                    </h2>
+                    <p className="text-sm text-slate-700">
+                      {arrivalCard.subline}
+                      {arrivalCard.attendee?.job_title ? ` · ${arrivalCard.attendee.job_title}` : ''}
+                    </p>
+                    {arrivalCard.sessionLabel && arrivalCard.recordedAt && (
+                      <p className="text-xs font-mono text-slate-600 tabular-nums">
+                        {arrivalCard.sessionLabel} · Recorded {formatAccraTimestamp(arrivalCard.recordedAt)} GMT
+                      </p>
                     )}
                   </div>
-                  <h2 className="text-xl sm:text-2xl font-bold text-slate-950 leading-tight">
-                    {arrivalCard.headline}
-                  </h2>
-                  <p className="text-sm text-slate-700">
-                    {arrivalCard.subline}
-                    {arrivalCard.attendee?.job_title ? ` · ${arrivalCard.attendee.job_title}` : ''}
-                  </p>
-                  {arrivalCard.sessionLabel && arrivalCard.recordedAt && (
-                    <p className="text-xs font-mono text-slate-600 tabular-nums">
-                      {arrivalCard.sessionLabel} · Recorded {formatAccraTimestamp(arrivalCard.recordedAt)} GMT
-                    </p>
-                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  {arrivalCard.attendee &&
+                    arrivalCard.status !== 'cancelled' &&
+                    canCheckIn && (
+                      <button
+                        type="button"
+                        onClick={() => void printSingleTag(arrivalCard.attendee!)}
+                        className="inline-flex items-center gap-2 min-h-[48px] px-5 py-2.5 text-sm font-bold text-white bg-[#024526] hover:bg-[#0C6460] rounded-xl shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <Printer className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+                        Print Physical Tag
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setArrivalCard(null);
+                      setPinDisambiguation([]);
+                      handheldInputRef.current?.focus();
+                    }}
+                    aria-label="Dismiss arrival card"
+                    className="inline-flex items-center justify-center min-w-[44px] min-h-[48px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                {arrivalCard.attendee && (
-                  <button
-                    type="button"
-                    onClick={() => void printSingleTag(arrivalCard.attendee!)}
-                    className="inline-flex items-center gap-2 min-h-[48px] px-5 py-2.5 text-sm font-bold text-white bg-[#024526] hover:bg-[#0C6460] rounded-xl shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <Printer className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
-                    Print Physical Tag
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setArrivalCard(null);
-                    handheldInputRef.current?.focus();
-                  }}
-                  aria-label="Dismiss arrival card"
-                  className="inline-flex items-center justify-center min-w-[44px] min-h-[48px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                >
-                  Dismiss
-                </button>
-              </div>
+              {/* Cross-Event 6-Digit PIN Disambiguation Picker */}
+              {pinDisambiguation.length > 0 && (
+                <div className="pt-3 border-t border-amber-300/80 space-y-2">
+                  <p className="text-xs font-bold uppercase tracking-wide text-amber-950">
+                    Choose Matching Event &amp; Delegate ({pinDisambiguation.length})
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {pinDisambiguation.map((cand) => {
+                      const isCancelled = cand.registration_status === 'cancelled';
+                      return (
+                        <div
+                          key={cand.id}
+                          className="rounded-xl bg-white border border-amber-300 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-slate-950">{cand.full_name}</p>
+                            <p className="text-xs font-semibold text-[#0C6460] truncate">
+                              {cand.event_title}
+                            </p>
+                            <p className="text-xs text-slate-600">
+                              {cand.organization || 'Individual'} ·{' '}
+                              <span className="font-mono" translate="no">
+                                {cand.registration_code}
+                              </span>
+                            </p>
+                          </div>
+                          {isCancelled ? (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-100 text-rose-900 border border-rose-300">
+                              Cancelled
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!canCheckIn || busyAttendeeId === cand.id}
+                              onClick={() => void checkInAttendee(cand, 'manual')}
+                              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-bold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              {cand.checked_in ? 'Inspect Status' : 'Check In Here'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </section>
         )}
@@ -1050,14 +1311,20 @@ export function AttendanceKioskPage() {
                   type="text"
                   autoComplete="off"
                   spellCheck={false}
+                  disabled={!canCheckIn}
                   value={scannerInput}
                   onChange={(e) => setScannerInput(e.target.value)}
-                  placeholder="Scan QR or enter 6-digit PIN + Enter…"
-                  className="flex-1 min-w-0 w-full min-h-[50px] px-3.5 py-2.5 text-sm sm:text-base font-mono bg-slate-950 text-white placeholder:text-slate-400 border border-slate-700 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                  placeholder={
+                    canCheckIn
+                      ? 'Scan QR or enter 6-digit PIN + Enter…'
+                      : 'Check-in permission required…'
+                  }
+                  className="flex-1 min-w-0 w-full min-h-[50px] px-3.5 py-2.5 text-sm sm:text-base font-mono bg-slate-950 text-white placeholder:text-slate-400 border border-slate-700 rounded-xl disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                 />
                 <button
                   type="submit"
-                  className="shrink-0 inline-flex items-center justify-center gap-1.5 min-h-[50px] px-4 text-sm font-bold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+                  disabled={!canCheckIn}
+                  className="shrink-0 inline-flex items-center justify-center gap-1.5 min-h-[50px] px-4 text-sm font-bold text-slate-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
                 >
                   <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                   Go
@@ -1073,8 +1340,9 @@ export function AttendanceKioskPage() {
                 </h3>
                 <button
                   type="button"
+                  disabled={!canCheckIn && !cameraActive}
                   onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
-                  className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 text-xs font-bold rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 ${
+                  className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 text-xs font-bold rounded-xl disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 ${
                     cameraActive
                       ? 'bg-rose-600 hover:bg-rose-500 text-white'
                       : 'bg-[#0C6460] hover:bg-emerald-700 text-white'
@@ -1138,7 +1406,8 @@ export function AttendanceKioskPage() {
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-300 tabular-nums">
-                Showing {formatNumber(filteredStationAttendees.length)} of {formatNumber(scopedAttendees.length)}
+                Showing {formatNumber(visibleStationAttendees.length)} of{' '}
+                {formatNumber(filteredStationAttendees.length)} matching ({formatNumber(scopedAttendees.length)} total)
               </span>
             </div>
 
@@ -1214,84 +1483,122 @@ export function AttendanceKioskPage() {
                 </p>
               </div>
             ) : (
-              <div className="space-y-3 max-h-[58vh] overflow-y-auto pr-1">
-                {filteredStationAttendees.slice(0, 40).map((att) => {
-                  const busy = busyAttendeeId === att.id;
-                  return (
-                    <div
-                      key={att.id}
-                      className="rounded-xl bg-white text-slate-950 p-4 border border-slate-200 flex flex-wrap items-center justify-between gap-4 shadow-xs"
+              <div className="space-y-3">
+                {filteredStationAttendees.length > ROSTER_PREVIEW_LIMIT && (
+                  <div
+                    role="status"
+                    className="rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200"
+                  >
+                    <span>
+                      {isRosterTruncated
+                        ? `Showing ${ROSTER_PREVIEW_LIMIT} of ${formatNumber(filteredStationAttendees.length)} delegates — type Name, Phone, or 6-digit PIN to filter`
+                        : `Showing all ${formatNumber(filteredStationAttendees.length)} delegates`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllRoster((prev) => !prev)}
+                      className="min-h-[44px] px-3.5 py-1.5 text-xs font-bold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
                     >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-base font-bold text-slate-950">{att.full_name}</p>
-                          <span
-                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#EFFDFC] border border-[#0C6460]/35 font-mono text-xs font-bold text-[#024526] tracking-wider tabular-nums"
-                            translate="no"
-                          >
-                            PIN {att.checkin_pin}
-                          </span>
-                          {att.checked_in && (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300">
-                              <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                              Checked In
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-700">
-                          {att.organization || 'Individual Delegate'}
-                          {att.job_title ? ` · ${att.job_title}` : ''}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 tabular-nums">
-                          {att.phone && (
-                            <span className="inline-flex items-center gap-1 font-mono" translate="no">
-                              <Phone className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-                              {att.phone}
-                            </span>
-                          )}
-                          <span className="font-mono" translate="no">
-                            {att.registration_code}
-                          </span>
-                        </div>
-                      </div>
+                      {isRosterTruncated
+                        ? `Show all (${formatNumber(filteredStationAttendees.length)})`
+                        : `Show first ${ROSTER_PREVIEW_LIMIT}`}
+                    </button>
+                  </div>
+                )}
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {!att.checked_in ? (
-                          <>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void checkInAttendee(att, 'manual')}
-                              className="inline-flex items-center gap-1.5 min-h-[48px] px-4 text-sm font-bold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                <div className="space-y-3 max-h-[58vh] overflow-y-auto pr-1">
+                  {visibleStationAttendees.map((att) => {
+                    const busy = busyAttendeeId === att.id;
+                    const isCancelled = att.registration_status === 'cancelled';
+                    return (
+                      <div
+                        key={att.id}
+                        className="rounded-xl bg-white text-slate-950 p-4 border border-slate-200 flex flex-wrap items-center justify-between gap-4 shadow-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-base font-bold text-slate-950">{att.full_name}</p>
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#EFFDFC] border border-[#0C6460]/35 font-mono text-xs font-bold text-[#024526] tracking-wider tabular-nums"
+                              translate="no"
                             >
-                              <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                              Check In
-                            </button>
+                              PIN {att.checkin_pin}
+                            </span>
+                            {isCancelled && (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-900 border border-rose-300">
+                                <XCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                Cancelled
+                              </span>
+                            )}
+                            {att.checked_in && (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300">
+                                <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                Checked In
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-700">
+                            {att.organization || 'Individual Delegate'}
+                            {att.job_title ? ` · ${att.job_title}` : ''}
+                            {!selectedEventId ? ` · ${att.event_title}` : ''}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 tabular-nums">
+                            {att.phone && (
+                              <span className="inline-flex items-center gap-1 font-mono" translate="no">
+                                <Phone className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                                {att.phone}
+                              </span>
+                            )}
+                            <span className="font-mono" translate="no">
+                              {att.registration_code}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {isCancelled ? (
+                            <span className="inline-flex items-center min-h-[44px] px-3 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl">
+                              Check-In Blocked
+                            </span>
+                          ) : !canCheckIn ? (
+                            <span className="text-xs font-medium text-slate-500">Read-only</span>
+                          ) : !att.checked_in ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void checkInAttendee(att, 'manual')}
+                                className="inline-flex items-center gap-1.5 min-h-[48px] px-4 text-sm font-bold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                Check In
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void checkInAttendee(att, 'manual', { printAfter: true })}
+                                className="inline-flex items-center gap-1.5 min-h-[48px] px-4 text-sm font-bold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/40 hover:bg-emerald-100 disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                Check In &amp; Print Tag
+                              </button>
+                            </>
+                          ) : (
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => void checkInAttendee(att, 'manual', { printAfter: true })}
-                              className="inline-flex items-center gap-1.5 min-h-[48px] px-4 text-sm font-bold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/40 hover:bg-emerald-100 disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              onClick={() => void printSingleTag(att)}
+                              className="inline-flex items-center gap-1.5 min-h-[48px] px-4 text-sm font-bold text-slate-900 bg-slate-100 border border-slate-300 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                              Check In &amp; Print Tag
+                              Print Physical Tag
                             </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void printSingleTag(att)}
-                            className="inline-flex items-center gap-1.5 min-h-[48px] px-4 text-sm font-bold text-slate-900 bg-slate-100 border border-slate-300 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                          >
-                            <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                            Print Physical Tag
-                          </button>
-                        )}
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             )}
           </section>
@@ -1300,8 +1607,22 @@ export function AttendanceKioskPage() {
 
       {/* PRINT-ONLY PHYSICAL TAG FOR INSTANT KIOSK PRINTING */}
       {printTarget && (
-        <div className="hidden print:grid print-badge-sheet">
-          <div className="print-badge-card">
+        <div
+          className="hidden print:grid print-badge-sheet"
+          style={{
+            gridTemplateColumns:
+              badgePrintDim.widthMm * 2 + 8 <= 194
+                ? `repeat(2, ${badgePrintDim.widthMm}mm)`
+                : `repeat(1, ${badgePrintDim.widthMm}mm)`,
+          }}
+        >
+          <div
+            className="print-badge-card"
+            style={{
+              inlineSize: `${badgePrintDim.widthMm}mm`,
+              blockSize: `${badgePrintDim.heightMm}mm`,
+            }}
+          >
             <KioskLanyardTagCard
               template={activeTemplate}
               attendee={printTarget.attendee}
@@ -1323,6 +1644,7 @@ function KioskLanyardTagCard({
   attendee: KioskAttendee;
   qrDataUrl: string;
 }) {
+  const isLandscape = template.orientation === 'landscape';
   const primaryBg = template.primary_color || '#0C6460';
   const primaryInk = getAccessibleInkColor(primaryBg);
   const ribbonBg = template.accent_color || '#B45309';
@@ -1334,11 +1656,11 @@ function KioskLanyardTagCard({
       style={{ backgroundColor: template.background_color || '#FFFFFF' }}
     >
       <div
-        className="px-4 py-3 flex flex-col items-center text-center"
+        className={`px-4 ${isLandscape ? 'py-2' : 'py-3'} flex flex-col items-center text-center`}
         style={{ backgroundColor: primaryBg, color: primaryInk }}
       >
         <div
-          className="w-12 h-2 rounded-full mb-2"
+          className="w-12 h-2 rounded-full mb-1.5"
           style={{
             backgroundColor:
               primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)',
@@ -1351,7 +1673,7 @@ function KioskLanyardTagCard({
             alt="TSL Sustainability"
             width={96}
             height={28}
-            className="h-7 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
+            className="h-6 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
           />
         ) : (
           <p className="text-[11px] font-bold tracking-widest uppercase">
@@ -1361,22 +1683,36 @@ function KioskLanyardTagCard({
         <p className="text-[11px] opacity-90 line-clamp-1 mt-0.5">{attendee.event_title}</p>
       </div>
 
-      <div className="px-4 py-3 flex-1 flex flex-col items-center justify-center text-center gap-1">
-        <p className="text-lg font-bold text-slate-900 leading-tight">{attendee.full_name}</p>
-        {attendee.job_title && (
-          <p className="text-xs font-medium text-slate-600">{attendee.job_title}</p>
-        )}
-        {template.show_organization && attendee.organization && (
-          <p className="text-xs font-semibold text-[#0C6460]">{attendee.organization}</p>
-        )}
-        <div className="mt-2 flex items-center justify-center gap-2.5">
+      <div
+        className={`px-4 flex-1 flex ${
+          isLandscape
+            ? 'flex-row items-center justify-between text-left gap-3 py-2'
+            : 'flex-col items-center justify-center text-center gap-1 py-3'
+        }`}
+      >
+        <div className={isLandscape ? 'min-w-0 flex-1 space-y-0.5' : 'space-y-0.5'}>
+          <p className={`${isLandscape ? 'text-base' : 'text-lg'} font-bold text-slate-900 leading-tight`}>
+            {attendee.full_name}
+          </p>
+          {attendee.job_title && (
+            <p className="text-xs font-medium text-slate-600">{attendee.job_title}</p>
+          )}
+          {template.show_organization && attendee.organization && (
+            <p className="text-xs font-semibold text-[#0C6460]">{attendee.organization}</p>
+          )}
+        </div>
+        <div
+          className={`${isLandscape ? 'shrink-0' : 'mt-2'} flex items-center justify-center gap-2.5`}
+        >
           {template.show_qr && qrDataUrl && (
             <img
               src={qrDataUrl}
               alt={`Check-in QR code for ${attendee.full_name}`}
-              width={80}
-              height={80}
-              className="w-[80px] h-[80px] border border-slate-200 rounded p-0.5 bg-white"
+              width={isLandscape ? 68 : 80}
+              height={isLandscape ? 68 : 80}
+              className={`${
+                isLandscape ? 'w-[68px] h-[68px]' : 'w-[80px] h-[80px]'
+              } border border-slate-200 rounded p-0.5 bg-white`}
             />
           )}
           <div className="text-left">

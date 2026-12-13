@@ -11,6 +11,17 @@
 /api/mcp                 /api/mcp                       200
 /api/render              /api/render                    200
 /api/unsubscribe         /api/unsubscribe               200
+/api/public-submit       /api/public-submit             200
+/api/captcha             /api/captcha                   200
+/api/payments            /api/payments                  200
+/api/notifications       /api/notifications             200
+/api/admin-users         /api/admin-users               200
+/api/consent             /api/consent                   200
+/api/calendar            /api/calendar                  200
+/api/robots              /api/robots                    200
+/api/sitemap             /api/sitemap                   200
+/api/llms                /api/llms                      200
+/api/ucp                 /api/ucp                       200
 
 # SPA Client Route Fallback
 /*                       /index.html                    200

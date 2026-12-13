@@ -63,7 +63,7 @@ interface AdFormState {
   theme_variant: AdThemeVariant;
   countdown_end: string;
   target_pages: string;
-  priority: number;
+  priority: string;
   starts_at: string;
   ends_at: string;
   is_active: boolean;
@@ -84,7 +84,7 @@ const EMPTY_AD: AdFormState = {
   theme_variant: 'emerald',
   countdown_end: '',
   target_pages: '*',
-  priority: 10,
+  priority: '10',
   starts_at: '',
   ends_at: '',
   is_active: true,
@@ -133,7 +133,8 @@ const PREVIEW_THEME_STYLES: Record<
 };
 
 export function AdCampaignsManager() {
-  const { actor, notify } = useAdmin();
+  const { actor, hasPermission, notify } = useAdmin();
+  const canManageAds = hasPermission('ads.manage');
   const fid = useId();
 
   const [ads, setAds] = useState<AdRow[]>([]);
@@ -156,7 +157,7 @@ export function AdCampaignsManager() {
       supabase
         .from('ad_campaigns')
         .select('*')
-        .order('priority', { ascending: false })
+        .order('priority', { ascending: true })
         .order('created_at', { ascending: false }),
       supabase.from('events').select('id, title, slug').order('start_date', { ascending: false }),
     ]);
@@ -171,6 +172,9 @@ export function AdCampaignsManager() {
         const firstActive = list.find((a) => a.is_active) ?? list[0];
         return firstActive?.id ?? '';
       });
+    }
+    if (evRes.error) {
+      notify('error', evRes.error.message);
     }
     setEvents(evRes.data ?? []);
     setLoading(false);
@@ -195,12 +199,20 @@ export function AdCampaignsManager() {
   );
 
   const openCreate = () => {
+    if (!canManageAds) {
+      notify('error', 'You do not have permission to create ad campaigns.');
+      return;
+    }
     setForm(EMPTY_AD);
     setSlugTouched(false);
     setModalOpen(true);
   };
 
   const openEdit = (row: AdRow) => {
+    if (!canManageAds) {
+      notify('error', 'You do not have permission to edit ad campaigns.');
+      return;
+    }
     setForm({
       id: row.id,
       title: row.title,
@@ -217,7 +229,10 @@ export function AdCampaignsManager() {
       theme_variant: row.theme_variant,
       countdown_end: toLocalDateTimeInput(row.countdown_end),
       target_pages: (row.target_pages ?? ['*']).join(', '),
-      priority: row.priority ?? 10,
+      priority:
+        typeof row.priority === 'number' && Number.isFinite(row.priority)
+          ? String(row.priority)
+          : '10',
       starts_at: toLocalDateTimeInput(row.starts_at),
       ends_at: toLocalDateTimeInput(row.ends_at),
       is_active: row.is_active,
@@ -228,8 +243,26 @@ export function AdCampaignsManager() {
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageAds) {
+      notify('error', 'You do not have permission to modify ad campaigns.');
+      return;
+    }
     if (!form.title.trim() || !form.headline.trim()) {
       notify('error', 'Campaign title and headline are required.');
+      return;
+    }
+
+    const rawPriority = form.priority.trim();
+    const parsedPriority = rawPriority === '' ? 10 : Number(rawPriority);
+    if (!Number.isFinite(parsedPriority)) {
+      notify('error', 'Priority must be a valid number.');
+      return;
+    }
+
+    const startsAtIso = fromLocalDateTimeInput(form.starts_at);
+    const endsAtIso = fromLocalDateTimeInput(form.ends_at);
+    if (startsAtIso && endsAtIso && new Date(endsAtIso).getTime() < new Date(startsAtIso).getTime()) {
+      notify('error', 'Campaign end date & time must be on or after the start date & time.');
       return;
     }
 
@@ -255,9 +288,9 @@ export function AdCampaignsManager() {
         theme_variant: form.theme_variant,
         countdown_end: fromLocalDateTimeInput(form.countdown_end),
         target_pages: targetPages.length > 0 ? targetPages : ['*'],
-        priority: Number(form.priority) || 10,
-        starts_at: fromLocalDateTimeInput(form.starts_at),
-        ends_at: fromLocalDateTimeInput(form.ends_at),
+        priority: parsedPriority,
+        starts_at: startsAtIso,
+        ends_at: endsAtIso,
         is_active: form.is_active,
       };
 
@@ -301,6 +334,10 @@ export function AdCampaignsManager() {
   };
 
   const toggleActive = async (row: AdRow) => {
+    if (!canManageAds) {
+      notify('error', 'You do not have permission to change campaign status.');
+      return;
+    }
     const nextVal = !row.is_active;
     const { error } = await supabase
       .from('ad_campaigns')
@@ -325,6 +362,10 @@ export function AdCampaignsManager() {
     isActive: boolean,
     clearSelection: () => void
   ) => {
+    if (!canManageAds) {
+      notify('error', 'You do not have permission to modify ad campaigns.');
+      return;
+    }
     const ids = rows.map((r) => r.id);
     if (ids.length === 0) return;
     const { error } = await supabase
@@ -347,26 +388,40 @@ export function AdCampaignsManager() {
   };
 
   const handleDelete = async () => {
+    if (!canManageAds) {
+      notify('error', 'You do not have permission to delete ad campaigns.');
+      return;
+    }
     if (!deleteTarget || deleteTarget.rows.length === 0) return;
     setDeleting(true);
     try {
       const ids = deleteTarget.rows.map((r) => r.id);
-      const { error } = await supabase.from('ad_campaigns').delete().in('id', ids);
+      const { data: deleted, error } = await supabase
+        .from('ad_campaigns')
+        .delete()
+        .in('id', ids)
+        .select('id');
       if (error) throw error;
-      const isBulk = ids.length > 1;
+      if (!deleted || deleted.length === 0) {
+        throw new Error(
+          'No ad campaigns were deleted. Your role may lack permission or the record was already removed.'
+        );
+      }
+      const deletedIds = deleted.map((d) => d.id);
+      const isBulk = deletedIds.length > 1;
       await logAudit(actor, {
         action: isBulk ? 'ad_campaigns.bulk_delete' : 'ad_campaign.delete',
         entityType: 'ad_campaigns',
-        entityId: isBulk ? null : ids[0],
+        entityId: isBulk ? null : deletedIds[0],
         summary: isBulk
-          ? `Deleted ${ids.length} ad campaign(s)`
+          ? `Deleted ${deletedIds.length} ad campaign(s)`
           : `Deleted ad campaign "${deleteTarget.rows[0].title}"`,
-        metadata: { count: ids.length, ad_ids: ids },
+        metadata: { count: deletedIds.length, ad_ids: deletedIds },
       });
       notify(
         'success',
         isBulk
-          ? `Deleted ${ids.length} campaign(s).`
+          ? `Deleted ${deletedIds.length} campaign(s).`
           : `Deleted "${deleteTarget.rows[0].title}".`
       );
       deleteTarget.clearSelection?.();
@@ -409,24 +464,31 @@ export function AdCampaignsManager() {
       sortable: true,
       className: 'px-3',
       exportValue: (row) => (row.is_active ? 'Live' : 'Paused'),
-      render: (row) => (
-        <button
-          type="button"
-          onClick={() => void toggleActive(row)}
-          aria-label={`Toggle state for ${row.title} (currently ${row.is_active ? 'live' : 'paused'})`}
-          className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-            row.is_active
-              ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
-              : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
-          }`}
-        >
-          <span
-            className={`w-2 h-2 rounded-full ${row.is_active ? 'bg-emerald-600' : 'bg-slate-400'}`}
-            aria-hidden="true"
+      render: (row) =>
+        canManageAds ? (
+          <button
+            type="button"
+            onClick={() => void toggleActive(row)}
+            aria-label={`Toggle state for ${row.title} (currently ${row.is_active ? 'live' : 'paused'})`}
+            className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+              row.is_active
+                ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${row.is_active ? 'bg-emerald-600' : 'bg-slate-400'}`}
+              aria-hidden="true"
+            />
+            {row.is_active ? 'Live' : 'Paused'}
+          </button>
+        ) : (
+          <AdminStatusPill
+            label={row.is_active ? 'Live' : 'Paused'}
+            tone={row.is_active ? 'emerald' : 'slate'}
+            dot
           />
-          {row.is_active ? 'Live' : 'Paused'}
-        </button>
-      ),
+        ),
     },
     {
       key: 'impressions_count',
@@ -485,22 +547,26 @@ export function AdCampaignsManager() {
           >
             <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            onClick={() => openEdit(row)}
-            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-          >
-            <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            Edit
-          </button>
-          <button
-            type="button"
-            onClick={() => setDeleteTarget({ rows: [row] })}
-            aria-label={`Delete ad campaign ${row.title}`}
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-          >
-            <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-          </button>
+          {canManageAds && (
+            <>
+              <button
+                type="button"
+                onClick={() => openEdit(row)}
+                className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                Edit
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget({ rows: [row] })}
+                aria-label={`Delete ad campaign ${row.title}`}
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+              >
+                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
+          )}
         </div>
       ),
     },
@@ -539,16 +605,24 @@ export function AdCampaignsManager() {
         eyebrow="Campaign Placements & Telemetry"
         title="Interactive Advertising & Placement Manager"
         description="Manage public announcement bars, hero spotlights, inline banners, slide-in cards, and modal offers with live impression and click-through metrics."
-        badge={<AdminStatusPill label="Realtime Frontend Sync" tone="emerald" dot />}
+        badge={
+          canManageAds ? (
+            <AdminStatusPill label="Realtime Frontend Sync" tone="emerald" dot />
+          ) : (
+            <AdminStatusPill label="Read-Only Access" tone="slate" />
+          )
+        }
         actions={
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-          >
-            <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            New Ad Campaign
-          </button>
+          canManageAds ? (
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+            >
+              <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              New Ad Campaign
+            </button>
+          ) : undefined
         }
       />
 
@@ -610,14 +684,16 @@ export function AdCampaignsManager() {
                   </option>
                 ))}
               </select>
-              <button
-                type="button"
-                onClick={() => openEdit(previewAd)}
-                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-              >
-                <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Edit Campaign
-              </button>
+              {canManageAds && (
+                <button
+                  type="button"
+                  onClick={() => openEdit(previewAd)}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Edit Campaign
+                </button>
+              )}
             </div>
           }
           footer={
@@ -699,10 +775,11 @@ export function AdCampaignsManager() {
         ]}
         dateAccessor={(r) => r.created_at}
         dateFilterLabel="Created"
+        enableSelection={canManageAds}
         defaultSortKey="impressions_count"
         defaultSortDir="desc"
         csvFilename="tsl-ad-campaigns.csv"
-        bulkActions={bulkActions}
+        bulkActions={canManageAds ? bulkActions : undefined}
       />
 
       {/* CREATE / EDIT CAMPAIGN DIALOG WITH LIVE PLACEMENT PREVIEW */}
@@ -1048,7 +1125,7 @@ export function AdCampaignsManager() {
                   id={`${fid}-prio`}
                   type="number"
                   value={form.priority}
-                  onChange={(e) => setForm((p) => ({ ...p, priority: Number(e.target.value) }))}
+                  onChange={(e) => setForm((p) => ({ ...p, priority: e.target.value }))}
                   className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
                 />
               </div>

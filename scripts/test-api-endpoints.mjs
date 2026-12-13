@@ -147,6 +147,7 @@ async function main() {
     consentId: null,
     a11yFeedbackId: null,
     publicInquiryId: null,
+    publicInquiryRetryId: null,
     rateLimitIpHash: null,
   };
 
@@ -195,6 +196,9 @@ async function main() {
       assert(
         txt.includes('Disallow: /admin/') &&
           txt.includes('Disallow: /api/admin-*') &&
+          txt.includes('Disallow: /unsubscribe') &&
+          txt.includes('Disallow: /api/unsubscribe') &&
+          txt.includes('Disallow: /api/consent') &&
           txt.includes('Sitemap:') &&
           txt.includes('/llms.txt'),
         'Missing required directives in dynamic robots.txt'
@@ -360,6 +364,42 @@ async function main() {
       return `verified=${verified}`;
     });
 
+    await runCheck('POST /api/mcp (batch > 10 -> 400, >1MB JSON without Content-Length -> 413, invalid UUID -> tool error)', async () => {
+      const bigBatch = Array.from({ length: 11 }, (_, i) => ({
+        jsonrpc: '2.0',
+        id: i + 1,
+        method: 'tools/list',
+      }));
+      const rBatch = await invokeHandler(handlers.mcp, { method: 'POST', body: bigBatch });
+      assert(rBatch.statusCode === 400, `Expected 400 for batch>10, got ${rBatch.statusCode}`);
+
+      const rLarge = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'search_tsl_content', arguments: { query: 'x'.repeat(1_050_000) } },
+        },
+      });
+      assert(rLarge.statusCode === 413, `Expected 413 for >1MB object body, got ${rLarge.statusCode}`);
+
+      const rUuid = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 100,
+          method: 'tools/call',
+          params: { name: 'get_event_details', arguments: { event_id: 'not-a-uuid' } },
+        },
+      });
+      assert(
+        rUuid.statusCode === 200 && rUuid.body?.result?.isError === true,
+        `Expected MCP tool error for invalid UUID, got ${JSON.stringify(rUuid.body)}`
+      );
+      return 'batch cap (400), serialized-body 1MB cap (413), UUID validation verified';
+    });
+
     // 4. UCP Discovery & Catalog
     await runCheck('GET /api/ucp?mode=discovery', async () => {
       const r = await invokeHandler(handlers.ucp, { method: 'GET', query: { mode: 'discovery' } });
@@ -480,6 +520,16 @@ async function main() {
       const html = String(r.body ?? '');
       assert(html.includes('"@type":"Person"') && html.includes('Dr. Ing. Shelter Lotsu'), 'Missing Person JSON-LD on /about');
       return 'Person JSON-LD + Leadership Directory verified';
+    });
+
+    await runCheck('GET /api/render?path=/events/nonexistent-qa-slug (unknown detail slug -> 404)', async () => {
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: '/events/nonexistent-qa-slug' },
+        headers: { 'user-agent': 'Googlebot/2.1', accept: 'text/html' },
+      });
+      assert(r.statusCode === 404, `Expected 404 for unknown event slug, got ${r.statusCode}`);
+      return 'HTTP 404 emitted cleanly for nonexistent detail slug';
     });
 
     await runCheck('Supabase Storage public WebP assets (brand + 6 editorial Accra ESG) respond HTTP 200 image/webp', async () => {
@@ -638,6 +688,56 @@ async function main() {
       return `id=${String(r1.body.id).slice(0, 8)}..., automated_external_email_sent=false, replay blocked`;
     });
 
+    await runCheck('POST /api/public-submit (validation error preserves single-use CAPTCHA for immediate valid retry)', async () => {
+      const ch = await mintQaChallenge('58');
+      const rBad = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'QA Retry User',
+          email: 'qa-contact@tslsustainability.com',
+          message: 'no',
+          guard: {
+            honeypot: '',
+            started_at: Date.now() - 10_000,
+            captcha_mode: 'svg_math',
+            challenge_id: ch.token,
+            challenge_answer: ch.answer,
+          },
+        },
+      });
+      assert(
+        rBad.statusCode === 400 && rBad.body?.code === 'validation_failed',
+        `Expected 400 validation_failed, got ${rBad.statusCode}: ${JSON.stringify(rBad.body)}`
+      );
+
+      const rGood = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'QA Retry User',
+          email: 'qa-contact@tslsustainability.com',
+          subject: 'QA Retry After Validation Error',
+          message: 'Valid inquiry immediately reusing unconsumed CAPTCHA token.',
+          guard: {
+            honeypot: '',
+            started_at: Date.now() - 10_000,
+            captcha_mode: 'svg_math',
+            challenge_id: ch.token,
+            challenge_answer: ch.answer,
+          },
+        },
+      });
+      assert(
+        rGood.statusCode === 201 && rGood.body?.ok === true,
+        `Valid retry with same CAPTCHA should succeed, got ${rGood.statusCode}: ${JSON.stringify(rGood.body)}`
+      );
+      cleanupIds.publicInquiryRetryId = rGood.body.id;
+      return 'validation_failed (400) did not burn CAPTCHA; immediate retry succeeded (201)';
+    });
+
     await runCheck('POST /api/public-submit (oversized >1MB payload -> 413)', async () => {
       const r = await invokeHandler(handlers['public-submit'], {
         method: 'POST',
@@ -649,7 +749,7 @@ async function main() {
     });
 
     // 5d. One-Click Email & SMS Opt-Out API (/api/unsubscribe)
-    await runCheck('GET & POST /api/unsubscribe (RFC 8058 One-Click signed token + self-service CAPTCHA)', async () => {
+    await runCheck('GET & POST /api/unsubscribe (RFC 8058 + wildcard rejection + 90d expiry + Ghana phone normalization)', async () => {
       const adminClient = createClient(supabaseUrl, secretKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
@@ -659,7 +759,7 @@ async function main() {
         .insert({
           full_name: 'QA OptOut Contact',
           email: qaOptEmail,
-          phone: '+233240009988',
+          phone: '+233 24 000 9988',
           source: 'newsletter',
           email_opt_in: true,
           sms_opt_in: true,
@@ -670,15 +770,61 @@ async function main() {
 
       try {
         const unsubSecret = process.env.UNSUBSCRIBE_HMAC_SECRET || secretKey;
-        const payloadB64 = Buffer.from(
-          JSON.stringify({ email: qaOptEmail, phone: '+233240009988', contactId: qaContact.id, iat: Math.floor(Date.now() / 1000) }),
-          'utf8'
-        ).toString('base64url');
-        const sig = crypto
-          .createHmac('sha256', unsubSecret)
-          .update(`unsub:v1:${payloadB64}`)
-          .digest('base64url');
-        const signedToken = `${payloadB64}.${sig}`;
+        const signToken = (payloadObj) => {
+          const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+          const sig = crypto
+            .createHmac('sha256', unsubSecret)
+            .update(`unsub:v1:${payloadB64}`)
+            .digest('base64url');
+          return `${payloadB64}.${sig}`;
+        };
+
+        const signedToken = signToken({
+          email: qaOptEmail,
+          phone: '+233240009988',
+          contactId: qaContact.id,
+          iat: Math.floor(Date.now() / 1000),
+        });
+
+        // 0a. C1: Wildcard LIKE injection payload `%@%.%` MUST be rejected with HTTP 400
+        const rWildcard = await invokeHandler(handlers.unsubscribe, {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: { identifier: '%@%.%', channel: 'all', action: 'opt_out' },
+        });
+        assert(
+          rWildcard.statusCode === 400,
+          `SECURITY FAILURE: wildcard %@%.% must return 400, got ${rWildcard.statusCode}: ${JSON.stringify(rWildcard.body)}`
+        );
+
+        // 0b. H7: Token older than 90 days MUST be rejected with HTTP 400
+        const expiredToken = signToken({
+          email: qaOptEmail,
+          contactId: qaContact.id,
+          iat: Math.floor(Date.now() / 1000) - 91 * 86400,
+        });
+        const rExpired = await invokeHandler(handlers.unsubscribe, {
+          method: 'GET',
+          query: { token: expiredToken },
+        });
+        assert(
+          rExpired.statusCode === 400,
+          `Expired (>90d) unsubscribe token must return 400, got ${rExpired.statusCode}`
+        );
+
+        // 0c. H7: Phone-only signed token works on GET /api/unsubscribe?token=
+        const phoneOnlyToken = signToken({
+          phone: '+2330240009988',
+          iat: Math.floor(Date.now() / 1000),
+        });
+        const rPhoneGet = await invokeHandler(handlers.unsubscribe, {
+          method: 'GET',
+          query: { token: phoneOnlyToken },
+        });
+        assert(
+          rPhoneGet.statusCode === 200 && rPhoneGet.body?.ok === true && rPhoneGet.body?.sms_opt_in === true,
+          `Phone-only token lookup failed: ${JSON.stringify(rPhoneGet.body)}`
+        );
 
         // 1. GET with signed token returns masked details
         const rGet = await invokeHandler(handlers.unsubscribe, {
@@ -705,13 +851,13 @@ async function main() {
           `RFC 8058 one-click failed: ${JSON.stringify(rOneClick.body)}`
         );
 
-        // 3. Direct self-service opt-out for SMS with valid CAPTCHA
+        // 3. Direct self-service opt-out for SMS using local Ghana format `0240009988` against stored `+233 24 000 9988`
         const ch = await mintQaChallenge('31');
         const rSelf = await invokeHandler(handlers.unsubscribe, {
           method: 'POST',
           headers: { 'x-forwarded-for': qaIp },
           body: {
-            identifier: '+233240009988',
+            identifier: '0240009988',
             channel: 'sms',
             action: 'opt_out',
             guard: {
@@ -737,7 +883,7 @@ async function main() {
           .select('id', { count: 'exact', head: true })
           .eq('contact_id', qaContact.id);
         assert((logCount ?? 0) >= 2, `Expected >=2 opt_out_logs rows, got ${logCount}`);
-        return 'RFC 8058 one-click + self-service CAPTCHA opt-out verified & logged';
+        return 'wildcard blocked (400), >90d expired (400), phone-only GET, RFC 8058 + Ghana 024->+233 spaced match verified';
       } finally {
         try { await adminClient.from('opt_out_logs').delete().eq('contact_id', qaContact.id); } catch {}
         try { await adminClient.from('contacts').delete().eq('id', qaContact.id); } catch {}
@@ -903,8 +1049,14 @@ async function main() {
         return r.body.message || r.body.error;
       });
 
-      // 8f. Disposable User Lifecycle: Create -> Update -> Deactivate -> Reactivate -> Hard Delete
+      // 8f. Disposable User Lifecycle: Create -> Viewer/Admin RBAC & C2 Guard -> Update -> Deactivate -> Reactivate -> Hard Delete
       const qaEmail = `qa+${Date.now()}@tslsustainability.com`;
+      let qaTempPassword = '';
+      const superAdminEmail =
+        process.env.TEST_ADMIN_EMAIL ||
+        process.env.TSL_ADMIN_EMAIL ||
+        process.env.TSL_BOOTSTRAP_ADMIN_EMAIL ||
+        'admin@tslsustainability.com';
 
       await runCheck(`POST /api/admin-users (create ${qaEmail})`, async () => {
         const r = await invokeHandler(handlers['admin-users'], {
@@ -923,10 +1075,66 @@ async function main() {
         assert(r.statusCode === 201 && r.body?.ok === true, `Create failed: ${JSON.stringify(r.body)}`);
         assert(Boolean(r.body.user?.id) && Boolean(r.body.temporary_password), 'Missing user.id or temporary_password');
         cleanupIds.disposableUserId = r.body.user.id;
+        qaTempPassword = r.body.temporary_password;
         return `id=${r.body.user.id.slice(0, 8)}..., role=${r.body.user.role}`;
       });
 
       if (cleanupIds.disposableUserId) {
+        if (qaTempPassword) {
+          await runCheck('POST /api/admin-users (H11 viewer users.view list=200/create=403 + C2 admin email-only super_admin reset=403)', async () => {
+            const disposableClient = createClient(supabaseUrl, publishableKey, {
+              auth: { persistSession: false, autoRefreshToken: false },
+            });
+            const { data: signInData, error: signInErr } = await disposableClient.auth.signInWithPassword({
+              email: qaEmail,
+              password: qaTempPassword,
+            });
+            assert(!signInErr && signInData?.session?.access_token, `Disposable sign-in failed: ${signInErr?.message}`);
+            const qaAuthHeaders = { authorization: `Bearer ${signInData.session.access_token}` };
+
+            // Viewer has users.view -> list succeeds (200), create denied (403)
+            const rViewerList = await invokeHandler(handlers['admin-users'], {
+              method: 'POST',
+              headers: qaAuthHeaders,
+              body: { action: 'list', page: 1, page_size: 10 },
+            });
+            assert(rViewerList.statusCode === 200 && rViewerList.body?.ok === true, `Viewer list should succeed (200), got ${rViewerList.statusCode}: ${JSON.stringify(rViewerList.body)}`);
+
+            const rViewerCreate = await invokeHandler(handlers['admin-users'], {
+              method: 'POST',
+              headers: qaAuthHeaders,
+              body: { action: 'create', email: 'blocked@example.com', full_name: 'Blocked', role: 'viewer' },
+            });
+            assert(rViewerCreate.statusCode === 403, `Viewer create should be 403, got ${rViewerCreate.statusCode}`);
+
+            // Promote disposable user to 'admin' and verify C2: email-only send_password_reset targeting super_admin is BLOCKED (403)
+            const rProm = await invokeHandler(handlers['admin-users'], {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'update', user_id: cleanupIds.disposableUserId, role: 'admin' },
+            });
+            assert(rProm.statusCode === 200 && rProm.body?.user?.role === 'admin', 'Failed promoting QA user to admin');
+
+            const rEscalateReset = await invokeHandler(handlers['admin-users'], {
+              method: 'POST',
+              headers: qaAuthHeaders,
+              body: { action: 'send_password_reset', email: superAdminEmail },
+            });
+            assert(
+              rEscalateReset.statusCode === 403,
+              `SECURITY FAILURE (C2): admin email-only password reset on super_admin MUST return 403, got ${rEscalateReset.statusCode}: ${JSON.stringify(rEscalateReset.body)}`
+            );
+
+            const rAdminSetPerms = await invokeHandler(handlers['admin-users'], {
+              method: 'POST',
+              headers: qaAuthHeaders,
+              body: { action: 'set_role_permissions', role: 'viewer', permissions: ['cms.view'] },
+            });
+            assert(rAdminSetPerms.statusCode === 403, `Non-super_admin set_role_permissions must return 403, got ${rAdminSetPerms.statusCode}`);
+
+            return 'viewer list=200/create=403; admin email-only super_admin reset=403 & set_role_permissions=403';
+          });
+        }
         await runCheck('POST /api/admin-users (update role & profile)', async () => {
           const r = await invokeHandler(handlers['admin-users'], {
             method: 'POST',
@@ -1204,13 +1412,58 @@ async function main() {
           testRegId = regReceipt.registration_id;
           assert(regReceipt.payment_provider === 'bank_transfer', `Expected bank_transfer, got ${regReceipt.payment_provider}`);
 
-          const rUnverified = await invokeHandler(handlers.notifications, {
+          // C3 / E2E-04: Unauthenticated send_confirmation on unpaid registration MUST return HTTP 403 for BOTH email AND sms
+          const rUnverifiedEmail = await invokeHandler(handlers.notifications, {
             method: 'POST',
             body: { action: 'send_confirmation', registration_id: testRegId, channels: ['email'] },
           });
           assert(
-            rUnverified.statusCode === 200 && rUnverified.body?.deliveries?.email?.code === 'unverified_reply_blocked',
-            `Expected unverified_reply_blocked, got ${JSON.stringify(rUnverified.body)}`
+            rUnverifiedEmail.statusCode === 403 && rUnverifiedEmail.body?.code === 'unverified_reply_blocked',
+            `Expected 403 unverified_reply_blocked for email, got ${rUnverifiedEmail.statusCode}: ${JSON.stringify(rUnverifiedEmail.body)}`
+          );
+
+          const rUnverifiedSms = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            body: { action: 'send_confirmation', registration_id: testRegId, channels: ['sms'] },
+          });
+          assert(
+            rUnverifiedSms.statusCode === 403 && rUnverifiedSms.body?.code === 'unverified_reply_blocked',
+            `Expected 403 unverified_reply_blocked for sms, got ${rUnverifiedSms.statusCode}: ${JSON.stringify(rUnverifiedSms.body)}`
+          );
+
+          // H5: Foreign callback_url rejected with HTTP 400 invalid_callback_url
+          const rEvilCallback = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            body: {
+              action: 'initiate',
+              registration_id: testRegId,
+              provider_key: 'paystack',
+              callback_url: 'https://evil.example/phish',
+            },
+          });
+          assert(
+            rEvilCallback.statusCode === 400 && rEvilCallback.body?.code === 'invalid_callback_url',
+            `Expected 400 invalid_callback_url, got ${rEvilCallback.statusCode}: ${JSON.stringify(rEvilCallback.body)}`
+          );
+
+          // C4: Invalid Paystack webhook signature rejected with HTTP 401; verify nonexistent returns ok:false, verified:false
+          const rBadWebhook = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: { 'x-paystack-signature': '0000deadbeef' },
+            body: { event: 'charge.success', data: { reference: 'FAKE-REF' } },
+          });
+          assert(
+            rBadWebhook.statusCode === 401,
+            `Expected 401 for bad Paystack webhook signature, got ${rBadWebhook.statusCode}`
+          );
+
+          const rBadVerify = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            body: { action: 'verify', reference: 'TSL-NONEXISTENT-QA-REF' },
+          });
+          assert(
+            rBadVerify.statusCode === 404 && rBadVerify.body?.ok === false && rBadVerify.body?.verified === false,
+            `Expected 404 ok:false verified:false, got ${rBadVerify.statusCode}: ${JSON.stringify(rBadVerify.body)}`
           );
 
           const rPay = await invokeHandler(handlers.payments, {
@@ -1241,7 +1494,7 @@ async function main() {
               String(rSmsPass.body?.pass_text || '').includes(attRow.checkin_pin),
             `send_feature_phone_pass_sms failed: ${JSON.stringify(rSmsPass.body)}`
           );
-          return `online_payment_disabled (400) + unverified_reply_blocked + feature-phone PIN ${attRow.checkin_pin} verified`;
+          return `online_payment_disabled (400) + email/sms unverified_reply_blocked (403) + callback_url/webhook guards + PIN ${attRow.checkin_pin} verified`;
         } finally {
           if (testRegId) {
             try { await adminClient.from('event_registrations').delete().eq('id', testRegId); } catch {}
@@ -1265,20 +1518,49 @@ async function main() {
       return 'Zod validation enforced (HTTP 400)';
     });
 
-    await runCheck('POST /api/consent (cookie_consent -> 201)', async () => {
+    await runCheck('POST /api/consent (H6 / E2E-06: 4-category Act 843 cookie_consent + receipt_id + gpc_detected -> 201)', async () => {
       const r = await invokeHandler(handlers.consent, {
         method: 'POST',
         headers: { 'user-agent': 'TSL-QA-Harness/1.0' },
         body: {
           type: 'cookie_consent',
           anonymous_id: `qa-anon-${Date.now()}`,
-          categories: { necessary: true, analytics: true, marketing: false },
-          policy_version: '2026-12',
+          categories: {
+            necessary: true,
+            preferences: true,
+            analytics: true,
+            external_media: true,
+            marketing: false,
+            receipt_id: 'TSL-QA-CONSENT-001',
+            gpc_detected: true,
+          },
+          policy_version: '2026-12-v2',
         },
       });
       assert(r.statusCode === 201 && r.body?.ok === true && r.body?.id, `Cookie consent failed: ${JSON.stringify(r.body)}`);
       cleanupIds.consentId = r.body.id;
-      return `id=${String(r.body.id).slice(0, 8)}..., policy=${r.body.policy_version}`;
+
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: savedRow, error: readErr } = await adminClient
+        .from('cookie_consents')
+        .select('categories, policy_version')
+        .eq('id', r.body.id)
+        .single();
+      assert(!readErr && savedRow?.categories, `Could not read persisted cookie_consent: ${readErr?.message}`);
+      const cats = savedRow.categories;
+      assert(
+        cats.necessary === true &&
+          cats.preferences === true &&
+          cats.analytics === true &&
+          cats.external_media === true &&
+          cats.marketing === false &&
+          cats.receipt_id === 'TSL-QA-CONSENT-001' &&
+          cats.gpc_detected === true,
+        `Persisted categories dropped fields: ${JSON.stringify(cats)}`
+      );
+      return `id=${String(r.body.id).slice(0, 8)}..., 4 categories + receipt_id + gpc_detected persisted`;
     });
 
     await runCheck('POST /api/consent (accessibility_feedback with valid CAPTCHA -> 201)', async () => {
@@ -1337,6 +1619,11 @@ async function main() {
         } catch {}
         try {
           await adminClient.from('contacts').delete().eq('email', 'qa-contact@tslsustainability.com');
+        } catch {}
+      }
+      if (cleanupIds.publicInquiryRetryId) {
+        try {
+          await adminClient.from('inquiries').delete().eq('id', cleanupIds.publicInquiryRetryId);
         } catch {}
       }
       if (cleanupIds.rateLimitIpHash) {

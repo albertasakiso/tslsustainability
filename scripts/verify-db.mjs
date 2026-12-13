@@ -397,13 +397,16 @@ async function run() {
       const blkSecretRpc = await expectError(client, 'SELECT * FROM public.admin_get_provider_secret_status()', [], 'sp_admin_rpc');
       check('anon BLOCKED from admin_get_provider_secret_status()', blkSecretRpc.blocked, blkSecretRpc.message);
 
-      // 9c. Hybrid search RPC works as anon (exact + typo-tolerant trigram)
+      // 9c. Hybrid search RPC works as anon (exact + typo-tolerant trigram + wildcard escaping)
       const searchExact = await client.query("SELECT entity_type, slug, score FROM public.search_tsl_content('IFRS sustainability', 10)");
       const searchTypo = await client.query("SELECT entity_type, slug, score FROM public.search_tsl_content('Masterclas Acra', 10)");
+      const searchWildcard = await client.query("SELECT entity_type, slug, score FROM public.search_tsl_content('%', 10)");
       check(
-        'search_tsl_content() hybrid FTS + trigram works as anon',
-        searchExact.rows.length >= 2 && searchTypo.rows.some((r) => r.slug === '_verify-ifrs-workshop'),
-        `exact_hits=${searchExact.rows.length}, typo_hits=${searchTypo.rows.length}`
+        'search_tsl_content() hybrid FTS + trigram works as anon & escapes LIKE wildcards',
+        searchExact.rows.length >= 2 &&
+          searchTypo.rows.some((r) => r.slug === '_verify-ifrs-workshop') &&
+          !searchWildcard.rows.some((r) => r.slug === '_verify-ifrs-workshop'),
+        `exact_hits=${searchExact.rows.length}, typo_hits=${searchTypo.rows.length}, wildcard_hits=${searchWildcard.rows.length}`
       );
 
       // 9d. verify_certificate RPC returns valid public metadata without recipient_email
@@ -428,60 +431,66 @@ async function run() {
         'impression=ok, click=ok, invalid=rejected, direct_update=blocked'
       );
 
-      // 9f. create_event_registration RPC calculates early-bird + 10% group discount accurately
-      const regRes = await client.query(
-        `SELECT public.create_event_registration(
-          $1, 'group', 'Kwame Boateng', 'kwame@example.com', '+233240000001',
-          'Gold Coast Bank', 'ESG Lead', 'in_person', true, true, 'Group booking',
-          '[
-            {"full_name": "Kwame Boateng", "email": "kwame@example.com"},
-            {"full_name": "Esi Owusu", "email": "esi@example.com"},
-            {"full_name": "Kofi Mensah", "email": "kofi@example.com"}
-          ]'::jsonb
-        ) AS receipt`,
-        [evtInsert.rows[0].id]
-      );
-      const receipt = regRes.rows[0].receipt;
-      // 3 delegates * GHS 2000 early bird = 6000; 10% group discount = 600; total = 5400
-      const pinsValid =
-        Array.isArray(receipt.attendees) &&
-        receipt.attendees.length === 3 &&
-        receipt.attendees.every((a) => /^[0-9]{6}$/.test(String(a.checkin_pin || '')));
-      check(
-        'create_event_registration() enforces early-bird & group discount + QR tickets + 6-digit feature-phone PINs',
-        receipt.participant_count === 3 &&
-          Number(receipt.unit_price) === 2000 &&
-          Number(receipt.discount_amount) === 600 &&
-          Number(receipt.total_amount) === 5400 &&
-          pinsValid,
-        `code=${receipt.registration_code}, total=${receipt.currency} ${receipt.total_amount}, pins=${receipt.attendees?.map((a) => a.checkin_pin).join('/')}`
-      );
-
-      // 9g. Public inquiry insert succeeds while forged status fails
-      await client.query(
-        `INSERT INTO public.inquiries (inquiry_type, full_name, email, message)
-         VALUES ('esg_advisory', 'Test Visitor', 'visitor@example.com', 'Interested in IFRS advisory')`
-      );
-      const blkStatusForge = await expectError(
+      // 9f. Migration 009 (H9): Direct anon writes & anti-abuse-bypassing RPCs are strictly BLOCKED
+      const blkAnonReg = await expectError(
         client,
-        `INSERT INTO public.inquiries (inquiry_type, full_name, email, message, status)
-         VALUES ('esg_advisory', 'Attacker', 'bad@example.com', 'Forged', 'resolved')`,
+        `SELECT public.create_event_registration($1, 'individual', 'Bypass Bot', 'bot@example.com', '+233240000099')`,
+        [evtInsert.rows[0].id],
+        'sp_anon_reg'
+      );
+      const blkAnonInq = await expectError(
+        client,
+        `INSERT INTO public.inquiries (inquiry_type, full_name, email, message)
+         VALUES ('esg_advisory', 'Bypass Bot', 'bot@example.com', 'Direct PostgREST bypass attempt')`,
         [],
-        'sp_inq_forge'
+        'sp_anon_inq'
+      );
+      const blkAnonCareer = await expectError(
+        client,
+        `INSERT INTO public.career_applications (full_name, email, cover_note)
+         VALUES ('Bypass Bot', 'bot@example.com', 'Direct PostgREST bypass attempt')`,
+        [],
+        'sp_anon_career'
+      );
+      const blkAnonContacts = await expectError(
+        client,
+        `INSERT INTO public.contacts (full_name, email, source)
+         VALUES ('Bypass Bot', 'bot@example.com', 'newsletter')`,
+        [],
+        'sp_anon_contacts'
+      );
+      const blkAnonA11y = await expectError(
+        client,
+        `INSERT INTO public.accessibility_feedback (page_url, message, contact)
+         VALUES ('/events', 'Direct PostgREST bypass attempt', 'bot@example.com')`,
+        [],
+        'sp_anon_a11y'
+      );
+      const blkAnonNews = await expectError(
+        client,
+        `SELECT public.subscribe_newsletter('bot@example.com', 'Bypass Bot', 'Bot Org')`,
+        [],
+        'sp_anon_news'
+      );
+      const blkAnonRolePerms = await expectError(
+        client,
+        `SELECT public.admin_set_role_permissions('viewer', ARRAY['cms.view'])`,
+        [],
+        'sp_anon_role_perms'
       );
       check(
-        'anon can submit inquiries with default status only (status forging blocked)',
-        blkStatusForge.blocked,
-        'valid insert ok; forged status blocked'
+        'Migration 009 (H9): anon BLOCKED from direct writes (inquiries/careers/contacts/a11y) & RPCs (registration/newsletter/role_perms)',
+        blkAnonReg.blocked &&
+          blkAnonInq.blocked &&
+          blkAnonCareer.blocked &&
+          blkAnonContacts.blocked &&
+          blkAnonA11y.blocked &&
+          blkAnonNews.blocked &&
+          blkAnonRolePerms.blocked,
+        'all 7 anon bypass vectors denied'
       );
 
-      // 9h. Verify newsletter RPC works as anon
-      const newsSub = await client.query(
-        "SELECT public.subscribe_newsletter('subscriber@example.com', 'Abena Osei', 'Green Ghana') AS res"
-      );
-      check('subscribe_newsletter() works cleanly as anon', newsSub.rows[0].res?.ok === true);
-
-      // 9i. Phase 2 tables: anon INSERT allowed on cookie_consents & accessibility_feedback; SELECT blocked
+      // 9i. Act 843 cookie_consents: anon INSERT allowed; SELECT blocked
       await client.query(
         `INSERT INTO public.cookie_consents (anonymous_id, categories, policy_version, user_agent_hash)
          VALUES ('anon-verify-12345678', '{"necessary":true,"analytics":true,"marketing":false}'::jsonb, '2026.1', 'deadbeef')`
@@ -492,33 +501,16 @@ async function run() {
         [],
         'sp_consent_sel'
       );
-      check(
-        'anon can insert cookie_consents (Act 843) and is BLOCKED from SELECT',
-        blkConsentSelect.blocked,
-        blkConsentSelect.message
-      );
-
-      await client.query(
-        `INSERT INTO public.accessibility_feedback (page_url, message, contact)
-         VALUES ('/events', 'Keyboard focus indicator check on event card', 'tester@example.com')`
-      );
       const blkA11ySelect = await expectError(
         client,
         'SELECT * FROM public.accessibility_feedback',
         [],
         'sp_a11y_sel'
       );
-      const blkA11yForge = await expectError(
-        client,
-        `INSERT INTO public.accessibility_feedback (page_url, message, status)
-         VALUES ('/events', 'Forged status attempt', 'resolved')`,
-        [],
-        'sp_a11y_forge'
-      );
       check(
-        'anon can insert accessibility_feedback (default status only) and is BLOCKED from SELECT',
-        blkA11ySelect.blocked && blkA11yForge.blocked,
-        'insert ok; select & status forge blocked'
+        'anon can insert cookie_consents (Act 843) and is BLOCKED from SELECT on cookie_consents & accessibility_feedback',
+        blkConsentSelect.blocked && blkA11ySelect.blocked,
+        'consent insert ok; selects blocked'
       );
 
       const blkRoles = await expectError(client, 'SELECT * FROM public.roles', [], 'sp_roles');
@@ -587,7 +579,7 @@ async function run() {
         'both denied'
       );
 
-      // 9k. Migration 007 per-event payment modes in create_event_registration()
+      // 9k. Authenticated staff RPC paths: create_event_registration (group + free + invoice) & subscribe_newsletter
       await client.query('RESET ROLE');
       const freeEvt = await client.query(`
         INSERT INTO public.events (
@@ -611,7 +603,40 @@ async function run() {
         )
         RETURNING id
       `);
-      await client.query('SET LOCAL ROLE anon');
+      await client.query('SET LOCAL ROLE authenticated');
+
+      const regRes = await client.query(
+        `SELECT public.create_event_registration(
+          $1, 'group', 'Kwame Boateng', 'kwame@example.com', '+233240000001',
+          'Gold Coast Bank', 'ESG Lead', 'in_person', true, true, 'Group booking',
+          '[
+            {"full_name": "Kwame Boateng", "email": "kwame@example.com"},
+            {"full_name": "Esi Owusu", "email": "esi@example.com"},
+            {"full_name": "Kofi Mensah", "email": "kofi@example.com"}
+          ]'::jsonb
+        ) AS receipt`,
+        [evtInsert.rows[0].id]
+      );
+      const receipt = regRes.rows[0].receipt;
+      const pinsValid =
+        Array.isArray(receipt.attendees) &&
+        receipt.attendees.length === 3 &&
+        receipt.attendees.every((a) => /^[0-9]{6}$/.test(String(a.checkin_pin || '')));
+      check(
+        'create_event_registration() enforces early-bird & group discount + QR tickets + 6-digit PINs (authenticated/service path)',
+        receipt.participant_count === 3 &&
+          Number(receipt.unit_price) === 2000 &&
+          Number(receipt.discount_amount) === 600 &&
+          Number(receipt.total_amount) === 5400 &&
+          pinsValid,
+        `code=${receipt.registration_code}, total=${receipt.currency} ${receipt.total_amount}, pins=${receipt.attendees?.map((a) => a.checkin_pin).join('/')}`
+      );
+
+      const newsSub = await client.query(
+        "SELECT public.subscribe_newsletter('subscriber@example.com', 'Abena Osei', 'Green Ghana') AS res"
+      );
+      check('subscribe_newsletter() works cleanly for authenticated/service callers', newsSub.rows[0].res?.ok === true);
+
       const freeRegRes = await client.query(
         `SELECT public.create_event_registration(
           $1, 'individual', 'Ama Free', 'ama.free@example.com', '+233240000010'
@@ -638,8 +663,126 @@ async function run() {
         `free=${fr.payment_status}/${fr.payment_provider}; invoice=${ir.payment_status}/${ir.payment_provider}`
       );
 
-      // Switch back to postgres inside transaction to test Super-Admin guard trigger
+      // Switch back to postgres inside transaction to test Migration 009 triggers, atomic RPCs & Super-Admin guard
       await client.query('RESET ROLE');
+
+      // 9l. Migration 009 (M17): attendance_logs check_out & DELETE sync + issued_certificates DELETE sync
+      const attLookup = await client.query(
+        'SELECT id FROM public.registration_attendees WHERE registration_id = $1 ORDER BY created_at ASC LIMIT 1',
+        [receipt.registration_id]
+      );
+      const firstAttendeeId = attLookup.rows[0]?.id;
+      const attIn1 = await client.query(
+        `INSERT INTO public.attendance_logs (event_id, attendee_id, action, method, recorded_at)
+         VALUES ($1, $2, 'check_in', 'qr_scan', now()) RETURNING id`,
+        [evtInsert.rows[0].id, firstAttendeeId]
+      );
+      const stAfterIn1 = await client.query(
+        'SELECT checked_in FROM public.registration_attendees WHERE id = $1',
+        [firstAttendeeId]
+      );
+      await client.query(
+        `INSERT INTO public.attendance_logs (event_id, attendee_id, action, method, recorded_at)
+         VALUES ($1, $2, 'check_out', 'manual', now() + interval '1 minute')`,
+        [evtInsert.rows[0].id, firstAttendeeId]
+      );
+      const stAfterOut = await client.query(
+        'SELECT checked_in FROM public.registration_attendees WHERE id = $1',
+        [firstAttendeeId]
+      );
+      const attIn2 = await client.query(
+        `INSERT INTO public.attendance_logs (event_id, attendee_id, action, method, recorded_at)
+         VALUES ($1, $2, 'check_in', 'qr_scan', now() + interval '2 minutes') RETURNING id`,
+        [evtInsert.rows[0].id, firstAttendeeId]
+      );
+      await client.query('DELETE FROM public.attendance_logs WHERE id = $1', [attIn2.rows[0].id]);
+      const stAfterDel = await client.query(
+        'SELECT checked_in FROM public.registration_attendees WHERE id = $1',
+        [firstAttendeeId]
+      );
+      check(
+        'Migration 009 (M17): attendance_logs check_in/check_out/DELETE trigger keeps checked_in in sync',
+        stAfterIn1.rows[0].checked_in === true &&
+          stAfterOut.rows[0].checked_in === false &&
+          stAfterDel.rows[0].checked_in === false,
+        `in=${stAfterIn1.rows[0].checked_in}, out=${stAfterOut.rows[0].checked_in}, after_del=${stAfterDel.rows[0].checked_in}`
+      );
+
+      const syncCert = await client.query(
+        `INSERT INTO public.issued_certificates (
+           certificate_code, event_id, attendee_id, recipient_name, recipient_email,
+           organization, program_title, completion_date, status
+         )
+         VALUES (
+           'TSL-VERIFY-2026-SYNC', $1, $2, 'Kwame Boateng', 'kwame@example.com',
+           'Gold Coast Bank', 'IFRS S1 & S2 Masterclass', current_date, 'valid'
+         )
+         RETURNING id`,
+        [evtInsert.rows[0].id, firstAttendeeId]
+      );
+      const certBeforeDel = await client.query(
+        'SELECT certificate_issued, certificate_code FROM public.registration_attendees WHERE id = $1',
+        [firstAttendeeId]
+      );
+      await client.query('DELETE FROM public.issued_certificates WHERE id = $1', [syncCert.rows[0].id]);
+      const certAfterDel = await client.query(
+        'SELECT certificate_issued, certificate_code FROM public.registration_attendees WHERE id = $1',
+        [firstAttendeeId]
+      );
+      check(
+        'Migration 009 (M17): issued_certificates INSERT/DELETE trigger syncs & clears attendee certificate_issued',
+        certBeforeDel.rows[0].certificate_issued === true &&
+          certBeforeDel.rows[0].certificate_code === 'TSL-VERIFY-2026-SYNC' &&
+          certAfterDel.rows[0].certificate_issued === false &&
+          certAfterDel.rows[0].certificate_code === null,
+        `before=${certBeforeDel.rows[0].certificate_code}, after=${certAfterDel.rows[0].certificate_issued}/${certAfterDel.rows[0].certificate_code}`
+      );
+
+      // 9m. Migration 009 (M17): Case-insensitive contacts.email normalization & uniqueness
+      const normContact = await client.query(
+        `INSERT INTO public.contacts (full_name, email, source)
+         VALUES ('Case Test', 'Mixed.Case.QA@Example.COM', 'newsletter')
+         RETURNING email`
+      );
+      const dupContact = await expectError(
+        client,
+        `INSERT INTO public.contacts (full_name, email, source)
+         VALUES ('Case Dup', 'MIXED.CASE.QA@example.com', 'newsletter')`,
+        [],
+        'sp_contacts_case_dup'
+      );
+      check(
+        'Migration 009 (M17): contacts.email lowercased by trigger & case-insensitive unique index enforced',
+        normContact.rows[0]?.email === 'mixed.case.qa@example.com' && dupContact.blocked,
+        `stored=${normContact.rows[0]?.email}; dup_blocked=${dupContact.blocked}`
+      );
+
+      // 9n. Migration 009 (M15): admin_set_role_permissions locks super_admin & updates viewer atomically
+      const blkSetSuperPerms = await expectError(
+        client,
+        `SELECT public.admin_set_role_permissions('super_admin', ARRAY['cms.view'])`,
+        [],
+        'sp_set_super_perms'
+      );
+      const curViewerPermsRes = await client.query(
+        "SELECT COALESCE(array_agg(permission ORDER BY permission), ARRAY[]::text[]) AS perms FROM public.role_permissions WHERE role = 'viewer'"
+      );
+      const curViewerPerms = curViewerPermsRes.rows[0].perms;
+      const toggledViewerPerms = curViewerPerms.includes('ads.manage')
+        ? curViewerPerms.filter((p) => p !== 'ads.manage')
+        : [...curViewerPerms, 'ads.manage'];
+      const atomicSetRes = await client.query(
+        `SELECT public.admin_set_role_permissions('viewer', $1::text[]) AS res`,
+        [toggledViewerPerms]
+      );
+      const atomicOut = atomicSetRes.rows[0].res;
+      check(
+        'Migration 009 (M15): admin_set_role_permissions() locks super_admin & performs atomic diff on viewer',
+        blkSetSuperPerms.blocked &&
+          atomicOut?.role === 'viewer' &&
+          (atomicOut.added.length + atomicOut.removed.length) === 1,
+        `super_locked=${blkSetSuperPerms.blocked}, added=${atomicOut?.added?.length}, removed=${atomicOut?.removed?.length}`
+      );
 
       const superAdminRow = await client.query(
         "SELECT id FROM public.user_profiles WHERE role = 'super_admin' AND is_active = true LIMIT 1"
@@ -711,6 +854,25 @@ async function run() {
             'sp_admin_demote_super'
           )
         : { blocked: true, message: 'ok' };
+      const blkAdminEditSuperName = superAdminId
+        ? await expectError(
+            client,
+            "UPDATE public.user_profiles SET full_name = 'Hijacked Name', must_change_password = true WHERE id = $1",
+            [superAdminId],
+            'sp_admin_edit_super_name'
+          )
+        : { blocked: true, message: 'ok' };
+      const blkAdminSetRolePerms = await expectError(
+        client,
+        `SELECT public.admin_set_role_permissions('viewer', ARRAY['cms.view'])`,
+        [],
+        'sp_admin_set_role_perms'
+      );
+      // Admin has events.checkin -> can DELETE attendance_logs (Migration 009 H11 dynamic RBAC alignment)
+      const adminDelAtt = await client.query(
+        'DELETE FROM public.attendance_logs WHERE id = $1 RETURNING id',
+        [attIn1.rows[0].id]
+      );
       // But admin CAN update a regular member to viewer!
       await client.query(
         "UPDATE public.user_profiles SET role = 'viewer', job_title = 'Auditor', department = 'Governance' WHERE id = $1",
@@ -721,13 +883,16 @@ async function run() {
         [fakeTargetId]
       );
       check(
-        'RBAC guard: admin has users.manage (not super_admin), can edit regular users, BLOCKED from granting/revoking super_admin',
+        'RBAC guard (H11): admin edits regular users & deletes attendance_logs, BLOCKED from modifying ANY super_admin column or role_permissions',
         adminHasUsersManage.rows[0].can_manage === true &&
           adminHasUsersManage.rows[0].can_super === false &&
           blkAdminPromoteSuper.blocked &&
           blkAdminDemoteSuper.blocked &&
+          blkAdminEditSuperName.blocked &&
+          blkAdminSetRolePerms.blocked &&
+          adminDelAtt.rowCount === 1 &&
           targetAfter.rows[0]?.role === 'viewer',
-        'admin->viewer ok; super_admin elevation/demotion blocked'
+        'admin->viewer & attendance DELETE ok; super_admin column/role edits & admin_set_role_permissions blocked'
       );
 
       // Verify service insert row was used (avoid unused var lint)
@@ -844,6 +1009,61 @@ async function run() {
           !captchaResp.ok &&
           !optOutResp.ok,
         `statuses=${consentGetResp.status}/${a11yGetResp.status}/${rolesGetResp.status}/${aaSettingsResp.status}/${aaLogsResp.status}/${captchaResp.status}/${optOutResp.status}`
+      );
+
+      // Migration 009 (H9): PostgREST blocks direct anon POST writes & RPCs (must use /api/public-submit or /api/consent)
+      const [inqPostResp, contactPostResp, a11yPostResp, subRpcResp, regRpcResp] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/inquiries`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            inquiry_type: 'esg_advisory',
+            full_name: 'Bypass Bot',
+            email: 'bot@example.com',
+            message: 'PostgREST bypass test',
+          }),
+        }),
+        fetch(`${supabaseUrl}/rest/v1/contacts`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            full_name: 'Bypass Bot',
+            email: 'bot@example.com',
+            source: 'newsletter',
+          }),
+        }),
+        fetch(`${supabaseUrl}/rest/v1/accessibility_feedback`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            page_url: '/events',
+            message: 'PostgREST bypass test',
+          }),
+        }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/subscribe_newsletter`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ p_email: 'bot@example.com' }),
+        }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/create_event_registration`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            p_event_id: '00000000-0000-0000-0000-000000000000',
+            p_booking_type: 'individual',
+            p_primary_contact_name: 'Bypass Bot',
+            p_primary_contact_email: 'bot@example.com',
+          }),
+        }),
+      ]);
+      check(
+        'PostgREST (H9) blocks direct anon POST on inquiries/contacts/accessibility_feedback & subscribe_newsletter/create_event_registration RPCs',
+        !inqPostResp.ok &&
+          !contactPostResp.ok &&
+          !a11yPostResp.ok &&
+          !subRpcResp.ok &&
+          !regRpcResp.ok,
+        `statuses=${inqPostResp.status}/${contactPostResp.status}/${a11yPostResp.status}/${subRpcResp.status}/${regRpcResp.status}`
       );
     } else {
       console.warn('[warn] Skipping PostgREST HTTP checks (SUPABASE_URL or publishable key missing).');
@@ -965,26 +1185,35 @@ async function run() {
       JSON.stringify(m07)
     );
 
-    // 15. Verify Migration 008: check_media_references RPC, registration_attendees.checkin_pin & opt_out_logs
-    const mig008Refs = await client.query(`
-      SELECT entity_type, field_name
-      FROM public.check_media_references(
-        ARRAY['https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/brand/tsl-logo.webp']
-      )
-    `);
+    // 15. Verify Migration 008 & 009: check_media_references (query-stripping + album context), checkin_pin & case-insensitive contacts unique index
+    const sampleGalleryMedia = await client.query(
+      "SELECT image_url FROM public.gallery_media WHERE image_url IS NOT NULL AND image_url <> '' LIMIT 1"
+    );
+    const sampleGalleryUrl = sampleGalleryMedia.rows[0]?.image_url || '';
+    const mig008Refs = await client.query(
+      `SELECT entity_type, entity_label, page_or_location, field_name
+       FROM public.check_media_references($1::text[])`,
+      [[
+        'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/brand/tsl-logo.webp?v=99#top',
+        ...(sampleGalleryUrl ? [`${sampleGalleryUrl}?cache=1`] : []),
+      ]]
+    );
     const mig008Pin = await client.query(`
       SELECT
         (SELECT count(*)::int FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'registration_attendees' AND column_name = 'checkin_pin') AS pin_col,
-        (SELECT count(*)::int FROM public.registration_attendees WHERE checkin_pin IS NULL OR checkin_pin !~ '^[0-9]{6}$') AS invalid_pins
+        (SELECT count(*)::int FROM public.registration_attendees WHERE checkin_pin IS NULL OR checkin_pin !~ '^[0-9]{6}$') AS invalid_pins,
+        (SELECT count(*)::int FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_contacts_email_lower_unique') AS contacts_unique_idx
     `);
+    const galleryHit = mig008Refs.rows.find((r) => r.entity_type === 'gallery_media');
     check(
-      'Migration 008 check_media_references() detects live logo usage & registration_attendees.checkin_pin is enforced',
-      mig008Refs.rows.length >= 1 &&
-        mig008Refs.rows.some((r) => r.entity_type === 'site_settings') &&
+      'Migration 008/009 check_media_references() strips ?query/#hash + reports album context, checkin_pin & contacts unique index exist',
+      mig008Refs.rows.some((r) => r.entity_type === 'site_settings') &&
+        (!sampleGalleryUrl || Boolean(galleryHit && String(galleryHit.page_or_location || '').includes('Album:'))) &&
         mig008Pin.rows[0].pin_col === 1 &&
-        mig008Pin.rows[0].invalid_pins === 0,
-      `refs=${mig008Refs.rows.length}, pin_col=${mig008Pin.rows[0].pin_col}, invalid_pins=${mig008Pin.rows[0].invalid_pins}`
+        mig008Pin.rows[0].invalid_pins === 0 &&
+        mig008Pin.rows[0].contacts_unique_idx === 1,
+      `refs=${mig008Refs.rows.length}, gallery_loc=${galleryHit?.page_or_location || 'n/a'}, unique_idx=${mig008Pin.rows[0].contacts_unique_idx}`
     );
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
