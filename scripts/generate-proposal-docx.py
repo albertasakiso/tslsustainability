@@ -1,6 +1,6 @@
 """
 Generate the formal executive DOCX Technical & Financial Proposal for TSL Sustainability
-and TSL Academy (Ref: SFE-TSL-2026-001, Version 2.1 — Final Production-Delivered Specification).
+and TSL Academy (Ref: SFE-TSL-2026-001, Version 2.2 — Final Production-Delivered Specification).
 
 Styling Architecture:
 - Modeled on SectorFusion Enterprise's TAHAT Global OOXML baseline (SFE-THT-2026-001-R2):
@@ -359,7 +359,7 @@ def configure_document():
     p0.paragraph_format.space_before = Pt(4)
     p0.paragraph_format.space_after = Pt(0)
     r0 = p0.add_run(
-        "Confidential — Ref: SFE-TSL-2026-001 (v2.1)  |  TSL Sustainability Ltd and TSL Academy"
+        "Confidential — Ref: SFE-TSL-2026-001 (v2.2)  |  TSL Sustainability Ltd and TSL Academy"
     )
     r0.font.name = "Calibri"
     r0.font.size = Pt(8.5)
@@ -453,14 +453,14 @@ def build_cover_page(doc):
     doc.add_paragraph().paragraph_format.space_after = Pt(4)
 
     meta_rows = [
-        ["Document Reference", "SFE-TSL-2026-001 (Version 2.1 — Final Production-Delivered Technical and Financial Proposal)"],
-        ["Companion Technical Baseline", "SFE-TSL-2026-001-TRD (Website Audit and Technical Requirements Document v2.1)"],
-        ["Issue and Revision Dates", "12 December 2026 (Original Issue)  |  13 December 2026 (Final Production Specification Update)"],
+        ["Document Reference", "SFE-TSL-2026-001 (Version 2.2 — Final Production-Delivered Technical and Financial Proposal)"],
+        ["Companion Technical Baseline", "SFE-TSL-2026-001-TRD (v2.2)  |  TSL Sustainability Platform Training Manual (SFE-TSL-2026-TM)"],
+        ["Issue and Revision Dates", "12 December 2026 (Original Issue)  |  13 December 2026 (Version 2.2 — Uniform Installment Schedule & Final Production Spec)"],
         ["Proposal Validity", "Valid for 30 Calendar Days from Original Issue (through 11 January 2027)"],
         ["Prepared For", "TSL Sustainability Ltd and TSL Academy — Attention: Dr.-Ing. Shelter Lotsu, Founder & CEO"],
         ["Prepared By", "SectorFusion Enterprise — Apiligu Asakiso, Chief Executive Officer (GRA TIN: P0062456873)"],
         ["Proposed Development Fee", "GHS 37,087.50 (Indicative Ref: USD 2,472.50 at GHS 15.00/USD planning basis; billed in GHS)"],
-        ["Milestone Payment Schedule", "44.2% Commencement (GHS 16,387.50) / 27.9% Staging UAT (GHS 10,350.00) / 27.9% Handover (GHS 10,350.00)"],
+        ["Uniform 3-Installment Schedule", "3 Equal Installments of GHS 12,362.50 (33.33% each: Commencement / Staging UAT / Production Handover) with binding due dates & delay ceilings"],
         ["Delivery Timeline", "6 Weeks (Phased Execution from Commencement Sign-Off)"],
         ["Optional Annual Maintenance SLA", "Single Unified Annual Maintenance and Support SLA: GHS 4,800.00 / year (Post-Warranty)"],
         ["Classification", "Confidential — For Client Executive Review and Approval Only"],
@@ -532,20 +532,20 @@ def build_document():
         ["Platform Pillar", "Delivered Institutional Capabilities"],
         [
             [
-                "1. Real-Time CMS, Partners & Sponsors & WebP Media",
-                "Zero hardcoded public copy across 21 public routes (38 seeded CMS sections); 11 Realtime tables including Partners & Sponsors (8 institutional/sponsor tiers); zero visible Admin links on public chrome; 56 verified WebP assets (12.24 MB) in Supabase Storage bucket tsl-media; live browser-side WebP conversion across Admin uploaders; protected Media Reference Dependency Inspector (check_media_references).",
+                "1. Real-Time CMS, Partners, Zero-Flash Maintenance & WebP Media",
+                "Zero hardcoded public copy across 23 public routes (38 seeded CMS sections); 13 Realtime tables including Partners & Sponsors (8 institutional tiers) and live check-in/badge print queues; zero-flash Maintenance Mode (eager settings check + cross-tab sync); zero visible Admin links on public chrome; 56 verified WebP assets (12.24 MB) in Supabase Storage tsl-media; live WebP uploaders; protected Media Reference Dependency Inspector (check_media_references).",
             ],
             [
-                "2. TSL Academy, Premium Invoices, International Badges & Multi-Signatory Certificates",
-                "Five-placement real-time Ad Engine wired to individual, corporate group, and walk-in registration (early-bird + 3+ 10% group discounts), per-event payment modes (Online + Invoice, Invoice-Only, Free), A4 Premium Invoices (INV-TSL-YYYY-NNNN with GRA header, QR seal, delegate print, Finance reconciliation & email dispatch), RFC 5545 /calendar.ics, 8-standard International Physical/Thermal/PVC/A4 Crop-Mark Badge Printing, QR + 6-digit feature-phone PIN Kiosk (/admin/kiosk), and unlimited custom event-type certificates (4 presets, 1–3 signatories with Digital vs. Manual Wet-Ink Signing toggle, verifiable & printable at /verify/:code).",
+                "2. TSL Academy, Invoices, Badges, Venue QR & 300 DPI Certificates",
+                "Five-placement real-time Ad Engine wired to individual, corporate group, and walk-in registration (early-bird + 3+ 10% group discounts), per-event payment modes, A4 Premium Invoices (INV-TSL-YYYY-NNNN with GRA header, QR seal, single-page delegate print, Finance reconciliation & email dispatch), RFC 5545 /calendar.ics, 8-standard International Thermal/PVC/A4 Crop-Mark Badge Printing, Venue Entrance Self-Check-In QR (/checkin + printable A4 standee + Walk-In feature-phone desk + Kiosk /admin/kiosk), and unlimited custom event-type certificates (4 presets, 1–3 signatories, Digital vs. Manual Wet-Ink toggle) with True 300 DPI WYSIWYG Canvas 2D Print, Download PDF, and HD 300 DPI PNG on /admin/certificates & /verify/:code.",
             ],
             [
                 "3. Custom Email/SMS Templates & Fail-Closed Anti-Abuse",
                 "Admin Custom Email & SMS Template Studio (/admin/templates, 8 seeded TSL templates: 5 Email + 3 GSM-7 SMS) with merge tags, HTML preview, GSM-7/UCS-2 segment counter, and test sends. Protects SMTP/Private Email/Brevo accounts by disabling automated replies to unverified external form submitters, enforcing dual-mode CAPTCHA across all 7 forms (auto Turnstile + cryptographic SVG math), honeypots, fill timing, Postgres rate limits, revoked anon PostgREST writes, fail-closed Master Kill Switch, daily cap, RFC 8058 One-Click Unsubscribe, and audit logging.",
             ],
             [
-                "4. Admin Console (19 Modules), Interactive RBAC & Backup/Restore",
-                "Direct-URL 19-module console displaying the official TSL WebP logo across all surfaces with decoupled independent sidebar and main workspace scroll. Enforces 8 RBAC roles (94 permission grants across 25 permissions), Interactive Role Editor, Batch Assignment, atomic Permission Matrix with last-super-admin database triggers, self-service password flows, standardized tables with bulk actions, universal ConfirmDialog modals, Maintenance Mode, and super_admin 29-table SHA-256 Backup & Restore Console (/admin/backups) with dry-run validation.",
+                "4. Admin Console (19 Modules), Keep-Alive State, RBAC & Backups",
+                "Direct-URL 19-module console displaying the official TSL WebP logo across all surfaces with decoupled sidebar/main scroll, silent tab-focus session stability, and keep-alive visited module caching (preserving unsaved drafts, modals, sub-tabs, and scroll across route/tab switches). Enforces 8 RBAC roles (94 permission grants across 25 permissions), Interactive Role Editor, Batch Assignment, atomic Permission Matrix with last-super-admin triggers, self-service password flows, universal ConfirmDialog modals, zero-flash Maintenance Mode, and super_admin 29-table SHA-256 Backup & Restore Console (/admin/backups).",
             ],
             [
                 "5. DB/Storage Monitoring, Dynamic SEO, Core Web Vitals & Funnels",
@@ -563,10 +563,10 @@ def build_document():
         doc,
         ["Architectural Layer", "Production Technology and Commercial Baseline"],
         [
-            ["Frontend and Accessibility", "React 19  |  TypeScript 5.9 (Strict)  |  Vite 6 (2,628 Modules)  |  Tailwind CSS v4  |  WCAG 2.1/2.2 AA  |  Native CWV Telemetry"],
-            ["Database, Storage & Realtime", "Supabase PostgreSQL 17.12 (41 Public Tables across Migrations 001–011, 41/41 100% RLS, 141 Policies, 172 Indexes, 0 Unindexed FKs, 3 security_invoker Views, 11 Realtime Tables, tsl-media Bucket: 56 WebP / 12.24 MB)"],
-            ["Serverless Security, Ops & AI", "18 TypeScript Serverless APIs (68/68 Live API Tests Pass; 54/54 DB Checks Pass): Invoices, Backup/Restore, Monitoring, Telemetry, Templates & Fail-Closed Anti-Abuse, CAPTCHA, Payments, RFC 5545 .ics, Opt-Out, Robots, Sitemap, LLMs, 9-Tool MCP, UCP, Edge Renderer"],
-            ["Commercial Baseline", "GHS 37,087.50 (Ref: USD 2,472.50)  |  6-Week Phased Schedule  |  44.2% / 27.9% / 27.9% Milestones  |  30-Day Warranty  |  Single Unified Annual SLA (GHS 4,800.00/yr)"],
+            ["Frontend and Accessibility", "React 19  |  TypeScript 5.9 (Strict)  |  Vite 6 (2,631 Modules)  |  Tailwind CSS v4  |  WCAG 2.1/2.2 AA  |  300 DPI Canvas/PDF Export  |  Native CWV Telemetry"],
+            ["Database, Storage & Realtime", "Supabase PostgreSQL 17.12 (41 Public Tables across Migrations 001–012, 41/41 100% RLS, 141 Policies, 172+ Indexes, 0 Unindexed FKs, 3 security_invoker Views, 13 Realtime Tables, tsl-media Bucket: 56 WebP / 12.24 MB)"],
+            ["Serverless Security, Ops & AI", "19 TypeScript Serverless APIs + Netlify Functions v2 Catch-All Adapter (68/68 Live API Tests Pass; 54/54 DB Checks Pass): Venue Self-Check-In QR, Invoices, Backup/Restore, Monitoring, Telemetry, Templates & Anti-Abuse, CAPTCHA, Payments, .ics, Opt-Out, Robots, Sitemap, LLMs, 9-Tool MCP, UCP, Edge Renderer"],
+            ["Commercial Baseline", "GHS 37,087.50 (Ref: USD 2,472.50)  |  6-Week Phased Schedule  |  3 Uniform Installments (GHS 12,362.50 each) + Delay Governance  |  Illustrated Training Manual  |  30-Day Warranty  |  Single Annual SLA (GHS 4,800.00/yr)"],
         ],
         [1.85, 4.65],
         font_size=8.4,
@@ -824,7 +824,7 @@ def build_document():
     add_h1(doc, "7. ENTERPRISE ADMIN CONSOLE (19 MODULES), RBAC AND BACKUP/RESTORE")
     add_body(
         doc,
-        "The direct-URL Admin Console (/admin) spans 19 lazy-loaded operational modules plus 3 auth screens (AdminLogin, AdminForgotPassword, AdminResetPassword). Every Admin view renders the official TSL WebP logo (brand/tsl-logo.webp), and the desktop shell decouples sidebar navigation scrolling from main workspace scrolling so navigation remains pinned and independently scrollable. Authorization enforces server-verified JWT authentication, 8 database-backed RBAC roles (super_admin, admin, content_manager, event_coordinator, finance_officer, marketing_officer, viewer, member), and 25 granular permissions (94 role permission grants evaluated via private.has_permission()).",
+        "The direct-URL Admin Console (/admin) spans 19 lazy-loaded operational modules plus 3 auth screens (AdminLogin, AdminForgotPassword, AdminResetPassword). Every Admin view renders the official TSL WebP logo (brand/tsl-logo.webp), decouples sidebar navigation scrolling from main workspace scrolling, preserves unsaved form drafts/modals/sub-tabs/scroll positions across page switches via keep-alive module caching, and processes background session refreshes silently so returning from another browser tab never reloads or clears in-progress staff work. Authorization enforces server-verified JWT authentication, 8 database-backed RBAC roles (super_admin, admin, content_manager, event_coordinator, finance_officer, marketing_officer, viewer, member), and 25 granular permissions (94 role permission grants evaluated via private.has_permission()).",
     )
     add_styled_table(
         doc,
@@ -843,8 +843,8 @@ def build_document():
                 "Session-independent /admin/forgot-password, /admin/reset-password, /admin/accept-invite, and /admin/account flows; standardized paginated AdminDataTable controls (10/25/50/100) with CSV export and bulk actions; structured Header/Footer editors; zero browser window.confirm or window.alert calls across all 19 modules (universal ConfirmDialog).",
             ],
             [
-                "System Configuration, Maintenance & Audit Logs",
-                "Unified panels for Payment, Email, SMS, Email Security & Anti-Abuse (?tab=anti-abuse), live test_provider diagnostics, chronological audit_logs, and one-toggle Scheduled Downtime Banner and Full Maintenance Mode preserving direct /admin access.",
+                "System Configuration, Zero-Flash Maintenance & Audit Logs",
+                "Unified panels for Payment, Email, SMS, Email Security & Anti-Abuse (?tab=anti-abuse), live test_provider diagnostics, chronological audit_logs, and one-toggle Scheduled Downtime Banner and Zero-Flash Maintenance Mode (eager pre-mount settings check and same-tab/cross-tab sync preventing brief public flashes while preserving direct /admin access).",
             ],
         ],
         [1.95, 4.55],
@@ -914,7 +914,7 @@ def build_document():
     add_h1(doc, "10. DATABASE (41 TABLES), SECURITY, WCAG 2.2 AA AND ACT 843 COMPLIANCE")
     add_body(
         doc,
-        "The platform runs on 41 normalized PostgreSQL 17.12 tables across checksum-tracked idempotent migrations 001 through 011 with Row-Level Security enabled on 100% of public tables (41/41), 141 active RLS policies, 172 indexes with zero unindexed foreign keys, 3 security_invoker = true views, 11 Realtime-published CMS tables, and 4 explicit Storage RLS policies protecting the tsl-media bucket (56 WebP assets, 12.24 MB). Administrative authorization never relies on client-modifiable raw_user_meta_data; all policies verify active database role and permission membership via hardened private schema helpers (private.has_permission() and private.guard_super_admin_changes()). Provider secret_config columns are revoked at the PostgreSQL column level from anon and authenticated roles; anti-abuse tables, telemetry ingestion, and system_backups remain isolated from public access.",
+        "The platform runs on 41 normalized PostgreSQL 17.12 tables across checksum-tracked idempotent migrations 001 through 012 with Row-Level Security enabled on 100% of public tables (41/41), 141 active RLS policies, 172+ indexes with zero unindexed foreign keys, 3 security_invoker = true views, 13 Realtime-published tables (11 CMS + live attendance/pass print queues), and 4 explicit Storage RLS policies protecting the tsl-media bucket (56 WebP assets, 12.24 MB). Administrative authorization never relies on client-modifiable raw_user_meta_data; all policies verify active database role and permission membership via hardened private schema helpers (private.has_permission() and private.guard_super_admin_changes()). Provider secret_config columns are revoked at the PostgreSQL column level from anon and authenticated roles; anti-abuse tables, telemetry ingestion, and system_backups remain isolated from public access.",
     )
     add_body(
         doc,
@@ -986,9 +986,9 @@ def build_document():
             ["Phase 1", "Week 1 (Days 1–5)", "Kickoff, TSL ESG WCAG AA design tokens, 41-table Supabase PostgreSQL deployment (001–011), tsl-media WebP bucket + 4 Storage RLS policies, 8-role/25-permission RBAC triggers, Paystack KYC & Ghana SMS Sender ID checklists.", "Approved UI system, live DB & Storage baseline."],
             ["Phase 2", "Week 2 (Days 6–10)", "Zero-hardcoding 21-route public website (38 CMS sections), 11 Realtime tables including live Partners & Sponsors, zero public Admin chrome links, 5-placement Ad Engine, live WebP Admin uploaders (single + batch Gallery), and Media Reference Guard.", "Staging preview of public site, WebP & CMS."],
             ["Phase 3", "Week 3 (Days 11–15)", "Individual/group/walk-in booking (early-bird + 3+ 10% group discounts), per-event payment modes, A4 Premium Invoices (INV-TSL-YYYY-NNNN), RFC 5545 /calendar.ics & .ics attachments, 8-standard physical/thermal badge print engine, QR + 6-digit PIN Check-In Kiosk, and unlimited multi-signatory custom certificates at /verify/:code.", "End-to-end event lifecycle staging build."],
-            ["Phase 4", "Week 4 (Days 16–20)", "Custom Email & SMS Template Studio (8 seeded templates), fail-closed outbound email anti-abuse architecture (disabled unverified replies, dual-mode CAPTCHA on 7 forms, Postgres rate limits, Master Kill Switch, daily cap), Paystack/Brevo/SMS adapters, Interactive Role Editor/Matrix, 29-table SHA-256 Backup & Restore Console, Act 843 cookie/RFC 8058 opt-out ledger & Maintenance Mode.", "Milestone 2: Full Staging UAT Readiness."],
+            ["Phase 4", "Week 4 (Days 16–20)", "Custom Email & SMS Template Studio (8 seeded templates), fail-closed outbound email anti-abuse architecture (disabled unverified replies, dual-mode CAPTCHA on 7 forms, Postgres rate limits, Master Kill Switch, daily cap), Paystack/Brevo/SMS adapters, Interactive Role Editor/Matrix, 29-table SHA-256 Backup & Restore Console, Act 843 cookie/RFC 8058 opt-out ledger, keep-alive Admin state & Zero-Flash Maintenance Mode.", "Installment 2: Full Staging UAT Readiness."],
             ["Phase 5", "Week 5 (Days 21–25)", "Unified /admin/analytics console (Supabase DB & Storage metrics, SEO audit, real Core Web Vitals, SEO/AI Discovery & 7-stage CTA Funnels), dynamic /robots.txt, /sitemap.xml (66 URLs), /llms.txt, 9-tool /api/mcp, UCP catalog, Edge Renderer, WebMCP, hybrid search & WCAG 2.2 AA QA.", "Signed UAT & verified QA (54/54 DB, 68/68 API)."],
-            ["Phase 6", "Week 6 (Days 26–30)", "Complete 56-asset WebP media & authentic content seeding; tslsustainability.com SPF/DKIM/DMARC authentication cutover; live production verification; 2-hour recorded admin training & complete handover documentation.", "Milestone 3: Live Launch & Handover."],
+            ["Phase 6", "Week 6 (Days 26–30)", "Complete 56-asset WebP media & authentic content seeding; tslsustainability.com SPF/DKIM/DMARC authentication cutover; live production verification; 2-hour recorded admin training, illustrated TSL Sustainability Platform Training Manual (SFE-TSL-2026-TM) & complete handover docs.", "Installment 3: Live Launch & Handover."],
         ],
         [0.65, 0.90, 3.45, 1.50],
         font_size=8.1,
@@ -1011,7 +1011,7 @@ def build_document():
             ["4", "Custom Email/SMS Templates, Anti-Abuse, Modular Providers, CRM & DNS Auth", "Custom Email & SMS Template Studio (8 seeded templates, merge tags, GSM-7 segment math), fail-closed outbound email anti-abuse architecture (disabled unverified replies, dual-mode CAPTCHA on 7 forms, Postgres rate limits, Master Kill Switch, daily cap, audit logs), RFC 8058 opt-out, 5 payment adapters, 4 SMS gateways, 3 email providers, CRM & SPF/DKIM/DMARC fix.", "6,100.00", "406.67"],
             ["5", "Admin Console (19 Modules), 41-Table DB, Interactive RBAC, Backup/Restore & Compliance", "41-table PostgreSQL 17.12 schema (100% RLS, 141 policies, 172 indexes), 8-role/25-permission Interactive Role Editor, Batch Assignment, atomic Permission Matrix & last-super-admin triggers, official TSL Admin logo + decoupled sidebar scroll, 29-table SHA-256 Backup & Restore Console, Act 843 cookie/opt-out ledger, AccessibilityPanel, universal ConfirmDialog & Maintenance Mode.", "5,350.00", "356.67"],
             ["6", "DB/Storage Monitoring, Dynamic SEO, MCP, Core Web Vitals & CTA/SEO Funnels", "Live /admin/analytics console (Postgres 17.12 & tsl-media Storage metrics, live SEO completeness, real p50/p75 Core Web Vitals, 6-source SEO/AI Discovery Funnel & 7-stage CTA-to-Attendance Funnel), dynamic /robots.txt, /sitemap.xml (66 URLs), /llms.txt, 9-tool /api/mcp, UCP catalog, Edge Renderer, WebMCP & hybrid search.", "3,200.00", "213.33"],
-            ["7", "QA, Content Migration, Cutover & Training", "Cross-browser/mobile WCAG 2.2 AA & Lighthouse verification, automated DB (54/54) & API (68/68) verification, authentic content/media seeding, production launch, 2-hour recorded training & handover docs.", "2,500.00", "166.67"],
+            ["7", "QA, Content Migration, Cutover & Illustrated Training Manual", "Cross-browser/mobile WCAG 2.2 AA & Lighthouse verification, automated DB (54/54) & API (68/68) verification, single-page print & zero-flash maintenance QA, authentic content/media seeding, production launch, 2-hour recorded training & illustrated TSL Sustainability Platform Training Manual (SFE-TSL-2026-TM).", "2,500.00", "166.67"],
             ["", "TOTAL DEVELOPMENT INVESTMENT", "Complete Turnkey Platform Redevelopment (Ref: SFE-TSL-2026-001)", "37,087.50", "2,472.50"],
         ],
         [0.30, 1.70, 2.75, 0.90, 0.85],
@@ -1020,20 +1020,68 @@ def build_document():
         font_size=8.0,
     )
 
-    add_h2(doc, "13.2 Milestone Payment Schedule")
+    add_h2(doc, "13.2 Uniform Three-Installment Payment Schedule and Delay Governance")
+    add_body(
+        doc,
+        "To ensure balanced, predictable cash-flow planning for TSL Sustainability Ltd, the total development investment of GHS 37,087.50 is distributed evenly across three uniform installments of GHS 12,362.50 (33.33% each), governed by binding settlement timelines and maximum permitted delay ceilings:",
+    )
     add_styled_table(
         doc,
-        ["Milestone", "Share", "Amount (GHS)", "Payment Trigger and Commercial Terms"],
+        ["Installment", "Share", "Amount (GHS)", "Invoicing Trigger & Window", "Due Window & Max Delay Ceiling"],
         [
-            ["Milestone 1 — Commencement Deposit", "44.2%", "16,387.50", "Due upon signed proposal acceptance to commence Phase 1 engineering."],
-            ["Milestone 2 — Staging & UAT Readiness", "27.9%", "10,350.00", "Due upon Staging Platform delivery covering Real-Time CMS, Academy invoicing & payment modes, International Badge & Certificate Designers, Custom Templates, Anti-Abuse controls, Backup/Restore, and Admin Console."],
-            ["Milestone 3 — Production Cutover & Handover", "27.9%", "10,350.00", "Coterminous with production launch on tslsustainability.com, DNS auth cutover, 2-hour recorded training & handover docs."],
-            ["TOTAL CONTRACT INVESTMENT", "100%", "37,087.50", "Bank Transfer or Corporate Mobile Money (MTN / Telecel)."],
+            [
+                "Installment 1 — Commencement & Mobilization",
+                "33.33%",
+                "12,362.50",
+                "Signed proposal acceptance (Day 0 / Kickoff).",
+                "Due within 5 business days of invoice date. Maximum permitted delay: 7 calendar days from invoice date.",
+            ],
+            [
+                "Installment 2 — Staging & UAT Delivery",
+                "33.33%",
+                "12,362.50",
+                "Full Staging Platform & Admin Console UAT handover (End of Week 4 / Phase 4).",
+                "Due within 7 business days of invoice date. Maximum permitted delay: 10 calendar days past due date.",
+            ],
+            [
+                "Installment 3 — Production Cutover & Handover",
+                "33.33%",
+                "12,362.50",
+                "Live cutover on tslsustainability.com, DNS auth, staff training & Training Manual handover (End of Week 6 / Phase 6).",
+                "Due within 7 business days of invoice date. Maximum permitted delay: 14 calendar days past due date.",
+            ],
+            [
+                "TOTAL CONTRACT INVESTMENT",
+                "100.00%",
+                "37,087.50",
+                "Bank Transfer or Corporate Mobile Money (MTN / Telecel).",
+                "Subject to Clauses 13.2.1–13.2.4 below (Ref: USD 2,472.50).",
+            ],
         ],
-        [1.85, 0.55, 1.00, 3.10],
+        [1.50, 0.52, 0.88, 1.80, 1.80],
         total_row_indices=[3],
         right_align_cols=[1, 2],
-        font_size=8.5,
+        font_size=8.0,
+    )
+    add_numbered_item(
+        doc,
+        "13.2.1",
+        "Installment 1 Commencement & Schedule Activation: Engineering mobilization begins within 3 business days of cleared receipt of Installment 1 (GHS 12,362.50). Any settlement delay beyond the 7-calendar-day ceiling automatically shifts the 6-week delivery schedule day-for-day. Delays exceeding 21 calendar days from invoice issuance suspend resource allocation and require written reconfirmation of start dates and pricing.",
+    )
+    add_numbered_item(
+        doc,
+        "13.2.2",
+        "Client Review SLA & Deemed Acceptance for Invoicing: Upon formal Staging UAT handover (Installment 2) and Production Cutover submission (Installment 3), TSL Sustainability Ltd has 3 business days to issue consolidated written acceptance or report material functional defects. Absent written material defect notice within 3 business days, the deliverable is deemed accepted for invoicing so installment schedules remain uninterrupted.",
+    )
+    add_numbered_item(
+        doc,
+        "13.2.3",
+        "Installment 2 Delay Ceiling & Work-Pause Protection: If Installment 2 (GHS 12,362.50) remains unpaid past its 10-calendar-day maximum delay ceiling after the due date, SectorFusion Enterprise reserves the right, upon 48 hours written notice, to pause Phase 5–6 engineering, suspend staging deployment access, and shift the target go-live date day-for-day without penalty until arrears are cleared in full.",
+    )
+    add_numbered_item(
+        doc,
+        "13.2.4",
+        "Installment 3 Final Settlement, IP Release & Late-Payment Charge: Unconditional transfer of Intellectual Property (source repository, migration scripts, full super-admin infrastructure handover) and activation of the 30-calendar-day warranty and optional Annual Maintenance SLA take effect strictly upon cleared receipt of Installment 3 (GHS 12,362.50). Any balance overdue past the 14-calendar-day maximum delay ceiling accrues a 2.0% per month commercial late-payment administrative charge (pro-rated daily) and pauses non-critical support requests until settled in full.",
     )
 
     add_h2(doc, "13.3 Optional Annual Maintenance and Support SLA (Post-Warranty)")
@@ -1091,7 +1139,7 @@ def build_document():
     add_h2(doc, "15.2 Contractual Terms and Governance")
     add_body(
         doc,
-        "Intellectual Property: Upon receipt of Milestone 3 final payment, 100% of custom source code, PostgreSQL schemas, migration scripts, design tokens, invoice/badge/certificate/notification templates, and documentation transfer unconditionally to TSL Sustainability Ltd. SectorFusion Enterprise retains the right to reference the completed platform in its portfolio unless excluded in writing.",
+        "Intellectual Property: Upon cleared receipt of Installment 3 final payment (GHS 12,362.50), 100% of custom source code, PostgreSQL schemas, migration scripts, design tokens, invoice/badge/certificate/notification templates, the Training Manual (SFE-TSL-2026-TM), and documentation transfer unconditionally to TSL Sustainability Ltd. SectorFusion Enterprise retains the right to reference the completed platform in its portfolio unless excluded in writing.",
     )
     add_body(
         doc,
@@ -1105,7 +1153,7 @@ def build_document():
     add_h2(doc, "15.3 Formal Proposal Acceptance")
     add_body(
         doc,
-        "By signing below, both parties confirm agreement to the technical requirements (SFE-TSL-2026-001-TRD), scope of work, 6-week timeline, out-of-scope boundaries, and total development investment of GHS 37,087.50 specified in this proposal (Ref: SFE-TSL-2026-001).",
+        "By signing below, both parties confirm agreement to the technical requirements (SFE-TSL-2026-001-TRD), scope of work, 6-week timeline, out-of-scope boundaries, uniform three-installment payment schedule (GHS 12,362.50 x 3) with maximum delay governance clauses (Section 13.2), and total development investment of GHS 37,087.50 specified in this proposal (Ref: SFE-TSL-2026-001).",
     )
     add_styled_table(
         doc,
@@ -1126,7 +1174,7 @@ def build_document():
     p_val.paragraph_format.space_before = Pt(4)
     p_val.paragraph_format.space_after = Pt(6)
     rv = p_val.add_run(
-        "Validity Notice: This proposal is valid for 30 calendar days from 12 December 2026 (through 11 January 2027). Work commences within 3 business days of signed acceptance and Milestone 1 Commencement Deposit receipt."
+        "Validity Notice: This proposal is valid for 30 calendar days from 12 December 2026 (through 11 January 2027). Work commences within 3 business days of signed acceptance and cleared receipt of Installment 1 (GHS 12,362.50)."
     )
     rv.font.name = "Calibri"
     rv.font.size = Pt(8.8)
