@@ -33,6 +33,7 @@ import {
   Plus,
   Printer,
   QrCode,
+  Receipt,
   RotateCcw,
   Rss,
   Save,
@@ -47,16 +48,33 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
+import { useCms } from '../../../context/CmsContext';
 import type {
   AttendanceMode,
   BookingType,
   DeliveryMode,
   EventStatus,
+  InvoiceStatus,
   Json,
   PaymentStatus,
   RegistrationStatus,
   TableRow,
 } from '../../../lib/database.types';
+import { InvoiceModal, type InvoiceRecord } from '../../../components/shared/InvoiceModal';
+import {
+  BADGE_PRESET_STANDARDS,
+  BadgePrintCard,
+  BadgePrintSheet,
+  computeA4GridLayout,
+  DEFAULT_ROLE_COLORS,
+  resolveBadgeDimensions,
+  triggerBadgePrint,
+  type BadgePresetStandard,
+  type BadgePrintMode,
+  type BadgeRoleKey,
+  type BadgeSponsorLogo,
+  type BadgeTemplateConfig,
+} from '../../../components/shared/BadgePrintEngine';
 import { useAdmin } from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
@@ -178,6 +196,9 @@ interface BadgeFormState {
   id?: string;
   name: string;
   description: string;
+  preset_standard: BadgePresetStandard;
+  print_mode: BadgePrintMode;
+  event_type: string;
   orientation: 'portrait' | 'landscape';
   width_mm: number;
   height_mm: number;
@@ -189,12 +210,19 @@ interface BadgeFormState {
   show_photo: boolean;
   show_organization: boolean;
   show_role_ribbon: boolean;
+  show_role_band: boolean;
+  show_checkin_pin: boolean;
+  show_sponsors_strip: boolean;
+  show_lanyard_slot: boolean;
   is_default: boolean;
 }
 
 const EMPTY_BADGE_FORM: BadgeFormState = {
   name: '',
   description: '',
+  preset_standard: 'conference_90x125',
+  print_mode: 'a4_sheet_cropmarks',
+  event_type: 'all',
   orientation: 'portrait',
   width_mm: 90,
   height_mm: 125,
@@ -206,8 +234,44 @@ const EMPTY_BADGE_FORM: BadgeFormState = {
   show_photo: false,
   show_organization: true,
   show_role_ribbon: true,
+  show_role_band: true,
+  show_checkin_pin: true,
+  show_sponsors_strip: false,
+  show_lanyard_slot: true,
   is_default: false,
 };
+
+const INVOICE_STATUS_TONES: Record<InvoiceStatus, AdminTone> = {
+  draft: 'slate',
+  issued: 'amber',
+  paid: 'emerald',
+  partially_paid: 'sky',
+  overdue: 'rose',
+  void: 'rose',
+};
+
+const BADGE_ROLE_KEYS: readonly BadgeRoleKey[] = [
+  'delegate',
+  'speaker',
+  'vip',
+  'sponsor',
+  'faculty',
+  'staff',
+  'media',
+] as const;
+
+const BADGE_EVENT_TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'all', label: 'All Event Types' },
+  { value: 'workshop', label: 'Executive Workshop' },
+  { value: 'summit', label: 'ESG Summit / Plenary' },
+  { value: 'conference', label: 'Conference' },
+  { value: 'masterclass', label: 'Masterclass' },
+  { value: 'clinic', label: 'Reporting Clinic' },
+  { value: 'training', label: 'Academy Training Cohort' },
+  { value: 'webinar', label: 'Virtual / Hybrid Webinar' },
+];
+
+const BADGE_PRINT_SHEET_ID = 'tsl-events-badge-print-sheet';
 
 const EVENT_STATUS_TONES: Record<EventStatus, AdminTone> = {
   registration_open: 'emerald',
@@ -321,26 +385,102 @@ function formatStatusLabel(raw: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
-function getBadgePrintDimensions(tpl: BadgeTemplateRow): {
-  widthMm: number;
-  heightMm: number;
-  isLandscape: boolean;
-} {
-  const isLandscape = tpl.orientation === 'landscape';
-  const rawW = Number(tpl.width_mm);
-  const rawH = Number(tpl.height_mm);
-  let widthMm = Number.isFinite(rawW) && rawW > 0 ? rawW : isLandscape ? 125 : 90;
-  let heightMm = Number.isFinite(rawH) && rawH > 0 ? rawH : isLandscape ? 90 : 125;
-  if (isLandscape && widthMm < heightMm) {
-    [widthMm, heightMm] = [heightMm, widthMm];
-  } else if (!isLandscape && widthMm > heightMm) {
-    [widthMm, heightMm] = [heightMm, widthMm];
-  }
-  return { widthMm, heightMm, isLandscape };
+function toBadgeTemplateConfig(tpl: BadgeTemplateRow): BadgeTemplateConfig {
+  const rawRoleColors = tpl.role_colors;
+  const roleColors =
+    rawRoleColors && typeof rawRoleColors === 'object' && !Array.isArray(rawRoleColors)
+      ? (rawRoleColors as BadgeTemplateConfig['role_colors'])
+      : null;
+  return {
+    id: tpl.id,
+    name: tpl.name,
+    preset_standard: tpl.preset_standard ?? 'conference_90x125',
+    print_mode: tpl.print_mode ?? 'a4_sheet_cropmarks',
+    orientation: tpl.orientation,
+    width_mm: tpl.width_mm,
+    height_mm: tpl.height_mm,
+    primary_color: tpl.primary_color,
+    accent_color: tpl.accent_color,
+    background_color: tpl.background_color,
+    logo_url: tpl.logo_url,
+    show_qr: tpl.show_qr,
+    show_organization: tpl.show_organization,
+    show_role_ribbon: tpl.show_role_ribbon,
+    show_role_band: tpl.show_role_band ?? tpl.show_role_ribbon,
+    show_checkin_pin: tpl.show_checkin_pin ?? true,
+    show_sponsors_strip: tpl.show_sponsors_strip ?? false,
+    show_lanyard_slot: tpl.show_lanyard_slot ?? true,
+    role_colors: roleColors,
+    event_type: tpl.event_type ?? null,
+  };
+}
+
+function normalizeApiInvoice(
+  raw: Record<string, unknown>,
+  fallbackRegCode?: string | null
+): InvoiceRecord {
+  const rawItems = Array.isArray(raw.line_items) ? raw.line_items : [];
+  const line_items = rawItems.map((entry) => {
+    const item = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    const quantity = Number(item.quantity ?? 1) || 1;
+    const unit_price = Number(item.unit_price ?? 0) || 0;
+    const totalRaw = item.total ?? item.line_total;
+    const total =
+      totalRaw !== undefined && totalRaw !== null && Number.isFinite(Number(totalRaw))
+        ? Number(totalRaw)
+        : quantity * unit_price;
+    return {
+      description: String(item.description ?? 'Event Registration'),
+      quantity,
+      unit_price,
+      total,
+      note: typeof item.note === 'string' ? item.note : null,
+    };
+  });
+  return {
+    id: typeof raw.id === 'string' ? raw.id : undefined,
+    invoice_number: String(raw.invoice_number ?? 'PENDING'),
+    registration_id: typeof raw.registration_id === 'string' ? raw.registration_id : null,
+    registration_code:
+      typeof raw.registration_code === 'string'
+        ? raw.registration_code
+        : fallbackRegCode ?? null,
+    event_id: typeof raw.event_id === 'string' ? raw.event_id : null,
+    event_title: typeof raw.event_title === 'string' ? raw.event_title : null,
+    event_dates: typeof raw.event_dates === 'string' ? raw.event_dates : null,
+    event_location: typeof raw.event_location === 'string' ? raw.event_location : null,
+    bill_to_name: String(raw.bill_to_name ?? 'Delegate'),
+    bill_to_email: String(raw.bill_to_email ?? ''),
+    bill_to_phone: typeof raw.bill_to_phone === 'string' ? raw.bill_to_phone : null,
+    bill_to_organization:
+      typeof raw.bill_to_organization === 'string' ? raw.bill_to_organization : null,
+    bill_to_address: typeof raw.bill_to_address === 'string' ? raw.bill_to_address : null,
+    bill_to_tin: typeof raw.bill_to_tin === 'string' ? raw.bill_to_tin : null,
+    currency: String(raw.currency ?? 'GHS'),
+    line_items,
+    subtotal: Number(raw.subtotal ?? 0) || 0,
+    discount_total: Number(raw.discount_total ?? 0) || 0,
+    tax_rate: Number(raw.tax_rate ?? 0) || 0,
+    tax_amount: Number(raw.tax_amount ?? 0) || 0,
+    total_amount: Number(raw.total_amount ?? 0) || 0,
+    amount_paid: Number(raw.amount_paid ?? 0) || 0,
+    status: String(raw.status ?? 'issued'),
+    payment_method: typeof raw.payment_method === 'string' ? raw.payment_method : null,
+    payment_reference: typeof raw.payment_reference === 'string' ? raw.payment_reference : null,
+    due_date: typeof raw.due_date === 'string' ? raw.due_date : null,
+    issued_at: typeof raw.issued_at === 'string' ? raw.issued_at : null,
+    paid_at: typeof raw.paid_at === 'string' ? raw.paid_at : null,
+    notes: typeof raw.notes === 'string' ? raw.notes : null,
+    bank_details:
+      raw.bank_details && typeof raw.bank_details === 'object' && !Array.isArray(raw.bank_details)
+        ? (raw.bank_details as InvoiceRecord['bank_details'])
+        : null,
+  };
 }
 
 export function EventsOperationsManager() {
   const { actor, hasPermission, notify } = useAdmin();
+  const { settings, partnersSponsors } = useCms();
   const canManageEvents = hasPermission('events.manage');
   const canManageRegistrations =
     hasPermission('events.manage') || hasPermission('finance.manage');
@@ -349,10 +489,15 @@ export function EventsOperationsManager() {
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: EventsTab =
-    rawTab === 'registrations' || rawTab === 'checkin' ? rawTab : 'catalog';
+    rawTab === 'registrations'
+      ? 'registrations'
+      : rawTab === 'checkin' || rawTab === 'badges'
+        ? 'checkin'
+        : 'catalog';
 
   const fid = useId();
   const tabRefs = useRef<Partial<Record<EventsTab, HTMLButtonElement | null>>>({});
+  const badgeStudioRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [events, setEvents] = useState<EventRow[]>([]);
@@ -374,12 +519,22 @@ export function EventsOperationsManager() {
   const [saving, setSaving] = useState(false);
   const [deleteEventTarget, setDeleteEventTarget] = useState<EventRow | null>(null);
 
-  // Registration Detail & Payment Override
+  // Registration Detail, Payment Override & Invoices
   const [activeReg, setActiveReg] = useState<RegistrationRow | null>(null);
   const [overridePaymentStatus, setOverridePaymentStatus] = useState<PaymentStatus>('paid');
   const [overrideRegStatus, setOverrideRegStatus] = useState<RegistrationStatus>('confirmed');
   const [sendingConfirm, setSendingConfirm] = useState(false);
   const [sendingInvite, setSendingInvite] = useState(false);
+  const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+  const [activeInvoice, setActiveInvoice] = useState<InvoiceRecord | null>(null);
+  const [invoiceLoading, setInvoiceLoading] = useState(false);
+  const [invoiceError, setInvoiceError] = useState<string | null>(null);
+  const [emailingInvoice, setEmailingInvoice] = useState(false);
+  const [invoiceEmailStatus, setInvoiceEmailStatus] = useState<string | null>(null);
+  const [activeRegInvoice, setActiveRegInvoice] = useState<InvoiceRecord | null>(null);
+  const [loadingRegInvoice, setLoadingRegInvoice] = useState(false);
+  const [invoiceStatusDraft, setInvoiceStatusDraft] = useState<InvoiceStatus>('issued');
+  const [reconcilingInvoice, setReconcilingInvoice] = useState(false);
   const [regConfirmState, setRegConfirmState] = useState<{
     rows: RegistrationRow[];
     action: 'cancel' | 'delete';
@@ -421,6 +576,9 @@ export function EventsOperationsManager() {
   const [badgeForm, setBadgeForm] = useState<BadgeFormState>(EMPTY_BADGE_FORM);
   const [deleteBadgeTarget, setDeleteBadgeTarget] = useState<BadgeTemplateRow | null>(null);
   const [previewQrUrl, setPreviewQrUrl] = useState<string>('');
+  const [badgePreviewRole, setBadgePreviewRole] = useState<BadgeRoleKey>('delegate');
+  const [printOutputMode, setPrintOutputMode] = useState<BadgePrintMode>('a4_sheet_cropmarks');
+  const [showCropMarks, setShowCropMarks] = useState(true);
   const [printAttendees, setPrintAttendees] = useState<AttendeeRow[]>([]);
   const [printQrMap, setPrintQrMap] = useState<Record<string, string>>({});
   const [printModalOpen, setPrintModalOpen] = useState(false);
@@ -508,6 +666,14 @@ export function EventsOperationsManager() {
       .then(setPreviewQrUrl)
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (rawTab !== 'badges' || loading) return;
+    const frame = window.requestAnimationFrame(() => {
+      badgeStudioRef.current?.scrollIntoView({ behavior: 'auto', block: 'start' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [rawTab, loading]);
 
   // Stop camera on tab leave or unmount
   const stopCamera = useCallback(async () => {
@@ -1284,13 +1450,28 @@ export function EventsOperationsManager() {
       notify('error', 'You do not have permission to edit badge templates.');
       return;
     }
+    const presetKey = (
+      tpl.preset_standard && tpl.preset_standard in BADGE_PRESET_STANDARDS
+        ? tpl.preset_standard
+        : 'conference_90x125'
+    ) as BadgePresetStandard;
+    const printMode = (
+      tpl.print_mode === 'thermal_single' ||
+      tpl.print_mode === 'pvc_direct' ||
+      tpl.print_mode === 'a4_sheet_cropmarks'
+        ? tpl.print_mode
+        : BADGE_PRESET_STANDARDS[presetKey].recommendedPrintMode
+    ) as BadgePrintMode;
     setBadgeForm({
       id: tpl.id,
       name: tpl.name,
       description: tpl.description ?? '',
+      preset_standard: presetKey,
+      print_mode: printMode,
+      event_type: tpl.event_type ?? 'all',
       orientation: tpl.orientation,
-      width_mm: Number(tpl.width_mm ?? 90),
-      height_mm: Number(tpl.height_mm ?? 125),
+      width_mm: Number(tpl.width_mm ?? BADGE_PRESET_STANDARDS[presetKey].widthMm),
+      height_mm: Number(tpl.height_mm ?? BADGE_PRESET_STANDARDS[presetKey].heightMm),
       primary_color: tpl.primary_color || '#0C6460',
       accent_color: tpl.accent_color || '#B45309',
       background_color: tpl.background_color || '#FFFFFF',
@@ -1299,6 +1480,10 @@ export function EventsOperationsManager() {
       show_photo: tpl.show_photo,
       show_organization: tpl.show_organization,
       show_role_ribbon: tpl.show_role_ribbon,
+      show_role_band: tpl.show_role_band ?? tpl.show_role_ribbon,
+      show_checkin_pin: tpl.show_checkin_pin ?? true,
+      show_sponsors_strip: tpl.show_sponsors_strip ?? false,
+      show_lanyard_slot: tpl.show_lanyard_slot ?? true,
       is_default: tpl.is_default,
     });
     setBadgeModalOpen(true);
@@ -1328,12 +1513,23 @@ export function EventsOperationsManager() {
         clearedPreviousDefault = true;
       }
 
+      const presetSpec = BADGE_PRESET_STANDARDS[badgeForm.preset_standard];
       const payload = {
         name: badgeForm.name.trim(),
         description: badgeForm.description.trim() || null,
-        orientation: badgeForm.orientation,
-        width_mm: Number(badgeForm.width_mm) || 90,
-        height_mm: Number(badgeForm.height_mm) || 125,
+        preset_standard: badgeForm.preset_standard,
+        print_mode: badgeForm.print_mode,
+        event_type: badgeForm.event_type || 'all',
+        orientation:
+          badgeForm.preset_standard === 'custom' ? badgeForm.orientation : presetSpec.orientation,
+        width_mm:
+          badgeForm.preset_standard === 'custom'
+            ? Number(badgeForm.width_mm) || 90
+            : presetSpec.widthMm,
+        height_mm:
+          badgeForm.preset_standard === 'custom'
+            ? Number(badgeForm.height_mm) || 125
+            : presetSpec.heightMm,
         primary_color: badgeForm.primary_color,
         accent_color: badgeForm.accent_color,
         background_color: badgeForm.background_color,
@@ -1341,7 +1537,11 @@ export function EventsOperationsManager() {
         show_qr: badgeForm.show_qr,
         show_photo: badgeForm.show_photo,
         show_organization: badgeForm.show_organization,
-        show_role_ribbon: badgeForm.show_role_ribbon,
+        show_role_ribbon: badgeForm.show_role_band,
+        show_role_band: badgeForm.show_role_band,
+        show_checkin_pin: badgeForm.show_checkin_pin,
+        show_sponsors_strip: badgeForm.show_sponsors_strip,
+        show_lanyard_slot: badgeForm.show_lanyard_slot,
         is_default: badgeForm.is_default,
       };
 
@@ -1807,7 +2007,195 @@ export function EventsOperationsManager() {
     setUndoCheckInTarget(null);
   };
 
+  // --- Official Invoices & Reconciliation ---
+  const fetchRegistrationInvoice = useCallback(
+    async (
+      registrationId: string,
+      fallbackRegCode?: string | null
+    ): Promise<{ invoice: InvoiceRecord | null; error?: string }> => {
+      const res = await callAdminApi<{ invoice?: Record<string, unknown> }>('/api/invoices', {
+        action: 'get',
+        registration_id: registrationId,
+      });
+      if (!res.ok || !res.data?.invoice) {
+        return {
+          invoice: null,
+          error: res.error || 'Unable to load invoice for this registration.',
+        };
+      }
+      return { invoice: normalizeApiInvoice(res.data.invoice, fallbackRegCode) };
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!activeReg) {
+      setActiveRegInvoice(null);
+      setLoadingRegInvoice(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRegInvoice(true);
+    void fetchRegistrationInvoice(activeReg.id, activeReg.registration_code).then(
+      ({ invoice }) => {
+        if (cancelled) return;
+        setActiveRegInvoice(invoice);
+        if (invoice) {
+          const st = invoice.status as InvoiceStatus;
+          if (
+            st === 'draft' ||
+            st === 'issued' ||
+            st === 'paid' ||
+            st === 'partially_paid' ||
+            st === 'overdue' ||
+            st === 'void'
+          ) {
+            setInvoiceStatusDraft(st);
+          }
+        }
+        setLoadingRegInvoice(false);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [activeReg, fetchRegistrationInvoice]);
+
+  const openInvoiceForRegistration = async (reg: {
+    id: string;
+    registration_code?: string | null;
+  }) => {
+    setInvoiceModalOpen(true);
+    setInvoiceLoading(true);
+    setInvoiceError(null);
+    setInvoiceEmailStatus(null);
+    setActiveInvoice(null);
+    const { invoice, error } = await fetchRegistrationInvoice(reg.id, reg.registration_code);
+    setInvoiceLoading(false);
+    if (error || !invoice) {
+      setInvoiceError(error || 'Invoice could not be generated.');
+      return;
+    }
+    setActiveInvoice(invoice);
+    if (activeReg && activeReg.id === reg.id) {
+      setActiveRegInvoice(invoice);
+    }
+  };
+
+  const handleEmailInvoice = async (invoiceId?: string, registrationId?: string) => {
+    if (!canManageRegistrations) {
+      notify('error', 'You do not have permission to email official invoices.');
+      return;
+    }
+    setEmailingInvoice(true);
+    setInvoiceEmailStatus(null);
+    const res = await callAdminApi<{ invoice_number?: string; recipient?: string }>(
+      '/api/notifications',
+      {
+        action: 'send_invoice_email',
+        ...(invoiceId ? { invoice_id: invoiceId } : {}),
+        ...(registrationId ? { registration_id: registrationId } : {}),
+      }
+    );
+    setEmailingInvoice(false);
+    if (!res.ok) {
+      const msg = res.error || 'Unable to dispatch official invoice email.';
+      setInvoiceEmailStatus(msg);
+      notify('error', msg);
+      return;
+    }
+    const label = res.data?.invoice_number || activeInvoice?.invoice_number || 'invoice';
+    const recipient = res.data?.recipient || activeInvoice?.bill_to_email || 'billing contact';
+    const successText = `Official invoice ${label} emailed to ${recipient}.`;
+    setInvoiceEmailStatus(successText);
+    notify('success', successText);
+    await logAudit(actor, {
+      action: 'invoice.email_sent',
+      entityType: 'invoices',
+      entityId: invoiceId ?? registrationId ?? null,
+      summary: successText,
+    });
+  };
+
+  const handleReconcileInvoiceStatus = async () => {
+    if (!canManageRegistrations || !activeRegInvoice?.id) return;
+    setReconcilingInvoice(true);
+    const res = await callAdminApi<{ invoice?: Record<string, unknown> }>('/api/invoices', {
+      action: 'update_status',
+      invoice_id: activeRegInvoice.id,
+      status: invoiceStatusDraft,
+    });
+    setReconcilingInvoice(false);
+    if (!res.ok || !res.data?.invoice) {
+      notify('error', res.error || 'Unable to reconcile invoice status.');
+      return;
+    }
+    const updated = normalizeApiInvoice(res.data.invoice, activeReg?.registration_code);
+    setActiveRegInvoice(updated);
+    if (activeInvoice?.id === updated.id) {
+      setActiveInvoice(updated);
+    }
+    if (activeReg) {
+      const mappedPayment: PaymentStatus =
+        invoiceStatusDraft === 'paid'
+          ? 'paid'
+          : invoiceStatusDraft === 'partially_paid'
+            ? 'partially_paid'
+            : invoiceStatusDraft === 'void'
+              ? 'failed'
+              : 'pending';
+      setOverridePaymentStatus(mappedPayment);
+      setActiveReg((prev) =>
+        prev
+          ? {
+              ...prev,
+              payment_status: mappedPayment,
+              status: invoiceStatusDraft === 'paid' ? 'confirmed' : prev.status,
+            }
+          : null
+      );
+    }
+    notify(
+      'success',
+      `Invoice ${updated.invoice_number} reconciled to ${formatStatusLabel(invoiceStatusDraft)}.`
+    );
+    await loadAll({ silent: true });
+  };
+
   // --- Batch Print Physical Badges ---
+  const activeBadgeTemplate =
+    badgeTemplates.find((b) => b.id === activeBadgeTemplateId) ?? badgeTemplates[0] ?? null;
+
+  const activeBadgeConfig = useMemo<BadgeTemplateConfig | null>(
+    () => (activeBadgeTemplate ? toBadgeTemplateConfig(activeBadgeTemplate) : null),
+    [activeBadgeTemplate]
+  );
+
+  const activeBadgeDims = useMemo(
+    () => (activeBadgeConfig ? resolveBadgeDimensions(activeBadgeConfig) : null),
+    [activeBadgeConfig]
+  );
+
+  const activeBadgeA4Grid = useMemo(
+    () =>
+      activeBadgeDims
+        ? computeA4GridLayout(activeBadgeDims.widthMm, activeBadgeDims.heightMm)
+        : null,
+    [activeBadgeDims]
+  );
+
+  const activeSponsors = useMemo<BadgeSponsorLogo[]>(() => {
+    const targetEventId =
+      printAttendees[0]?.event_id || selectedEventId || activeReg?.event_id || null;
+    const filtered = partnersSponsors.filter(
+      (p) =>
+        p.is_published &&
+        Boolean(p.logo_url) &&
+        (!targetEventId || !p.event_id || p.event_id === targetEventId)
+    );
+    return filtered.slice(0, 6).map((p) => ({ name: p.name, logo_url: p.logo_url }));
+  }, [partnersSponsors, printAttendees, selectedEventId, activeReg]);
+
   const openBadgePrintSheet = async (targetAttendees: AttendeeRow[]) => {
     if (!canCheckIn) {
       notify('error', 'You do not have permission to print delegate badges.');
@@ -1821,13 +2209,25 @@ export function EventsOperationsManager() {
     const qrEntries: Record<string, string> = {};
     for (const att of targetAttendees) {
       try {
-        qrEntries[att.id] = await QRCode.toDataURL(att.ticket_qr_code, {
-          width: 180,
+        qrEntries[att.ticket_qr_code] = await QRCode.toDataURL(att.ticket_qr_code, {
+          width: 220,
           margin: 1,
+          color: { dark: '#022c22', light: '#ffffff' },
         });
       } catch {
-        qrEntries[att.id] = '';
+        qrEntries[att.ticket_qr_code] = '';
       }
+    }
+
+    const tplMode = activeBadgeTemplate?.print_mode;
+    if (
+      tplMode === 'thermal_single' ||
+      tplMode === 'pvc_direct' ||
+      tplMode === 'a4_sheet_cropmarks'
+    ) {
+      setPrintOutputMode(tplMode);
+    } else if (activeBadgeDims) {
+      setPrintOutputMode(activeBadgeDims.preset.recommendedPrintMode);
     }
 
     setPrintQrMap(qrEntries);
@@ -1840,8 +2240,12 @@ export function EventsOperationsManager() {
       notify('error', 'You do not have permission to print delegate badges.');
       return;
     }
+    if (!activeBadgeConfig) {
+      notify('error', 'Select or create a badge template before printing.');
+      return;
+    }
     const ids = printAttendees.map((a) => a.id);
-    window.print();
+    triggerBadgePrint(BADGE_PRINT_SHEET_ID, activeBadgeConfig, printOutputMode);
     if (ids.length > 0) {
       const { error: printErr } = await supabase
         .from('registration_attendees')
@@ -1857,15 +2261,17 @@ export function EventsOperationsManager() {
       await logAudit(actor, {
         action: 'badges.batch_print',
         entityType: 'registration_attendees',
-        summary: `Batch printed ${ids.length} physical delegate name badge(s)`,
-        metadata: { count: ids.length, attendee_ids: ids },
+        summary: `Batch printed ${ids.length} physical delegate name badge(s) (${printOutputMode})`,
+        metadata: {
+          count: ids.length,
+          attendee_ids: ids,
+          print_mode: printOutputMode,
+          preset_standard: activeBadgeConfig.preset_standard ?? 'conference_90x125',
+        },
       });
       await loadAll({ silent: true });
     }
   };
-
-  const activeBadgeTemplate =
-    badgeTemplates.find((b) => b.id === activeBadgeTemplateId) ?? badgeTemplates[0] ?? null;
 
   const selectedEventAttendees = useMemo(() => {
     const list = selectedEventId
@@ -2196,6 +2602,15 @@ export function EventsOperationsManager() {
             <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             {canManageRegistrations ? 'Manage' : 'View'}
           </button>
+          <button
+            type="button"
+            onClick={() => void openInvoiceForRegistration(r)}
+            aria-label={`View or print official invoice for ${r.registration_code}`}
+            title="View / Print Official Invoice"
+            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#024526] bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            <Receipt className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          </button>
           {canCheckIn && (
             <button
               type="button"
@@ -2471,9 +2886,15 @@ export function EventsOperationsManager() {
     [activeReg, attendees]
   );
 
-  const activeBadgePrintDim = activeBadgeTemplate
-    ? getBadgePrintDimensions(activeBadgeTemplate)
-    : null;
+  const printEventObj = useMemo(() => {
+    const evId = printAttendees[0]?.event_id || selectedEventId;
+    return evId ? eventMap.get(evId) ?? null : null;
+  }, [printAttendees, selectedEventId, eventMap]);
+
+  const previewEventObj = useMemo(
+    () => (selectedEventId ? eventMap.get(selectedEventId) ?? null : null),
+    [selectedEventId, eventMap]
+  );
 
   return (
     <div className="space-y-6">
@@ -3283,23 +3704,24 @@ export function EventsOperationsManager() {
             </AdminSectionCard>
 
             {/* Configurable Physical Name Badge / Lanyard Tag Studio */}
-            <AdminSectionCard
-              title="Physical Name Badge & Lanyard Tag Studio"
-              description="Configure print-ready lanyard badge dimensions, palette, role ribbons, and check-in QR placement."
-              icon={<IdCard className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-              actions={
-                canManageBadges ? (
-                  <button
-                    type="button"
-                    onClick={openCreateBadgeTemplate}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    New Badge Template
-                  </button>
-                ) : undefined
-              }
-            >
+            <div id="badge-studio" ref={badgeStudioRef} className="scroll-mt-6">
+              <AdminSectionCard
+                title="Physical Name Badge & Lanyard Tag Studio"
+                description="Configure print-ready lanyard badge dimensions, palette, role ribbons, and check-in QR placement."
+                icon={<IdCard className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                actions={
+                  canManageBadges ? (
+                    <button
+                      type="button"
+                      onClick={openCreateBadgeTemplate}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      New Badge Template
+                    </button>
+                  ) : undefined
+                }
+              >
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <div className="lg:col-span-7 space-y-2.5">
                   {badgeTemplates.length === 0 ? (
@@ -3334,10 +3756,17 @@ export function EventsOperationsManager() {
                               )}
                             </div>
                             <p className="text-xs text-slate-600 mt-0.5 tabular-nums">
-                              {tpl.width_mm ?? 90}mm × {tpl.height_mm ?? 125}mm ·{' '}
-                              {formatStatusLabel(tpl.orientation)} · QR:{' '}
-                              {tpl.show_qr ? 'On' : 'Off'} · Ribbon:{' '}
-                              {tpl.show_role_ribbon ? 'On' : 'Off'}
+                              {(() => {
+                                const cfg = toBadgeTemplateConfig(tpl);
+                                const dims = resolveBadgeDimensions(cfg);
+                                const modeLabel =
+                                  cfg.print_mode === 'thermal_single'
+                                    ? 'Thermal Single'
+                                    : cfg.print_mode === 'pvc_direct'
+                                      ? 'PVC Direct'
+                                      : 'A4 Crop Marks';
+                                return `${dims.preset.shortLabel} (${dims.widthMm}×${dims.heightMm}mm) · ${modeLabel} · QR: ${tpl.show_qr ? 'On' : 'Off'}`;
+                              })()}
                             </p>
                           </button>
                           {canManageBadges && (
@@ -3392,73 +3821,115 @@ export function EventsOperationsManager() {
                 </div>
 
                 {/* Scaled Live Lanyard Preview */}
-                <div className="lg:col-span-5 flex flex-col items-center justify-center p-6 rounded-xl bg-slate-100 border border-slate-200 space-y-3">
-                  <div className="w-full flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                <div className="lg:col-span-5 flex flex-col items-center justify-center p-5 rounded-xl bg-slate-100 border border-slate-200 space-y-3">
+                  <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 tabular-nums">
                     <span className="font-semibold uppercase tracking-wide">
-                      Scaled Lanyard Preview
+                      Scaled Badge Preview
                     </span>
-                    {activeBadgeTemplate && (
-                      <span>
-                        {activeBadgeTemplate.width_mm ?? 90} × {activeBadgeTemplate.height_mm ?? 125}{' '}
-                        mm
+                    {activeBadgeDims && (
+                      <span className="font-medium text-[#024526]">
+                        {activeBadgeDims.preset.shortLabel} · {activeBadgeDims.widthMm} ×{' '}
+                        {activeBadgeDims.heightMm} mm
                       </span>
                     )}
                   </div>
-                  {activeBadgeTemplate ? (
-                    <BadgeCardVisual
-                      template={activeBadgeTemplate}
-                      fullName="Dr. Kwame Mensah"
-                      organization="Ghana ESG Preparers Council"
-                      jobTitle="Head of Sustainability Reporting"
+                  <div
+                    role="group"
+                    aria-label="Preview role color band"
+                    className="w-full flex flex-wrap items-center gap-1.5"
+                  >
+                    {BADGE_ROLE_KEYS.map((roleKey) => {
+                      const active = badgePreviewRole === roleKey;
+                      const styleMeta = DEFAULT_ROLE_COLORS[roleKey];
+                      return (
+                        <button
+                          key={roleKey}
+                          type="button"
+                          onClick={() => setBadgePreviewRole(roleKey)}
+                          className={`min-h-[36px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                            active
+                              ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {styleMeta.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {activeBadgeConfig ? (
+                    <BadgePrintCard
+                      attendee={{
+                        full_name: 'Dr. Kwame Mensah',
+                        organization: 'Ghana ESG Preparers Council',
+                        job_title: 'Head of Sustainability Reporting',
+                        role: badgePreviewRole,
+                        ticket_qr_code: 'TSL-TKT-SAMPLE-2026',
+                        checkin_pin: '482910',
+                      }}
+                      template={activeBadgeConfig}
                       eventTitle={
-                        eventTitleMap.get(selectedEventId) || 'IFRS S1 & S2 Executive Workshop'
+                        previewEventObj?.title || 'IFRS S1 & S2 Executive Workshop'
                       }
-                      ticketCode="TSL-TKT-SAMPLE-2026"
+                      eventDates={
+                        previewEventObj?.start_date
+                          ? formatDate(previewEventObj.start_date)
+                          : 'Accra Executive Cohort'
+                      }
+                      eventLocation={previewEventObj?.location_name || 'Accra, Ghana'}
+                      orgName={settings.org_name || 'TSL Sustainability'}
+                      orgLogoUrl={settings.logo_url}
+                      sponsors={activeSponsors}
                       qrDataUrl={previewQrUrl}
+                      previewWidthPx={activeBadgeDims?.orientation === 'landscape' ? 320 : 264}
                     />
                   ) : (
                     <p className="text-xs text-slate-600">Create a badge template to preview.</p>
                   )}
+                  {activeBadgeDims && activeBadgeA4Grid && (
+                    <p className="text-[11px] text-slate-600 text-center tabular-nums">
+                      A4 Multi-Up Layout: <strong>{activeBadgeA4Grid.perPage} badges/sheet</strong> (
+                      {activeBadgeA4Grid.cols}×{activeBadgeA4Grid.rows} {activeBadgeA4Grid.pageOrientation}
+                      ) · Recommended:{' '}
+                      <strong>{formatStatusLabel(activeBadgeDims.preset.recommendedPrintMode)}</strong>
+                    </p>
+                  )}
                 </div>
               </div>
-            </AdminSectionCard>
+              </AdminSectionCard>
+            </div>
           </div>
         )}
       </div>
 
-      {/* PRINT-ONLY PHYSICAL BADGE SHEET (honors orientation & mm dimensions) */}
-      {printAttendees.length > 0 && activeBadgeTemplate && activeBadgePrintDim && (
-        <div
-          className="hidden print:grid print-badge-sheet"
-          style={{
-            gridTemplateColumns:
-              activeBadgePrintDim.widthMm * 2 + 8 <= 194
-                ? `repeat(2, ${activeBadgePrintDim.widthMm}mm)`
-                : `repeat(1, ${activeBadgePrintDim.widthMm}mm)`,
-          }}
-        >
-          {printAttendees.map((att) => (
-            <div
-              key={att.id}
-              className="print-badge-card"
-              style={{
-                inlineSize: `${activeBadgePrintDim.widthMm}mm`,
-                blockSize: `${activeBadgePrintDim.heightMm}mm`,
-              }}
-            >
-              <BadgeCardVisual
-                template={activeBadgeTemplate}
-                fullName={att.full_name}
-                organization={att.organization || ''}
-                jobTitle={att.job_title || ''}
-                eventTitle={eventTitleMap.get(att.event_id) || 'TSL Sustainability Academy'}
-                ticketCode={att.ticket_qr_code}
-                qrDataUrl={printQrMap[att.id] || ''}
-                forPrint
-              />
-            </div>
-          ))}
-        </div>
+      {/* PRINT-ONLY PHYSICAL BADGE SHEET (BadgePrintEngine: Single Thermal/PVC or Multi-Up A4 Crop Marks) */}
+      {printAttendees.length > 0 && activeBadgeConfig && (
+        <BadgePrintSheet
+          sheetId={BADGE_PRINT_SHEET_ID}
+          attendees={printAttendees.map((att) => ({
+            id: att.id,
+            full_name: att.full_name,
+            organization: att.organization,
+            job_title: att.job_title,
+            role: 'delegate',
+            ticket_qr_code: att.ticket_qr_code,
+            checkin_pin: att.checkin_pin,
+            email: att.email,
+          }))}
+          template={activeBadgeConfig}
+          eventTitle={printEventObj?.title || 'TSL Sustainability Academy'}
+          eventDates={
+            printEventObj?.start_date ? formatDate(printEventObj.start_date) : undefined
+          }
+          eventLocation={printEventObj?.location_name}
+          orgName={settings.org_name || 'TSL Sustainability'}
+          orgLogoUrl={settings.logo_url}
+          sponsors={activeSponsors}
+          printMode={printOutputMode}
+          showCropMarks={showCropMarks}
+          qrMap={printQrMap}
+          printOnly
+        />
       )}
 
       {/* EVENT CREATE/EDIT MODAL */}
@@ -4244,6 +4715,115 @@ export function EventsOperationsManager() {
               </div>
             )}
 
+            {/* Official Invoice & Financial Reconciliation */}
+            <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs font-bold uppercase tracking-wide text-[#024526]">
+                      Official A4 Invoice &amp; Reconciliation
+                    </p>
+                    {loadingRegInvoice ? (
+                      <span className="text-[11px] text-slate-500">Loading invoice…</span>
+                    ) : activeRegInvoice ? (
+                      <AdminStatusPill
+                        label={formatStatusLabel(activeRegInvoice.status)}
+                        tone={
+                          INVOICE_STATUS_TONES[activeRegInvoice.status as InvoiceStatus] ?? 'slate'
+                        }
+                      />
+                    ) : null}
+                  </div>
+                  <p className="text-xs text-slate-700 tabular-nums">
+                    {activeRegInvoice ? (
+                      <>
+                        Invoice{' '}
+                        <span className="font-mono font-semibold text-slate-900" translate="no">
+                          {activeRegInvoice.invoice_number}
+                        </span>{' '}
+                        · Total:{' '}
+                        <strong>
+                          {formatCurrency(activeRegInvoice.total_amount, activeRegInvoice.currency)}
+                        </strong>
+                        {Number(activeRegInvoice.amount_paid ?? 0) > 0 && (
+                          <>
+                            {' '}
+                            · Paid:{' '}
+                            <strong>
+                              {formatCurrency(
+                                Number(activeRegInvoice.amount_paid ?? 0),
+                                activeRegInvoice.currency
+                              )}
+                            </strong>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      'View or generate the official TSL corporate proforma / paid receipt invoice.'
+                    )}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openInvoiceForRegistration(activeReg)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01361E] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Receipt className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    View / Print Invoice
+                  </button>
+                  {canManageRegistrations && (
+                    <button
+                      type="button"
+                      disabled={emailingInvoice}
+                      onClick={() =>
+                        void handleEmailInvoice(activeRegInvoice?.id, activeReg.id)
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#024526] bg-white border border-emerald-300 hover:bg-emerald-50 rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Mail className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {emailingInvoice ? 'Emailing…' : 'Email Invoice'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {canManageRegistrations && activeRegInvoice?.id && (
+                <div className="pt-3 border-t border-emerald-200/80 flex flex-wrap items-end gap-3">
+                  <div className="flex-1 min-w-[180px]">
+                    <label
+                      htmlFor={`${fid}-inv-status`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Reconcile Invoice Ledger Status
+                    </label>
+                    <select
+                      id={`${fid}-inv-status`}
+                      value={invoiceStatusDraft}
+                      onChange={(e) => setInvoiceStatusDraft(e.target.value as InvoiceStatus)}
+                      className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <option value="draft">Draft</option>
+                      <option value="issued">Issued (Unpaid Proforma)</option>
+                      <option value="partially_paid">Partially Paid</option>
+                      <option value="paid">Paid in Full (Syncs Registration)</option>
+                      <option value="overdue">Overdue</option>
+                      <option value="void">Void / Cancelled</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={reconcilingInvoice}
+                    onClick={() => void handleReconcileInvoiceStatus()}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {reconcilingInvoice ? 'Reconciling…' : 'Update Invoice Status'}
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* One-Click Email & Calendar Invite Actions */}
             <div className="p-4 rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC]/60 flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -4527,6 +5107,19 @@ export function EventsOperationsManager() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  void openInvoiceForRegistration({
+                    id: walkInResult.registration_id,
+                    registration_code: walkInResult.registration_code,
+                  })
+                }
+                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01361E] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Receipt className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                View / Print Official Invoice
+              </button>
               {canCheckIn && (
                 <button
                   type="button"
@@ -4996,7 +5589,8 @@ export function EventsOperationsManager() {
         open={badgeModalOpen}
         onClose={() => setBadgeModalOpen(false)}
         title={badgeForm.id ? `Edit Badge Template: ${badgeForm.name}` : 'Create Badge Template'}
-        size="md"
+        description="Configure international PVC, thermal, summit, or A4 badge standards, role bands, and sponsor strips."
+        size="lg"
         footer={
           <>
             <button
@@ -5022,23 +5616,111 @@ export function EventsOperationsManager() {
           onSubmit={(e) => void handleSaveBadgeTemplate(e)}
           className="space-y-4"
         >
-          <div>
-            <label
-              htmlFor={`${fid}-bname`}
-              className="block text-xs font-semibold text-slate-700 mb-1"
-            >
-              Template Name
-            </label>
-            <input
-              id={`${fid}-bname`}
-              type="text"
-              required
-              autoComplete="off"
-              value={badgeForm.name}
-              onChange={(e) => setBadgeForm((p) => ({ ...p, name: e.target.value }))}
-              className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor={`${fid}-bname`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Template Name
+              </label>
+              <input
+                id={`${fid}-bname`}
+                type="text"
+                required
+                autoComplete="off"
+                value={badgeForm.name}
+                onChange={(e) => setBadgeForm((p) => ({ ...p, name: e.target.value }))}
+                placeholder="e.g. Executive Summit A6 Credential…"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-betype`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Event Type Scope
+              </label>
+              <select
+                id={`${fid}-betype`}
+                value={badgeForm.event_type}
+                onChange={(e) => setBadgeForm((p) => ({ ...p, event_type: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              >
+                {BADGE_EVENT_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor={`${fid}-bpreset`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                International Badge Standard Preset
+              </label>
+              <select
+                id={`${fid}-bpreset`}
+                value={badgeForm.preset_standard}
+                onChange={(e) => {
+                  const nextPreset = e.target.value as BadgePresetStandard;
+                  const spec = BADGE_PRESET_STANDARDS[nextPreset];
+                  setBadgeForm((p) => ({
+                    ...p,
+                    preset_standard: nextPreset,
+                    width_mm: nextPreset === 'custom' ? p.width_mm : spec.widthMm,
+                    height_mm: nextPreset === 'custom' ? p.height_mm : spec.heightMm,
+                    orientation: nextPreset === 'custom' ? p.orientation : spec.orientation,
+                    print_mode: spec.recommendedPrintMode,
+                  }));
+                }}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              >
+                {Object.values(BADGE_PRESET_STANDARDS).map((spec) => (
+                  <option key={spec.id} value={spec.id}>
+                    {spec.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-600 mt-1">
+                {BADGE_PRESET_STANDARDS[badgeForm.preset_standard].description}
+              </p>
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-bpmode`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Default Printer Output Mode
+              </label>
+              <select
+                id={`${fid}-bpmode`}
+                value={badgeForm.print_mode}
+                onChange={(e) =>
+                  setBadgeForm((p) => ({ ...p, print_mode: e.target.value as BadgePrintMode }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="a4_sheet_cropmarks">
+                  Multi-Up A4 Sheet with Hairline Crop Marks
+                </option>
+                <option value="thermal_single">
+                  Single Direct Thermal Fanfold / Label Printer
+                </option>
+                <option value="pvc_direct">Direct CR80 PVC Card Printer (Fargo / Zebra / Evolis)</option>
+              </select>
+              <p className="text-[11px] text-slate-600 mt-1">
+                Use case: {BADGE_PRESET_STANDARDS[badgeForm.preset_standard].useCase}
+              </p>
+            </div>
+          </div>
+
           <div className="grid grid-cols-3 gap-3">
             <div>
               <label
@@ -5049,6 +5731,7 @@ export function EventsOperationsManager() {
               </label>
               <select
                 id={`${fid}-bori`}
+                disabled={badgeForm.preset_standard !== 'custom'}
                 value={badgeForm.orientation}
                 onChange={(e) =>
                   setBadgeForm((p) => ({
@@ -5056,7 +5739,7 @@ export function EventsOperationsManager() {
                     orientation: e.target.value as 'portrait' | 'landscape',
                   }))
                 }
-                className="w-full min-h-[44px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                className="w-full min-h-[44px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-600"
               >
                 <option value="portrait">Portrait</option>
                 <option value="landscape">Landscape</option>
@@ -5072,9 +5755,13 @@ export function EventsOperationsManager() {
               <input
                 id={`${fid}-bw`}
                 type="number"
+                step="0.1"
+                min={40}
+                max={200}
+                disabled={badgeForm.preset_standard !== 'custom'}
                 value={badgeForm.width_mm}
                 onChange={(e) => setBadgeForm((p) => ({ ...p, width_mm: Number(e.target.value) }))}
-                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:bg-slate-100 disabled:text-slate-600"
               />
             </div>
             <div>
@@ -5087,9 +5774,13 @@ export function EventsOperationsManager() {
               <input
                 id={`${fid}-bh`}
                 type="number"
+                step="0.1"
+                min={40}
+                max={250}
+                disabled={badgeForm.preset_standard !== 'custom'}
                 value={badgeForm.height_mm}
                 onChange={(e) => setBadgeForm((p) => ({ ...p, height_mm: Number(e.target.value) }))}
-                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:bg-slate-100 disabled:text-slate-600"
               />
             </div>
           </div>
@@ -5115,7 +5806,7 @@ export function EventsOperationsManager() {
                 htmlFor={`${fid}-bac`}
                 className="block text-xs font-semibold text-slate-700 mb-1"
               >
-                Accent Ribbon
+                Accent Band
               </label>
               <input
                 id={`${fid}-bac`}
@@ -5152,12 +5843,15 @@ export function EventsOperationsManager() {
             disabled={saving}
           />
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
             {[
               { key: 'show_qr' as const, label: 'Show Check-In QR Code' },
+              { key: 'show_checkin_pin' as const, label: 'Show 6-Digit Check-In PIN' },
               { key: 'show_organization' as const, label: 'Show Organization Name' },
-              { key: 'show_role_ribbon' as const, label: 'Show Delegate Role Ribbon' },
-              { key: 'is_default' as const, label: 'Set as Default Template' },
+              { key: 'show_role_band' as const, label: 'Show Color-Coded Role Band' },
+              { key: 'show_sponsors_strip' as const, label: 'Show Event Partners & Sponsors Strip' },
+              { key: 'show_lanyard_slot' as const, label: 'Show Top Lanyard Slot Guide' },
+              { key: 'is_default' as const, label: 'Set as Default Badge Template' },
             ].map((opt) => (
               <label
                 key={opt.key}
@@ -5166,7 +5860,15 @@ export function EventsOperationsManager() {
                 <input
                   type="checkbox"
                   checked={badgeForm[opt.key]}
-                  onChange={(e) => setBadgeForm((p) => ({ ...p, [opt.key]: e.target.checked }))}
+                  onChange={(e) =>
+                    setBadgeForm((p) => ({
+                      ...p,
+                      [opt.key]: e.target.checked,
+                      ...(opt.key === 'show_role_band'
+                        ? { show_role_ribbon: e.target.checked }
+                        : {}),
+                    }))
+                  }
                   className="w-4 h-4 accent-[#0C6460]"
                 />
                 {opt.label}
@@ -5181,7 +5883,7 @@ export function EventsOperationsManager() {
         open={printModalOpen}
         onClose={() => setPrintModalOpen(false)}
         title={`Print Physical Name Badges (${printAttendees.length})`}
-        description="Review lanyard cards before printing on an A4 badge sheet."
+        description="Choose thermal/PVC single-card output or multi-up A4 sheets with precision crop marks."
         size="xl"
         footer={
           <>
@@ -5198,25 +5900,92 @@ export function EventsOperationsManager() {
               className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
             >
               <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-              Print Badge Sheet
+              {printOutputMode === 'a4_sheet_cropmarks'
+                ? 'Print Multi-Up A4 Sheet'
+                : printOutputMode === 'pvc_direct'
+                  ? 'Print Direct PVC Cards'
+                  : 'Print Thermal Badges'}
             </button>
           </>
         }
       >
-        {activeBadgeTemplate && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 justify-items-center py-2">
-            {printAttendees.map((att) => (
-              <BadgeCardVisual
-                key={att.id}
-                template={activeBadgeTemplate}
-                fullName={att.full_name}
-                organization={att.organization || ''}
-                jobTitle={att.job_title || ''}
-                eventTitle={eventTitleMap.get(att.event_id) || 'TSL Sustainability Academy'}
-                ticketCode={att.ticket_qr_code}
-                qrDataUrl={printQrMap[att.id] || ''}
-              />
-            ))}
+        {activeBadgeConfig && activeBadgeDims && (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-end justify-between gap-3">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label
+                    htmlFor={`${fid}-printmode`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Printer Output Mode
+                  </label>
+                  <select
+                    id={`${fid}-printmode`}
+                    value={printOutputMode}
+                    onChange={(e) => setPrintOutputMode(e.target.value as BadgePrintMode)}
+                    className="min-h-[44px] px-3 py-2 text-xs font-semibold bg-white border border-slate-300 rounded-lg"
+                  >
+                    <option value="a4_sheet_cropmarks">
+                      Multi-Up A4 Sheet ({activeBadgeA4Grid?.perPage ?? 4}/page + Crop Marks)
+                    </option>
+                    <option value="thermal_single">
+                      Single Thermal Fanfold / Label (1 badge/page)
+                    </option>
+                    <option value="pvc_direct">Direct PVC Card Printer (1 card/page)</option>
+                  </select>
+                </div>
+                {printOutputMode === 'a4_sheet_cropmarks' && (
+                  <label className="inline-flex items-center gap-2 min-h-[44px] px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-200 rounded-lg cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showCropMarks}
+                      onChange={(e) => setShowCropMarks(e.target.checked)}
+                      className="w-4 h-4 accent-[#0C6460]"
+                    />
+                    Hairline Trim Crop Marks
+                  </label>
+                )}
+              </div>
+              <div className="text-xs text-slate-600 tabular-nums">
+                <span className="font-semibold text-slate-900">
+                  {activeBadgeDims.preset.shortLabel}
+                </span>{' '}
+                · {activeBadgeDims.widthMm} × {activeBadgeDims.heightMm} mm (
+                {formatStatusLabel(activeBadgeDims.orientation)})
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 justify-items-center py-2">
+              {printAttendees.map((att) => (
+                <BadgePrintCard
+                  key={att.id}
+                  attendee={{
+                    id: att.id,
+                    full_name: att.full_name,
+                    organization: att.organization,
+                    job_title: att.job_title,
+                    role: 'delegate',
+                    ticket_qr_code: att.ticket_qr_code,
+                    checkin_pin: att.checkin_pin,
+                    email: att.email,
+                  }}
+                  template={activeBadgeConfig}
+                  eventTitle={eventTitleMap.get(att.event_id) || 'TSL Sustainability Academy'}
+                  eventDates={
+                    eventMap.get(att.event_id)?.start_date
+                      ? formatDate(eventMap.get(att.event_id)!.start_date)
+                      : undefined
+                  }
+                  eventLocation={eventMap.get(att.event_id)?.location_name}
+                  orgName={settings.org_name || 'TSL Sustainability'}
+                  orgLogoUrl={settings.logo_url}
+                  sponsors={activeSponsors}
+                  qrDataUrl={printQrMap[att.ticket_qr_code] || ''}
+                  previewWidthPx={activeBadgeDims.orientation === 'landscape' ? 300 : 250}
+                />
+              ))}
+            </div>
           </div>
         )}
       </AdminDialog>
@@ -5303,140 +6072,34 @@ export function EventsOperationsManager() {
         message={`Record a check-out and revert check-in status for ${undoCheckInTarget?.full_name} (${undoCheckInTarget?.ticket_qr_code})? This will be recorded in attendance logs and audit history.`}
         confirmLabel="Undo Check-In"
       />
-    </div>
-  );
-}
 
-function getAccessibleInkColor(hexColor: string): string {
-  const clean = hexColor.replace('#', '').trim();
-  const full =
-    clean.length === 3
-      ? clean
-          .split('')
-          .map((c) => `${c}${c}`)
-          .join('')
-      : clean;
-  if (!/^[0-9a-fA-F]{6}$/.test(full)) return '#FFFFFF';
-  const toLinear = (c: number) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  const r = toLinear(parseInt(full.slice(0, 2), 16));
-  const g = toLinear(parseInt(full.slice(2, 4), 16));
-  const b = toLinear(parseInt(full.slice(4, 6), 16));
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return luminance > 0.179 ? '#0F172A' : '#FFFFFF';
-}
-
-function BadgeCardVisual({
-  template,
-  fullName,
-  organization,
-  jobTitle,
-  eventTitle,
-  ticketCode,
-  qrDataUrl,
-  forPrint = false,
-}: {
-  template: BadgeTemplateRow;
-  fullName: string;
-  organization: string;
-  jobTitle: string;
-  eventTitle: string;
-  ticketCode: string;
-  qrDataUrl: string;
-  forPrint?: boolean;
-}) {
-  const isLandscape = template.orientation === 'landscape';
-  const primaryBg = template.primary_color || '#0C6460';
-  const primaryInk = getAccessibleInkColor(primaryBg);
-  const ribbonBg = template.accent_color || '#B45309';
-  const ribbonInk = getAccessibleInkColor(ribbonBg);
-
-  return (
-    <div
-      className={`rounded-xl overflow-hidden border border-slate-300 shadow-sm flex flex-col justify-between ${
-        forPrint
-          ? 'w-full h-full rounded-none border-0 shadow-none'
-          : isLandscape
-            ? 'w-[320px] h-[205px]'
-            : 'w-[248px] h-[340px]'
-      }`}
-      style={{ backgroundColor: template.background_color || '#FFFFFF' }}
-    >
-      {/* Lanyard slot + header */}
-      <div
-        className={`px-4 ${isLandscape ? 'py-2' : 'py-3'} flex flex-col items-center text-center`}
-        style={{ backgroundColor: primaryBg, color: primaryInk }}
-      >
-        <div
-          className="w-12 h-2 rounded-full mb-1.5"
-          style={{
-            backgroundColor:
-              primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)',
-          }}
-          aria-hidden="true"
-        />
-        {template.logo_url ? (
-          <img
-            src={template.logo_url}
-            alt="TSL Sustainability"
-            width={96}
-            height={28}
-            className="h-6 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
-          />
-        ) : (
-          <p className="text-[11px] font-bold tracking-widest uppercase">
-            TSL Sustainability Academy
-          </p>
-        )}
-        <p className="text-[11px] opacity-90 line-clamp-1 mt-0.5">{eventTitle}</p>
-      </div>
-
-      {/* Delegate Identity */}
-      <div
-        className={`px-4 flex-1 flex ${
-          isLandscape
-            ? 'flex-row items-center justify-between text-left gap-3 py-2'
-            : 'flex-col items-center justify-center text-center gap-1 py-3'
-        }`}
-      >
-        <div className={isLandscape ? 'min-w-0 flex-1 space-y-0.5' : 'space-y-0.5'}>
-          <p className={`${isLandscape ? 'text-base' : 'text-lg'} font-bold text-slate-900 leading-tight`}>
-            {fullName}
-          </p>
-          {jobTitle && <p className="text-xs font-medium text-slate-600">{jobTitle}</p>}
-          {template.show_organization && organization && (
-            <p className="text-xs font-semibold text-[#0C6460]">{organization}</p>
-          )}
-        </div>
-        {template.show_qr && qrDataUrl && (
-          <div className={`${isLandscape ? 'shrink-0' : 'mt-2'} flex flex-col items-center`}>
-            <img
-              src={qrDataUrl}
-              alt={`Check-in QR code for ${fullName}`}
-              width={isLandscape ? 68 : 84}
-              height={isLandscape ? 68 : 84}
-              className={`${
-                isLandscape ? 'w-[68px] h-[68px]' : 'w-[84px] h-[84px]'
-              } border border-slate-200 rounded p-0.5 bg-white`}
-            />
-            <span className="text-[10px] font-mono text-slate-600 mt-0.5" translate="no">
-              {ticketCode}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Role Ribbon */}
-      {template.show_role_ribbon && (
-        <div
-          className="px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-widest"
-          style={{ backgroundColor: ribbonBg, color: ribbonInk }}
-        >
-          Accredited Delegate
-        </div>
-      )}
+      {/* OFFICIAL A4 INVOICE / RECEIPT MODAL */}
+      <InvoiceModal
+        open={invoiceModalOpen}
+        invoice={activeInvoice}
+        loading={invoiceLoading}
+        error={invoiceError}
+        onClose={() => {
+          setInvoiceModalOpen(false);
+          setInvoiceEmailStatus(null);
+        }}
+        orgName={settings.org_name || 'TSL Sustainability Ltd'}
+        orgAddress={settings.address}
+        orgEmail={settings.primary_email}
+        orgPhone={settings.support_phone}
+        orgLogoUrl={settings.logo_url}
+        onEmailInvoice={
+          canManageRegistrations && activeInvoice
+            ? () =>
+                void handleEmailInvoice(
+                  activeInvoice.id,
+                  activeInvoice.registration_id ?? undefined
+                )
+            : undefined
+        }
+        emailing={emailingInvoice}
+        emailStatus={invoiceEmailStatus}
+      />
     </div>
   );
 }

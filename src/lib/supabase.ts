@@ -52,6 +52,7 @@ export const REALTIME_CMS_TABLES = [
   'gallery_albums',
   'gallery_media',
   'career_openings',
+  'partners_sponsors',
 ] as const satisfies readonly PublicTableName[];
 
 export type RealtimeCmsTable = (typeof REALTIME_CMS_TABLES)[number];

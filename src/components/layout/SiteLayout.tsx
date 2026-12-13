@@ -1,6 +1,12 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { useCms } from '../../context/CmsContext';
+import { subscribeConsent } from '../../lib/consent';
+import {
+  initWebVitalsObserver,
+  installCtaDelegation,
+  trackPageView,
+} from '../../lib/telemetry';
 import { AdCampaignEngine } from '../ads/AdCampaignEngine';
 import { AccessibilityPanel } from './AccessibilityPanel';
 import { BackToTop } from './BackToTop';
@@ -31,6 +37,31 @@ export function SiteLayout() {
   } = useCms();
   const [searchMounted, setSearchMounted] = useState(false);
   const location = useLocation();
+  const lastTrackedPathRef = useRef<string | null>(null);
+
+  // Initialize anonymous Core Web Vitals & delegated `[data-cta]` tracking once
+  useEffect(() => {
+    const stopVitals = initWebVitalsObserver();
+    const stopCtas = installCtaDelegation();
+    return () => {
+      stopVitals();
+      stopCtas();
+    };
+  }, []);
+
+  // Consent-aware SPA page_view tracking (re-checks if user grants analytics consent mid-visit)
+  useEffect(() => {
+    trackPageView(location.pathname);
+    lastTrackedPathRef.current = location.pathname;
+  }, [location.pathname]);
+
+  useEffect(() => {
+    return subscribeConsent((record) => {
+      if (record.decided && record.categories.analytics && lastTrackedPathRef.current) {
+        trackPageView(lastTrackedPathRef.current);
+      }
+    });
+  }, []);
 
   // Mount SearchModal chunk lazily on first open
   useEffect(() => {

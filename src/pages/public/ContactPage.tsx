@@ -33,6 +33,7 @@ import {
 import { useCms } from '../../context/CmsContext';
 import type { InquiryType } from '../../lib/database.types';
 import { usePageSeo } from '../../lib/seo';
+import { trackFunnelEvent } from '../../lib/telemetry';
 
 type ContactTab = 'general' | 'academy' | 'rfp';
 type ContactFieldKey = 'fullName' | 'email' | 'organization' | 'message';
@@ -145,6 +146,23 @@ export function ContactPage() {
   const [submitting, setSubmitting] = useState(false);
   const [confirmation, setConfirmation] = useState<SubmittedConfirmation | null>(null);
   const [liveStatus, setLiveStatus] = useState('');
+  const formOpenTrackedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (formOpenTrackedRef.current !== activeTab) {
+      formOpenTrackedRef.current = activeTab;
+      trackFunnelEvent('form_open', {
+        ctaId: `contact_${activeTab}_form`,
+        ctaLabel:
+          activeTab === 'rfp'
+            ? 'RFP Proposal Form'
+            : activeTab === 'academy'
+              ? 'TSL Academy Training Request'
+              : 'General Contact Form',
+        metadata: { tab: activeTab },
+      });
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     if (matchedPrefilledScope) {
@@ -374,6 +392,16 @@ export function ContactPage() {
         tab: activeTab,
         email: submittedEmail,
         subject: resolvedSubject,
+      });
+      trackFunnelEvent('form_submit', {
+        ctaId: `contact_${activeTab}_form`,
+        ctaLabel:
+          activeTab === 'rfp'
+            ? 'RFP Proposal Submitted'
+            : activeTab === 'academy'
+              ? 'TSL Academy Request Submitted'
+              : 'Contact Enquiry Submitted',
+        metadata: { tab: activeTab, inquiry_type: inquiryType },
       });
       setLiveStatus(`Submission recorded with reference number ${referenceCode}.`);
       setFullName('');

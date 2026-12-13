@@ -22,6 +22,10 @@
 /api/sitemap             /api/sitemap                   200
 /api/llms                /api/llms                      200
 /api/ucp                 /api/ucp                       200
+/api/invoices            /api/invoices                  200
+/api/backup-restore      /api/backup-restore            200
+/api/telemetry           /api/telemetry                 200
+/api/monitoring          /api/monitoring                200
 
 # SPA Client Route Fallback
 /*                       /index.html                    200

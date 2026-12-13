@@ -36,7 +36,21 @@ import {
   XCircle,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
+import { useCms } from '../../../context/CmsContext';
 import type { PaymentStatus, RegistrationStatus, TableRow } from '../../../lib/database.types';
+import {
+  BADGE_PRESET_STANDARDS,
+  BadgePrintCard,
+  BadgePrintSheet,
+  computeA4GridLayout,
+  DEFAULT_ROLE_COLORS,
+  resolveBadgeDimensions,
+  triggerBadgePrint,
+  type BadgePrintMode,
+  type BadgeRoleKey,
+  type BadgeSponsorLogo,
+  type BadgeTemplateConfig,
+} from '../../../components/shared/BadgePrintEngine';
 import { useAdmin } from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
@@ -101,24 +115,6 @@ interface ExpressBanner {
   timestamp?: string;
 }
 
-function getBadgePrintDimensions(tpl: BadgeTemplateRow): {
-  widthMm: number;
-  heightMm: number;
-  isLandscape: boolean;
-} {
-  const isLandscape = tpl.orientation === 'landscape';
-  const rawW = Number(tpl.width_mm);
-  const rawH = Number(tpl.height_mm);
-  let widthMm = Number.isFinite(rawW) && rawW > 0 ? rawW : isLandscape ? 125 : 90;
-  let heightMm = Number.isFinite(rawH) && rawH > 0 ? rawH : isLandscape ? 90 : 125;
-  if (isLandscape && widthMm < heightMm) {
-    [widthMm, heightMm] = [heightMm, widthMm];
-  } else if (!isLandscape && widthMm > heightMm) {
-    [widthMm, heightMm] = [heightMm, widthMm];
-  }
-  return { widthMm, heightMm, isLandscape };
-}
-
 type SmsPassResponse = Record<string, unknown> & {
   ok?: boolean;
   not_configured?: boolean;
@@ -163,6 +159,14 @@ const FALLBACK_BADGE_TEMPLATE: BadgeTemplateRow = {
   show_photo: false,
   show_organization: true,
   show_role_ribbon: true,
+  preset_standard: 'conference_90x125',
+  print_mode: 'a4_sheet_cropmarks',
+  show_role_band: true,
+  show_checkin_pin: true,
+  show_sponsors_strip: false,
+  show_lanyard_slot: true,
+  role_colors: {},
+  event_type: null,
   is_default: true,
   custom_fields: [],
   layout_config: {},
@@ -227,6 +231,7 @@ function playFeedbackChime(kind: 'success' | 'warning' | 'error', muted: boolean
 }
 
 export function AttendancePassManager() {
+  const { settings, partnersSponsors } = useCms();
   const { actor, hasPermission, notify } = useAdmin();
   const canCheckIn = hasPermission('events.checkin');
   const [searchParams, setSearchParams] = useSearchParams();
@@ -276,6 +281,9 @@ export function AttendancePassManager() {
   // Physical Tag Printing & Studio
   const [activeTemplateId, setActiveTemplateId] = useState<string>('');
   const [previewAttendeeId, setPreviewAttendeeId] = useState<string>('');
+  const [previewRole, setPreviewRole] = useState<BadgeRoleKey>('delegate');
+  const [printOutputMode, setPrintOutputMode] = useState<BadgePrintMode>('a4_sheet_cropmarks');
+  const [showCropMarks, setShowCropMarks] = useState(true);
   const [previewQrUrl, setPreviewQrUrl] = useState<string>('');
   const [printAttendees, setPrintAttendees] = useState<EnrichedAttendee[]>([]);
   const [printQrMap, setPrintQrMap] = useState<Record<string, string>>({});
@@ -470,6 +478,41 @@ export function AttendancePassManager() {
       FALLBACK_BADGE_TEMPLATE
     );
   }, [badgeTemplates, activeTemplateId]);
+
+  const activeBadgeConfig = useMemo<BadgeTemplateConfig>(
+    () => ({
+      ...activeBadgeTemplate,
+      role_colors:
+        activeBadgeTemplate.role_colors &&
+        typeof activeBadgeTemplate.role_colors === 'object' &&
+        !Array.isArray(activeBadgeTemplate.role_colors)
+          ? (activeBadgeTemplate.role_colors as Record<string, string>)
+          : undefined,
+    }),
+    [activeBadgeTemplate]
+  );
+
+  const badgeDims = useMemo(() => resolveBadgeDimensions(activeBadgeConfig), [activeBadgeConfig]);
+  const a4Grid = useMemo(
+    () => computeA4GridLayout(badgeDims.widthMm, badgeDims.heightMm),
+    [badgeDims.widthMm, badgeDims.heightMm]
+  );
+
+  useEffect(() => {
+    const mode = activeBadgeTemplate.print_mode as BadgePrintMode | undefined;
+    if (mode === 'thermal_single' || mode === 'pvc_direct' || mode === 'a4_sheet_cropmarks') {
+      setPrintOutputMode(mode);
+    } else {
+      setPrintOutputMode(badgeDims.preset.recommendedPrintMode);
+    }
+  }, [activeBadgeTemplate.id, activeBadgeTemplate.print_mode, badgeDims.preset.recommendedPrintMode]);
+
+  const activeSponsors = useMemo<BadgeSponsorLogo[]>(() => {
+    return partnersSponsors
+      .filter((p) => p.is_published && (!p.event_id || p.event_id === selectedEventId))
+      .slice(0, 4)
+      .map((p) => ({ name: p.name, logo_url: p.logo_url }));
+  }, [partnersSponsors, selectedEventId]);
 
   const previewAttendee = useMemo<EnrichedAttendee | null>(() => {
     if (previewAttendeeId) {
@@ -1103,10 +1146,10 @@ export function AttendancePassManager() {
     const entries = await Promise.all(
       rows.map(async (att) => {
         try {
-          const url = await QRCode.toDataURL(att.ticket_qr_code, { width: 160, margin: 1 });
-          return [att.id, url] as const;
+          const url = await QRCode.toDataURL(att.ticket_qr_code, { width: 220, margin: 1 });
+          return [att.ticket_qr_code, url] as const;
         } catch {
-          return [att.id, ''] as const;
+          return [att.ticket_qr_code, ''] as const;
         }
       })
     );
@@ -1121,7 +1164,7 @@ export function AttendancePassManager() {
       return;
     }
     if (printAttendees.length === 0) return;
-    window.print();
+    triggerBadgePrint('tsl-attendance-badge-print-sheet', activeBadgeConfig, printOutputMode);
     const nowIso = new Date().toISOString();
     const ids = printAttendees.map((a) => a.id);
     const { error: printErr } = await supabase
@@ -1138,8 +1181,12 @@ export function AttendancePassManager() {
     await logAudit(actor, {
       action: 'attendance.print_tags',
       entityType: 'registration_attendees',
-      summary: `Printed ${printAttendees.length} physical lanyard tag(s) (${activeBadgeTemplate.name})`,
-      metadata: { count: printAttendees.length, template_id: activeBadgeTemplate.id },
+      summary: `Printed ${printAttendees.length} physical lanyard tag(s) (${activeBadgeTemplate.name} · ${printOutputMode})`,
+      metadata: {
+        count: printAttendees.length,
+        template_id: activeBadgeTemplate.id,
+        print_mode: printOutputMode,
+      },
     });
     await loadData({ silent: true });
   };
@@ -1431,8 +1478,6 @@ export function AttendancePassManager() {
     const venueStr = ev?.location_name || 'TSL Sustainability Venue';
     return `TSL Event Pass: ${viewPassAttendee.event_title} (${dateStr}, ${venueStr}). Reg: ${viewPassAttendee.registration_code} | Check-In PIN: ${viewPassAttendee.checkin_pin}. Present this PIN or your name at the front desk.`;
   }, [viewPassAttendee, eventMap]);
-
-  const badgePrintDim = getBadgePrintDimensions(activeBadgeTemplate);
 
   return (
     <div className="space-y-6">
@@ -2044,6 +2089,49 @@ export function AttendancePassManager() {
                   </select>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor={`${fid}-print-mode`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Print Output Engine
+                    </label>
+                    <select
+                      id={`${fid}-print-mode`}
+                      value={printOutputMode}
+                      onChange={(e) => setPrintOutputMode(e.target.value as BadgePrintMode)}
+                      className="w-full min-h-[44px] px-3 py-2 text-xs font-semibold bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <option value="thermal_single">Single Thermal Roll / Label</option>
+                      <option value="pvc_direct">Direct-to-Card PVC (CR80)</option>
+                      <option value="a4_sheet_cropmarks">
+                        Multi-Up A4 Cut-Sheet ({a4Grid.perPage}/page)
+                      </option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${fid}-role-band`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Role Band Preview
+                    </label>
+                    <select
+                      id={`${fid}-role-band`}
+                      value={previewRole}
+                      onChange={(e) => setPreviewRole(e.target.value as BadgeRoleKey)}
+                      className="w-full min-h-[44px] px-3 py-2 text-xs font-semibold bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      {(Object.keys(DEFAULT_ROLE_COLORS) as BadgeRoleKey[]).map((roleKey) => (
+                        <option key={roleKey} value={roleKey}>
+                          {DEFAULT_ROLE_COLORS[roleKey].label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
                 <div className="pt-2 border-t border-slate-200 space-y-2.5">
                   {!canCheckIn ? (
                     <div
@@ -2126,28 +2214,42 @@ export function AttendancePassManager() {
 
             <AdminSectionCard
               className="lg:col-span-7"
-              title="Scaled Live Lanyard Tag Preview"
-              description={`${activeBadgeTemplate.name} · ${activeBadgeTemplate.width_mm}mm × ${activeBadgeTemplate.height_mm}mm (${activeBadgeTemplate.orientation})`}
+              title="International Physical Badge Preview"
+              description={`${activeBadgeTemplate.name} · ${badgeDims.widthMm} × ${badgeDims.heightMm} mm (${badgeDims.preset.shortLabel})`}
             >
-              <div className="rounded-xl bg-slate-100 border border-slate-200 p-6 flex flex-col items-center justify-center min-h-[380px]">
-                <LanyardTagCard
-                  template={activeBadgeTemplate}
-                  fullName={previewAttendee?.full_name || 'Abena Osei-Mensah'}
-                  organization={
-                    previewAttendee?.organization || 'Ghana Sustainability & Assurance Forum'
-                  }
-                  jobTitle={previewAttendee?.job_title || 'Head of ESG Reporting'}
+              <div className="rounded-xl bg-slate-100 border border-slate-200 p-6 flex flex-col items-center justify-center min-h-[380px] gap-4">
+                <BadgePrintCard
+                  template={activeBadgeConfig}
+                  attendee={{
+                    id: previewAttendee?.id,
+                    full_name: previewAttendee?.full_name || 'Abena Osei-Mensah',
+                    organization:
+                      previewAttendee?.organization || 'Ghana Sustainability & Assurance Forum',
+                    job_title: previewAttendee?.job_title || 'Head of ESG Reporting',
+                    role: previewRole,
+                    ticket_qr_code: previewAttendee?.ticket_qr_code || 'TSL-TKT-2026-SAMPLE',
+                    checkin_pin: previewAttendee?.checkin_pin || '482910',
+                  }}
                   eventTitle={
                     previewAttendee?.event_title ||
                     selectedEventObj?.title ||
                     'IFRS S1 & S2 Executive Workshop'
                   }
-                  ticketCode={previewAttendee?.ticket_qr_code || 'TSL-TKT-2026-SAMPLE'}
-                  checkinPin={previewAttendee?.checkin_pin || '482910'}
+                  eventDates={
+                    selectedEventObj?.start_date ? formatDate(selectedEventObj.start_date) : undefined
+                  }
+                  eventLocation={selectedEventObj?.location_name ?? undefined}
+                  orgName={settings.org_name || 'TSL Academy'}
+                  orgLogoUrl={settings.logo_url}
+                  sponsors={activeSponsors}
                   qrDataUrl={previewQrUrl}
+                  previewWidthPx={badgeDims.orientation === 'landscape' ? 360 : 280}
                 />
-                <p className="text-xs text-slate-600 mt-4 text-center max-w-md">
-                  Includes both scannable QR code and high-contrast 6-digit Feature-Phone PIN with WCAG AA contrast-adjusted role ribbon.
+                <p className="text-xs text-slate-600 text-center max-w-md">
+                  {
+                    BADGE_PRESET_STANDARDS[badgeDims.preset.id].description
+                  }{' '}
+                  Output: <strong className="text-slate-800">{printOutputMode === 'a4_sheet_cropmarks' ? `A4 ${a4Grid.pageOrientation} (${a4Grid.perPage}-up with crop marks)` : printOutputMode === 'pvc_direct' ? 'Direct-to-PVC CR80 Card' : 'Single Thermal Roll / Sticker'}</strong>.
                 </p>
               </div>
             </AdminSectionCard>
@@ -2209,40 +2311,38 @@ export function AttendancePassManager() {
         )}
       </div>
 
-      {/* PRINT-ONLY PHYSICAL LANYARD BADGE SHEET (honors orientation & mm dimensions) */}
+      {/* PRINT-ONLY PHYSICAL LANYARD BADGE SHEET (BadgePrintEngine) */}
       {printAttendees.length > 0 && (
-        <div
-          className="hidden print:grid print-badge-sheet"
-          style={{
-            gridTemplateColumns:
-              badgePrintDim.widthMm * 2 + 8 <= 194
-                ? `repeat(2, ${badgePrintDim.widthMm}mm)`
-                : `repeat(1, ${badgePrintDim.widthMm}mm)`,
-          }}
-        >
-          {printAttendees.map((att) => (
-            <div
-              key={att.id}
-              className="print-badge-card"
-              style={{
-                inlineSize: `${badgePrintDim.widthMm}mm`,
-                blockSize: `${badgePrintDim.heightMm}mm`,
-              }}
-            >
-              <LanyardTagCard
-                template={activeBadgeTemplate}
-                fullName={att.full_name}
-                organization={att.organization || ''}
-                jobTitle={att.job_title || ''}
-                eventTitle={att.event_title}
-                ticketCode={att.ticket_qr_code}
-                checkinPin={att.checkin_pin}
-                qrDataUrl={printQrMap[att.id] || ''}
-                forPrint
-              />
-            </div>
-          ))}
-        </div>
+        <BadgePrintSheet
+          sheetId="tsl-attendance-badge-print-sheet"
+          attendees={printAttendees.map((att) => ({
+            id: att.id,
+            full_name: att.full_name,
+            organization: att.organization,
+            job_title: att.job_title,
+            role: previewRole,
+            ticket_qr_code: att.ticket_qr_code,
+            checkin_pin: att.checkin_pin,
+            email: att.email,
+          }))}
+          template={activeBadgeConfig}
+          eventTitle={
+            printAttendees[0]?.event_title ||
+            selectedEventObj?.title ||
+            'TSL Sustainability Academy'
+          }
+          eventDates={
+            selectedEventObj?.start_date ? formatDate(selectedEventObj.start_date) : undefined
+          }
+          eventLocation={selectedEventObj?.location_name ?? undefined}
+          orgName={settings.org_name || 'TSL Academy'}
+          orgLogoUrl={settings.logo_url}
+          sponsors={activeSponsors}
+          printMode={printOutputMode}
+          showCropMarks={showCropMarks}
+          qrMap={printQrMap}
+          printOnly
+        />
       )}
 
       {/* VIEW PASS & FEATURE-PHONE PIN DIALOG */}
@@ -2385,8 +2485,8 @@ export function AttendancePassManager() {
       <AdminDialog
         open={printModalOpen}
         onClose={() => setPrintModalOpen(false)}
-        title={`Print Physical Lanyard Tags (${printAttendees.length})`}
-        description={`Template: ${activeBadgeTemplate.name}. Includes scannable QR code and 6-digit feature-phone PIN.`}
+        title={`Print Physical Name Badges (${printAttendees.length})`}
+        description={`Template: ${activeBadgeTemplate.name} (${badgeDims.widthMm} × ${badgeDims.heightMm} mm · ${badgeDims.preset.shortLabel}).`}
         size="xl"
         footer={
           <>
@@ -2403,25 +2503,77 @@ export function AttendancePassManager() {
               className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
             >
               <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-              Print Tag Sheet
+              {printOutputMode === 'a4_sheet_cropmarks'
+                ? `Print A4 Sheet (${a4Grid.perPage}-Up)`
+                : printOutputMode === 'pvc_direct'
+                  ? 'Print PVC Cards'
+                  : 'Print Thermal Tags'}
             </button>
           </>
         }
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 justify-items-center py-2">
-          {printAttendees.map((att) => (
-            <LanyardTagCard
-              key={att.id}
-              template={activeBadgeTemplate}
-              fullName={att.full_name}
-              organization={att.organization || ''}
-              jobTitle={att.job_title || ''}
-              eventTitle={att.event_title}
-              ticketCode={att.ticket_qr_code}
-              checkinPin={att.checkin_pin}
-              qrDataUrl={printQrMap[att.id] || ''}
-            />
-          ))}
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor={`${fid}-modal-pmode`} className="font-semibold text-slate-700">
+                Output Mode:
+              </label>
+              <select
+                id={`${fid}-modal-pmode`}
+                value={printOutputMode}
+                onChange={(e) => setPrintOutputMode(e.target.value as BadgePrintMode)}
+                className="min-h-[40px] px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold text-slate-900"
+              >
+                <option value="thermal_single">Single Thermal Roll / Label (Exact mm)</option>
+                <option value="pvc_direct">Direct-to-Card PVC Printer (Exact mm)</option>
+                <option value="a4_sheet_cropmarks">
+                  Multi-Up A4 Cut-Sheet ({a4Grid.perPage}/page · {a4Grid.pageOrientation})
+                </option>
+              </select>
+              {printOutputMode === 'a4_sheet_cropmarks' && (
+                <label className="inline-flex items-center gap-1.5 min-h-[40px] px-2 font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showCropMarks}
+                    onChange={(e) => setShowCropMarks(e.target.checked)}
+                    className="w-4 h-4 accent-[#0C6460]"
+                  />
+                  Hairline Crop Marks
+                </label>
+              )}
+            </div>
+            <span className="font-mono text-slate-600 tabular-nums">
+              {badgeDims.widthMm} × {badgeDims.heightMm} mm · {printAttendees.length} badge(s)
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 justify-items-center py-2">
+            {printAttendees.map((att) => (
+              <BadgePrintCard
+                key={att.id}
+                template={activeBadgeConfig}
+                attendee={{
+                  id: att.id,
+                  full_name: att.full_name,
+                  organization: att.organization,
+                  job_title: att.job_title,
+                  role: previewRole,
+                  ticket_qr_code: att.ticket_qr_code,
+                  checkin_pin: att.checkin_pin,
+                }}
+                eventTitle={att.event_title}
+                eventDates={
+                  selectedEventObj?.start_date ? formatDate(selectedEventObj.start_date) : undefined
+                }
+                eventLocation={selectedEventObj?.location_name ?? undefined}
+                orgName={settings.org_name || 'TSL Academy'}
+                orgLogoUrl={settings.logo_url}
+                sponsors={activeSponsors}
+                qrDataUrl={printQrMap[att.ticket_qr_code] || ''}
+                previewWidthPx={badgeDims.orientation === 'landscape' ? 320 : 260}
+              />
+            ))}
+          </div>
         </div>
       </AdminDialog>
 
@@ -2452,153 +2604,6 @@ export function AttendancePassManager() {
         message={`Mark all ${formatNumber(unprintedAttendees.length)} unprinted delegate tags in the current event view as printed?`}
         confirmLabel="Mark as Printed"
       />
-    </div>
-  );
-}
-
-function getAccessibleInkColor(hexColor: string): string {
-  const clean = hexColor.replace('#', '').trim();
-  const full =
-    clean.length === 3
-      ? clean
-          .split('')
-          .map((c) => `${c}${c}`)
-          .join('')
-      : clean;
-  if (!/^[0-9a-fA-F]{6}$/.test(full)) return '#FFFFFF';
-  const toLinear = (c: number) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  const r = toLinear(parseInt(full.slice(0, 2), 16));
-  const g = toLinear(parseInt(full.slice(2, 4), 16));
-  const b = toLinear(parseInt(full.slice(4, 6), 16));
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return luminance > 0.179 ? '#0F172A' : '#FFFFFF';
-}
-
-function LanyardTagCard({
-  template,
-  fullName,
-  organization,
-  jobTitle,
-  eventTitle,
-  ticketCode,
-  checkinPin,
-  qrDataUrl,
-  forPrint = false,
-}: {
-  template: BadgeTemplateRow;
-  fullName: string;
-  organization: string;
-  jobTitle: string;
-  eventTitle: string;
-  ticketCode: string;
-  checkinPin: string;
-  qrDataUrl: string;
-  forPrint?: boolean;
-}) {
-  const isLandscape = template.orientation === 'landscape';
-  const primaryBg = template.primary_color || '#0C6460';
-  const primaryInk = getAccessibleInkColor(primaryBg);
-  const ribbonBg = template.accent_color || '#B45309';
-  const ribbonInk = getAccessibleInkColor(ribbonBg);
-
-  return (
-    <div
-      className={`rounded-xl overflow-hidden border border-slate-300 shadow-sm flex flex-col justify-between ${
-        forPrint
-          ? 'w-full h-full rounded-none border-0 shadow-none'
-          : isLandscape
-            ? 'w-[324px] h-[220px]'
-            : 'w-[252px] h-[364px]'
-      }`}
-      style={{ backgroundColor: template.background_color || '#FFFFFF' }}
-    >
-      {/* Lanyard slot + Header */}
-      <div
-        className={`px-4 ${isLandscape ? 'py-2' : 'py-3'} flex flex-col items-center text-center`}
-        style={{ backgroundColor: primaryBg, color: primaryInk }}
-      >
-        <div
-          className="w-12 h-2 rounded-full mb-1.5"
-          style={{
-            backgroundColor:
-              primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)',
-          }}
-          aria-hidden="true"
-        />
-        {template.logo_url ? (
-          <img
-            src={template.logo_url}
-            alt="TSL Sustainability"
-            width={96}
-            height={28}
-            className="h-6 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
-          />
-        ) : (
-          <p className="text-[11px] font-bold tracking-widest uppercase">
-            TSL Sustainability Academy
-          </p>
-        )}
-        <p className="text-[11px] opacity-90 line-clamp-1 mt-0.5">{eventTitle}</p>
-      </div>
-
-      {/* Delegate Identity + QR + 6-Digit Feature-Phone PIN */}
-      <div
-        className={`px-4 flex-1 flex ${
-          isLandscape
-            ? 'flex-row items-center justify-between text-left gap-3 py-2'
-            : 'flex-col items-center justify-center text-center gap-1 py-2.5'
-        }`}
-      >
-        <div className={isLandscape ? 'min-w-0 flex-1 space-y-0.5' : 'space-y-0.5'}>
-          <p className="text-base font-bold text-slate-900 leading-tight">{fullName}</p>
-          {jobTitle && <p className="text-[11px] font-medium text-slate-600">{jobTitle}</p>}
-          {template.show_organization && organization && (
-            <p className="text-xs font-semibold text-[#0C6460]">{organization}</p>
-          )}
-        </div>
-        <div
-          className={`${isLandscape ? 'shrink-0' : 'mt-1.5'} flex items-center justify-center gap-2.5`}
-        >
-          {template.show_qr && qrDataUrl && (
-            <img
-              src={qrDataUrl}
-              alt={`Check-in QR code for ${fullName}`}
-              width={isLandscape ? 64 : 78}
-              height={isLandscape ? 64 : 78}
-              className={`${
-                isLandscape ? 'w-[64px] h-[64px]' : 'w-[78px] h-[78px]'
-              } border border-slate-200 rounded p-0.5 bg-white shrink-0`}
-            />
-          )}
-          <div className="text-left">
-            <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-500">
-              Check-In PIN
-            </span>
-            <span
-              className="inline-block font-mono text-sm font-bold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 rounded px-2 py-0.5 tracking-widest tabular-nums"
-              translate="no"
-            >
-              {checkinPin}
-            </span>
-            <span className="block text-[9px] font-mono text-slate-500 mt-1" translate="no">
-              {ticketCode}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Role Ribbon */}
-      {template.show_role_ribbon && (
-        <div
-          className="px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-widest"
-          style={{ backgroundColor: ribbonBg, color: ribbonInk }}
-        >
-          Accredited Delegate
-        </div>
-      )}
     </div>
   );
 }

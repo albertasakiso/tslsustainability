@@ -20,6 +20,7 @@ import {
   Download,
   Edit3,
   FileBadge2,
+  PenTool,
   Plus,
   Printer,
   RotateCcw,
@@ -32,6 +33,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { Json, TableRow } from '../../../lib/database.types';
+import { useCms } from '../../../context/CmsContext';
 import { useAdmin } from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
@@ -48,6 +50,15 @@ import {
   AdminStatusPill,
 } from '../../../components/admin/AdminPrimitives';
 import { formatDate, formatNumber, generateCode, logAudit } from '../../../components/admin/adminUtils';
+import {
+  CERTIFICATE_LAYOUT_PRESETS,
+  CertificateRenderer,
+  renderCertificateBody,
+  triggerCertificatePrint,
+  type CertificateLayoutStyle,
+  type CertificateSignatory,
+  type CertificateTemplateConfig,
+} from '../../../components/shared/CertificateRenderer';
 
 type CertTemplateRow = TableRow<'certificate_templates'>;
 type IssuedCertRow = TableRow<'issued_certificates'>;
@@ -59,15 +70,35 @@ type AttendeeRow = TableRow<'registration_attendees'>;
 
 type CertTab = 'designer' | 'issued';
 
-interface Signatory {
+const EVENT_TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'workshop', label: 'Executive Workshop' },
+  { value: 'summit', label: 'Summit / Forum' },
+  { value: 'webinar', label: 'Webinar' },
+  { value: 'clinic', label: 'Technical Clinic' },
+  { value: 'masterclass', label: 'Masterclass' },
+  { value: 'conference', label: 'Conference' },
+  { value: 'training', label: 'Academy Training' },
+  { value: 'all', label: 'All Event Types' },
+];
+
+const EVENT_TYPE_LABELS: Record<string, string> = Object.fromEntries(
+  EVENT_TYPE_OPTIONS.map((o) => [o.value, o.label])
+);
+
+interface SignatoryDraft {
   name: string;
-  role: string;
+  title: string;
+  organization: string;
+  signing_mode: 'digital' | 'manual';
+  signature_url: string;
 }
 
 interface TemplateFormState {
   id?: string;
   name: string;
+  event_type: string;
   program_type: string;
+  layout_style: CertificateLayoutStyle;
   description: string;
   orientation: 'landscape' | 'portrait';
   primary_color: string;
@@ -75,82 +106,204 @@ interface TemplateFormState {
   accent_color: string;
   border_style: string;
   background_pattern: string;
+  background_image_url: string;
   logo_url: string;
   partner_logo_url: string;
   title_text: string;
   subtitle_text: string;
   body_template: string;
-  signatories: Signatory[];
-  show_qr_verification: boolean;
+  footer_note: string;
+  cpd_hours_label: string;
+  seal_text: string;
+  show_seal: boolean;
+  show_qr: boolean;
+  show_border: boolean;
+  enable_digital_signatures: boolean;
+  signatories: SignatoryDraft[];
   is_default: boolean;
 }
 
 const DEFAULT_BODY =
-  'This certifies that {participant_name} of {organization} has successfully completed "{program_title}" delivered by TSL Sustainability Academy on {date}. Credential ID: {certificate_id}.';
+  'This certifies that {{participant_name}} of {{organization}} has successfully completed {{program_title}} delivered by TSL Sustainability Academy on {{completion_date}}.';
+
+const DEFAULT_SIGNATORIES: SignatoryDraft[] = [
+  {
+    name: 'Dr.-Ing. Shelter Lotsu',
+    title: 'Founder & CEO',
+    organization: 'TSL Sustainability',
+    signing_mode: 'manual',
+    signature_url: '',
+  },
+  {
+    name: 'Ms. Abiba Nibalanaa Umar',
+    title: 'Executive Coordinator',
+    organization: 'TSL Academy',
+    signing_mode: 'manual',
+    signature_url: '',
+  },
+];
 
 const EMPTY_TEMPLATE: TemplateFormState = {
   name: '',
-  program_type: 'ifrs_sustainability',
+  event_type: 'workshop',
+  program_type: 'academy_workshop',
+  layout_style: 'classic_institutional',
   description: '',
   orientation: 'landscape',
-  primary_color: '#0C6460',
-  secondary_color: '#024526',
+  primary_color: '#024526',
+  secondary_color: '#0C6460',
   accent_color: '#B45309',
   border_style: 'executive_double_gold',
   background_pattern: 'subtle_botanical_grid',
+  background_image_url: '',
   logo_url: '',
   partner_logo_url: '',
   title_text: 'Certificate of Executive Completion',
-  subtitle_text: 'TSL Sustainability Academy — ESG & IFRS S1 / S2 Reporting',
+  subtitle_text: 'TSL Sustainability Academy — ISSB Training Partner',
   body_template: DEFAULT_BODY,
-  signatories: [
-    { name: 'Dr. Ing. Shelter Lotsu', role: 'Managing Partner, TSL Sustainability' },
-    { name: 'Director of Academy Programmes', role: 'TSL Sustainability Academy' },
-  ],
-  show_qr_verification: true,
+  footer_note:
+    'Issued in Accra, Ghana. Verify credential standing via the TSL Sustainability public verification portal or QR seal.',
+  cpd_hours_label: '16 Executive CPD Hours',
+  seal_text: 'TSL ACADEMY · ISSB TRAINING PARTNER',
+  show_seal: true,
+  show_qr: true,
+  show_border: true,
+  enable_digital_signatures: true,
+  signatories: DEFAULT_SIGNATORIES.map((s) => ({ ...s })),
   is_default: false,
 };
 
 const DYNAMIC_TOKENS = [
-  '{participant_name}',
-  '{program_title}',
-  '{organization}',
-  '{date}',
-  '{certificate_id}',
+  '{{participant_name}}',
+  '{{program_title}}',
+  '{{organization}}',
+  '{{completion_date}}',
+  '{{certificate_id}}',
+  '{{cpd_hours}}',
 ] as const;
 
 const TAB_KEYS: readonly CertTab[] = ['designer', 'issued'] as const;
 
-function parseSignatories(raw: Json): Signatory[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
+function parseSignatoriesDraft(raw: Json): SignatoryDraft[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_SIGNATORIES.map((s) => ({ ...s }));
+  }
+  const parsed: SignatoryDraft[] = [];
+  for (const item of raw) {
     if (item && typeof item === 'object' && !Array.isArray(item)) {
       const rec = item as Record<string, unknown>;
-      return {
+      parsed.push({
         name: String(rec.name ?? ''),
-        role: String(rec.role ?? rec.title ?? ''),
-      };
+        title: String(rec.title ?? rec.role ?? ''),
+        organization: String(rec.organization ?? ''),
+        signing_mode: rec.signing_mode === 'digital' ? 'digital' : 'manual',
+        signature_url: typeof rec.signature_url === 'string' ? rec.signature_url : '',
+      });
+    } else if (typeof item === 'string') {
+      parsed.push({
+        name: item,
+        title: '',
+        organization: '',
+        signing_mode: 'manual',
+        signature_url: '',
+      });
     }
-    return { name: String(item), role: '' };
-  });
+    if (parsed.length >= 3) break;
+  }
+  return parsed.length > 0 ? parsed : DEFAULT_SIGNATORIES.map((s) => ({ ...s }));
 }
 
-function interpolateCertificateBody(
-  template: string,
-  vars: {
-    participant_name: string;
-    program_title: string;
-    organization: string;
-    date: string;
-    certificate_id: string;
-  }
-): string {
-  return template
-    .replace(/\{\{?\s*(participant_name|recipient_name)\s*\}?\}/gi, vars.participant_name)
-    .replace(/\{\{?\s*program_title\s*\}?\}/gi, vars.program_title)
-    .replace(/\{\{?\s*organization\s*\}?\}/gi, vars.organization || 'Participating Institution')
-    .replace(/\{\{?\s*(date|completion_date)\s*\}?\}/gi, vars.date)
-    .replace(/\{\{?\s*(certificate_id|certificate_code)\s*\}?\}/gi, vars.certificate_id);
+function serializeSignatories(list: SignatoryDraft[]): Json {
+  return list
+    .filter((s) => s.name.trim() || s.title.trim())
+    .slice(0, 3)
+    .map((s) => ({
+      name: s.name.trim(),
+      title: s.title.trim(),
+      role: s.title.trim(),
+      organization: s.organization.trim() || null,
+      signing_mode: s.signing_mode,
+      signature_url: s.signature_url.trim() || null,
+    })) as unknown as Json;
+}
+
+function toRendererTemplateConfig(form: TemplateFormState): CertificateTemplateConfig {
+  const normalizedSigs: CertificateSignatory[] = form.signatories
+    .filter((s) => s.name.trim() || s.title.trim())
+    .slice(0, 3)
+    .map((s) => ({
+      name: s.name.trim() || 'Authorized Signatory',
+      title: s.title.trim() || 'TSL Academy',
+      organization: s.organization.trim() || null,
+      signing_mode: s.signing_mode,
+      signature_url: s.signature_url.trim() || null,
+    }));
+
+  return {
+    id: form.id,
+    name: form.name,
+    event_type: form.event_type,
+    program_type: form.program_type,
+    layout_style: form.layout_style,
+    orientation: form.orientation,
+    primary_color: form.primary_color,
+    secondary_color: form.secondary_color,
+    accent_color: form.accent_color,
+    border_style: form.border_style,
+    background_image_url: form.background_image_url || null,
+    logo_url: form.logo_url || null,
+    partner_logo_url: form.partner_logo_url || null,
+    title_text: form.title_text,
+    subtitle_text: form.subtitle_text,
+    body_template: form.body_template,
+    footer_note: form.footer_note || null,
+    cpd_hours_label: form.cpd_hours_label || null,
+    seal_text: form.seal_text || null,
+    show_seal: form.show_seal,
+    show_qr: form.show_qr,
+    show_qr_verification: form.show_qr,
+    show_border: form.show_border,
+    enable_digital_signatures: form.enable_digital_signatures,
+    signatories: normalizedSigs,
+  };
+}
+
+function rowToRendererConfig(row: CertTemplateRow): CertificateTemplateConfig {
+  const sigs = parseSignatoriesDraft(row.signatories).map((s) => ({
+    name: s.name || 'Authorized Signatory',
+    title: s.title || 'TSL Academy',
+    organization: s.organization || null,
+    signing_mode: s.signing_mode,
+    signature_url: s.signature_url || null,
+  }));
+
+  return {
+    id: row.id,
+    name: row.name,
+    event_type: row.event_type,
+    program_type: row.program_type,
+    layout_style: row.layout_style,
+    orientation: row.orientation,
+    primary_color: row.primary_color,
+    secondary_color: row.secondary_color,
+    accent_color: row.accent_color,
+    border_style: row.border_style,
+    background_image_url: row.background_image_url,
+    logo_url: row.logo_url,
+    partner_logo_url: row.partner_logo_url,
+    title_text: row.title_text,
+    subtitle_text: row.subtitle_text,
+    body_template: row.body_template,
+    footer_note: row.footer_note,
+    cpd_hours_label: row.cpd_hours_label,
+    seal_text: row.seal_text,
+    show_seal: row.show_seal,
+    show_qr: row.show_qr && row.show_qr_verification,
+    show_qr_verification: row.show_qr_verification,
+    show_border: row.show_border,
+    enable_digital_signatures: row.enable_digital_signatures,
+    signatories: sigs,
+  };
 }
 
 interface LoadedPdfImage {
@@ -197,7 +350,6 @@ async function loadImageForPdf(url: string | null | undefined): Promise<LoadedPd
         const dataUrl = canvas.toDataURL('image/png');
         finish({ dataUrl, width: canvas.width, height: canvas.height });
       } catch {
-        // Cross-origin tainted canvas — fall back cleanly to text header
         finish(null);
       }
     };
@@ -207,6 +359,7 @@ async function loadImageForPdf(url: string | null | undefined): Promise<LoadedPd
 }
 
 export function CertificatesManager() {
+  const { settings } = useCms();
   const { actor, hasPermission, notify } = useAdmin();
   const canManageCerts = hasPermission('certificates.manage');
   const [searchParams, setSearchParams] = useSearchParams();
@@ -219,12 +372,12 @@ export function CertificatesManager() {
   const [issued, setIssued] = useState<IssuedCertRow[]>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
   const [attendees, setAttendees] = useState<AttendeeRow[]>([]);
+  const [eventTypeFilter, setEventTypeFilter] = useState<string>('all_filter');
 
   // Designer state
   const [form, setForm] = useState<TemplateFormState>(EMPTY_TEMPLATE);
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [deleteTplTarget, setDeleteTplTarget] = useState<CertTemplateRow | null>(null);
-  const [sampleQr, setSampleQr] = useState('');
 
   // Issue Certificate Modal (Individual OR Bulk Checked-In)
   const [issueOpen, setIssueOpen] = useState(false);
@@ -257,37 +410,61 @@ export function CertificatesManager() {
   const [printCert, setPrintCert] = useState<{
     cert: IssuedCertRow;
     template: CertTemplateRow;
-    qrUrl: string;
   } | null>(null);
 
-  const loadTemplateIntoForm = useCallback((tpl: CertTemplateRow) => {
-    setForm({
+  const mapRowToForm = useCallback((tpl: CertTemplateRow): TemplateFormState => {
+    const layoutKey =
+      tpl.layout_style && tpl.layout_style in CERTIFICATE_LAYOUT_PRESETS
+        ? (tpl.layout_style as CertificateLayoutStyle)
+        : 'classic_institutional';
+    return {
       id: tpl.id,
       name: tpl.name,
-      program_type: tpl.program_type || 'General Programme',
+      event_type: tpl.event_type || 'workshop',
+      program_type: tpl.program_type || 'academy_workshop',
+      layout_style: layoutKey,
       description: tpl.description ?? '',
       orientation: tpl.orientation,
-      primary_color: tpl.primary_color || '#0C6460',
-      secondary_color: tpl.secondary_color || '#024526',
+      primary_color: tpl.primary_color || '#024526',
+      secondary_color: tpl.secondary_color || '#0C6460',
       accent_color: tpl.accent_color || '#B45309',
       border_style: tpl.border_style || 'executive_double_gold',
       background_pattern: tpl.background_pattern || 'subtle_botanical_grid',
+      background_image_url: tpl.background_image_url ?? '',
       logo_url: tpl.logo_url ?? '',
       partner_logo_url: tpl.partner_logo_url ?? '',
       title_text: tpl.title_text ?? 'Certificate of Completion',
       subtitle_text: tpl.subtitle_text ?? '',
       body_template: tpl.body_template ?? DEFAULT_BODY,
-      signatories: parseSignatories(tpl.signatories),
-      show_qr_verification: tpl.show_qr_verification,
+      footer_note: tpl.footer_note ?? '',
+      cpd_hours_label: tpl.cpd_hours_label ?? '',
+      seal_text: tpl.seal_text ?? 'TSL ACADEMY · ISSB TRAINING PARTNER',
+      show_seal: tpl.show_seal !== false,
+      show_qr: tpl.show_qr !== false && tpl.show_qr_verification !== false,
+      show_border: tpl.show_border !== false,
+      enable_digital_signatures: tpl.enable_digital_signatures !== false,
+      signatories: parseSignatoriesDraft(tpl.signatories),
       is_default: tpl.is_default,
-    });
+    };
   }, []);
+
+  const loadTemplateIntoForm = useCallback(
+    (tpl: CertTemplateRow) => {
+      setForm(mapRowToForm(tpl));
+    },
+    [mapRowToForm]
+  );
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
       const [tplRes, issRes, evRes, attRes] = await Promise.all([
-        supabase.from('certificate_templates').select('*').order('is_default', { ascending: false }),
+        supabase
+          .from('certificate_templates')
+          .select('*')
+          .order('is_default', { ascending: false })
+          .order('event_type', { ascending: true })
+          .order('name', { ascending: true }),
         supabase.from('issued_certificates').select('*').order('created_at', { ascending: false }),
         supabase
           .from('events')
@@ -310,44 +487,16 @@ export function CertificatesManager() {
       setForm((prev) => {
         if (prev.id || tplData.length === 0) return prev;
         const def = tplData.find((t) => t.is_default) ?? tplData[0];
-        return {
-          id: def.id,
-          name: def.name,
-          program_type: def.program_type || 'General Programme',
-          description: def.description ?? '',
-          orientation: def.orientation,
-          primary_color: def.primary_color || '#0C6460',
-          secondary_color: def.secondary_color || '#024526',
-          accent_color: def.accent_color || '#B45309',
-          border_style: def.border_style || 'executive_double_gold',
-          background_pattern: def.background_pattern || 'subtle_botanical_grid',
-          logo_url: def.logo_url ?? '',
-          partner_logo_url: def.partner_logo_url ?? '',
-          title_text: def.title_text ?? 'Certificate of Completion',
-          subtitle_text: def.subtitle_text ?? '',
-          body_template: def.body_template ?? DEFAULT_BODY,
-          signatories: parseSignatories(def.signatories),
-          show_qr_verification: def.show_qr_verification,
-          is_default: def.is_default,
-        };
+        return mapRowToForm(def);
       });
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [mapRowToForm, notify]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
-
-  useEffect(() => {
-    void QRCode.toDataURL('https://tslsustainability.com/verify/TSL-CERT-2026-SAMPLE', {
-      width: 140,
-      margin: 1,
-    })
-      .then(setSampleQr)
-      .catch(() => {});
-  }, []);
 
   const setTab = (tab: CertTab) => {
     const next = new URLSearchParams(searchParams);
@@ -369,7 +518,11 @@ export function CertificatesManager() {
     }
   };
 
-  // Live KPI stats
+  const filteredTemplates = useMemo(() => {
+    if (eventTypeFilter === 'all_filter') return templates;
+    return templates.filter((t) => (t.event_type || 'workshop') === eventTypeFilter);
+  }, [templates, eventTypeFilter]);
+
   const kpis = useMemo(() => {
     const validCount = issued.filter((c) => c.status === 'valid').length;
     const revokedCount = issued.filter((c) => c.status === 'revoked').length;
@@ -377,6 +530,36 @@ export function CertificatesManager() {
     const defaultTpl = templates.find((t) => t.is_default)?.name ?? 'None set';
     return { validCount, revokedCount, pendingCheckedIn, defaultTpl };
   }, [issued, attendees, templates]);
+
+  const buildTemplatePayload = (state: TemplateFormState, overrides?: { name?: string; is_default?: boolean }) => ({
+    name: (overrides?.name ?? state.name).trim(),
+    event_type: state.event_type || 'workshop',
+    program_type: state.program_type.trim() || state.event_type || 'academy_workshop',
+    layout_style: state.layout_style,
+    description: state.description.trim() || null,
+    orientation: state.orientation,
+    primary_color: state.primary_color,
+    secondary_color: state.secondary_color,
+    accent_color: state.accent_color,
+    border_style: state.border_style,
+    background_pattern: state.background_pattern,
+    background_image_url: state.background_image_url.trim() || null,
+    logo_url: state.logo_url.trim() || null,
+    partner_logo_url: state.partner_logo_url.trim() || null,
+    title_text: state.title_text.trim() || null,
+    subtitle_text: state.subtitle_text.trim() || null,
+    body_template: state.body_template.trim() || DEFAULT_BODY,
+    footer_note: state.footer_note.trim() || null,
+    cpd_hours_label: state.cpd_hours_label.trim() || null,
+    seal_text: state.seal_text.trim() || null,
+    show_seal: state.show_seal,
+    show_qr: state.show_qr,
+    show_qr_verification: state.show_qr,
+    show_border: state.show_border,
+    enable_digital_signatures: state.enable_digital_signatures,
+    signatories: serializeSignatories(state.signatories),
+    is_default: overrides?.is_default ?? state.is_default,
+  });
 
   // --- Template Designer CRUD, Duplicate & Set Default ---
   const handleSaveTemplate = async (e: FormEvent) => {
@@ -403,27 +586,7 @@ export function CertificatesManager() {
         clearedPreviousDefault = true;
       }
 
-      const payload = {
-        name: form.name.trim(),
-        program_type: form.program_type.trim() || 'General Programme',
-        description: form.description.trim() || null,
-        orientation: form.orientation,
-        primary_color: form.primary_color,
-        secondary_color: form.secondary_color,
-        accent_color: form.accent_color,
-        border_style: form.border_style,
-        background_pattern: form.background_pattern,
-        logo_url: form.logo_url.trim() || null,
-        partner_logo_url: form.partner_logo_url.trim() || null,
-        title_text: form.title_text.trim() || null,
-        subtitle_text: form.subtitle_text.trim() || null,
-        body_template: form.body_template.trim() || DEFAULT_BODY,
-        signatories: form.signatories
-          .filter((s) => s.name.trim())
-          .map((s) => ({ name: s.name.trim(), role: s.role.trim() })) as unknown as Json,
-        show_qr_verification: form.show_qr_verification,
-        is_default: form.is_default,
-      };
+      const payload = buildTemplatePayload(form);
 
       if (form.id) {
         const { error } = await supabase
@@ -435,7 +598,7 @@ export function CertificatesManager() {
           action: 'certificate_template.update',
           entityType: 'certificate_templates',
           entityId: form.id,
-          summary: `Updated certificate template "${payload.name}"`,
+          summary: `Updated certificate template "${payload.name}" (${payload.event_type}, ${payload.layout_style}, digitalSigs=${payload.enable_digital_signatures})`,
         });
       } else {
         const { data, error } = await supabase
@@ -449,7 +612,7 @@ export function CertificatesManager() {
           action: 'certificate_template.create',
           entityType: 'certificate_templates',
           entityId: data.id,
-          summary: `Created certificate template "${payload.name}"`,
+          summary: `Created certificate template "${payload.name}" (${payload.event_type}, ${payload.layout_style})`,
         });
       }
 
@@ -477,27 +640,7 @@ export function CertificatesManager() {
     const copyName = `${baseName} (Copy)`;
     setSavingTemplate(true);
     try {
-      const payload = {
-        name: copyName,
-        program_type: form.program_type.trim() || 'General Programme',
-        description: form.description.trim() || null,
-        orientation: form.orientation,
-        primary_color: form.primary_color,
-        secondary_color: form.secondary_color,
-        accent_color: form.accent_color,
-        border_style: form.border_style,
-        background_pattern: form.background_pattern,
-        logo_url: form.logo_url.trim() || null,
-        partner_logo_url: form.partner_logo_url.trim() || null,
-        title_text: form.title_text.trim() || null,
-        subtitle_text: form.subtitle_text.trim() || null,
-        body_template: form.body_template.trim() || DEFAULT_BODY,
-        signatories: form.signatories
-          .filter((s) => s.name.trim())
-          .map((s) => ({ name: s.name.trim(), role: s.role.trim() })) as unknown as Json,
-        show_qr_verification: form.show_qr_verification,
-        is_default: false,
-      };
+      const payload = buildTemplatePayload(form, { name: copyName, is_default: false });
       const { data, error } = await supabase
         .from('certificate_templates')
         .insert(payload)
@@ -788,7 +931,7 @@ export function CertificatesManager() {
     }
   };
 
-  // --- PDF Download via jsPDF ---
+  // --- PDF Download via jsPDF (honors digital signatures vs manual wet-ink space) ---
   const handleDownloadPdf = async (cert: IssuedCertRow) => {
     const tpl =
       templates.find((t) => t.id === cert.template_id) ??
@@ -798,54 +941,24 @@ export function CertificatesManager() {
     const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
     const w = doc.internal.pageSize.getWidth();
     const h = doc.internal.pageSize.getHeight();
-    const primary = tpl?.primary_color || '#0C6460';
-    const secondary = tpl?.secondary_color || '#024526';
+    const primary = tpl?.primary_color || '#024526';
+    const secondary = tpl?.secondary_color || '#0C6460';
     const accent = tpl?.accent_color || '#B45309';
-    const borderStyle = tpl?.border_style || 'executive_double_gold';
-    const bgPattern = tpl?.background_pattern || 'subtle_botanical_grid';
 
-    // 1. Background surface & optional subtle pattern
-    doc.setFillColor(bgPattern === 'ivory_parchment' ? '#FCFBF6' : '#FFFFFF');
+    doc.setFillColor('#FFFFFF');
     doc.rect(0, 0, w, h, 'F');
-    if (bgPattern === 'subtle_botanical_grid') {
-      doc.setFillColor('#DDECEB');
-      for (let gx = 20; gx <= w - 20; gx += 14) {
-        for (let gy = 20; gy <= h - 20; gy += 14) {
-          doc.circle(gx, gy, 0.35, 'F');
-        }
-      }
-    }
 
-    // 2. Border frame honoring border_style & secondary_color
-    if (borderStyle === 'executive_double_gold') {
+    if (tpl?.show_border !== false) {
       doc.setDrawColor(primary);
-      doc.setLineWidth(2.6);
+      doc.setLineWidth(2.4);
       doc.rect(9, 9, w - 18, h - 18);
-      doc.setDrawColor(secondary);
-      doc.setLineWidth(0.45);
-      doc.rect(12.5, 12.5, w - 25, h - 25);
       doc.setDrawColor(accent);
-      doc.setLineWidth(1.0);
-      doc.rect(15, 15, w - 30, h - 30);
-    } else if (borderStyle === 'classic_teal_frame') {
-      doc.setDrawColor(primary);
-      doc.setLineWidth(2.8);
-      doc.rect(10, 10, w - 20, h - 20);
-      doc.setDrawColor(secondary);
-      doc.setLineWidth(1.0);
-      doc.rect(14.5, 14.5, w - 29, h - 29);
-    } else {
-      // modern_minimal
-      doc.setDrawColor(primary);
-      doc.setLineWidth(1.1);
-      doc.rect(12, 12, w - 24, h - 24);
-      doc.setFillColor(secondary);
-      doc.rect(12, 12, w - 24, 3.2, 'F');
+      doc.setLineWidth(0.9);
+      doc.rect(13.5, 13.5, w - 27, h - 27);
     }
 
-    // 3. Best-effort CORS-loaded primary & partner logos (with graceful text fallback)
     const [primaryLogo, partnerLogo] = await Promise.all([
-      loadImageForPdf(tpl?.logo_url),
+      loadImageForPdf(tpl?.logo_url || settings.logo_url),
       loadImageForPdf(tpl?.partner_logo_url),
     ]);
 
@@ -859,8 +972,7 @@ export function CertificatesManager() {
       const pDim = fitLogo(primaryLogo, 44, 14);
       const sDim = fitLogo(partnerLogo, 44, 14);
       const gap = 10;
-      const totalW = pDim.lw + gap + sDim.lw;
-      const startX = (w - totalW) / 2;
+      const startX = (w - (pDim.lw + gap + sDim.lw)) / 2;
       doc.addImage(primaryLogo.dataUrl, 'PNG', startX, cursorY - 6, pDim.lw, pDim.lh);
       doc.addImage(partnerLogo.dataUrl, 'PNG', startX + pDim.lw + gap, cursorY - 6, sDim.lw, sDim.lh);
       cursorY += Math.max(pDim.lh, sDim.lh) + 8;
@@ -873,50 +985,48 @@ export function CertificatesManager() {
       doc.setFontSize(11);
       doc.setTextColor(secondary);
       doc.text('TSL SUSTAINABILITY ACADEMY', w / 2, cursorY + 2, { align: 'center' });
-      if (partnerLogo) {
-        const sDim = fitLogo(partnerLogo, 38, 12);
-        doc.addImage(partnerLogo.dataUrl, 'PNG', (w - sDim.lw) / 2, cursorY + 5, sDim.lw, sDim.lh);
-        cursorY += sDim.lh + 12;
-      } else {
-        cursorY += 12;
-      }
+      cursorY += 12;
     }
 
-    // 4. Wrapped multi-line title & subtitle (safe on Portrait & Landscape A4)
     const maxTextWidth = w - (orientation === 'portrait' ? 46 : 56);
     const titleFontSize = orientation === 'portrait' ? 23 : 27;
     doc.setFont('times', 'bold');
     doc.setFontSize(titleFontSize);
-    doc.setTextColor('#0F172A');
+    doc.setTextColor(primary);
     const titleLines = doc.splitTextToSize(
       tpl?.title_text || 'Certificate of Executive Completion',
       maxTextWidth
     ) as string[];
-    cursorY += 5;
+    cursorY += 4;
     doc.text(titleLines, w / 2, cursorY, { align: 'center' });
     cursorY += titleLines.length * (titleFontSize * 0.42) + 2;
 
-    const subtitleText =
-      tpl?.subtitle_text || 'ESG Advisory & IFRS S1 / S2 Sustainability Reporting';
-    if (subtitleText) {
+    if (tpl?.subtitle_text) {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(10.5);
       doc.setTextColor(secondary);
-      const subtitleLines = doc.splitTextToSize(subtitleText, maxTextWidth) as string[];
+      const subtitleLines = doc.splitTextToSize(tpl.subtitle_text, maxTextWidth) as string[];
       doc.text(subtitleLines, w / 2, cursorY, { align: 'center' });
-      cursorY += subtitleLines.length * 5.2 + 3;
+      cursorY += subtitleLines.length * 5 + 3;
+    }
+
+    if (tpl?.cpd_hours_label) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(accent);
+      doc.text(tpl.cpd_hours_label.toUpperCase(), w / 2, cursorY, { align: 'center' });
+      cursorY += 6;
     }
 
     doc.setDrawColor(accent);
     doc.setLineWidth(0.8);
     doc.line(w / 2 - 36, cursorY, w / 2 + 36, cursorY);
-    cursorY += orientation === 'portrait' ? 16 : 13;
+    cursorY += orientation === 'portrait' ? 15 : 12;
 
-    // 5. Recipient Name & Organization
     const nameFontSize = orientation === 'portrait' ? 25 : 29;
     doc.setFont('times', 'bold');
     doc.setFontSize(nameFontSize);
-    doc.setTextColor(primary);
+    doc.setTextColor('#0F172A');
     const nameLines = doc.splitTextToSize(cert.recipient_name, maxTextWidth) as string[];
     doc.text(nameLines, w / 2, cursorY, { align: 'center' });
     cursorY += nameLines.length * (nameFontSize * 0.42) + 2;
@@ -927,18 +1037,19 @@ export function CertificatesManager() {
       doc.setTextColor(secondary);
       const orgLines = doc.splitTextToSize(cert.organization, maxTextWidth) as string[];
       doc.text(orgLines, w / 2, cursorY, { align: 'center' });
-      cursorY += orgLines.length * 5.5 + 7;
+      cursorY += orgLines.length * 5.5 + 6;
     } else {
-      cursorY += 6;
+      cursorY += 5;
     }
 
-    // 6. Interpolated Body Paragraph
-    const bodyText = interpolateCertificateBody(tpl?.body_template || DEFAULT_BODY, {
-      participant_name: cert.recipient_name,
+    const bodyText = renderCertificateBody(tpl?.body_template || DEFAULT_BODY, {
+      certificate_code: cert.certificate_code,
+      recipient_name: cert.recipient_name,
+      organization: cert.organization,
       program_title: cert.program_title,
-      organization: cert.organization || '',
-      date: formatDate(cert.completion_date || cert.issue_date),
-      certificate_id: cert.certificate_code,
+      completion_date: cert.completion_date,
+      issue_date: cert.issue_date,
+      cpd_credits: tpl?.cpd_hours_label,
     });
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(11.5);
@@ -946,18 +1057,34 @@ export function CertificatesManager() {
     const wrappedBody = doc.splitTextToSize(bodyText, w - (orientation === 'portrait' ? 52 : 68));
     doc.text(wrappedBody, w / 2, cursorY, { align: 'center' });
 
-    // 7. Signatories & Verification QR Seal (non-overlapping layout for Portrait & Landscape)
-    const sigs = tpl ? parseSignatories(tpl.signatories) : [];
-    const showQr = tpl?.show_qr_verification !== false;
-    const sigY = h - (orientation === 'portrait' ? 54 : 44);
+    // Signatories (supports Digital transparent images OR clean wet-ink space)
+    const sigs = tpl ? parseSignatoriesDraft(tpl.signatories) : [];
+    const enableDigital = tpl?.enable_digital_signatures !== false;
+    const showQr = tpl?.show_qr !== false && tpl?.show_qr_verification !== false;
+    const sigY = h - (orientation === 'portrait' ? 54 : 42);
+
     if (sigs.length > 0) {
+      const loadedSigImages = await Promise.all(
+        sigs.map((sig) =>
+          enableDigital && sig.signing_mode === 'digital' && sig.signature_url
+            ? loadImageForPdf(sig.signature_url)
+            : Promise.resolve(null)
+        )
+      );
+
       const sigLeft = 24;
-      const sigRight = showQr ? w - 50 : w - 24;
+      const sigRight = showQr ? w - 52 : w - 24;
       const span = (sigRight - sigLeft) / sigs.length;
       const maxSigWidth = Math.max(36, span - 8);
+
       sigs.forEach((sig, i) => {
         const cx = sigLeft + span * i + span / 2;
         const lineHalf = Math.min(28, maxSigWidth / 2);
+        const sigImg = loadedSigImages[i];
+        if (sigImg) {
+          const fitted = fitLogo(sigImg, 34, 13);
+          doc.addImage(sigImg.dataUrl, 'PNG', cx - fitted.lw / 2, sigY - fitted.lh - 1.5, fitted.lw, fitted.lh);
+        }
         doc.setDrawColor(secondary);
         doc.setLineWidth(0.45);
         doc.line(cx - lineHalf, sigY, cx + lineHalf, sigY);
@@ -965,12 +1092,13 @@ export function CertificatesManager() {
         doc.setFontSize(9.5);
         doc.setTextColor('#0F172A');
         const sigNameLines = doc.splitTextToSize(sig.name, maxSigWidth) as string[];
-        doc.text(sigNameLines, cx, sigY + 5.5, { align: 'center' });
+        doc.text(sigNameLines, cx, sigY + 5, { align: 'center' });
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(8);
         doc.setTextColor('#475569');
-        const sigRoleLines = doc.splitTextToSize(sig.role, maxSigWidth) as string[];
-        doc.text(sigRoleLines, cx, sigY + 5.5 + sigNameLines.length * 4.5, { align: 'center' });
+        const roleText = [sig.title, sig.organization].filter(Boolean).join(', ');
+        const sigRoleLines = doc.splitTextToSize(roleText, maxSigWidth) as string[];
+        doc.text(sigRoleLines, cx, sigY + 5 + sigNameLines.length * 4.2, { align: 'center' });
       });
     }
 
@@ -991,13 +1119,13 @@ export function CertificatesManager() {
     doc.setFont('courier', 'normal');
     doc.setFontSize(8);
     doc.setTextColor('#475569');
-    doc.text(`ID: ${cert.certificate_code} · Verify: ${verifyUrl}`, 18, h - 18);
+    doc.text(`ID: ${cert.certificate_code} · Verify: ${verifyUrl}`, 18, h - 17);
 
     doc.save(`${cert.certificate_code}.pdf`);
     notify('success', `Downloaded ${cert.certificate_code}.pdf.`);
   };
 
-  const handlePrintCertificate = async (cert: IssuedCertRow) => {
+  const handlePrintCertificate = (cert: IssuedCertRow) => {
     const tpl =
       templates.find((t) => t.id === cert.template_id) ??
       templates.find((t) => t.is_default) ??
@@ -1006,16 +1134,13 @@ export function CertificatesManager() {
       notify('error', 'No certificate template available for printing.');
       return;
     }
-    const origin =
-      typeof window !== 'undefined' ? window.location.origin : 'https://tslsustainability.com';
-    const qrUrl = await QRCode.toDataURL(`${origin}/verify/${cert.certificate_code}`, {
-      width: 160,
-      margin: 1,
-    }).catch(() => '');
-    setPrintCert({ cert, template: tpl, qrUrl });
+    setPrintCert({ cert, template: tpl });
     setTimeout(() => {
-      window.print();
-    }, 120);
+      triggerCertificatePrint(
+        'tsl-admin-issued-cert-print',
+        tpl.orientation === 'portrait' ? 'portrait' : 'landscape'
+      );
+    }, 180);
   };
 
   const handleCopyVerifyUrl = async (cert: IssuedCertRow) => {
@@ -1111,7 +1236,6 @@ export function CertificatesManager() {
       const deletedIdSet = new Set(deleted.map((d) => d.id));
       const deletedCodes = deleted.map((d) => d.certificate_code);
 
-      // Reset registration_attendees.certificate_issued/code for delegates with no other valid cert
       const candidateAttendeeIds = Array.from(
         new Set(
           deleted
@@ -1146,11 +1270,6 @@ export function CertificatesManager() {
         summary: isBulk
           ? `Deleted ${deleted.length} issued certificate record(s)`
           : `Deleted issued certificate ${deletedCodes[0]}`,
-        metadata: {
-          count: deleted.length,
-          certificate_codes: deletedCodes,
-          reset_attendee_ids: attendeeIdsToReset,
-        },
       });
 
       notify(
@@ -1245,7 +1364,7 @@ export function CertificatesManager() {
           </button>
           <button
             type="button"
-            onClick={() => void handlePrintCertificate(r)}
+            onClick={() => handlePrintCertificate(r)}
             aria-label={`Print certificate ${r.certificate_code}`}
             className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
@@ -1330,13 +1449,20 @@ export function CertificatesManager() {
     },
   ];
 
-  const previewBody = interpolateCertificateBody(form.body_template || DEFAULT_BODY, {
-    participant_name: 'Abena Osei-Mensah',
-    program_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
-    organization: 'Ghana Sustainability & Assurance Forum',
-    date: formatDate(new Date().toISOString()),
-    certificate_id: 'TSL-CERT-2026-SAMPLE',
-  });
+  const previewTemplateConfig = useMemo(() => toRendererTemplateConfig(form), [form]);
+  const samplePreviewData = useMemo(
+    () => ({
+      certificate_code: 'TSL-CERT-2026-SAMPLE',
+      recipient_name: 'Abena Osei-Mensah',
+      organization: 'Ghana Sustainability & Assurance Forum',
+      program_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
+      event_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
+      completion_date: new Date().toISOString().slice(0, 10),
+      issue_date: new Date().toISOString().slice(0, 10),
+      cpd_credits: form.cpd_hours_label || '16 Executive CPD Hours',
+    }),
+    [form.cpd_hours_label]
+  );
 
   return (
     <div className="space-y-6">
@@ -1347,8 +1473,8 @@ export function CertificatesManager() {
             { label: 'Certificates' },
           ]}
           eyebrow="Credentialing & Verification"
-          title="Certificates Designer & Verification Registry"
-          description="Configure branded executive completion certificate templates, issue verifiable credentials to checked-in delegates, and audit public verification status."
+          title="Multi-Event Certificates Designer & Registry"
+          description="Create unlimited custom templates per event type with 4 executive layout presets, 1–3 signatories, live transparent digital signature uploads, or instant Manual Wet-Ink signing mode."
           badge={
             !canManageCerts ? <AdminStatusPill label="Read-Only Access" tone="slate" /> : undefined
           }
@@ -1420,7 +1546,7 @@ export function CertificatesManager() {
           {[
             {
               key: 'designer' as const,
-              label: `Configurable Certificate Designer (${templates.length})`,
+              label: `Multi-Event Template Designer (${templates.length})`,
               icon: FileBadge2,
             },
             {
@@ -1460,10 +1586,10 @@ export function CertificatesManager() {
         {/* TAB 1: CONFIGURABLE CERTIFICATE DESIGNER */}
         {activeTab === 'designer' && (
           <div role="tabpanel" aria-labelledby={`${fid}-tab-designer`} className="space-y-6">
-            {/* Template Selector & Quick Actions Bar */}
+            {/* Template Selector & Event-Type Filter */}
             <AdminSectionCard
-              title="Template Library"
-              description="Select a saved layout to edit, duplicate a baseline design, or designate the default credential template."
+              title="Unlimited Custom Template Library"
+              description="Filter by event type, edit any template, duplicate baseline designs, or create unlimited event-specific certificates."
               padding="sm"
               actions={
                 canManageCerts ? (
@@ -1475,7 +1601,7 @@ export function CertificatesManager() {
                       className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                     >
                       <CopyPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      Duplicate Template
+                      Duplicate
                     </button>
                     <button
                       type="button"
@@ -1492,7 +1618,12 @@ export function CertificatesManager() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setForm(EMPTY_TEMPLATE)}
+                      onClick={() =>
+                        setForm({
+                          ...EMPTY_TEMPLATE,
+                          signatories: DEFAULT_SIGNATORIES.map((s) => ({ ...s })),
+                        })
+                      }
                       className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                     >
                       <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -1502,34 +1633,79 @@ export function CertificatesManager() {
                 ) : undefined
               }
             >
-              <div className="flex flex-wrap items-center gap-2">
-                {templates.map((tpl) => {
-                  const selected = form.id === tpl.id;
-                  return (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => loadTemplateIntoForm(tpl)}
-                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                        selected
-                          ? 'bg-[#0C6460] text-white border-[#0C6460]'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      <span>{tpl.name}</span>
-                      {tpl.is_default && (
+              <div className="space-y-3">
+                {/* Event Type Filter Pills */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={eventTypeFilter === 'all_filter'}
+                    onClick={() => setEventTypeFilter('all_filter')}
+                    className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-full border transition-colors ${
+                      eventTypeFilter === 'all_filter'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    All ({templates.length})
+                  </button>
+                  {EVENT_TYPE_OPTIONS.map((et) => {
+                    const cnt = templates.filter((t) => (t.event_type || 'workshop') === et.value).length;
+                    if (cnt === 0 && eventTypeFilter !== et.value) return null;
+                    return (
+                      <button
+                        key={et.value}
+                        type="button"
+                        aria-pressed={eventTypeFilter === et.value}
+                        onClick={() => setEventTypeFilter(et.value)}
+                        className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-full border transition-colors ${
+                          eventTypeFilter === et.value
+                            ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {et.label} ({cnt})
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Template Cards */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {filteredTemplates.map((tpl) => {
+                    const selected = form.id === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => loadTemplateIntoForm(tpl)}
+                        className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                          selected
+                            ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Edit3 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                        <span>{tpl.name}</span>
                         <span
-                          className={`text-[11px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
-                            selected ? 'bg-white text-[#024526]' : 'bg-emerald-50 text-emerald-900'
+                          className={`text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                            selected ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
                           }`}
                         >
-                          Default
+                          {EVENT_TYPE_LABELS[tpl.event_type] ?? tpl.event_type}
                         </span>
-                      )}
-                    </button>
-                  );
-                })}
+                        {tpl.is_default && (
+                          <span
+                            className={`text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                              selected ? 'bg-white text-[#024526]' : 'bg-emerald-50 text-emerald-900'
+                            }`}
+                          >
+                            Default
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </AdminSectionCard>
 
@@ -1538,350 +1714,568 @@ export function CertificatesManager() {
               <AdminSectionCard
                 className="xl:col-span-5"
                 title={form.id ? 'Template Configuration' : 'New Certificate Template'}
-                description="All changes preview live on the adjacent A4 canvas."
+                description="All layout, color, and signature edits preview live on the adjacent A4 canvas."
               >
-                <form onSubmit={(e) => void handleSaveTemplate(e)} className="space-y-4">
+                <form onSubmit={(e) => void handleSaveTemplate(e)} className="space-y-5">
                   {!canManageCerts && (
                     <div
                       role="status"
                       className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700"
                     >
-                      You have read-only access to certificate templates. Editing, creating, or issuing certificates requires the <code className="font-mono">certificates.manage</code> permission.
+                      Read-only mode. Editing certificate templates requires{' '}
+                      <code className="font-mono">certificates.manage</code>.
                     </div>
                   )}
-                  <fieldset disabled={!canManageCerts || savingTemplate} className="space-y-4 disabled:opacity-75">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="sm:col-span-2">
-                      <label
-                        htmlFor={`${fid}-tname`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Template Name
-                      </label>
-                      <input
-                        id={`${fid}-tname`}
-                        type="text"
-                        required
-                        autoComplete="off"
-                        value={form.name}
-                        onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
-                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${fid}-tprog`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Program Type
-                      </label>
-                      <input
-                        id={`${fid}-tprog`}
-                        type="text"
-                        autoComplete="off"
-                        value={form.program_type}
-                        onChange={(e) => setForm((p) => ({ ...p, program_type: e.target.value }))}
-                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${fid}-tori`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Orientation
-                      </label>
-                      <select
-                        id={`${fid}-tori`}
-                        value={form.orientation}
-                        onChange={(e) =>
-                          setForm((p) => ({
-                            ...p,
-                            orientation: e.target.value as 'landscape' | 'portrait',
-                          }))
-                        }
-                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                      >
-                        <option value="landscape">Landscape (A4)</option>
-                        <option value="portrait">Portrait (A4)</option>
-                      </select>
-                    </div>
-                  </div>
 
-                  <div className="grid grid-cols-3 gap-3">
-                    <div>
-                      <label
-                        htmlFor={`${fid}-c1`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Primary
-                      </label>
-                      <input
-                        id={`${fid}-c1`}
-                        type="color"
-                        value={form.primary_color}
-                        onChange={(e) => setForm((p) => ({ ...p, primary_color: e.target.value }))}
-                        className="w-full h-11 p-1 border border-slate-300 rounded-lg"
-                      />
-                      <span className="block text-[11px] font-mono text-slate-500 mt-0.5 uppercase">
-                        {form.primary_color}
-                      </span>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${fid}-c2`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Secondary
-                      </label>
-                      <input
-                        id={`${fid}-c2`}
-                        type="color"
-                        value={form.secondary_color}
-                        onChange={(e) =>
-                          setForm((p) => ({ ...p, secondary_color: e.target.value }))
-                        }
-                        className="w-full h-11 p-1 border border-slate-300 rounded-lg"
-                      />
-                      <span className="block text-[11px] font-mono text-slate-500 mt-0.5 uppercase">
-                        {form.secondary_color}
-                      </span>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${fid}-c3`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Gold Accent
-                      </label>
-                      <input
-                        id={`${fid}-c3`}
-                        type="color"
-                        value={form.accent_color}
-                        onChange={(e) => setForm((p) => ({ ...p, accent_color: e.target.value }))}
-                        className="w-full h-11 p-1 border border-slate-300 rounded-lg"
-                      />
-                      <span className="block text-[11px] font-mono text-slate-500 mt-0.5 uppercase">
-                        {form.accent_color}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label
-                        htmlFor={`${fid}-bs`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Border Style
-                      </label>
-                      <select
-                        id={`${fid}-bs`}
-                        value={form.border_style}
-                        onChange={(e) => setForm((p) => ({ ...p, border_style: e.target.value }))}
-                        className="w-full min-h-[44px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                      >
-                        <option value="executive_double_gold">Executive Double Gold</option>
-                        <option value="classic_teal_frame">Classic Teal Frame</option>
-                        <option value="modern_minimal">Modern Minimal</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${fid}-bp`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Background Pattern
-                      </label>
-                      <select
-                        id={`${fid}-bp`}
-                        value={form.background_pattern}
-                        onChange={(e) =>
-                          setForm((p) => ({ ...p, background_pattern: e.target.value }))
-                        }
-                        className="w-full min-h-[44px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                      >
-                        <option value="subtle_botanical_grid">Subtle Botanical Grid</option>
-                        <option value="ivory_parchment">Ivory Parchment</option>
-                        <option value="clean_white">Clean White</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="space-y-4">
-                    <AdminImageUploader
-                      label="Primary Organization Logo"
-                      value={form.logo_url}
-                      onChange={(url) => setForm((p) => ({ ...p, logo_url: url }))}
-                      folder="certificates"
-                      aspectHint="logo"
-                      hint="Displayed in the certificate header. Transparent PNG recommended; converted to WebP automatically."
-                      disabled={!canManageCerts || savingTemplate}
-                    />
-                    <AdminImageUploader
-                      label="Partner Logo (Optional)"
-                      value={form.partner_logo_url}
-                      onChange={(url) => setForm((p) => ({ ...p, partner_logo_url: url }))}
-                      folder="certificates"
-                      aspectHint="logo"
-                      hint="Optional co-branding or accreditation body crest shown beside the primary logo."
-                      disabled={!canManageCerts || savingTemplate}
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor={`${fid}-tt`}
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      Certificate Heading
-                    </label>
-                    <input
-                      id={`${fid}-tt`}
-                      type="text"
-                      value={form.title_text}
-                      onChange={(e) => setForm((p) => ({ ...p, title_text: e.target.value }))}
-                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor={`${fid}-tst`}
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      Subtitle / Accreditation Line
-                    </label>
-                    <input
-                      id={`${fid}-tst`}
-                      type="text"
-                      value={form.subtitle_text}
-                      onChange={(e) => setForm((p) => ({ ...p, subtitle_text: e.target.value }))}
-                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor={`${fid}-body`}
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      Body Template (Insert dynamic tokens)
-                    </label>
-                    <div className="flex flex-wrap gap-1.5 mb-2">
-                      {DYNAMIC_TOKENS.map((tok) => (
-                        <button
-                          key={tok}
-                          type="button"
-                          onClick={() =>
-                            setForm((p) => ({ ...p, body_template: `${p.body_template} ${tok}` }))
-                          }
-                          className="min-h-[44px] px-3 py-1.5 text-xs font-mono font-semibold bg-[#EFFDFC] text-[#0C6460] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                          translate="no"
+                  <fieldset
+                    disabled={!canManageCerts || savingTemplate}
+                    className="space-y-5 disabled:opacity-75"
+                  >
+                    {/* Identity & Event Type */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="sm:col-span-2">
+                        <label
+                          htmlFor={`${fid}-tname`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
                         >
-                          {tok}
-                        </button>
-                      ))}
-                    </div>
-                    <textarea
-                      id={`${fid}-body`}
-                      rows={3}
-                      value={form.body_template}
-                      onChange={(e) => setForm((p) => ({ ...p, body_template: e.target.value }))}
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-                    />
-                  </div>
-
-                  {/* Authorized Signatories */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-slate-700">
-                        Authorized Signatories
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setForm((p) => ({
-                            ...p,
-                            signatories: [...p.signatories, { name: '', role: '' }],
-                          }))
-                        }
-                        className="inline-flex items-center gap-1 min-h-[44px] px-2 text-xs font-semibold text-[#0C6460] hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      >
-                        <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        Add Signatory
-                      </button>
-                    </div>
-                    {form.signatories.map((sig, idx) => (
-                      <div key={idx} className="flex gap-2 items-center">
+                          Template Name
+                        </label>
                         <input
+                          id={`${fid}-tname`}
                           type="text"
-                          aria-label={`Signatory ${idx + 1} name`}
-                          placeholder="Signatory name…"
-                          value={sig.name}
+                          required
+                          autoComplete="off"
+                          value={form.name}
+                          onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+                          placeholder="IFRS S1 & S2 Executive Workshop Certificate"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor={`${fid}-etype`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Event Type
+                        </label>
+                        <select
+                          id={`${fid}-etype`}
+                          value={form.event_type}
+                          onChange={(e) => setForm((p) => ({ ...p, event_type: e.target.value }))}
+                          className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          {EVENT_TYPE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor={`${fid}-tori`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Orientation
+                        </label>
+                        <select
+                          id={`${fid}-tori`}
+                          value={form.orientation}
                           onChange={(e) =>
                             setForm((p) => ({
                               ...p,
-                              signatories: p.signatories.map((s, i) =>
-                                i === idx ? { ...s, name: e.target.value } : s
-                              ),
+                              orientation: e.target.value as 'landscape' | 'portrait',
                             }))
                           }
-                          className="flex-1 min-w-0 min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
-                        />
+                          className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <option value="landscape">Landscape (A4 · 297 × 210 mm)</option>
+                          <option value="portrait">Portrait (A4 · 210 × 297 mm)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* 4 Design Preset Selector */}
+                    <fieldset className="space-y-2">
+                      <legend className="text-xs font-semibold text-slate-700">
+                        Executive Layout Preset
+                      </legend>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {Object.values(CERTIFICATE_LAYOUT_PRESETS).map((preset) => {
+                          const active = form.layout_style === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() =>
+                                setForm((p) => ({
+                                  ...p,
+                                  layout_style: preset.id,
+                                  primary_color: preset.defaultPrimary,
+                                  secondary_color: preset.defaultSecondary,
+                                  accent_color: preset.defaultAccent,
+                                }))
+                              }
+                              className={`text-left p-3 rounded-xl border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                active
+                                  ? 'border-[#0C6460] bg-[#EFFDFC]/70 ring-1 ring-[#0C6460]/30'
+                                  : 'border-slate-200 bg-white hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-slate-900">
+                                  {preset.label}
+                                </span>
+                                <span className="inline-flex items-center gap-1">
+                                  <span
+                                    className="w-3 h-3 rounded-full border border-slate-200"
+                                    style={{ backgroundColor: preset.defaultPrimary }}
+                                  />
+                                  <span
+                                    className="w-3 h-3 rounded-full border border-slate-200"
+                                    style={{ backgroundColor: preset.defaultAccent }}
+                                  />
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 mt-1 line-clamp-2">
+                                {preset.description}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </fieldset>
+
+                    {/* Brand Palette */}
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <label htmlFor={`${fid}-c1`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Primary
+                        </label>
                         <input
-                          type="text"
-                          aria-label={`Signatory ${idx + 1} title`}
-                          placeholder="Title or organization…"
-                          value={sig.role}
-                          onChange={(e) =>
-                            setForm((p) => ({
-                              ...p,
-                              signatories: p.signatories.map((s, i) =>
-                                i === idx ? { ...s, role: e.target.value } : s
-                              ),
-                            }))
-                          }
-                          className="flex-1 min-w-0 min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                          id={`${fid}-c1`}
+                          type="color"
+                          value={form.primary_color}
+                          onChange={(e) => setForm((p) => ({ ...p, primary_color: e.target.value }))}
+                          className="w-full h-11 p-1 border border-slate-300 rounded-lg"
                         />
+                        <span className="block text-[11px] font-mono text-slate-500 mt-0.5 uppercase">
+                          {form.primary_color}
+                        </span>
+                      </div>
+                      <div>
+                        <label htmlFor={`${fid}-c2`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Secondary
+                        </label>
+                        <input
+                          id={`${fid}-c2`}
+                          type="color"
+                          value={form.secondary_color}
+                          onChange={(e) => setForm((p) => ({ ...p, secondary_color: e.target.value }))}
+                          className="w-full h-11 p-1 border border-slate-300 rounded-lg"
+                        />
+                        <span className="block text-[11px] font-mono text-slate-500 mt-0.5 uppercase">
+                          {form.secondary_color}
+                        </span>
+                      </div>
+                      <div>
+                        <label htmlFor={`${fid}-c3`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Gold Accent
+                        </label>
+                        <input
+                          id={`${fid}-c3`}
+                          type="color"
+                          value={form.accent_color}
+                          onChange={(e) => setForm((p) => ({ ...p, accent_color: e.target.value }))}
+                          className="w-full h-11 p-1 border border-slate-300 rounded-lg"
+                        />
+                        <span className="block text-[11px] font-mono text-slate-500 mt-0.5 uppercase">
+                          {form.accent_color}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Typography, CPD Hours & Seal */}
+                    <div className="space-y-3">
+                      <div>
+                        <label htmlFor={`${fid}-tt`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Certificate Heading
+                        </label>
+                        <input
+                          id={`${fid}-tt`}
+                          type="text"
+                          value={form.title_text}
+                          onChange={(e) => setForm((p) => ({ ...p, title_text: e.target.value }))}
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor={`${fid}-tst`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Subtitle / Award Lead-In
+                        </label>
+                        <input
+                          id={`${fid}-tst`}
+                          type="text"
+                          value={form.subtitle_text}
+                          onChange={(e) => setForm((p) => ({ ...p, subtitle_text: e.target.value }))}
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor={`${fid}-cpd`} className="block text-xs font-semibold text-slate-700 mb-1">
+                            CPD Hours / Credit Badge
+                          </label>
+                          <input
+                            id={`${fid}-cpd`}
+                            type="text"
+                            value={form.cpd_hours_label}
+                            onChange={(e) => setForm((p) => ({ ...p, cpd_hours_label: e.target.value }))}
+                            placeholder="16 Executive CPD Hours"
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor={`${fid}-seal`} className="block text-xs font-semibold text-slate-700 mb-1">
+                            Embossed Seal Text
+                          </label>
+                          <input
+                            id={`${fid}-seal`}
+                            type="text"
+                            value={form.seal_text}
+                            onChange={(e) => setForm((p) => ({ ...p, seal_text: e.target.value }))}
+                            placeholder="OFFICIAL REGISTRY SEAL"
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor={`${fid}-body`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Body Copy (Click tokens to insert)
+                        </label>
+                        <div className="flex flex-wrap gap-1.5 mb-2">
+                          {DYNAMIC_TOKENS.map((tok) => (
+                            <button
+                              key={tok}
+                              type="button"
+                              onClick={() =>
+                                setForm((p) => ({ ...p, body_template: `${p.body_template} ${tok}` }))
+                              }
+                              className="min-h-[36px] px-2.5 py-1 text-[11px] font-mono font-semibold bg-[#EFFDFC] text-[#0C6460] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              translate="no"
+                            >
+                              {tok}
+                            </button>
+                          ))}
+                        </div>
+                        <textarea
+                          id={`${fid}-body`}
+                          rows={3}
+                          value={form.body_template}
+                          onChange={(e) => setForm((p) => ({ ...p, body_template: e.target.value }))}
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor={`${fid}-foot`} className="block text-xs font-semibold text-slate-700 mb-1">
+                          Footer Registry Note
+                        </label>
+                        <input
+                          id={`${fid}-foot`}
+                          type="text"
+                          value={form.footer_note}
+                          onChange={(e) => setForm((p) => ({ ...p, footer_note: e.target.value }))}
+                          className="w-full min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                    </div>
+
+                    {/* 1–3 SIGNATORIES BUILDER + MASTER DIGITAL / WET-INK TOGGLE */}
+                    <fieldset className="p-4 rounded-xl border border-[#0C6460]/30 bg-[#EFFDFC]/40 space-y-4">
+                      <legend className="text-xs font-bold uppercase tracking-wide text-[#024526] px-1">
+                        Authorized Signatories (1–3) &amp; Signing Mode
+                      </legend>
+
+                      {/* Master Template Signing Mode Toggle */}
+                      <div className="p-3 rounded-xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-slate-900 inline-flex items-center gap-1.5">
+                            <PenTool className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                            Master Template Signature Mode
+                          </p>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {form.enable_digital_signatures
+                              ? 'Digital Signatures Active: renders uploaded transparent signature images for signatories in Digital mode.'
+                              : 'Manual Wet-Ink Signing Active: hides all digital signature images and leaves clean white space above signature rules for physical pen signing.'}
+                          </p>
+                        </div>
                         <button
                           type="button"
-                          aria-label={`Remove signatory ${idx + 1}`}
+                          role="switch"
+                          aria-checked={form.enable_digital_signatures}
                           onClick={() =>
                             setForm((p) => ({
                               ...p,
-                              signatories: p.signatories.filter((_, i) => i !== idx),
+                              enable_digital_signatures: !p.enable_digital_signatures,
                             }))
                           }
-                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg shrink-0"
+                          className={`min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                            form.enable_digital_signatures
+                              ? 'bg-[#0C6460] text-white border-[#0C6460] hover:bg-[#094F4C]'
+                              : 'bg-amber-50 text-[#92400E] border-amber-300 hover:bg-amber-100'
+                          }`}
                         >
-                          <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          {form.enable_digital_signatures
+                            ? 'Use Digital Signatures (Switch to Manual Wet-Ink)'
+                            : 'Manual Wet-Ink Signing (Enable Digital Signatures)'}
                         </button>
                       </div>
-                    ))}
-                  </div>
 
-                  <div className="flex flex-wrap gap-4 pt-1">
-                    <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={form.show_qr_verification}
-                        onChange={(e) =>
-                          setForm((p) => ({ ...p, show_qr_verification: e.target.checked }))
-                        }
-                        className="w-4 h-4 accent-[#0C6460]"
+                      <div className="space-y-3">
+                        {form.signatories.map((sig, idx) => (
+                          <div
+                            key={idx}
+                            className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-800">
+                                Signatory #{idx + 1}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <div
+                                  role="group"
+                                  aria-label={`Signatory ${idx + 1} signing mode`}
+                                  className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+                                >
+                                  <button
+                                    type="button"
+                                    aria-pressed={sig.signing_mode === 'digital'}
+                                    onClick={() =>
+                                      setForm((p) => ({
+                                        ...p,
+                                        signatories: p.signatories.map((s, i) =>
+                                          i === idx ? { ...s, signing_mode: 'digital' } : s
+                                        ),
+                                      }))
+                                    }
+                                    className={`min-h-[34px] px-2.5 text-[11px] font-semibold rounded-md transition-colors ${
+                                      sig.signing_mode === 'digital'
+                                        ? 'bg-[#0C6460] text-white'
+                                        : 'text-slate-700 hover:bg-slate-200/70'
+                                    }`}
+                                  >
+                                    Digital
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-pressed={sig.signing_mode === 'manual'}
+                                    onClick={() =>
+                                      setForm((p) => ({
+                                        ...p,
+                                        signatories: p.signatories.map((s, i) =>
+                                          i === idx ? { ...s, signing_mode: 'manual' } : s
+                                        ),
+                                      }))
+                                    }
+                                    className={`min-h-[34px] px-2.5 text-[11px] font-semibold rounded-md transition-colors ${
+                                      sig.signing_mode === 'manual'
+                                        ? 'bg-[#B45309] text-white'
+                                        : 'text-slate-700 hover:bg-slate-200/70'
+                                    }`}
+                                  >
+                                    Manual Wet-Ink
+                                  </button>
+                                </div>
+                                {form.signatories.length > 1 && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove signatory ${idx + 1}`}
+                                    onClick={() =>
+                                      setForm((p) => ({
+                                        ...p,
+                                        signatories: p.signatories.filter((_, i) => i !== idx),
+                                      }))
+                                    }
+                                    className="inline-flex items-center justify-center min-w-[36px] min-h-[36px] text-red-700 hover:bg-red-50 rounded-lg"
+                                  >
+                                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <input
+                                type="text"
+                                aria-label={`Signatory ${idx + 1} full name`}
+                                placeholder="Full name (e.g. Dr.-Ing. Shelter Lotsu)"
+                                value={sig.name}
+                                onChange={(e) =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    signatories: p.signatories.map((s, i) =>
+                                      i === idx ? { ...s, name: e.target.value } : s
+                                    ),
+                                  }))
+                                }
+                                className="min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                              />
+                              <input
+                                type="text"
+                                aria-label={`Signatory ${idx + 1} role or title`}
+                                placeholder="Title (e.g. Founder & CEO)"
+                                value={sig.title}
+                                onChange={(e) =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    signatories: p.signatories.map((s, i) =>
+                                      i === idx ? { ...s, title: e.target.value } : s
+                                    ),
+                                  }))
+                                }
+                                className="min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                              />
+                              <input
+                                type="text"
+                                aria-label={`Signatory ${idx + 1} organization`}
+                                placeholder="Organization (optional, e.g. TSL Sustainability)"
+                                value={sig.organization}
+                                onChange={(e) =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    signatories: p.signatories.map((s, i) =>
+                                      i === idx ? { ...s, organization: e.target.value } : s
+                                    ),
+                                  }))
+                                }
+                                className="sm:col-span-2 min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                              />
+                            </div>
+
+                            {sig.signing_mode === 'digital' ? (
+                              <AdminImageUploader
+                                label={`Signatory #${idx + 1} Transparent Signature (PNG / WebP)`}
+                                value={sig.signature_url}
+                                onChange={(url) =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    signatories: p.signatories.map((s, i) =>
+                                      i === idx
+                                        ? {
+                                            ...s,
+                                            signature_url: url,
+                                            signing_mode: url ? 'digital' : s.signing_mode,
+                                          }
+                                        : s
+                                    ),
+                                  }))
+                                }
+                                folder="signatures"
+                                aspectHint="logo"
+                                maxWidth={600}
+                                hint="Upload a clean dark-ink signature on transparent background. Rendered directly above the signatory rule."
+                                disabled={!canManageCerts || savingTemplate}
+                              />
+                            ) : (
+                              <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                                Manual Wet-Ink mode: leaves unobstructed signing clearance above the rule for physical ink signature after printing.
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+
+                      {form.signatories.length < 3 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((p) => ({
+                              ...p,
+                              signatories: [
+                                ...p.signatories,
+                                {
+                                  name: '',
+                                  title: '',
+                                  organization: '',
+                                  signing_mode: 'manual',
+                                  signature_url: '',
+                                },
+                              ],
+                            }))
+                          }
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold text-[#0C6460] bg-white border border-[#0C6460]/30 rounded-lg hover:bg-[#EFFDFC]"
+                        >
+                          <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          Add Signatory ({form.signatories.length}/3)
+                        </button>
+                      )}
+                    </fieldset>
+
+                    {/* Branding Logos & Optional Watermark */}
+                    <div className="space-y-4">
+                      <AdminImageUploader
+                        label="Primary Organization Logo"
+                        value={form.logo_url}
+                        onChange={(url) => setForm((p) => ({ ...p, logo_url: url }))}
+                        folder="certificates"
+                        aspectHint="logo"
+                        hint="Defaults to official TSL Sustainability WebP logo if left blank."
+                        disabled={!canManageCerts || savingTemplate}
                       />
-                      Include QR Verification Seal
-                    </label>
-                    <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={form.is_default}
-                        onChange={(e) => setForm((p) => ({ ...p, is_default: e.target.checked }))}
-                        className="w-4 h-4 accent-[#0C6460]"
+                      <AdminImageUploader
+                        label="Co-Accreditation / Partner Logo (Optional)"
+                        value={form.partner_logo_url}
+                        onChange={(url) => setForm((p) => ({ ...p, partner_logo_url: url }))}
+                        folder="certificates"
+                        aspectHint="logo"
+                        disabled={!canManageCerts || savingTemplate}
                       />
-                      Default Template
-                    </label>
-                  </div>
+                    </div>
+
+                    {/* Visual Options */}
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.show_seal}
+                          onChange={(e) => setForm((p) => ({ ...p, show_seal: e.target.checked }))}
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        Show Embossed Seal
+                      </label>
+                      <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.show_qr}
+                          onChange={(e) => setForm((p) => ({ ...p, show_qr: e.target.checked }))}
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        Show Verification QR
+                      </label>
+                      <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.show_border}
+                          onChange={(e) => setForm((p) => ({ ...p, show_border: e.target.checked }))}
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        Show Decorative Border
+                      </label>
+                      <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.is_default}
+                          onChange={(e) => setForm((p) => ({ ...p, is_default: e.target.checked }))}
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        Default Template
+                      </label>
+                    </div>
                   </fieldset>
 
                   {canManageCerts && (
@@ -1904,7 +2298,7 @@ export function CertificatesManager() {
                       <button
                         type="submit"
                         disabled={savingTemplate}
-                        className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       >
                         <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                         {savingTemplate ? 'Saving…' : 'Save Template'}
@@ -1914,32 +2308,38 @@ export function CertificatesManager() {
                 </form>
               </AdminSectionCard>
 
-              {/* Right Pane: Sticky Live Visual Preview Canvas */}
+              {/* Right Pane: Sticky Live CertificateRenderer Preview */}
               <AdminSectionCard
                 className="xl:col-span-7 xl:sticky xl:top-20"
-                title={`Live Visual Canvas (${form.orientation === 'landscape' ? 'Landscape A4' : 'Portrait A4'})`}
-                description="Rendered with sample participant tokens and public verification QR seal."
+                title={`Live Certificate Preview (${CERTIFICATE_LAYOUT_PRESETS[form.layout_style].label} · ${form.orientation === 'landscape' ? 'Landscape A4' : 'Portrait A4'})`}
+                description={
+                  form.enable_digital_signatures
+                    ? 'Digital Signatures enabled for signatories with uploaded signatures.'
+                    : 'Manual Wet-Ink Signing mode active — clean signing lines preserved.'
+                }
+                actions={
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerCertificatePrint('tsl-cert-designer-live-preview', form.orientation)
+                    }
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                  >
+                    <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Print Test Sheet
+                  </button>
+                }
               >
-                <div className="bg-slate-100 border border-slate-200 rounded-xl p-5 sm:p-6 flex flex-col items-center justify-center">
-                  <CertificatePreviewCanvas
-                    orientation={form.orientation}
-                    primaryColor={form.primary_color}
-                    secondaryColor={form.secondary_color}
-                    accentColor={form.accent_color}
-                    borderStyle={form.border_style}
-                    backgroundPattern={form.background_pattern}
-                    logoUrl={form.logo_url}
-                    partnerLogoUrl={form.partner_logo_url}
-                    titleText={form.title_text}
-                    subtitleText={form.subtitle_text}
-                    recipientName="Abena Osei-Mensah"
-                    organization="Ghana Sustainability & Assurance Forum"
-                    bodyText={previewBody}
-                    signatories={form.signatories}
-                    showQr={form.show_qr_verification}
-                    qrUrl={sampleQr}
-                    certificateCode="TSL-CERT-2026-SAMPLE"
-                  />
+                <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col items-center justify-center">
+                  <div className={form.orientation === 'portrait' ? 'w-full max-w-[460px]' : 'w-full'}>
+                    <CertificateRenderer
+                      elementId="tsl-cert-designer-live-preview"
+                      template={previewTemplateConfig}
+                      data={samplePreviewData}
+                      orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+                      orgLogoUrl={settings.logo_url}
+                    />
+                  </div>
                 </div>
               </AdminSectionCard>
             </div>
@@ -1998,49 +2398,25 @@ export function CertificatesManager() {
         )}
       </div>
 
-      {/* PRINT-ONLY CERTIFICATE SHEET (honors Portrait vs Landscape A4 cleanly) */}
+      {/* PRINT-ONLY CERTIFICATE RENDERER FOR ISSUED CERTIFICATES */}
       {printCert && (
-        <>
-          <style media="print">{`@page certificate-active { size: A4 ${printCert.template.orientation === 'portrait' ? 'portrait' : 'landscape'}; margin: 0; }`}</style>
-          <div
-            className="hidden print:block print-certificate-sheet"
-            style={{
-              page: 'certificate-active',
-              inlineSize: printCert.template.orientation === 'portrait' ? '210mm' : '297mm',
-              blockSize: printCert.template.orientation === 'portrait' ? '297mm' : '210mm',
+        <div className="hidden print:block">
+          <CertificateRenderer
+            elementId="tsl-admin-issued-cert-print"
+            template={rowToRendererConfig(printCert.template)}
+            data={{
+              certificate_code: printCert.cert.certificate_code,
+              recipient_name: printCert.cert.recipient_name,
+              organization: printCert.cert.organization,
+              program_title: printCert.cert.program_title,
+              completion_date: printCert.cert.completion_date,
+              issue_date: printCert.cert.issue_date,
+              cpd_credits: printCert.template.cpd_hours_label,
             }}
-          >
-            <CertificatePreviewCanvas
-              orientation={printCert.template.orientation}
-              primaryColor={printCert.template.primary_color || '#0C6460'}
-              secondaryColor={printCert.template.secondary_color || '#024526'}
-              accentColor={printCert.template.accent_color || '#B45309'}
-              borderStyle={printCert.template.border_style || 'executive_double_gold'}
-              backgroundPattern={printCert.template.background_pattern || 'subtle_botanical_grid'}
-              logoUrl={printCert.template.logo_url || ''}
-              partnerLogoUrl={printCert.template.partner_logo_url || ''}
-              titleText={printCert.template.title_text || 'Certificate of Completion'}
-              subtitleText={printCert.template.subtitle_text || ''}
-              recipientName={printCert.cert.recipient_name}
-              organization={printCert.cert.organization || ''}
-              bodyText={interpolateCertificateBody(
-                printCert.template.body_template || DEFAULT_BODY,
-                {
-                  participant_name: printCert.cert.recipient_name,
-                  program_title: printCert.cert.program_title,
-                  organization: printCert.cert.organization || '',
-                  date: formatDate(printCert.cert.completion_date || printCert.cert.issue_date),
-                  certificate_id: printCert.cert.certificate_code,
-                }
-              )}
-              signatories={parseSignatories(printCert.template.signatories)}
-              showQr={printCert.template.show_qr_verification}
-              qrUrl={printCert.qrUrl}
-              certificateCode={printCert.cert.certificate_code}
-              forPrint
-            />
-          </div>
-        </>
+            orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+            orgLogoUrl={settings.logo_url}
+          />
+        </div>
       )}
 
       {/* ISSUE CERTIFICATES MODAL */}
@@ -2083,10 +2459,7 @@ export function CertificatesManager() {
             <form onSubmit={(e) => void handleIssueIndividual(e)} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label
-                    htmlFor={`${fid}-iname`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-iname`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Recipient Full Name
                   </label>
                   <input
@@ -2100,10 +2473,7 @@ export function CertificatesManager() {
                   />
                 </div>
                 <div>
-                  <label
-                    htmlFor={`${fid}-iemail`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-iemail`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Recipient Email
                   </label>
                   <input
@@ -2117,10 +2487,7 @@ export function CertificatesManager() {
                   />
                 </div>
                 <div>
-                  <label
-                    htmlFor={`${fid}-iorg`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-iorg`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Organization
                   </label>
                   <input
@@ -2133,10 +2500,7 @@ export function CertificatesManager() {
                   />
                 </div>
                 <div>
-                  <label
-                    htmlFor={`${fid}-idate`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-idate`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Completion Date
                   </label>
                   <input
@@ -2148,10 +2512,7 @@ export function CertificatesManager() {
                   />
                 </div>
                 <div>
-                  <label
-                    htmlFor={`${fid}-iev`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-iev`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Event (Optional)
                   </label>
                   <select
@@ -2163,6 +2524,7 @@ export function CertificatesManager() {
                         ...p,
                         event_id: e.target.value,
                         program_title: ev ? ev.title : p.program_title,
+                        template_id: ev?.certificate_template_id || p.template_id,
                       }));
                     }}
                     className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
@@ -2176,10 +2538,7 @@ export function CertificatesManager() {
                   </select>
                 </div>
                 <div>
-                  <label
-                    htmlFor={`${fid}-itpl`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-itpl`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Certificate Template
                   </label>
                   <select
@@ -2190,16 +2549,13 @@ export function CertificatesManager() {
                   >
                     {templates.map((t) => (
                       <option key={t.id} value={t.id}>
-                        {t.name}
+                        {t.name} ({EVENT_TYPE_LABELS[t.event_type] ?? t.event_type})
                       </option>
                     ))}
                   </select>
                 </div>
                 <div className="sm:col-span-2">
-                  <label
-                    htmlFor={`${fid}-iprog`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-iprog`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Program / Course Title on Certificate
                   </label>
                   <input
@@ -2227,16 +2583,19 @@ export function CertificatesManager() {
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label
-                    htmlFor={`${fid}-bev`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-bev`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Select Event
                   </label>
                   <select
                     id={`${fid}-bev`}
                     value={bulkEventId}
-                    onChange={(e) => setBulkEventId(e.target.value)}
+                    onChange={(e) => {
+                      const ev = events.find((x) => x.id === e.target.value);
+                      setBulkEventId(e.target.value);
+                      if (ev?.certificate_template_id) {
+                        setBulkTemplateId(ev.certificate_template_id);
+                      }
+                    }}
                     className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                   >
                     {events.map((ev) => (
@@ -2247,10 +2606,7 @@ export function CertificatesManager() {
                   </select>
                 </div>
                 <div>
-                  <label
-                    htmlFor={`${fid}-btpl`}
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
+                  <label htmlFor={`${fid}-btpl`} className="block text-xs font-semibold text-slate-700 mb-1">
                     Certificate Template
                   </label>
                   <select
@@ -2261,7 +2617,7 @@ export function CertificatesManager() {
                   >
                     {templates.map((t) => (
                       <option key={t.id} value={t.id}>
-                        {t.name}
+                        {t.name} ({EVENT_TYPE_LABELS[t.event_type] ?? t.event_type})
                       </option>
                     ))}
                   </select>
@@ -2397,182 +2753,6 @@ export function CertificatesManager() {
           </div>
         )}
       </ConfirmDialog>
-    </div>
-  );
-}
-
-function CertificatePreviewCanvas({
-  orientation,
-  primaryColor,
-  secondaryColor = '#024526',
-  accentColor,
-  borderStyle,
-  backgroundPattern,
-  logoUrl,
-  partnerLogoUrl,
-  titleText,
-  subtitleText,
-  recipientName,
-  organization,
-  bodyText,
-  signatories,
-  showQr,
-  qrUrl,
-  certificateCode,
-  forPrint = false,
-}: {
-  orientation: 'landscape' | 'portrait';
-  primaryColor: string;
-  secondaryColor?: string;
-  accentColor: string;
-  borderStyle: string;
-  backgroundPattern: string;
-  logoUrl: string;
-  partnerLogoUrl: string;
-  titleText: string;
-  subtitleText: string;
-  recipientName: string;
-  organization: string;
-  bodyText: string;
-  signatories: Signatory[];
-  showQr: boolean;
-  qrUrl: string;
-  certificateCode: string;
-  forPrint?: boolean;
-}) {
-  const bgStyle = backgroundPattern === 'ivory_parchment' ? '#FCFBF6' : '#FFFFFF';
-
-  return (
-    <div
-      className={`w-full relative shadow-md flex flex-col justify-between ${
-        forPrint
-          ? 'h-full overflow-hidden p-8 shadow-none'
-          : orientation === 'landscape'
-            ? 'max-w-[680px] min-h-[380px] p-4 sm:p-5'
-            : 'max-w-[440px] min-h-[480px] p-4 sm:p-5'
-      }`}
-      style={{
-        backgroundColor: bgStyle,
-        border: `8px solid ${primaryColor}`,
-        backgroundImage:
-          backgroundPattern === 'subtle_botanical_grid'
-            ? 'radial-gradient(rgba(12, 100, 96, 0.08) 1px, transparent 1px)'
-            : undefined,
-        backgroundSize: '18px 18px',
-      }}
-    >
-      <div
-        className={`flex-1 flex flex-col justify-between text-center gap-3 ${
-          forPrint ? 'p-7' : 'p-4 sm:p-5'
-        }`}
-        style={{
-          border:
-            borderStyle === 'executive_double_gold'
-              ? `2px solid ${accentColor}`
-              : borderStyle === 'classic_teal_frame'
-                ? `2px solid ${secondaryColor}`
-                : '1px solid #E2E8F0',
-        }}
-      >
-        {/* Top Logos & Heading */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-center gap-5">
-            {logoUrl ? (
-              <img
-                src={logoUrl}
-                alt="TSL Sustainability"
-                width={100}
-                height={36}
-                className="h-8 w-auto object-contain"
-              />
-            ) : (
-              <span
-                className="text-[11px] font-bold tracking-[0.2em] uppercase"
-                style={{ color: secondaryColor }}
-              >
-                TSL Sustainability Academy
-              </span>
-            )}
-            {partnerLogoUrl && (
-              <img
-                src={partnerLogoUrl}
-                alt="Partner institution"
-                width={100}
-                height={36}
-                className="h-8 w-auto object-contain"
-              />
-            )}
-          </div>
-          <p
-            className={`${
-              forPrint ? 'text-2xl' : 'text-lg sm:text-xl'
-            } font-serif font-bold text-slate-900 leading-tight`}
-          >
-            {titleText || 'Certificate of Executive Completion'}
-          </p>
-          {subtitleText && (
-            <p
-              className="text-[11px] font-semibold uppercase tracking-wider"
-              style={{ color: secondaryColor }}
-            >
-              {subtitleText}
-            </p>
-          )}
-          <div className="w-16 h-0.5 mx-auto" style={{ backgroundColor: accentColor }} />
-        </div>
-
-        {/* Recipient & Body */}
-        <div className="my-1.5 space-y-1.5">
-          <p
-            className={`${
-              forPrint ? 'text-3xl' : 'text-xl sm:text-2xl'
-            } font-serif font-bold leading-snug`}
-            style={{ color: primaryColor }}
-          >
-            {recipientName}
-          </p>
-          {organization && (
-            <p
-              className="text-[11px] font-semibold uppercase tracking-wide"
-              style={{ color: secondaryColor }}
-            >
-              {organization}
-            </p>
-          )}
-          <p className="text-xs text-slate-700 leading-relaxed max-w-lg mx-auto">{bodyText}</p>
-        </div>
-
-        {/* Signatories & Verification QR */}
-        <div className="flex flex-wrap sm:flex-nowrap items-end justify-between gap-3 pt-2">
-          <div className="flex-1 flex flex-wrap items-end justify-around gap-3 min-w-0">
-            {signatories.map((sig, idx) => (
-              <div key={idx} className="text-center min-w-[110px] max-w-[180px]">
-                <div className="border-t border-slate-400 pt-1">
-                  <p className="text-[11px] font-bold text-slate-900 leading-snug">
-                    {sig.name || 'Signatory'}
-                  </p>
-                  <p className="text-[10px] text-slate-600 leading-snug">{sig.role}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {showQr && qrUrl && (
-            <div className="text-center shrink-0 mx-auto sm:mx-0">
-              <img
-                src={qrUrl}
-                alt={`Verification QR code ${certificateCode}`}
-                width={56}
-                height={56}
-                className="w-14 h-14 border border-slate-200 bg-white p-0.5 mx-auto"
-              />
-              <p className="text-[9px] font-mono text-slate-600 mt-0.5" translate="no">
-                {certificateCode}
-              </p>
-            </div>
-          )}
-        </div>
-      </div>
     </div>
   );
 }

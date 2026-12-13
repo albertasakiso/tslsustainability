@@ -1,0 +1,827 @@
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Landmark,
+  Mail,
+  Printer,
+  Receipt,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import { getClosedByProps, useModalDialog } from '../../lib/dialog';
+import { formatCurrency, formatDate } from '../../lib/format';
+import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
+import { Button } from '../ui';
+
+export type InvoiceStatus =
+  | 'draft'
+  | 'issued'
+  | 'paid'
+  | 'partially_paid'
+  | 'overdue'
+  | 'void'
+  | 'waived';
+
+export interface InvoiceLineItem {
+  description: string;
+  quantity: number;
+  unit_price: number;
+  total?: number;
+  note?: string | null;
+}
+
+export interface InvoiceBankDetails {
+  bank_name?: string;
+  account_name?: string;
+  account_number?: string;
+  branch?: string;
+  swift_code?: string;
+  mobile_money?: string;
+  instructions?: string;
+  [key: string]: unknown;
+}
+
+export interface InvoiceRecord {
+  id?: string;
+  invoice_number: string;
+  registration_id?: string | null;
+  registration_code?: string | null;
+  event_id?: string | null;
+  event_title?: string | null;
+  event_dates?: string | null;
+  event_location?: string | null;
+  bill_to_name: string;
+  bill_to_email: string;
+  bill_to_phone?: string | null;
+  bill_to_organization?: string | null;
+  bill_to_address?: string | null;
+  bill_to_tin?: string | null;
+  currency: string;
+  line_items: InvoiceLineItem[];
+  subtotal: number;
+  discount_total: number;
+  tax_rate?: number;
+  tax_amount?: number;
+  total_amount: number;
+  amount_paid?: number;
+  status: InvoiceStatus | string;
+  payment_method?: string | null;
+  payment_reference?: string | null;
+  due_date?: string | null;
+  issued_at?: string | null;
+  paid_at?: string | null;
+  notes?: string | null;
+  bank_details?: InvoiceBankDetails | null;
+}
+
+export interface InvoiceDocumentProps {
+  invoice: InvoiceRecord;
+  orgName?: string;
+  orgAddress?: string | null;
+  orgEmail?: string | null;
+  orgPhone?: string | null;
+  orgLogoUrl?: string | null;
+  orgTin?: string | null;
+  sheetId?: string;
+}
+
+export interface InvoiceModalProps {
+  open: boolean;
+  invoice: InvoiceRecord | null;
+  loading?: boolean;
+  error?: string | null;
+  onClose: () => void;
+  orgName?: string;
+  orgAddress?: string | null;
+  orgEmail?: string | null;
+  orgPhone?: string | null;
+  orgLogoUrl?: string | null;
+  orgTin?: string | null;
+  /** Optional admin callback to dispatch the official invoice email to the billing contact. */
+  onEmailInvoice?: () => void | Promise<void>;
+  emailing?: boolean;
+  emailStatus?: string | null;
+}
+
+function getStatusPresentation(statusRaw: string): {
+  docTitle: string;
+  sealLabel: string;
+  sealClasses: string;
+  bannerTone: string;
+} {
+  const s = (statusRaw || 'issued').trim().toLowerCase();
+  switch (s) {
+    case 'paid':
+      return {
+        docTitle: 'Official Receipt & Invoice',
+        sealLabel: 'PAID IN FULL',
+        sealClasses: 'border-emerald-700 bg-emerald-50 text-emerald-900',
+        bannerTone: 'bg-emerald-50 text-emerald-900 border-emerald-200',
+      };
+    case 'waived':
+      return {
+        docTitle: 'Complimentary Confirmation',
+        sealLabel: 'FEE WAIVED',
+        sealClasses: 'border-[#0C6460] bg-[#EFFDFC] text-[#024526]',
+        bannerTone: 'bg-[#EFFDFC] text-[#024526] border-[#0C6460]/30',
+      };
+    case 'partially_paid':
+      return {
+        docTitle: 'Tax / Interim Invoice',
+        sealLabel: 'PARTIALLY PAID',
+        sealClasses: 'border-amber-700 bg-amber-50 text-amber-900',
+        bannerTone: 'bg-amber-50 text-amber-900 border-amber-200',
+      };
+    case 'overdue':
+      return {
+        docTitle: 'Payment Due Invoice',
+        sealLabel: 'OVERDUE',
+        sealClasses: 'border-rose-700 bg-rose-50 text-rose-900',
+        bannerTone: 'bg-rose-50 text-rose-900 border-rose-200',
+      };
+    case 'void':
+      return {
+        docTitle: 'Voided Invoice',
+        sealLabel: 'VOID',
+        sealClasses: 'border-slate-500 bg-slate-100 text-slate-700',
+        bannerTone: 'bg-slate-100 text-slate-700 border-slate-300',
+      };
+    case 'draft':
+      return {
+        docTitle: 'Draft Proforma Invoice',
+        sealLabel: 'DRAFT',
+        sealClasses: 'border-slate-500 bg-slate-100 text-slate-700',
+        bannerTone: 'bg-slate-100 text-slate-700 border-slate-300',
+      };
+    default:
+      return {
+        docTitle: 'Proforma Invoice',
+        sealLabel: 'PROFORMA — PAYMENT DUE',
+        sealClasses: 'border-[#B45309] bg-amber-50 text-[#92400E]',
+        bannerTone: 'bg-amber-50 text-amber-950 border-amber-200',
+      };
+  }
+}
+
+function formatPaymentMethod(method: string | null | undefined): string {
+  if (!method) return 'Bank Transfer / Corporate EFT';
+  const clean = method.trim().toLowerCase();
+  if (clean === 'paystack') return 'Paystack Ghana (MoMo / Card)';
+  if (clean === 'bank_transfer') return 'Corporate Bank Transfer / EFT';
+  if (clean === 'hubtel') return 'Hubtel Online Checkout';
+  if (clean === 'flutterwave') return 'Flutterwave Checkout';
+  if (clean === 'stripe') return 'Stripe International Card';
+  if (clean === 'waived' || clean === 'free') return 'Complimentary / Waived';
+  return method.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/**
+ * Injects an exact A4 portrait print stylesheet scoped strictly to the target invoice sheet,
+ * runs `window.print()`, and removes the injected stylesheet afterward.
+ */
+export function triggerInvoicePrint(sheetId: string): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const styleId = 'tsl-dynamic-invoice-print-style';
+  document.getElementById(styleId)?.remove();
+
+  const style = document.createElement('style');
+  style.id = styleId;
+  style.textContent = `
+    @media print {
+      @page {
+        size: A4 portrait;
+        margin: 10mm;
+      }
+      body * {
+        visibility: hidden !important;
+      }
+      dialog[data-tsl-invoice-dialog="true"] {
+        display: block !important;
+        position: static !important;
+        inset: auto !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        max-height: none !important;
+        height: auto !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: none !important;
+        box-shadow: none !important;
+        overflow: visible !important;
+        background: #ffffff !important;
+        visibility: visible !important;
+      }
+      dialog[data-tsl-invoice-dialog="true"]::backdrop,
+      dialog:not([data-tsl-invoice-dialog="true"]) {
+        display: none !important;
+      }
+      #${sheetId},
+      #${sheetId} * {
+        visibility: visible !important;
+      }
+      #${sheetId} {
+        position: fixed !important;
+        top: 0 !important;
+        left: 0 !important;
+        width: 100% !important;
+        max-width: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: none !important;
+        box-shadow: none !important;
+        background: #ffffff !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+    }
+  `;
+  document.head.appendChild(style);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    style.remove();
+    window.removeEventListener('afterprint', cleanup);
+  };
+
+  window.addEventListener('afterprint', cleanup);
+  window.print();
+  window.setTimeout(cleanup, 1500);
+}
+
+export function InvoiceDocument({
+  invoice,
+  orgName = 'TSL Sustainability Ltd',
+  orgAddress = 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana',
+  orgEmail = 'info@tslsustainability.com',
+  orgPhone = '+233 (0) 535 065 476',
+  orgLogoUrl,
+  orgTin,
+  sheetId,
+}: InvoiceDocumentProps) {
+  const captionId = useId();
+  const [qrUrl, setQrUrl] = useState<string>('');
+
+  const statusMeta = getStatusPresentation(invoice.status);
+  const currency = invoice.currency || 'GHS';
+  const normalizedItems = useMemo<InvoiceLineItem[]>(() => {
+    if (Array.isArray(invoice.line_items) && invoice.line_items.length > 0) {
+      return invoice.line_items.map((item) => {
+        const qty = Math.max(1, Number(item.quantity || 1));
+        const unit = Number(item.unit_price || 0);
+        const total =
+          item.total !== undefined && item.total !== null ? Number(item.total) : qty * unit;
+        return {
+          description: item.description || invoice.event_title || 'TSL Academy Executive Programme',
+          quantity: qty,
+          unit_price: unit,
+          total,
+          note: item.note ?? null,
+        };
+      });
+    }
+    return [
+      {
+        description: invoice.event_title || 'TSL Sustainability / TSL Academy Programme Fee',
+        quantity: 1,
+        unit_price: Number(invoice.subtotal || invoice.total_amount || 0),
+        total: Number(invoice.subtotal || invoice.total_amount || 0),
+      },
+    ];
+  }, [invoice.line_items, invoice.event_title, invoice.subtotal, invoice.total_amount]);
+
+  const subtotal = Number(invoice.subtotal ?? 0);
+  const discountTotal = Math.max(0, Number(invoice.discount_total ?? 0));
+  const taxRate = Number(invoice.tax_rate ?? 0);
+  const taxAmount = Math.max(0, Number(invoice.tax_amount ?? 0));
+  const totalAmount = Math.max(0, Number(invoice.total_amount ?? 0));
+  const amountPaid =
+    invoice.amount_paid !== undefined && invoice.amount_paid !== null
+      ? Math.max(0, Number(invoice.amount_paid))
+      : invoice.status?.toLowerCase() === 'paid'
+        ? totalAmount
+        : 0;
+  const balanceDue = Math.max(0, Math.round((totalAmount - amountPaid) * 100) / 100);
+
+  const bank = invoice.bank_details ?? {};
+  const hasBankFields = Boolean(
+    bank.bank_name || bank.account_name || bank.account_number || bank.branch || bank.mobile_money
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const payload = [
+      'TSL-INVOICE',
+      invoice.invoice_number,
+      invoice.registration_code || 'DIRECT',
+      (invoice.status || 'issued').toUpperCase(),
+      `${currency} ${totalAmount.toFixed(2)}`,
+    ].join('|');
+
+    QRCode.toDataURL(payload, {
+      width: 180,
+      margin: 1,
+      color: { dark: '#024526', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [invoice.invoice_number, invoice.registration_code, invoice.status, currency, totalAmount]);
+
+  const issuedDate = invoice.issued_at
+    ? formatDate(invoice.issued_at)
+    : formatDate(new Date().toISOString());
+  const dueDate = invoice.due_date ? formatDate(invoice.due_date) : null;
+  const paidDate = invoice.paid_at ? formatDate(invoice.paid_at) : null;
+
+  return (
+    <article
+      id={sheetId}
+      data-tsl-invoice-sheet="true"
+      className="mx-auto w-full max-w-[210mm] rounded-xl border border-slate-300 bg-white text-slate-900 shadow-xs"
+    >
+      {/* Top Institutional Accent Rule */}
+      <div className="h-2 w-full rounded-t-xl bg-gradient-to-r from-[#024526] via-[#0C6460] to-[#B45309]" />
+
+      <div className="p-6 sm:p-8">
+        {/* Letterhead & Document Title */}
+        <header className="flex flex-col justify-between gap-6 border-b border-slate-200 pb-6 sm:flex-row sm:items-start">
+          <div className="flex items-start gap-4">
+            <img
+              src={orgLogoUrl || TSL_DEFAULT_LOGO_URL}
+              alt={`${orgName} official logo`}
+              width={56}
+              height={56}
+              decoding="async"
+              className="h-14 w-14 shrink-0 rounded-xl border border-slate-200 bg-white object-contain p-1"
+            />
+            <div className="min-w-0">
+              <p translate="no" className="text-lg font-extrabold tracking-tight text-[#024526]">
+                {orgName}
+              </p>
+              <p className="text-[11px] font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
+                TSL Academy · ISSB Training &amp; ESG Advisory
+              </p>
+              {orgAddress ? (
+                <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-slate-600">
+                  {orgAddress}
+                </p>
+              ) : null}
+              <p className="mt-1 text-xs text-slate-600">
+                <span translate="no">{orgEmail || 'info@tslsustainability.com'}</span>
+                {orgPhone ? ` · ${orgPhone}` : ''}
+              </p>
+              {orgTin ? (
+                <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                  GRA TIN / Reg: {orgTin}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-col items-start gap-2 sm:items-end sm:text-right">
+            <p className="text-xs font-bold tracking-[0.16em] text-[#0C6460] uppercase">
+              {statusMeta.docTitle}
+            </p>
+            <p
+              translate="no"
+              className="font-mono text-lg font-extrabold tracking-tight text-slate-900 tabular-nums"
+            >
+              {invoice.invoice_number}
+            </p>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-md border-2 px-3 py-1 text-[11px] font-extrabold tracking-[0.12em] uppercase ${statusMeta.sealClasses}`}
+            >
+              {invoice.status?.toLowerCase() === 'paid' ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+              ) : (
+                <Receipt className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+              )}
+              {statusMeta.sealLabel}
+            </span>
+          </div>
+        </header>
+
+        {/* Bill-To & Metadata Block */}
+        <div className="mt-6 grid gap-5 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-12 sm:p-5">
+          <div className="min-w-0 sm:col-span-6">
+            <p className="text-[11px] font-bold tracking-[0.14em] text-slate-500 uppercase">
+              Billed To
+            </p>
+            <p className="mt-1.5 text-sm font-bold text-slate-900">{invoice.bill_to_name}</p>
+            {invoice.bill_to_organization ? (
+              <p className="mt-0.5 text-xs font-semibold text-slate-800">
+                {invoice.bill_to_organization}
+              </p>
+            ) : null}
+            <p className="mt-1 text-xs break-all text-slate-600">{invoice.bill_to_email}</p>
+            {invoice.bill_to_phone ? (
+              <p className="mt-0.5 text-xs text-slate-600 tabular-nums">{invoice.bill_to_phone}</p>
+            ) : null}
+            {invoice.bill_to_address ? (
+              <p className="mt-1 text-xs text-slate-600">{invoice.bill_to_address}</p>
+            ) : null}
+            {invoice.bill_to_tin ? (
+              <p className="mt-1 font-mono text-[11px] text-slate-600">
+                Client TIN: {invoice.bill_to_tin}
+              </p>
+            ) : null}
+          </div>
+
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs sm:col-span-6">
+            <div>
+              <dt className="text-[11px] font-semibold text-slate-500 uppercase">Issue Date</dt>
+              <dd className="mt-0.5 font-semibold text-slate-900 tabular-nums">{issuedDate}</dd>
+            </div>
+            <div>
+              <dt className="text-[11px] font-semibold text-slate-500 uppercase">
+                {paidDate ? 'Date Settled' : 'Payment Due'}
+              </dt>
+              <dd className="mt-0.5 font-semibold text-slate-900 tabular-nums">
+                {paidDate || dueDate || 'Prior to Event Date'}
+              </dd>
+            </div>
+            {invoice.registration_code ? (
+              <div>
+                <dt className="text-[11px] font-semibold text-slate-500 uppercase">
+                  Registration Ref
+                </dt>
+                <dd className="mt-0.5 font-mono font-bold text-[#024526]">
+                  {invoice.registration_code}
+                </dd>
+              </div>
+            ) : null}
+            <div>
+              <dt className="text-[11px] font-semibold text-slate-500 uppercase">
+                Settlement Method
+              </dt>
+              <dd className="mt-0.5 font-semibold text-slate-900">
+                {formatPaymentMethod(invoice.payment_method)}
+              </dd>
+            </div>
+            {invoice.payment_reference ? (
+              <div className="col-span-2">
+                <dt className="text-[11px] font-semibold text-slate-500 uppercase">
+                  Payment Transaction Ref
+                </dt>
+                <dd className="mt-0.5 font-mono text-xs font-semibold break-all text-slate-800">
+                  {invoice.payment_reference}
+                </dd>
+              </div>
+            ) : null}
+            {invoice.event_title ? (
+              <div className="col-span-2 border-t border-slate-200 pt-2">
+                <dt className="text-[11px] font-semibold text-slate-500 uppercase">
+                  Programme / Convening
+                </dt>
+                <dd className="mt-0.5 font-bold text-slate-900">{invoice.event_title}</dd>
+                {invoice.event_dates || invoice.event_location ? (
+                  <dd className="mt-0.5 text-[11px] text-slate-600">
+                    {[invoice.event_dates, invoice.event_location].filter(Boolean).join(' · ')}
+                  </dd>
+                ) : null}
+              </div>
+            ) : null}
+          </dl>
+        </div>
+
+        {/* Itemized Table */}
+        <div className="mt-6 overflow-x-auto rounded-xl border border-slate-200">
+          <table className="w-full border-collapse text-left text-xs sm:text-sm">
+            <caption id={captionId} className="visually-hidden">
+              Itemized charges for invoice {invoice.invoice_number}
+            </caption>
+            <thead>
+              <tr className="border-b border-slate-200 bg-[#024526] text-[11px] font-bold tracking-wider text-white uppercase">
+                <th scope="col" className="px-4 py-3">
+                  Description &amp; Delegate Allocation
+                </th>
+                <th scope="col" className="px-3 py-3 text-right">
+                  Qty
+                </th>
+                <th scope="col" className="px-3 py-3 text-right">
+                  Unit Fee
+                </th>
+                <th scope="col" className="px-4 py-3 text-right">
+                  Line Total
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 bg-white">
+              {normalizedItems.map((item, idx) => (
+                <tr key={`${item.description}-${idx}`}>
+                  <th scope="row" className="px-4 py-3.5 text-left font-semibold text-slate-900">
+                    <span className="block">{item.description}</span>
+                    {item.note ? (
+                      <span className="mt-0.5 block text-xs font-normal text-slate-600">
+                        {item.note}
+                      </span>
+                    ) : null}
+                  </th>
+                  <td className="px-3 py-3.5 text-right font-medium text-slate-700 tabular-nums">
+                    {item.quantity}
+                  </td>
+                  <td className="px-3 py-3.5 text-right font-medium text-slate-700 tabular-nums">
+                    {formatCurrency(item.unit_price, currency)}
+                  </td>
+                  <td className="px-4 py-3.5 text-right font-semibold text-slate-900 tabular-nums">
+                    {formatCurrency(item.total ?? item.unit_price * item.quantity, currency)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Totals & Summary Grid */}
+        <div className="mt-5 flex flex-col justify-between gap-6 sm:flex-row sm:items-start">
+          {/* Payment Settlement & Bank Instructions */}
+          <div className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs">
+            <p className="flex items-center gap-1.5 font-bold tracking-wider text-[#024526] uppercase">
+              <Landmark className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+              Corporate Settlement &amp; Remittance Instructions
+            </p>
+            {hasBankFields ? (
+              <dl className="mt-2.5 grid gap-x-4 gap-y-1.5 sm:grid-cols-2">
+                {bank.bank_name ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Bank Name</dt>
+                    <dd className="font-semibold text-slate-900">{String(bank.bank_name)}</dd>
+                  </div>
+                ) : null}
+                {bank.account_name ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Account Name</dt>
+                    <dd className="font-semibold text-slate-900">{String(bank.account_name)}</dd>
+                  </div>
+                ) : null}
+                {bank.account_number ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Account Number</dt>
+                    <dd className="font-mono font-bold text-slate-900 tabular-nums">
+                      {String(bank.account_number)}
+                    </dd>
+                  </div>
+                ) : null}
+                {bank.branch ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Branch</dt>
+                    <dd className="font-semibold text-slate-900">{String(bank.branch)}</dd>
+                  </div>
+                ) : null}
+                {bank.swift_code ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">SWIFT / BIC</dt>
+                    <dd className="font-mono font-semibold text-slate-900">
+                      {String(bank.swift_code)}
+                    </dd>
+                  </div>
+                ) : null}
+                {bank.mobile_money ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Mobile Money Merchant</dt>
+                    <dd className="font-semibold text-slate-900">{String(bank.mobile_money)}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            ) : null}
+            <p className="mt-2.5 leading-relaxed text-slate-600">
+              {typeof bank.instructions === 'string' && bank.instructions.trim()
+                ? bank.instructions
+                : `Quote invoice number ${invoice.invoice_number} as your payment reference and forward remittance advice or withholding tax certificate to ${orgEmail || 'info@tslsustainability.com'}.`}
+            </p>
+            {invoice.notes ? (
+              <p className="mt-2 border-t border-slate-200 pt-2 whitespace-pre-line text-slate-700">
+                {invoice.notes}
+              </p>
+            ) : null}
+          </div>
+
+          {/* Financial Totals Box */}
+          <div className="w-full shrink-0 rounded-xl border border-slate-200 bg-white p-4 sm:w-72">
+            <dl className="space-y-2 text-xs sm:text-sm">
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-600">Subtotal</dt>
+                <dd className="font-semibold text-slate-900 tabular-nums">
+                  {formatCurrency(subtotal, currency)}
+                </dd>
+              </div>
+              {discountTotal > 0 ? (
+                <div className="flex items-center justify-between gap-3 text-[#024526]">
+                  <dt className="font-medium">Group / Early-Bird Reduction</dt>
+                  <dd className="font-semibold tabular-nums">
+                    -{formatCurrency(discountTotal, currency)}
+                  </dd>
+                </div>
+              ) : null}
+              {taxAmount > 0 ? (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-slate-600">
+                    Tax / Levies{taxRate > 0 ? ` (${taxRate}%)` : ''}
+                  </dt>
+                  <dd className="font-semibold text-slate-900 tabular-nums">
+                    {formatCurrency(taxAmount, currency)}
+                  </dd>
+                </div>
+              ) : null}
+              <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-2.5 text-sm font-bold text-slate-900">
+                <dt>Total ({currency})</dt>
+                <dd className="tabular-nums">{formatCurrency(totalAmount, currency)}</dd>
+              </div>
+              {amountPaid > 0 ? (
+                <div className="flex items-center justify-between gap-3 text-emerald-800">
+                  <dt className="font-medium">Amount Received</dt>
+                  <dd className="font-semibold tabular-nums">
+                    {formatCurrency(amountPaid, currency)}
+                  </dd>
+                </div>
+              ) : null}
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-[#EFFDFC] px-3 py-2 text-sm font-extrabold text-[#024526]">
+                <dt>{balanceDue === 0 ? 'Balance Due' : `Balance Payable (${currency})`}</dt>
+                <dd className="tabular-nums">
+                  {balanceDue === 0 ? `${currency} 0.00` : formatCurrency(balanceDue, currency)}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+
+        {/* Footer Authentication & QR Verification Strip */}
+        <footer className="mt-6 flex flex-col justify-between gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-center">
+          <div className="min-w-0 space-y-1 text-[11px] leading-relaxed text-slate-600">
+            <p className="flex items-center gap-1.5 font-semibold text-slate-800">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+              Computer-generated institutional document from {orgName}. Valid without wet signature.
+            </p>
+            <p>
+              All delegate nominations and fee settlements are governed by TSL Academy training
+              enrollment terms. For procurement or GRA tax queries, email{' '}
+              <span translate="no" className="font-semibold text-slate-800">
+                {orgEmail || 'info@tslsustainability.com'}
+              </span>
+              .
+            </p>
+          </div>
+
+          {qrUrl ? (
+            <div className="flex shrink-0 items-center gap-2.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+              <img
+                src={qrUrl}
+                alt={`Invoice verification QR code for ${invoice.invoice_number}`}
+                width={64}
+                height={64}
+                className="h-16 w-16 shrink-0"
+              />
+              <div className="text-[10px] leading-snug text-slate-600">
+                <p className="font-bold tracking-wider text-[#024526] uppercase">Invoice Seal</p>
+                <p className="font-mono font-semibold text-slate-800">{invoice.invoice_number}</p>
+                <p className="uppercase">{invoice.status || 'issued'}</p>
+              </div>
+            </div>
+          ) : null}
+        </footer>
+      </div>
+    </article>
+  );
+}
+
+export function InvoiceModal({
+  open,
+  invoice,
+  loading = false,
+  error = null,
+  onClose,
+  orgName = 'TSL Sustainability Ltd',
+  orgAddress,
+  orgEmail,
+  orgPhone,
+  orgLogoUrl,
+  orgTin,
+  onEmailInvoice,
+  emailing = false,
+  emailStatus = null,
+}: InvoiceModalProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const headingId = useId();
+  const sheetId = `tsl-invoice-sheet-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+  useModalDialog(dialogRef, open, onClose, { lightDismiss: true });
+
+  if (!open) return null;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-printable="true"
+      data-tsl-invoice-dialog="true"
+      aria-labelledby={headingId}
+      style={{ maxInlineSize: 'min(58rem, calc(100vw - 1.5rem))' }}
+      className="w-full rounded-2xl border border-slate-200 bg-slate-100 p-0 shadow-2xl"
+      {...getClosedByProps('any')}
+    >
+      <div className="flex max-h-[92dvh] flex-col">
+        {/* Action Toolbar (Hidden in Print) */}
+        <div className="no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Receipt className="h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+            <div className="min-w-0">
+              <h2 id={headingId} className="truncate text-sm font-bold text-slate-900 sm:text-base">
+                {invoice ? `Official Invoice · ${invoice.invoice_number}` : 'Official Invoice'}
+              </h2>
+              <p className="text-xs text-slate-600">
+                Print-ready A4 institutional invoice &amp; payment receipt
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onEmailInvoice && invoice ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                loading={emailing}
+                loadingText="Sending…"
+                onClick={() => void onEmailInvoice()}
+                iconLeft={<Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Email Invoice
+              </Button>
+            ) : null}
+
+            {invoice ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => triggerInvoicePrint(sheetId)}
+                iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Print / Save PDF
+              </Button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close invoice modal"
+              className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+            >
+              <X className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {emailStatus ? (
+          <div
+            role="status"
+            className="no-print border-b border-emerald-200 bg-emerald-50 px-5 py-2.5 text-xs font-medium text-emerald-900"
+          >
+            {emailStatus}
+          </div>
+        ) : null}
+
+        {/* Scrollable A4 Preview Canvas */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {loading ? (
+            <div className="mx-auto max-w-[210mm] rounded-xl border border-slate-200 bg-white p-10 text-center">
+              <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-slate-200 border-t-[#0C6460]" />
+              <p className="mt-3 text-sm font-medium text-slate-600">
+                Preparing official A4 invoice…
+              </p>
+            </div>
+          ) : error ? (
+            <div
+              role="alert"
+              className="mx-auto flex max-w-xl items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-900"
+            >
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <p>{error}</p>
+            </div>
+          ) : invoice ? (
+            <InvoiceDocument
+              invoice={invoice}
+              orgName={orgName}
+              orgAddress={orgAddress}
+              orgEmail={orgEmail}
+              orgPhone={orgPhone}
+              orgLogoUrl={orgLogoUrl}
+              orgTin={orgTin}
+              sheetId={sheetId}
+            />
+          ) : null}
+        </div>
+      </div>
+    </dialog>
+  );
+}

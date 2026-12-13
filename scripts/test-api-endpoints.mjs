@@ -131,6 +131,10 @@ async function main() {
     'captcha',
     'public-submit',
     'unsubscribe',
+    'invoices',
+    'backup-restore',
+    'telemetry',
+    'monitoring',
   ];
 
   const results = [];
@@ -149,6 +153,9 @@ async function main() {
     publicInquiryId: null,
     publicInquiryRetryId: null,
     rateLimitIpHash: null,
+    backupId: null,
+    telemetrySessionId: null,
+    telemetryVitalPath: null,
   };
 
   try {
@@ -956,6 +963,19 @@ async function main() {
       return 'Permission JWT gate enforced (HTTP 401)';
     });
 
+    await runCheck('GET /api/backup-restore, /api/monitoring & POST /api/invoices (unauthenticated -> 401)', async () => {
+      const [rBak, rMon, rInv] = await Promise.all([
+        invokeHandler(handlers['backup-restore'], { method: 'GET' }),
+        invokeHandler(handlers.monitoring, { method: 'GET', query: { range: '30d' } }),
+        invokeHandler(handlers.invoices, { method: 'POST', body: { action: 'list' } }),
+      ]);
+      assert(
+        rBak.statusCode === 401 && rMon.statusCode === 401 && rInv.statusCode === 401,
+        `Expected 401/401/401, got ${rBak.statusCode}/${rMon.statusCode}/${rInv.statusCode}`
+      );
+      return 'All 3 new admin endpoints enforce JWT auth (HTTP 401)';
+    });
+
     // 8. Sign in as Super Admin to verify Live Paystack Sandbox, Live Brevo SMTP Relay, and Admin Users CRUD
     let adminJwt = '';
     let adminUserId = '';
@@ -1132,7 +1152,13 @@ async function main() {
             });
             assert(rAdminSetPerms.statusCode === 403, `Non-super_admin set_role_permissions must return 403, got ${rAdminSetPerms.statusCode}`);
 
-            return 'viewer list=200/create=403; admin email-only super_admin reset=403 & set_role_permissions=403';
+            const rAdminBackup = await invokeHandler(handlers['backup-restore'], {
+              method: 'GET',
+              headers: qaAuthHeaders,
+            });
+            assert(rAdminBackup.statusCode === 403, `Non-super_admin /api/backup-restore must return 403, got ${rAdminBackup.statusCode}`);
+
+            return 'viewer list=200/create=403; admin super_admin reset=403, set_role_permissions=403 & backup-restore=403';
           });
         }
         await runCheck('POST /api/admin-users (update role & profile)', async () => {
@@ -1506,6 +1532,385 @@ async function main() {
             .eq('id', ev.id);
         }
       });
+
+      // 8i. Enterprise Notification Templates (preview_template, SMS GSM-7/UCS-2 segments, test_template kill-switch)
+      await runCheck('POST /api/notifications (preview_template HTML-escaping + GSM-7/UCS-2 SMS segments + test_template kill-switch)', async () => {
+        const rEmailPrev = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'preview_template',
+            channel: 'email',
+            subject: 'Welcome {{participant_name}}',
+            body_html: '<p>Hello {{participant_name}} — Ref {{invoice_number}}</p>',
+            body_text: 'Hello {{participant_name}} — Ref {{invoice_number}}',
+            sample_vars: { participant_name: '<script>alert(1)</script>' },
+          },
+        });
+        assert(
+          rEmailPrev.statusCode === 200 &&
+            rEmailPrev.body?.ok === true &&
+            String(rEmailPrev.body?.body_html || '').includes('&lt;script&gt;alert(1)&lt;/script&gt;') &&
+            !String(rEmailPrev.body?.body_html || '').includes('<script>'),
+          `HTML escaping failed in preview_template: ${JSON.stringify(rEmailPrev.body)}`
+        );
+
+        const rSmsGsm = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'preview_template',
+            channel: 'sms',
+            body_text: 'TSL Pass {{checkin_pin}} for {{event_title}}. Reply STOP to opt out.',
+          },
+        });
+        assert(
+          rSmsGsm.statusCode === 200 &&
+            rSmsGsm.body?.sms_metrics?.encoding === 'GSM-7' &&
+            rSmsGsm.body?.sms_metrics?.segments === 1,
+          `GSM-7 SMS segment check failed: ${JSON.stringify(rSmsGsm.body)}`
+        );
+
+        const rSmsUcs = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'preview_template',
+            channel: 'sms',
+            body_text: 'TSL Pass ✅ ' + 'A'.repeat(70),
+          },
+        });
+        assert(
+          rSmsUcs.statusCode === 200 &&
+            rSmsUcs.body?.sms_metrics?.encoding === 'UCS-2' &&
+            rSmsUcs.body?.sms_metrics?.segments === 2,
+          `UCS-2 SMS segment check failed: ${JSON.stringify(rSmsUcs.body)}`
+        );
+
+        // Verify test_template strictly obeys assertOutboundEmailAllowed() master kill switch
+        try {
+          await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_anti_abuse_settings', outbound_email_enabled: false },
+          });
+          const rBlocked = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'test_template',
+              channel: 'email',
+              recipient: 'qa-blocked@tslsustainability.com',
+              subject: 'Test {{event_title}}',
+              body_text: 'Hello {{participant_name}}',
+            },
+          });
+          assert(
+            rBlocked.statusCode === 403 && rBlocked.body?.code === 'master_switch_blocked',
+            `test_template must obey kill switch (403), got ${rBlocked.statusCode}: ${JSON.stringify(rBlocked.body)}`
+          );
+        } finally {
+          await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_anti_abuse_settings', outbound_email_enabled: true },
+          });
+        }
+        return 'HTML-escaped preview + GSM-7/UCS-2 segment math + test_template kill-switch verified';
+      });
+
+      // 8j. Premium Invoices API (/api/invoices + send_invoice_email gate)
+      await runCheck('POST /api/invoices (create_from_registration -> public_get -> update_status -> list + send_invoice_email gate)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data: ev } = await adminClient
+          .from('events')
+          .select('id')
+          .eq('slug', 'ifrs-s1-s2-preparers-workshop-dec-2026')
+          .single();
+        assert(ev?.id, 'Expected flagship event');
+
+        const qaInvEmail = `qa-inv-${Date.now()}@example.com`;
+        let regId = null;
+        let invoiceId = null;
+        try {
+          const { data: regReceipt, error: regErr } = await adminClient.rpc('create_event_registration', {
+            p_event_id: ev.id,
+            p_booking_type: 'individual',
+            p_primary_contact_name: 'QA Invoice Test',
+            p_primary_contact_email: qaInvEmail,
+            p_primary_contact_phone: '+233240000123',
+            p_organization: 'Accra QA Org',
+          });
+          assert(!regErr && regReceipt?.registration_id, `RPC failed: ${regErr?.message}`);
+          regId = regReceipt.registration_id;
+
+          const rCreate = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'create_from_registration', registration_id: regId },
+          });
+          assert(
+            (rCreate.statusCode === 201 || rCreate.statusCode === 200) &&
+              rCreate.body?.ok === true &&
+              /^INV-TSL-\d{4}-\d{4,}$/.test(rCreate.body?.invoice?.invoice_number || ''),
+            `create_from_registration failed: ${JSON.stringify(rCreate.body)}`
+          );
+          invoiceId = rCreate.body.invoice.id;
+
+          // Public lookup with exact registration_code + email succeeds & hides created_by
+          const rPub = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'public_get',
+              registration_code: regReceipt.registration_code,
+              email: qaInvEmail,
+            },
+          });
+          assert(
+            rPub.statusCode === 200 &&
+              rPub.body?.ok === true &&
+              rPub.body?.invoice?.invoice_number === rCreate.body.invoice.invoice_number &&
+              !('created_by' in rPub.body.invoice),
+            `public_get failed: ${JSON.stringify(rPub.body)}`
+          );
+
+          // Wrong email returns 404
+          const rPubWrong = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'public_get',
+              registration_code: regReceipt.registration_code,
+              email: 'wrong-person@example.com',
+            },
+          });
+          assert(rPubWrong.statusCode === 404, `Wrong email public_get should return 404, got ${rPubWrong.statusCode}`);
+
+          // Update status -> paid
+          const rPaid = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'update_status',
+              invoice_id: invoiceId,
+              status: 'paid',
+              payment_method: 'bank_transfer',
+              payment_reference: 'QA-BANK-REF-01',
+            },
+          });
+          assert(
+            rPaid.statusCode === 200 &&
+              rPaid.body?.invoice?.status === 'paid' &&
+              Boolean(rPaid.body?.invoice?.paid_at),
+            `update_status failed: ${JSON.stringify(rPaid.body)}`
+          );
+
+          const rList = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'list', search: rCreate.body.invoice.invoice_number },
+          });
+          assert(
+            rList.statusCode === 200 && rList.body?.items?.length >= 1 && rList.body?.summary,
+            `list invoices failed: ${JSON.stringify(rList.body)}`
+          );
+
+          // Verify send_invoice_email strictly obeys kill switch
+          try {
+            await invokeHandler(handlers.notifications, {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'save_anti_abuse_settings', outbound_email_enabled: false },
+            });
+            const rInvMail = await invokeHandler(handlers.notifications, {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'send_invoice_email', invoice_id: invoiceId },
+            });
+            assert(
+              rInvMail.statusCode === 403 && rInvMail.body?.code === 'master_switch_blocked',
+              `send_invoice_email must obey kill switch (403), got ${rInvMail.statusCode}: ${JSON.stringify(rInvMail.body)}`
+            );
+          } finally {
+            await invokeHandler(handlers.notifications, {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'save_anti_abuse_settings', outbound_email_enabled: true },
+            });
+          }
+
+          return `${rCreate.body.invoice.invoice_number} created, public_get verified, status->paid synced, send_invoice_email gated`;
+        } finally {
+          if (invoiceId) {
+            try { await adminClient.from('invoices').delete().eq('id', invoiceId); } catch {}
+          }
+          if (regId) {
+            try { await adminClient.from('event_registrations').delete().eq('id', regId); } catch {}
+          }
+          try { await adminClient.from('contacts').delete().eq('email', qaInvEmail); } catch {}
+        }
+      });
+
+      // 8k. Super-Admin Backup & Restore API (/api/backup-restore)
+      await runCheck('POST /api/backup-restore (export SHA-256 -> validate -> tamper block -> safe scoped restore)', async () => {
+        const rExp = await invokeHandler(handlers['backup-restore'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'export', label: 'QA Automated Verification Snapshot' },
+        });
+        assert(
+          rExp.statusCode === 200 &&
+            rExp.body?.ok === true &&
+            rExp.body?.snapshot?.sha256?.length === 64 &&
+            rExp.body?.snapshot?.tables?.length === 29,
+          `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
+        );
+        cleanupIds.backupId = rExp.body.backup?.id || null;
+
+        const snap = rExp.body.snapshot;
+        // Confirm zero forbidden tables & zero generated search_vector columns exported
+        for (const forbidden of ['user_profiles', 'roles', 'role_permissions', 'payment_providers', 'notification_providers', 'captcha_challenges', 'audit_logs']) {
+          assert(!(forbidden in snap.data), `SECURITY FAILURE: forbidden table ${forbidden} exported!`);
+        }
+        assert(
+          !(snap.data.services?.[0] && 'search_vector' in snap.data.services[0]),
+          'Generated column search_vector should be stripped from backup'
+        );
+
+        const rVal = await invokeHandler(handlers['backup-restore'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'validate', snapshot: snap },
+        });
+        assert(
+          rVal.statusCode === 200 && rVal.body?.valid === true && rVal.body?.integrity_ok === true,
+          `Validate failed: ${JSON.stringify(rVal.body)}`
+        );
+
+        // Tampered snapshot must fail SHA-256 integrity check on restore
+        const tampered = { ...snap, sha256: '0'.repeat(64) };
+        const rTamper = await invokeHandler(handlers['backup-restore'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'restore', snapshot: tampered, confirm_restore: true },
+        });
+        assert(
+          rTamper.statusCode === 400 && rTamper.body?.code === 'integrity_mismatch',
+          `Tampered restore must return 400 integrity_mismatch, got ${rTamper.statusCode}`
+        );
+
+        // Non-destructive scoped idempotent upsert restore on partners_sponsors
+        const rRes = await invokeHandler(handlers['backup-restore'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'restore',
+            snapshot: snap,
+            confirm_restore: true,
+            tables: ['partners_sponsors'],
+          },
+        });
+        assert(
+          rRes.statusCode === 200 && rRes.body?.ok === true && rRes.body?.errors?.length === 0,
+          `Scoped restore failed: ${JSON.stringify(rRes.body)}`
+        );
+
+        return `29 tables (${snap.total_rows} rows) exported, SHA-256 verified, tamper blocked (400), scoped restore ok`;
+      });
+
+      // 8l. First-Party Telemetry (/api/telemetry) + Unified Monitoring & Funnels (/api/monitoring)
+      const qaSession = `qa-sess-${Date.now()}`;
+      const qaVitalPath = `/qa-vital-${Date.now()}`;
+      cleanupIds.telemetrySessionId = qaSession;
+      cleanupIds.telemetryVitalPath = qaVitalPath;
+
+      await runCheck('POST /api/telemetry (analytics event + DNT privacy opt-out + Core Web Vital)', async () => {
+        const rEv = await invokeHandler(handlers.telemetry, {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: {
+            kind: 'event',
+            session_id: qaSession,
+            event_type: 'page_view',
+            path: '/services?utm_source=chatgpt',
+            traffic_source: 'ai_search',
+            referrer_host: 'chatgpt.com',
+            device_type: 'desktop',
+            analytics_consented: true,
+            metadata: { section: 'hero', email: 'should-be-stripped@example.com' },
+          },
+        });
+        assert(rEv.statusCode === 201 && rEv.body?.recorded_events === 1, `Telemetry event failed: ${JSON.stringify(rEv.body)}`);
+
+        // DNT header without explicit consent skips behavioral event cleanly (HTTP 200)
+        const rDnt = await invokeHandler(handlers.telemetry, {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp, dnt: '1' },
+          body: {
+            kind: 'event',
+            session_id: qaSession,
+            event_type: 'cta_click',
+            path: '/services',
+            cta_id: 'dnt-skipped',
+            traffic_source: 'direct',
+          },
+        });
+        assert(
+          rDnt.statusCode === 200 && rDnt.body?.recorded_events === 0 && rDnt.body?.skipped_for_privacy === 1,
+          `DNT opt-out failed: ${JSON.stringify(rDnt.body)}`
+        );
+
+        // Anonymous Core Web Vital beacon
+        const rVital = await invokeHandler(handlers.telemetry, {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: {
+            kind: 'vital',
+            path: qaVitalPath,
+            metric_name: 'LCP',
+            metric_value: 1420.5,
+            device_type: 'desktop',
+            navigation_type: 'navigate',
+          },
+        });
+        assert(rVital.statusCode === 201 && rVital.body?.recorded_vitals === 1, `Web vital failed: ${JSON.stringify(rVital.body)}`);
+
+        return 'page_view (ai_search) + DNT opt-out respected + LCP vital recorded';
+      });
+
+      await runCheck('GET /api/monitoring?range=30d (live DB/Storage + SEO + Vitals + SEO/CTA Funnels)', async () => {
+        const r = await invokeHandler(handlers.monitoring, {
+          method: 'GET',
+          headers: authHeaders,
+          query: { range: '30d' },
+        });
+        assert(r.statusCode === 200 && r.body?.ok === true, `Monitoring failed: ${r.statusCode} ${JSON.stringify(r.body)}`);
+        const d = r.body;
+        assert(
+          d.db_storage?.available === true &&
+            d.db_storage?.total_public_tables === 41 &&
+            d.db_storage?.rls_coverage_pct === 100 &&
+            d.db_storage?.storage?.object_count >= 1,
+          `Unexpected db_storage payload: ${JSON.stringify(d.db_storage)}`
+        );
+        assert(
+          d.seo?.sitemap_url_count >= 50 && d.seo?.ai_discovery?.mcp_tool_count === 9,
+          `Unexpected seo payload: ${JSON.stringify(d.seo)}`
+        );
+        assert(
+          d.performance?.total_samples >= 1 && d.performance?.metrics?.LCP?.p75 !== null,
+          `Unexpected performance payload: ${JSON.stringify(d.performance)}`
+        );
+        assert(
+          d.funnels?.seo_discovery_funnel?.traffic_sources?.length === 6 &&
+            d.funnels?.cta_registration_funnel?.stages?.length === 7,
+          `Unexpected funnels payload: ${JSON.stringify(d.funnels)}`
+        );
+        return `DB=${d.db_storage.database_size_pretty} (${d.db_storage.total_public_tables} tables, 100% RLS), storage=${d.db_storage.storage.object_count} objs, sitemap=${d.seo.sitemap_url_count}, vitals=${d.performance.total_samples}`;
+      });
     }
 
     // 9. Act 843 Cookie Consent & Accessibility Feedback Endpoint
@@ -1632,6 +2037,21 @@ async function main() {
         } catch {}
         try {
           await adminClient.from('captcha_challenges').delete().eq('ip_hash', cleanupIds.rateLimitIpHash);
+        } catch {}
+      }
+      if (cleanupIds.backupId) {
+        try {
+          await adminClient.from('system_backups').delete().eq('id', cleanupIds.backupId);
+        } catch {}
+      }
+      if (cleanupIds.telemetrySessionId) {
+        try {
+          await adminClient.from('analytics_events').delete().eq('session_id', cleanupIds.telemetrySessionId);
+        } catch {}
+      }
+      if (cleanupIds.telemetryVitalPath) {
+        try {
+          await adminClient.from('web_vitals_metrics').delete().eq('path', cleanupIds.telemetryVitalPath);
         } catch {}
       }
     }

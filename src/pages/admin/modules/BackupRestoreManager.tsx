@@ -1,0 +1,853 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  Download,
+  FileCheck2,
+  FileJson,
+  HardDrive,
+  History,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Upload,
+} from 'lucide-react';
+import type { TableRow } from '../../../lib/database.types';
+import { useAdmin } from '../../../components/admin/AdminContext';
+import { ConfirmDialog } from '../../../components/admin/AdminDialog';
+import {
+  AdminEmptyState,
+  AdminKpiCard,
+  AdminKpiGrid,
+  AdminPageHeader,
+  AdminSectionCard,
+  AdminStatusPill,
+} from '../../../components/admin/AdminPrimitives';
+import {
+  callAdminApi,
+  formatDate,
+  formatNumber,
+} from '../../../components/admin/adminUtils';
+
+type BackupRow = TableRow<'system_backups'>;
+
+interface SnapshotEnvelope {
+  schema_version: string;
+  exported_at: string;
+  label?: string;
+  sha256: string;
+  table_counts?: Record<string, number>;
+  total_rows?: number;
+  tables?: string[];
+  data: Record<string, Record<string, unknown>[]>;
+}
+
+interface TableDiffEntry {
+  table: string;
+  incoming_rows: number;
+  current_rows: number;
+  delta: number;
+  present_in_snapshot: boolean;
+}
+
+interface ValidateResponse {
+  ok: boolean;
+  valid: boolean;
+  integrity_ok: boolean;
+  schema_version: string;
+  current_schema_version: string;
+  exported_at: string;
+  label: string | null;
+  sha256: string;
+  expected_sha256: string;
+  total_incoming_rows: number;
+  warnings: string[];
+  ignored_tables: string[];
+  table_diff: TableDiffEntry[];
+}
+
+interface RestoreResultEntry {
+  table: string;
+  rows_restored: number;
+  status: 'ok' | 'skipped' | 'error';
+  error?: string;
+}
+
+interface RestoreReport {
+  ok: boolean;
+  restored_at: string;
+  sha256: string;
+  total_rows_restored: number;
+  restored_tables: number;
+  results: RestoreResultEntry[];
+  errors: { table: string; error: string }[];
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  const b = Number(bytes ?? 0);
+  if (!Number.isFinite(b) || b <= 0) return '0 B';
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function BackupRestoreManager() {
+  const { isSuperAdmin, notify } = useAdmin();
+  const fid = useId();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [schemaVersion, setSchemaVersion] = useState('011');
+  const [allowlistedTables, setAllowlistedTables] = useState<string[]>([]);
+  const [liveTableCounts, setLiveTableCounts] = useState<Record<string, number>>({});
+  const [totalLiveRows, setTotalLiveRows] = useState(0);
+  const [backups, setBackups] = useState<BackupRow[]>([]);
+
+  // Export state
+  const [exportLabel, setExportLabel] = useState('');
+  const [exportNotes, setExportNotes] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [lastExport, setLastExport] = useState<{
+    filename: string;
+    byte_size: number;
+    snapshot: SnapshotEnvelope;
+  } | null>(null);
+
+  // Restore / Dry-run validation state
+  const [uploadedFilename, setUploadedFilename] = useState('');
+  const [uploadedSnapshot, setUploadedSnapshot] = useState<SnapshotEnvelope | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [validation, setValidation] = useState<ValidateResponse | null>(null);
+  const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
+  const [confirmPhrase, setConfirmPhrase] = useState('');
+  const [restoring, setRestoring] = useState(false);
+  const [restoreReport, setRestoreReport] = useState<RestoreReport | null>(null);
+
+  const loadList = useCallback(async () => {
+    if (!isSuperAdmin) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await callAdminApi<
+        Record<string, unknown> & {
+          schema_version?: string;
+          allowlisted_tables?: string[];
+          live_table_counts?: Record<string, number>;
+          total_live_rows?: number;
+          backups?: BackupRow[];
+        }
+      >('/api/backup-restore', { action: 'list', limit: 30 });
+
+      if (!res.ok || !res.data) {
+        notify('error', res.error || 'Unable to load backup history.');
+        return;
+      }
+
+      setSchemaVersion(String(res.data.schema_version ?? '011'));
+      setAllowlistedTables(Array.isArray(res.data.allowlisted_tables) ? res.data.allowlisted_tables : []);
+      setLiveTableCounts((res.data.live_table_counts as Record<string, number>) ?? {});
+      setTotalLiveRows(Number(res.data.total_live_rows ?? 0));
+      setBackups(Array.isArray(res.data.backups) ? (res.data.backups as BackupRow[]) : []);
+    } finally {
+      setLoading(false);
+    }
+  }, [isSuperAdmin, notify]);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  const downloadSnapshotFile = (snapshot: SnapshotEnvelope, filename?: string) => {
+    const stamp = (snapshot.exported_at || new Date().toISOString())
+      .replace(/[:.]/g, '-')
+      .slice(0, 19);
+    const outName = filename || `tsl-snapshot-${stamp}.json`;
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = outName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return outName;
+  };
+
+  const handleExportSnapshot = async () => {
+    if (!isSuperAdmin) {
+      notify('error', 'Only Super Administrators may export database snapshots.');
+      return;
+    }
+    setExporting(true);
+    try {
+      const res = await callAdminApi<
+        Record<string, unknown> & {
+          backup?: BackupRow;
+          byte_size?: number;
+          snapshot?: SnapshotEnvelope;
+        }
+      >('/api/backup-restore', {
+        action: 'export',
+        label: exportLabel.trim() || undefined,
+        notes: exportNotes.trim() || null,
+      });
+
+      if (!res.ok || !res.data?.snapshot) {
+        notify('error', res.error || 'Snapshot export failed.');
+        return;
+      }
+
+      const snapshot = res.data.snapshot;
+      const filename = downloadSnapshotFile(snapshot);
+      setLastExport({
+        filename,
+        byte_size: Number(res.data.byte_size ?? 0),
+        snapshot,
+      });
+      setExportLabel('');
+      setExportNotes('');
+      notify(
+        'success',
+        `Exported ${formatNumber(snapshot.total_rows ?? 0)} rows (${formatBytes(res.data.byte_size)}) with SHA-256 checksum.`
+      );
+      await loadList();
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setParseError(null);
+    setValidation(null);
+    setRestoreReport(null);
+    setUploadedSnapshot(null);
+    setUploadedFilename(file.name);
+
+    try {
+      if (file.size > 15 * 1024 * 1024) {
+        throw new Error('Snapshot exceeds the 15 MB verification ceiling.');
+      }
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as SnapshotEnvelope;
+      if (!parsed || typeof parsed !== 'object' || !parsed.data || !parsed.sha256) {
+        throw new Error(
+          'Invalid snapshot JSON structure. Expected schema_version, exported_at, sha256, and data keys.'
+        );
+      }
+
+      setUploadedSnapshot(parsed);
+      setValidating(true);
+
+      const res = await callAdminApi<Record<string, unknown> & ValidateResponse>(
+        '/api/backup-restore',
+        {
+          action: 'validate',
+          snapshot: parsed,
+        }
+      );
+      setValidating(false);
+
+      if (!res.ok || !res.data) {
+        setParseError(res.error || 'Dry-run validation failed.');
+        notify('error', res.error || 'Dry-run validation failed.');
+        return;
+      }
+
+      const valData = res.data as unknown as ValidateResponse;
+      setValidation(valData);
+      if (valData.integrity_ok) {
+        notify('success', 'SHA-256 cryptographic checksum verified. Review table diff before restoring.');
+      } else {
+        notify('error', 'SHA-256 integrity mismatch detected. Restore is blocked.');
+      }
+    } catch (err) {
+      setValidating(false);
+      const msg = err instanceof Error ? err.message : 'Unable to parse snapshot file.';
+      setParseError(msg);
+      notify('error', msg);
+    } finally {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleExecuteRestore = async () => {
+    if (!isSuperAdmin || !uploadedSnapshot || !validation?.integrity_ok) return;
+    setRestoring(true);
+    try {
+      const res = await callAdminApi<Record<string, unknown> & RestoreReport>(
+        '/api/backup-restore',
+        {
+          action: 'restore',
+          snapshot: uploadedSnapshot,
+          confirm_restore: true,
+        }
+      );
+
+      if (!res.data) {
+        notify('error', res.error || 'Restore request failed.');
+        return;
+      }
+
+      const report = res.data as unknown as RestoreReport;
+      setRestoreReport(report);
+      setRestoreConfirmOpen(false);
+      setConfirmPhrase('');
+
+      if (report.ok) {
+        notify(
+          'success',
+          `Restored ${formatNumber(report.total_rows_restored)} rows across ${report.restored_tables} tables.`
+        );
+      } else {
+        notify(
+          'error',
+          `Restore completed with ${report.errors?.length ?? 0} table error(s). Review report below.`
+        );
+      }
+      await loadList();
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const liveTableEntries = useMemo(() => {
+    return allowlistedTables.map((table) => ({
+      table,
+      rows: liveTableCounts[table] ?? 0,
+    }));
+  }, [allowlistedTables, liveTableCounts]);
+
+  if (!isSuperAdmin) {
+    return (
+      <div className="max-w-xl mx-auto my-12 rounded-2xl border border-slate-200 bg-white p-8 shadow-xs text-center space-y-4">
+        <span className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-red-50 text-red-700 mx-auto">
+          <ShieldAlert className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+        </span>
+        <h1 className="text-lg font-bold text-slate-900">Super Administrator Clearance Required</h1>
+        <p className="text-sm text-slate-600 leading-relaxed">
+          Database snapshot export and verified restore operations are strictly restricted to Super
+          Administrators and verified server-side via JWT role inspection.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <AdminPageHeader
+        breadcrumbs={[
+          { label: 'Admin', to: '/admin' },
+          { label: 'Backup & Restore' },
+        ]}
+        eyebrow="Disaster Recovery & Continuity"
+        title="Enterprise Backup & Verified Restore"
+        description="Export SHA-256 signed JSON snapshots across allowlisted application tables and run dry-run checksum and row-diff validation before executing chunked FK-ordered upserts."
+        badge={<AdminStatusPill label={`Schema v${schemaVersion}`} tone="forest" />}
+        actions={
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadList()}
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-4 h-4 ${loading ? 'motion-safe:animate-spin' : ''}`}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            Refresh Ledger
+          </button>
+        }
+      />
+
+      <AdminKpiGrid columns={4} ariaLabel="Backup and restore summary metrics">
+        <AdminKpiCard
+          label="Protected Tables"
+          value={formatNumber(allowlistedTables.length)}
+          hint="FK-ordered allowlist (auth & secrets excluded)"
+          icon={<Database className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="teal"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Live Application Rows"
+          value={formatNumber(totalLiveRows)}
+          hint="Across all exportable tables"
+          icon={<HardDrive className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="forest"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Recorded Snapshots"
+          value={formatNumber(backups.length)}
+          hint={backups[0] ? `Latest: ${formatDate(backups[0].created_at, true)}` : 'No snapshots yet'}
+          icon={<History className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="sky"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Admin Lockout Protection"
+          value="Enforced"
+          hint="auth.*, roles & API secrets never overwritten"
+          icon={<ShieldCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="emerald"
+        />
+      </AdminKpiGrid>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        {/* LEFT: ONE-CLICK FULL SNAPSHOT EXPORT */}
+        <AdminSectionCard
+          className="xl:col-span-5"
+          title="Export Full Snapshot (.json)"
+          description="Generates a canonical, SHA-256 fingerprinted JSON backup logged in system_backups and audit_logs."
+          icon={<Download className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+        >
+          <div className="space-y-4">
+            <div>
+              <label htmlFor={`${fid}-blabel`} className="block text-xs font-semibold text-slate-700 mb-1">
+                Snapshot Label (Optional)
+              </label>
+              <input
+                id={`${fid}-blabel`}
+                type="text"
+                value={exportLabel}
+                onChange={(e) => setExportLabel(e.target.value)}
+                placeholder="Pre-Summit Milestone Snapshot…"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor={`${fid}-bnotes`} className="block text-xs font-semibold text-slate-700 mb-1">
+                Operator Notes (Optional)
+              </label>
+              <textarea
+                id={`${fid}-bnotes`}
+                rows={2}
+                value={exportNotes}
+                onChange={(e) => setExportNotes(e.target.value)}
+                placeholder="Reason for export or deployment reference…"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => void handleExportSnapshot()}
+              className="w-full inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+            >
+              <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              {exporting ? 'Building & Signing Snapshot…' : 'Export Full Snapshot (.json)'}
+            </button>
+
+            {lastExport && (
+              <div
+                role="status"
+                className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-emerald-950">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700" strokeWidth={1.75} aria-hidden="true" />
+                    Snapshot Signed &amp; Downloaded
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => downloadSnapshotFile(lastExport.snapshot, lastExport.filename)}
+                    className="font-semibold text-[#0C6460] hover:underline"
+                  >
+                    Re-download
+                  </button>
+                </div>
+                <p className="font-mono text-[11px] text-emerald-900 break-all" translate="no">
+                  SHA-256: {lastExport.snapshot.sha256}
+                </p>
+                <div className="flex flex-wrap gap-3 text-emerald-900 tabular-nums">
+                  <span>
+                    <strong>Rows:</strong> {formatNumber(lastExport.snapshot.total_rows ?? 0)}
+                  </span>
+                  <span>
+                    <strong>Size:</strong> {formatBytes(lastExport.byte_size)}
+                  </span>
+                  <span>
+                    <strong>Tables:</strong> {Object.keys(lastExport.snapshot.table_counts ?? {}).length}
+                  </span>
+                </div>
+                {lastExport.snapshot.table_counts && (
+                  <details className="pt-1">
+                    <summary className="cursor-pointer font-semibold text-emerald-950">
+                      View per-table row breakdown
+                    </summary>
+                    <div className="mt-2 grid grid-cols-2 gap-1.5 max-h-48 overflow-y-auto bg-white/80 p-2.5 rounded-lg border border-emerald-200 font-mono text-[11px] tabular-nums">
+                      {Object.entries(lastExport.snapshot.table_counts).map(([tbl, cnt]) => (
+                        <div key={tbl} className="flex items-center justify-between gap-2">
+                          <span className="truncate text-slate-700">{tbl}</span>
+                          <span className="font-bold text-slate-900">{formatNumber(cnt)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+              </div>
+            )}
+
+            {/* Live Table Scope Preview */}
+            <details className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs">
+              <summary className="cursor-pointer font-semibold text-slate-800">
+                Allowlisted Application Tables ({liveTableEntries.length})
+              </summary>
+              <p className="text-[11px] text-slate-600 mt-1.5 mb-2">
+                Excludes <code className="font-mono">auth.*</code>, <code className="font-mono">user_profiles</code>,{' '}
+                <code className="font-mono">roles</code>, <code className="font-mono">role_permissions</code>,{' '}
+                <code className="font-mono">audit_logs</code>, and provider <code className="font-mono">secret_config</code>.
+              </p>
+              <div className="grid grid-cols-2 gap-1.5 max-h-52 overflow-y-auto font-mono text-[11px] tabular-nums">
+                {liveTableEntries.map((item) => (
+                  <div
+                    key={item.table}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-white border border-slate-200"
+                  >
+                    <span className="truncate text-slate-700">{item.table}</span>
+                    <span className="font-bold text-slate-900">{formatNumber(item.rows)}</span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          </div>
+        </AdminSectionCard>
+
+        {/* RIGHT: SAFE RESTORE WITH DRY-RUN VALIDATION */}
+        <AdminSectionCard
+          className="xl:col-span-7"
+          title="Safe Restore with Dry-Run Validation"
+          description="Upload a previously exported .json snapshot to verify its SHA-256 signature and inspect row differences before restoring."
+          icon={<RotateCcw className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+        >
+          <div className="space-y-4">
+            <input
+              ref={fileInputRef}
+              id={`${fid}-upload`}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleFileUpload(e)}
+              className="sr-only"
+            />
+
+            <div className="rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/80 p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-white border border-slate-200 text-[#0C6460] shrink-0">
+                  <FileJson className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-slate-900 truncate">
+                    {uploadedFilename || 'Select a TSL Snapshot (.json)'}
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    Dry-run validation inspects SHA-256 integrity without writing a single database row.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={validating || restoring}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60 shrink-0"
+              >
+                <Upload className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                {validating ? 'Validating…' : 'Upload & Dry-Run Validate'}
+              </button>
+            </div>
+
+            {parseError && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>{parseError}</span>
+              </div>
+            )}
+
+            {validation && (
+              <div className="space-y-4">
+                {/* Integrity Pass/Fail Banner */}
+                <div
+                  role="status"
+                  className={`p-4 rounded-xl border space-y-2 text-xs ${
+                    validation.integrity_ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                      : 'bg-red-50 border-red-200 text-red-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-sm">
+                      {validation.integrity_ok ? (
+                        <FileCheck2 className="w-4 h-4 text-emerald-700" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert className="w-4 h-4 text-red-700" strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                      {validation.integrity_ok
+                        ? 'SHA-256 Integrity Verified — Safe to Restore'
+                        : 'SHA-256 Integrity Check Failed — Restore Blocked'}
+                    </span>
+                    <AdminStatusPill
+                      label={`Schema v${validation.schema_version}`}
+                      tone={
+                        validation.schema_version === validation.current_schema_version
+                          ? 'emerald'
+                          : 'amber'
+                      }
+                    />
+                  </div>
+                  <p className="font-mono text-[11px] break-all" translate="no">
+                    Computed: {validation.sha256}
+                  </p>
+                  {!validation.integrity_ok && (
+                    <p className="font-mono text-[11px] break-all" translate="no">
+                      Expected: {validation.expected_sha256}
+                    </p>
+                  )}
+                  <p className="tabular-nums">
+                    Exported {formatDate(validation.exported_at, true)} ·{' '}
+                    <strong>{formatNumber(validation.total_incoming_rows)}</strong> incoming rows
+                  </p>
+                </div>
+
+                {validation.warnings.length > 0 && (
+                  <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+                    <p className="font-bold">Validation Notices:</p>
+                    <ul className="list-disc list-inside space-y-0.5">
+                      {validation.warnings.map((w) => (
+                        <li key={w}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Side-by-Side Table Diff */}
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                        <th scope="col" className="px-3.5 py-2.5">Table</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">Snapshot Rows</th>
+                        <th scope="col" className="px-3 py-2.5 text-right">Current Live Rows</th>
+                        <th scope="col" className="px-3.5 py-2.5 text-right">Delta</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                      {validation.table_diff.map((row) => (
+                        <tr key={row.table} className="hover:bg-slate-50/80">
+                          <th scope="row" className="px-3.5 py-2 font-mono font-medium text-slate-900">
+                            {row.table}
+                          </th>
+                          <td className="px-3 py-2 text-right font-semibold text-slate-900">
+                            {formatNumber(row.incoming_rows)}
+                          </td>
+                          <td className="px-3 py-2 text-right text-slate-700">
+                            {formatNumber(row.current_rows)}
+                          </td>
+                          <td className="px-3.5 py-2 text-right font-mono font-semibold">
+                            <span
+                              className={
+                                row.delta > 0
+                                  ? 'text-emerald-800'
+                                  : row.delta < 0
+                                    ? 'text-[#B45309]'
+                                    : 'text-slate-500'
+                              }
+                            >
+                              {row.delta > 0 ? `+${formatNumber(row.delta)}` : formatNumber(row.delta)}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={!validation.integrity_ok || restoring}
+                    onClick={() => {
+                      setConfirmPhrase('');
+                      setRestoreConfirmOpen(true);
+                    }}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
+                  >
+                    <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Execute Verified Chunked Restore
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Post-Restore Execution Report */}
+            {restoreReport && (
+              <div
+                role="status"
+                className={`p-4 rounded-xl border space-y-3 text-xs ${
+                  restoreReport.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : 'bg-amber-50 border-amber-200 text-amber-950'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-bold text-sm">
+                    Restore Report ({formatDate(restoreReport.restored_at, true)})
+                  </p>
+                  <AdminStatusPill
+                    label={restoreReport.ok ? 'Completed Cleanly' : `${restoreReport.errors.length} Error(s)`}
+                    tone={restoreReport.ok ? 'emerald' : 'rose'}
+                  />
+                </div>
+                <p className="tabular-nums">
+                  Upserted <strong>{formatNumber(restoreReport.total_rows_restored)}</strong> rows across{' '}
+                  <strong>{restoreReport.restored_tables}</strong> tables.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-56 overflow-y-auto bg-white/90 p-3 rounded-lg border border-slate-200 font-mono text-[11px] tabular-nums">
+                  {restoreReport.results.map((r) => (
+                    <div key={r.table} className="flex items-center justify-between gap-2">
+                      <span className="truncate text-slate-800">{r.table}</span>
+                      <span
+                        className={
+                          r.status === 'error'
+                            ? 'text-red-700 font-bold'
+                            : r.status === 'ok'
+                              ? 'text-emerald-800 font-bold'
+                              : 'text-slate-500'
+                        }
+                      >
+                        {r.status === 'error'
+                          ? 'ERR'
+                          : r.status === 'skipped'
+                            ? '0'
+                            : `${formatNumber(r.rows_restored)} ok`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </AdminSectionCard>
+      </div>
+
+      {/* CHRONOLOGICAL SYSTEM BACKUPS LEDGER */}
+      <AdminSectionCard
+        title={`Snapshot History Ledger (${formatNumber(backups.length)})`}
+        description="Immutable record of exported snapshots, SHA-256 fingerprints, row counts, and restore timestamps."
+        icon={<History className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+        padding="none"
+      >
+        {backups.length === 0 && !loading ? (
+          <AdminEmptyState
+            icon={<Database className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            title="No snapshots recorded yet"
+            description="Export your first full JSON snapshot above to populate the continuity ledger."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                  <th scope="col" className="px-4 py-3">Snapshot Label</th>
+                  <th scope="col" className="px-3 py-3">Schema</th>
+                  <th scope="col" className="px-3 py-3 text-right">Rows</th>
+                  <th scope="col" className="px-3 py-3 text-right">Size</th>
+                  <th scope="col" className="px-3 py-3">SHA-256 Checksum</th>
+                  <th scope="col" className="px-3 py-3">Exported</th>
+                  <th scope="col" className="px-4 py-3">Last Restored</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                {backups.map((row) => (
+                  <tr key={row.id} className="hover:bg-slate-50/80">
+                    <th scope="row" className="px-4 py-3 font-semibold text-slate-900">
+                      <p>{row.label}</p>
+                      {row.notes && (
+                        <p className="text-[11px] font-normal text-slate-600 truncate max-w-xs">
+                          {row.notes}
+                        </p>
+                      )}
+                    </th>
+                    <td className="px-3 py-3">
+                      <AdminStatusPill label={`v${row.schema_version}`} tone="teal" />
+                    </td>
+                    <td className="px-3 py-3 text-right font-semibold text-slate-900">
+                      {formatNumber(row.total_rows)}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-700">
+                      {formatBytes(row.byte_size)}
+                    </td>
+                    <td className="px-3 py-3 font-mono text-[11px] text-slate-700" translate="no">
+                      {row.sha256_hash.slice(0, 16)}…
+                    </td>
+                    <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
+                      {formatDate(row.created_at, true)}
+                    </td>
+                    <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                      {row.restored_at ? (
+                        <AdminStatusPill label={formatDate(row.restored_at, true)} tone="emerald" />
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </AdminSectionCard>
+
+      {/* RESTORE CONFIRMATION DIALOG */}
+      <ConfirmDialog
+        open={restoreConfirmOpen}
+        onClose={() => setRestoreConfirmOpen(false)}
+        onConfirm={handleExecuteRestore}
+        busy={restoring}
+        variant="warning"
+        confirmDisabled={
+          !validation?.integrity_ok || confirmPhrase.trim().toUpperCase() !== 'RESTORE'
+        }
+        title="Confirm Verified Snapshot Restore"
+        message={`Upsert ${formatNumber(validation?.total_incoming_rows ?? 0)} rows across allowlisted tables from "${uploadedFilename}"? Staff accounts, RBAC roles, and provider API secrets remain untouched.`}
+        confirmLabel="Execute Restore"
+      >
+        <div className="space-y-2 pt-1">
+          <label
+            htmlFor={`${fid}-confirm-phrase`}
+            className="block text-xs font-semibold text-slate-700"
+          >
+            Type <code className="font-mono font-bold text-[#92400E]">RESTORE</code> to unlock execution:
+          </label>
+          <input
+            id={`${fid}-confirm-phrase`}
+            type="text"
+            autoComplete="off"
+            value={confirmPhrase}
+            onChange={(e) => setConfirmPhrase(e.target.value)}
+            placeholder="RESTORE"
+            className="w-full min-h-[44px] px-3 py-2 text-sm font-mono uppercase border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
+          />
+        </div>
+      </ConfirmDialog>
+    </div>
+  );
+}

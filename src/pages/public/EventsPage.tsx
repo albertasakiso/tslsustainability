@@ -10,6 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AdCampaignEngine } from '../../components/ads/AdCampaignEngine';
+import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
 import {
   CalendarFeedSubscribeButton,
   CalendarSyncMenu,
@@ -854,6 +855,7 @@ export function EventsPage() {
                                 <>
                                   <Button
                                     variant="primary"
+                                    data-cta={`events_list_register_${ev.slug}`}
                                     onClick={() => openEventRegistration(ev)}
                                     iconRight={
                                       <ArrowRight
@@ -1015,6 +1017,9 @@ export function EventsPage() {
           <AdCampaignEngine placement="inline_banner" />
         </div>
       </Section>
+
+      {/* Live Partners & Event Sponsors Showcase */}
+      <PartnersSponsorsSection mode="events" />
     </>
   );
 }

@@ -131,6 +131,26 @@
   to = "/api/ucp"
   status = 200
 
+[[redirects]]
+  from = "/api/invoices"
+  to = "/api/invoices"
+  status = 200
+
+[[redirects]]
+  from = "/api/backup-restore"
+  to = "/api/backup-restore"
+  status = 200
+
+[[redirects]]
+  from = "/api/telemetry"
+  to = "/api/telemetry"
+  status = 200
+
+[[redirects]]
+  from = "/api/monitoring"
+  to = "/api/monitoring"
+  status = 200
+
 # SPA fallback for all client-side routes
 [[redirects]]
   from = "/*"

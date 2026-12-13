@@ -13,6 +13,7 @@ import {
   LeadershipProfileDialog,
   type LeadershipMember,
 } from '../../components/sections/core/LeadershipProfileDialog';
+import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
 import {
   Badge,
   Button,
@@ -433,7 +434,10 @@ export function AboutPage() {
       </Section>
       ) : null}
 
-      {/* 3. Institutional Partners, Sponsors & Media Partners (optional — hides cleanly if unpublished) */}
+      {/* 3. Live Partners & Sponsors Directory (managed in Admin -> Partners & Sponsors) */}
+      <PartnersSponsorsSection mode="full" id="live-partners" />
+
+      {/* 3b. Institutional Partners, Sponsors & Media Partners (Summit Ecosystem Archive) */}
       {showPartnersSection ? (
       <Section
         id="partners"

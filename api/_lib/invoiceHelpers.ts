@@ -1,0 +1,609 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { asStringRecord, escapeHtml, formatMoney, getAdminSupabase, getSiteUrl } from './supabase';
+
+export interface InvoiceLineItem {
+  description: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+  attendee_name?: string;
+  ticket_code?: string;
+}
+
+export interface InvoiceBankDetails {
+  bank_name?: string;
+  account_name?: string;
+  account_number?: string;
+  branch?: string;
+  swift_code?: string;
+  momo_number?: string;
+  instructions?: string;
+}
+
+export interface InvoiceRecord {
+  id: string;
+  invoice_number: string;
+  registration_id: string | null;
+  event_id: string | null;
+  bill_to_name: string;
+  bill_to_email: string | null;
+  bill_to_phone: string | null;
+  bill_to_organization: string | null;
+  bill_to_address: string | null;
+  bill_to_tin: string | null;
+  currency: string;
+  line_items: InvoiceLineItem[];
+  subtotal: number;
+  discount_total: number;
+  tax_rate: number;
+  tax_amount: number;
+  total_amount: number;
+  amount_paid: number;
+  status: 'draft' | 'issued' | 'paid' | 'partially_paid' | 'overdue' | 'void';
+  payment_method: string | null;
+  payment_reference: string | null;
+  due_date: string | null;
+  issued_at: string;
+  paid_at: string | null;
+  notes: string | null;
+  bank_details: InvoiceBankDetails;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InvoiceEventSummary {
+  id: string;
+  slug: string;
+  title: string;
+  start_date: string | null;
+  end_date: string | null;
+  location_name: string | null;
+  delivery_mode: string | null;
+}
+
+export interface InvoiceSiteSummary {
+  org_name: string;
+  logo_url: string | null;
+  email: string | null;
+  phone: string | null;
+  address: string | null;
+}
+
+const DEFAULT_LOGO_FALLBACK =
+  'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/brand/tsl-logo.webp';
+
+function toNumber(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export function normalizeInvoiceRecord(raw: Record<string, unknown>): InvoiceRecord {
+  const rawItems = Array.isArray(raw.line_items) ? raw.line_items : [];
+  const lineItems: InvoiceLineItem[] = rawItems.map((entry) => {
+    const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    return {
+      description: String(obj.description ?? 'Event Registration'),
+      quantity: Math.max(1, toNumber(obj.quantity, 1)),
+      unit_price: toNumber(obj.unit_price, 0),
+      total: toNumber(obj.total, 0),
+      ...(obj.attendee_name ? { attendee_name: String(obj.attendee_name) } : {}),
+      ...(obj.ticket_code ? { ticket_code: String(obj.ticket_code) } : {}),
+    };
+  });
+
+  const rawBank =
+    raw.bank_details && typeof raw.bank_details === 'object' && !Array.isArray(raw.bank_details)
+      ? (raw.bank_details as Record<string, unknown>)
+      : {};
+
+  const bankDetails: InvoiceBankDetails = {
+    ...(rawBank.bank_name ? { bank_name: String(rawBank.bank_name) } : {}),
+    ...(rawBank.account_name ? { account_name: String(rawBank.account_name) } : {}),
+    ...(rawBank.account_number ? { account_number: String(rawBank.account_number) } : {}),
+    ...(rawBank.branch ? { branch: String(rawBank.branch) } : {}),
+    ...(rawBank.swift_code ? { swift_code: String(rawBank.swift_code) } : {}),
+    ...(rawBank.momo_number ? { momo_number: String(rawBank.momo_number) } : {}),
+    ...(rawBank.instructions ? { instructions: String(rawBank.instructions) } : {}),
+  };
+
+  return {
+    id: String(raw.id),
+    invoice_number: String(raw.invoice_number ?? ''),
+    registration_id: raw.registration_id ? String(raw.registration_id) : null,
+    event_id: raw.event_id ? String(raw.event_id) : null,
+    bill_to_name: String(raw.bill_to_name ?? ''),
+    bill_to_email: raw.bill_to_email ? String(raw.bill_to_email) : null,
+    bill_to_phone: raw.bill_to_phone ? String(raw.bill_to_phone) : null,
+    bill_to_organization: raw.bill_to_organization ? String(raw.bill_to_organization) : null,
+    bill_to_address: raw.bill_to_address ? String(raw.bill_to_address) : null,
+    bill_to_tin: raw.bill_to_tin ? String(raw.bill_to_tin) : null,
+    currency: String(raw.currency ?? 'GHS').toUpperCase(),
+    line_items: lineItems,
+    subtotal: toNumber(raw.subtotal, 0),
+    discount_total: toNumber(raw.discount_total, 0),
+    tax_rate: toNumber(raw.tax_rate, 0),
+    tax_amount: toNumber(raw.tax_amount, 0),
+    total_amount: toNumber(raw.total_amount, 0),
+    amount_paid: toNumber(raw.amount_paid, 0),
+    status: (String(raw.status ?? 'issued') as InvoiceRecord['status']),
+    payment_method: raw.payment_method ? String(raw.payment_method) : null,
+    payment_reference: raw.payment_reference ? String(raw.payment_reference) : null,
+    due_date: raw.due_date ? String(raw.due_date) : null,
+    issued_at: String(raw.issued_at ?? new Date().toISOString()),
+    paid_at: raw.paid_at ? String(raw.paid_at) : null,
+    notes: raw.notes ? String(raw.notes) : null,
+    bank_details: bankDetails,
+    created_by: raw.created_by ? String(raw.created_by) : null,
+    created_at: String(raw.created_at ?? new Date().toISOString()),
+    updated_at: String(raw.updated_at ?? new Date().toISOString()),
+  };
+}
+
+export async function loadBankSettlementDetails(): Promise<InvoiceBankDetails> {
+  const supabase = getAdminSupabase();
+  const { data: provider } = await supabase
+    .from('payment_providers')
+    .select('public_config')
+    .eq('provider_key', 'bank_transfer')
+    .maybeSingle();
+
+  const pub = asStringRecord(provider?.public_config);
+  const details: InvoiceBankDetails = {};
+  if (pub.bank_name) details.bank_name = pub.bank_name;
+  if (pub.account_name) details.account_name = pub.account_name;
+  if (pub.account_number) details.account_number = pub.account_number;
+  if (pub.branch) details.branch = pub.branch;
+  if (pub.swift_code) details.swift_code = pub.swift_code;
+  if (pub.momo_number) {
+    details.momo_number = pub.momo_number;
+    (details as Record<string, unknown>).mobile_money = pub.momo_number;
+  }
+  if (pub.instructions) details.instructions = pub.instructions;
+  return details;
+}
+
+export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
+  const supabase = getAdminSupabase();
+  const { data } = await supabase
+    .from('site_settings')
+    .select('org_name, logo_url, primary_email, support_phone, address')
+    .eq('singleton_key', 'default')
+    .maybeSingle();
+
+  return {
+    org_name: data?.org_name || 'TSL Sustainability & TSL Academy',
+    logo_url: data?.logo_url || DEFAULT_LOGO_FALLBACK,
+    email: data?.primary_email || 'info@tslsustainability.com',
+    phone: data?.support_phone || '+233 30 290 0000',
+    address: data?.address || 'Accra, Ghana',
+  };
+}
+
+/**
+ * Idempotently retrieves or creates a persisted `public.invoices` record for an
+ * `event_registrations.id`, computing itemized delegate rows, early-bird/group discounts,
+ * and TSL bank settlement details.
+ */
+export async function ensureInvoiceForRegistration(
+  registrationId: string,
+  options: {
+    createdBy?: string | null;
+    dueDate?: string | null;
+    notes?: string | null;
+    billToTin?: string | null;
+    billToAddress?: string | null;
+  } = {}
+): Promise<{
+  invoice: InvoiceRecord;
+  created: boolean;
+  event: InvoiceEventSummary | null;
+}> {
+  const supabase = getAdminSupabase();
+  const untyped = supabase as unknown as SupabaseClient;
+
+  const { data: reg, error: regErr } = await supabase
+    .from('event_registrations')
+    .select(
+      '*, events(id, slug, title, start_date, end_date, location_name, delivery_mode)'
+    )
+    .eq('id', registrationId)
+    .maybeSingle();
+
+  if (regErr || !reg) {
+    throw new Error('Registration not found.');
+  }
+
+  const rawEv = Array.isArray(reg.events) ? reg.events[0] : reg.events;
+  let eventPaymentInstructions: string | null = null;
+  if (reg.event_id) {
+    const { data: evPay } = await untyped
+      .from('events')
+      .select('payment_instructions')
+      .eq('id', reg.event_id)
+      .maybeSingle();
+    if (evPay && typeof (evPay as { payment_instructions?: unknown }).payment_instructions === 'string') {
+      eventPaymentInstructions = (evPay as { payment_instructions: string }).payment_instructions;
+    }
+  }
+  const event: InvoiceEventSummary | null = rawEv
+    ? {
+        id: rawEv.id,
+        slug: rawEv.slug,
+        title: rawEv.title,
+        start_date: rawEv.start_date,
+        end_date: rawEv.end_date,
+        location_name: rawEv.location_name,
+        delivery_mode: rawEv.delivery_mode,
+      }
+    : null;
+
+  // Check if an invoice already exists for this registration
+  const { data: existing } = await untyped
+    .from('invoices')
+    .select('*')
+    .eq('registration_id', registrationId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (existing) {
+    const normalized = normalizeInvoiceRecord(existing as Record<string, unknown>);
+    const patch: Record<string, unknown> = {};
+
+    // Keep invoice status synchronized when registration was settled online/waived
+    if (
+      (reg.payment_status === 'paid' || reg.payment_status === 'waived') &&
+      normalized.status !== 'paid' &&
+      normalized.status !== 'void'
+    ) {
+      patch.status = 'paid';
+      patch.amount_paid = normalized.total_amount;
+      patch.paid_at = normalized.paid_at || new Date().toISOString();
+      if (reg.payment_provider) patch.payment_method = reg.payment_provider;
+    }
+    if (options.dueDate !== undefined && options.dueDate !== null) patch.due_date = options.dueDate;
+    if (options.notes !== undefined && options.notes !== null) patch.notes = options.notes;
+    if (options.billToTin !== undefined && options.billToTin !== null) {
+      patch.bill_to_tin = options.billToTin;
+    }
+    if (options.billToAddress !== undefined && options.billToAddress !== null) {
+      patch.bill_to_address = options.billToAddress;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      const { data: synced, error: syncErr } = await untyped
+        .from('invoices')
+        .update(patch)
+        .eq('id', normalized.id)
+        .select('*')
+        .single();
+      if (!syncErr && synced) {
+        return {
+          invoice: normalizeInvoiceRecord(synced as Record<string, unknown>),
+          created: false,
+          event,
+        };
+      }
+    }
+
+    return { invoice: normalized, created: false, event };
+  }
+
+  const [{ data: attendees }, bankDetails, { data: latestTx }] = await Promise.all([
+    supabase
+      .from('registration_attendees')
+      .select('full_name, email, ticket_qr_code')
+      .eq('registration_id', registrationId)
+      .order('created_at', { ascending: true }),
+    loadBankSettlementDetails(),
+    supabase
+      .from('payment_transactions')
+      .select('external_reference, provider_key, status')
+      .eq('registration_id', registrationId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+  ]);
+
+  let invoiceNumber = '';
+  const { data: genNum } = await untyped.rpc('generate_invoice_number');
+  if (typeof genNum === 'string' && genNum.trim()) {
+    invoiceNumber = genNum.trim();
+  } else if (reg.invoice_number && reg.invoice_number.trim()) {
+    invoiceNumber = reg.invoice_number.trim();
+  } else {
+    const year = new Date().getUTCFullYear();
+    invoiceNumber = `INV-TSL-${year}-${String(Date.now()).slice(-4)}`;
+  }
+
+  const eventTitle = event?.title || 'TSL Academy Executive Programme';
+  const unitPrice = toNumber(reg.unit_price, 0);
+  const participantCount = Math.max(1, toNumber(reg.participant_count, 1));
+  const subtotal = Number((unitPrice * participantCount).toFixed(2));
+  const discountTotal = toNumber(reg.discount_amount, 0);
+  const totalAmount = toNumber(reg.total_amount, Math.max(0, subtotal - discountTotal));
+
+  const attendeeRows = attendees ?? [];
+  const lineItems: InvoiceLineItem[] =
+    attendeeRows.length > 0
+      ? attendeeRows.map((a) => ({
+          description: `${eventTitle} — Delegate Registration (${a.full_name})`,
+          quantity: 1,
+          unit_price: unitPrice,
+          total: unitPrice,
+          attendee_name: a.full_name,
+          ticket_code: a.ticket_qr_code,
+        }))
+      : [
+          {
+            description: `${eventTitle} — ${participantCount} Delegate Seat(s)`,
+            quantity: participantCount,
+            unit_price: unitPrice,
+            total: subtotal,
+          },
+        ];
+
+  const isPaidOrWaived = reg.payment_status === 'paid' || reg.payment_status === 'waived';
+  const isVoid = reg.status === 'cancelled' || reg.payment_status === 'refunded';
+  const status: InvoiceRecord['status'] = isVoid
+    ? 'void'
+    : isPaidOrWaived
+      ? 'paid'
+      : 'issued';
+
+  const defaultDue = (() => {
+    if (options.dueDate) return options.dueDate;
+    const base = event?.start_date ? new Date(event.start_date) : new Date(Date.now() + 7 * 86400e3);
+    if (Number.isNaN(base.getTime()) || base.getTime() < Date.now()) {
+      return new Date(Date.now() + 7 * 86400e3).toISOString().slice(0, 10);
+    }
+    return base.toISOString().slice(0, 10);
+  })();
+
+  const eventNotes =
+    options.notes ??
+    eventPaymentInstructions ??
+    (discountTotal > 0
+      ? `Includes applicable early-bird / institutional group discount of ${formatMoney(discountTotal, reg.currency)}.`
+      : null);
+
+  const insertPayload = {
+    invoice_number: invoiceNumber,
+    registration_id: reg.id,
+    event_id: reg.event_id,
+    bill_to_name: reg.primary_contact_name,
+    bill_to_email: reg.primary_contact_email,
+    bill_to_phone: reg.primary_contact_phone,
+    bill_to_organization: reg.organization,
+    bill_to_address: options.billToAddress ?? null,
+    bill_to_tin: options.billToTin ?? null,
+    currency: (reg.currency || 'GHS').toUpperCase(),
+    line_items: lineItems,
+    subtotal,
+    discount_total: discountTotal,
+    tax_rate: 0,
+    tax_amount: 0,
+    total_amount: totalAmount,
+    amount_paid: isPaidOrWaived ? totalAmount : 0,
+    status,
+    payment_method: reg.payment_provider || latestTx?.provider_key || null,
+    payment_reference: latestTx?.external_reference || reg.registration_code,
+    due_date: defaultDue,
+    issued_at: reg.created_at || new Date().toISOString(),
+    paid_at: isPaidOrWaived ? new Date().toISOString() : null,
+    notes: eventNotes,
+    bank_details: bankDetails,
+    created_by: options.createdBy ?? null,
+  };
+
+  const { data: inserted, error: insErr } = await untyped
+    .from('invoices')
+    .insert(insertPayload)
+    .select('*')
+    .single();
+
+  if (insErr || !inserted) {
+    throw new Error(insErr?.message || 'Unable to generate invoice record.');
+  }
+
+  // Keep event_registrations.invoice_number aligned when blank or non-standard
+  if (!reg.invoice_number || !reg.invoice_number.startsWith('INV-TSL-')) {
+    await supabase
+      .from('event_registrations')
+      .update({ invoice_number: invoiceNumber })
+      .eq('id', reg.id);
+  }
+
+  return {
+    invoice: normalizeInvoiceRecord(inserted as Record<string, unknown>),
+    created: true,
+    event,
+  };
+}
+
+export function renderPremiumInvoiceHtml(options: {
+  invoice: InvoiceRecord;
+  event: InvoiceEventSummary | null;
+  site: InvoiceSiteSummary;
+  introHtml?: string;
+  siteUrl?: string;
+}): string {
+  const { invoice, event, site } = options;
+  const siteUrl = options.siteUrl || getSiteUrl();
+  const balanceDue = Math.max(0, invoice.total_amount - invoice.amount_paid);
+  const statusMap: Record<
+    InvoiceRecord['status'],
+    { label: string; bg: string; color: string; border: string }
+  > = {
+    paid: { label: 'PAID', bg: '#ECFDF5', color: '#065F46', border: '#A7F3D0' },
+    issued: { label: 'PROFORMA — PAYMENT DUE', bg: '#FFFBEB', color: '#92400E', border: '#FDE68A' },
+    partially_paid: { label: 'PARTIALLY PAID', bg: '#EFF6FF', color: '#1E40AF', border: '#BFDBFE' },
+    overdue: { label: 'OVERDUE', bg: '#FEF2F2', color: '#991B1B', border: '#FECACA' },
+    void: { label: 'VOID', bg: '#F1F5F9', color: '#475569', border: '#CBD5E1' },
+    draft: { label: 'DRAFT', bg: '#F8FAFC', color: '#334155', border: '#CBD5E1' },
+  };
+  const badge = statusMap[invoice.status] || statusMap.issued;
+  const issuedDate = new Date(invoice.issued_at).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Africa/Accra',
+  });
+
+  const rowsHtml = invoice.line_items
+    .map(
+      (item, idx) => `
+      <tr style="border-bottom:1px solid #E2E8F0;background:${idx % 2 === 1 ? '#F8FAFC' : '#FFFFFF'}">
+        <td style="padding:10px 12px;font-size:13px;color:#0F172A">
+          <strong>${escapeHtml(item.description)}</strong>
+          ${item.ticket_code ? `<div style="font-size:11px;color:#64748B;margin-top:2px">Ticket Ref: ${escapeHtml(item.ticket_code)}</div>` : ''}
+        </td>
+        <td style="padding:10px 12px;font-size:13px;color:#334155;text-align:center">${item.quantity}</td>
+        <td style="padding:10px 12px;font-size:13px;color:#334155;text-align:right">${escapeHtml(formatMoney(item.unit_price, invoice.currency))}</td>
+        <td style="padding:10px 12px;font-size:13px;color:#0F172A;font-weight:600;text-align:right">${escapeHtml(formatMoney(item.total, invoice.currency))}</td>
+      </tr>`
+    )
+    .join('');
+
+  const bank = invoice.bank_details || {};
+  const hasBank = Boolean(
+    bank.bank_name || bank.account_number || bank.account_name || bank.momo_number
+  );
+  const bankBlock =
+    invoice.status !== 'paid' && hasBank
+      ? `
+      <div style="margin-top:20px;padding:16px;background:#F3F6F4;border:1px solid #D1DDD6;border-radius:8px">
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#0C6460;margin-bottom:8px">Bank Transfer &amp; Settlement Details</div>
+        <table style="width:100%;border-collapse:collapse;font-size:13px;color:#1E293B">
+          ${bank.bank_name ? `<tr><td style="padding:3px 0;color:#475569;width:36%">Bank Name</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.bank_name)}</td></tr>` : ''}
+          ${bank.account_name ? `<tr><td style="padding:3px 0;color:#475569">Account Name</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.account_name)}</td></tr>` : ''}
+          ${bank.account_number ? `<tr><td style="padding:3px 0;color:#475569">Account Number</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.account_number)}</td></tr>` : ''}
+          ${bank.branch ? `<tr><td style="padding:3px 0;color:#475569">Branch</td><td style="padding:3px 0">${escapeHtml(bank.branch)}</td></tr>` : ''}
+          ${bank.swift_code ? `<tr><td style="padding:3px 0;color:#475569">SWIFT / BIC</td><td style="padding:3px 0">${escapeHtml(bank.swift_code)}</td></tr>` : ''}
+          ${bank.momo_number ? `<tr><td style="padding:3px 0;color:#475569">Mobile Money</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.momo_number)}</td></tr>` : ''}
+          <tr><td style="padding:3px 0;color:#475569">Payment Reference</td><td style="padding:3px 0;font-weight:700;color:#0C6460">${escapeHtml(invoice.invoice_number)}</td></tr>
+        </table>
+        ${bank.instructions ? `<p style="margin:8px 0 0;font-size:12px;color:#475569">${escapeHtml(bank.instructions)}</p>` : ''}
+      </div>`
+      : '';
+
+  return `
+  <div style="font-family:Inter,Arial,sans-serif;max-width:680px;margin:0 auto;color:#0F172A;line-height:1.55;background:#FFFFFF;border:1px solid #DDE5E1;border-radius:10px;overflow:hidden">
+    <div style="background:#0C6460;color:#FFFFFF;padding:24px 28px">
+      <table style="width:100%;border-collapse:collapse">
+        <tr>
+          <td style="vertical-align:middle">
+            ${site.logo_url ? `<img src="${escapeHtml(site.logo_url)}" alt="${escapeHtml(site.org_name)}" style="height:36px;background:#FFFFFF;padding:4px 8px;border-radius:6px;display:inline-block;vertical-align:middle;margin-right:12px" />` : ''}
+            <span style="font-size:18px;font-weight:700;vertical-align:middle">${escapeHtml(site.org_name)}</span>
+          </td>
+          <td style="text-align:right;vertical-align:middle">
+            <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#A7F3D0">Official Invoice</div>
+            <div style="font-size:18px;font-weight:700;margin-top:2px">${escapeHtml(invoice.invoice_number)}</div>
+          </td>
+        </tr>
+      </table>
+    </div>
+
+    <div style="padding:24px 28px">
+      ${options.introHtml ? `<div style="margin-bottom:18px;font-size:14px;color:#334155">${options.introHtml}</div>` : ''}
+
+      <table style="width:100%;border-collapse:collapse;margin-bottom:20px">
+        <tr>
+          <td style="vertical-align:top;width:55%">
+            <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#64748B;margin-bottom:4px">Billed To</div>
+            <div style="font-size:15px;font-weight:700;color:#0F172A">${escapeHtml(invoice.bill_to_name)}</div>
+            ${invoice.bill_to_organization ? `<div style="font-size:13px;color:#334155">${escapeHtml(invoice.bill_to_organization)}</div>` : ''}
+            ${invoice.bill_to_email ? `<div style="font-size:13px;color:#475569">${escapeHtml(invoice.bill_to_email)}</div>` : ''}
+            ${invoice.bill_to_phone ? `<div style="font-size:13px;color:#475569">${escapeHtml(invoice.bill_to_phone)}</div>` : ''}
+            ${invoice.bill_to_tin ? `<div style="font-size:12px;color:#64748B;margin-top:3px">TIN: ${escapeHtml(invoice.bill_to_tin)}</div>` : ''}
+          </td>
+          <td style="vertical-align:top;text-align:right;width:45%">
+            <span style="display:inline-block;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.05em;background:${badge.bg};color:${badge.color};border:1px solid ${badge.border}">${badge.label}</span>
+            <div style="font-size:12px;color:#475569;margin-top:10px">Issued: <strong>${escapeHtml(issuedDate)}</strong></div>
+            ${invoice.due_date ? `<div style="font-size:12px;color:#475569;margin-top:2px">Due Date: <strong>${escapeHtml(invoice.due_date)}</strong></div>` : ''}
+            ${invoice.payment_reference ? `<div style="font-size:12px;color:#475569;margin-top:2px">Ref: <strong>${escapeHtml(invoice.payment_reference)}</strong></div>` : ''}
+          </td>
+        </tr>
+      </table>
+
+      ${event ? `<div style="padding:10px 14px;background:#F8FAFC;border-left:3px solid #0C6460;margin-bottom:18px;font-size:13px;color:#1E293B"><strong>Programme / Event:</strong> ${escapeHtml(event.title)}${event.location_name ? ` · ${escapeHtml(event.location_name)}` : ''}</div>` : ''}
+
+      <table style="width:100%;border-collapse:collapse;border:1px solid #E2E8F0;border-radius:6px;overflow:hidden">
+        <thead>
+          <tr style="background:#F1F5F9;border-bottom:1px solid #CBD5E1">
+            <th style="padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#475569;text-align:left">Description</th>
+            <th style="padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#475569;text-align:center">Qty</th>
+            <th style="padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#475569;text-align:right">Unit Price</th>
+            <th style="padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#475569;text-align:right">Amount</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+
+      <table style="width:100%;border-collapse:collapse;margin-top:14px">
+        <tr>
+          <td style="width:55%"></td>
+          <td style="width:45%">
+            <table style="width:100%;border-collapse:collapse;font-size:13px">
+              <tr><td style="padding:4px 0;color:#475569">Subtotal</td><td style="padding:4px 0;text-align:right">${escapeHtml(formatMoney(invoice.subtotal, invoice.currency))}</td></tr>
+              ${invoice.discount_total > 0 ? `<tr><td style="padding:4px 0;color:#065F46">Group / Early-Bird Discount</td><td style="padding:4px 0;text-align:right;color:#065F46">-${escapeHtml(formatMoney(invoice.discount_total, invoice.currency))}</td></tr>` : ''}
+              ${invoice.tax_amount > 0 ? `<tr><td style="padding:4px 0;color:#475569">Tax (${invoice.tax_rate}%)</td><td style="padding:4px 0;text-align:right">${escapeHtml(formatMoney(invoice.tax_amount, invoice.currency))}</td></tr>` : ''}
+              <tr style="border-top:2px solid #0C6460"><td style="padding:8px 0 4px;font-weight:700;font-size:15px">Total Amount</td><td style="padding:8px 0 4px;text-align:right;font-weight:700;font-size:15px;color:#0C6460">${escapeHtml(formatMoney(invoice.total_amount, invoice.currency))}</td></tr>
+              <tr><td style="padding:3px 0;color:#475569">Amount Paid</td><td style="padding:3px 0;text-align:right">${escapeHtml(formatMoney(invoice.amount_paid, invoice.currency))}</td></tr>
+              <tr><td style="padding:3px 0;font-weight:700">Balance Due</td><td style="padding:3px 0;text-align:right;font-weight:700">${escapeHtml(formatMoney(balanceDue, invoice.currency))}</td></tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+
+      ${bankBlock}
+
+      ${invoice.notes ? `<p style="margin-top:16px;font-size:12px;color:#475569"><strong>Notes:</strong> ${escapeHtml(invoice.notes)}</p>` : ''}
+
+      <div style="margin-top:24px;padding-top:14px;border-top:1px solid #E2E8F0;font-size:12px;color:#64748B">
+        <strong>${escapeHtml(site.org_name)}</strong>${site.address ? ` · ${escapeHtml(site.address)}` : ''}${site.email ? ` · ${escapeHtml(site.email)}` : ''}${site.phone ? ` · ${escapeHtml(site.phone)}` : ''}<br/>
+        <a href="${escapeHtml(siteUrl)}" style="color:#0C6460;text-decoration:none">${escapeHtml(siteUrl)}</a>
+      </div>
+    </div>
+  </div>`;
+}
+
+export function renderPremiumInvoiceText(options: {
+  invoice: InvoiceRecord;
+  event: InvoiceEventSummary | null;
+  site: InvoiceSiteSummary;
+  siteUrl?: string;
+}): string {
+  const { invoice, event, site } = options;
+  const siteUrl = options.siteUrl || getSiteUrl();
+  const balanceDue = Math.max(0, invoice.total_amount - invoice.amount_paid);
+  const lines = [
+    `${site.org_name} — Official Invoice ${invoice.invoice_number}`,
+    `Status: ${invoice.status.toUpperCase()}`,
+    `Billed To: ${invoice.bill_to_name}${invoice.bill_to_organization ? ` (${invoice.bill_to_organization})` : ''}`,
+    event ? `Programme / Event: ${event.title}` : '',
+    invoice.due_date ? `Due Date: ${invoice.due_date}` : '',
+    '',
+    'Itemized Breakdown:',
+    ...invoice.line_items.map(
+      (i) =>
+        `- ${i.description} x${i.quantity} @ ${formatMoney(i.unit_price, invoice.currency)} = ${formatMoney(i.total, invoice.currency)}`
+    ),
+    '',
+    `Subtotal: ${formatMoney(invoice.subtotal, invoice.currency)}`,
+    invoice.discount_total > 0
+      ? `Discount: -${formatMoney(invoice.discount_total, invoice.currency)}`
+      : '',
+    invoice.tax_amount > 0
+      ? `Tax (${invoice.tax_rate}%): ${formatMoney(invoice.tax_amount, invoice.currency)}`
+      : '',
+    `Total Amount: ${formatMoney(invoice.total_amount, invoice.currency)}`,
+    `Amount Paid: ${formatMoney(invoice.amount_paid, invoice.currency)}`,
+    `Balance Due: ${formatMoney(balanceDue, invoice.currency)}`,
+    invoice.payment_reference ? `Payment Reference: ${invoice.payment_reference}` : '',
+    '',
+    `${site.org_name} | ${site.email || 'info@tslsustainability.com'} | ${siteUrl}`,
+  ];
+  return lines.filter(Boolean).join('\n');
+}

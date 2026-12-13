@@ -465,9 +465,10 @@ export type ParseBodyResult<T> =
 
 export function parseBody<T>(
   req: VercelRequest,
-  schema: z.ZodType<T>
+  schema: z.ZodType<T>,
+  maxBytes = MAX_JSON_BODY_BYTES
 ): ParseBodyResult<T> {
-  const sizeCheck = assertBodyWithinLimit(req);
+  const sizeCheck = assertBodyWithinLimit(req, maxBytes);
   if (!sizeCheck.ok) {
     return {
       ok: false,

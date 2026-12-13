@@ -20,6 +20,7 @@ export type NewsArticleRow = TableRow<'news_articles'>;
 export type GalleryAlbumRow = TableRow<'gallery_albums'>;
 export type GalleryMediaRow = TableRow<'gallery_media'>;
 export type CareerOpeningRow = TableRow<'career_openings'>;
+export type PartnerSponsorRow = TableRow<'partners_sponsors'>;
 
 export interface NavItemConfig {
   label: string;
@@ -116,6 +117,7 @@ interface CmsContextValue {
   albums: GalleryAlbumRow[];
   media: GalleryMediaRow[];
   careers: CareerOpeningRow[];
+  partnersSponsors: PartnerSponsorRow[];
   loading: boolean;
   /** True once live CMS sections have finished their initial fetch from Supabase. */
   cmsReady: boolean;
@@ -154,6 +156,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   const [albums, setAlbums] = useState<GalleryAlbumRow[]>([]);
   const [media, setMedia] = useState<GalleryMediaRow[]>([]);
   const [careers, setCareers] = useState<CareerOpeningRow[]>([]);
+  const [partnersSponsors, setPartnersSponsors] = useState<PartnerSponsorRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [sectionsFetched, setSectionsFetched] = useState<boolean>(false);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
@@ -265,6 +268,17 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     if (data) setCareers(data);
   }, []);
 
+  const fetchPartnersSponsors = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('partners_sponsors')
+      .select('*')
+      .eq('is_published', true)
+      .order('display_order', { ascending: true })
+      .order('name', { ascending: true });
+    if (data) setPartnersSponsors(data);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     if (!isSupabaseConfigured) {
       setLoading(false);
@@ -281,6 +295,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
         fetchArticles(),
         fetchGallery(),
         fetchCareers(),
+        fetchPartnersSponsors(),
       ]);
       setLastUpdatedAt(new Date().toISOString());
     } catch {
@@ -298,6 +313,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchArticles,
     fetchGallery,
     fetchCareers,
+    fetchPartnersSponsors,
   ]);
 
   useEffect(() => {
@@ -359,6 +375,9 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
             case 'career_openings':
               void fetchCareers();
               break;
+            case 'partners_sponsors':
+              void fetchPartnersSponsors();
+              break;
             default:
               break;
           }
@@ -399,6 +418,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchArticles,
     fetchGallery,
     fetchCareers,
+    fetchPartnersSponsors,
   ]);
 
   const cmsReady = !loading && sectionsFetched;
@@ -552,6 +572,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       albums,
       media,
       careers,
+      partnersSponsors,
       loading,
       cmsReady,
       realtimeConnected,
@@ -581,6 +602,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       albums,
       media,
       careers,
+      partnersSponsors,
       loading,
       cmsReady,
       realtimeConnected,

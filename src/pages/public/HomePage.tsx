@@ -13,6 +13,7 @@ import { HomeEventsSection } from '../../components/sections/core/HomeEventsSect
 import { HomeInsightsSection } from '../../components/sections/core/HomeInsightsSection';
 import { HomeRegulatoryTeaser } from '../../components/sections/core/HomeRegulatoryTeaser';
 import { HomeSummitSection } from '../../components/sections/core/HomeSummitSection';
+import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
 import {
   Badge,
   Button,
@@ -36,6 +37,7 @@ import { resolveCmsCta } from '../../lib/cmsSafety';
 import { asRecordArray, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
+import { trackFunnelEvent } from '../../lib/telemetry';
 
 const FALLBACK_HERO_FACTS = [
   { label: 'Accreditation', value: 'ISSB Training Partner' },
@@ -202,6 +204,10 @@ export function HomePage() {
         return;
       }
       setNlStatus('success');
+      trackFunnelEvent('form_submit', {
+        ctaId: 'home_newsletter_subscribe',
+        ctaLabel: 'Technical Memos Subscription',
+      });
       setNlMessage(
         'Subscribed. You will receive TSL Sustainability technical memos, ICAG IFRS S1 and S2 briefings, and TSL Academy cohort notices.'
       );
@@ -269,6 +275,7 @@ export function HomePage() {
                     <ButtonLink
                       to={heroPrimaryCta.url}
                       external={heroPrimaryCta.external}
+                      data-cta="home_hero_primary"
                       variant="inverse"
                       size="lg"
                       iconRight={
@@ -283,6 +290,7 @@ export function HomePage() {
                     <ButtonLink
                       to={heroSecondaryCta.url}
                       external={heroSecondaryCta.external}
+                      data-cta="home_hero_secondary"
                       variant="ghost"
                       size="lg"
                       className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
@@ -331,6 +339,7 @@ export function HomePage() {
                   </span>
                   <Link
                     to="/verify"
+                    data-cta="home_hero_verify_certificate"
                     className="inline-flex min-h-11 items-center px-1 font-semibold text-amber-200 underline-offset-4 transition-colors hover:text-white hover:underline"
                   >
                     Verify Certificate
@@ -344,8 +353,8 @@ export function HomePage() {
         </Container>
       </section>
 
-      {/* 2. Restrained Institutional Partners & Summit Sponsors Band */}
-      {showPartnersBand ? <HomeCredibilityBand partnersSection={partnersSection} /> : null}
+      {/* 2. Live Strategic Partners & Sponsors Showcase (DB-driven via partners_sponsors) */}
+      <PartnersSponsorsSection mode="home" />
 
       {/* 3. Advisory Services Overview */}
       <Section tone="plain" padding="md" container="default">
@@ -459,6 +468,9 @@ export function HomePage() {
       {/* 6. 2025 Africa Global ESG Summit Story & Gallery Mosaic */}
       {showSummitSection ? <HomeSummitSection summit={summit} photos={galleryPreview} /> : null}
 
+      {/* 6b. 2025 Africa Global ESG Summit Institutional Partners & Convening Sponsors */}
+      {showPartnersBand ? <HomeCredibilityBand partnersSection={partnersSection} /> : null}
+
       {/* 7. Regulatory Timeline Teaser (ICAG 2027 / 2028) */}
       {showRoadmapSection ? <HomeRegulatoryTeaser roadmap={roadmapSection} /> : null}
 
@@ -549,6 +561,7 @@ export function HomePage() {
                   <ButtonLink
                     to={finalCtaPrimary.url}
                     external={finalCtaPrimary.external}
+                    data-cta="home_final_cta_primary"
                     variant="inverse"
                     size="lg"
                     iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
@@ -562,6 +575,7 @@ export function HomePage() {
                   <ButtonLink
                     to={finalCtaSecondary.url}
                     external={finalCtaSecondary.external}
+                    data-cta="home_final_cta_secondary"
                     variant="ghost"
                     size="lg"
                     className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"

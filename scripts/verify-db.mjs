@@ -77,6 +77,12 @@ const EXPECTED_TABLES = [
   'form_rate_limits',
   'email_anti_abuse_logs',
   'opt_out_logs',
+  'notification_templates',
+  'invoices',
+  'partners_sponsors',
+  'system_backups',
+  'analytics_events',
+  'web_vitals_metrics',
 ];
 
 const SERVER_ONLY_TABLES = new Set(['captcha_challenges', 'form_rate_limits']);
@@ -92,6 +98,7 @@ const EXPECTED_REALTIME_TABLES = [
   'gallery_albums',
   'gallery_media',
   'career_openings',
+  'partners_sponsors',
 ];
 
 const EXPECTED_VIEWS = [
@@ -577,6 +584,77 @@ async function run() {
         'anon BLOCKED from opt_out_logs and check_media_references() RPC',
         blkOptOut.blocked && blkMediaRef.blocked,
         'both denied'
+      );
+
+      // 9j3. Migration 011: anon allowed SELECT on published partners_sponsors, BLOCKED from private tables & admin RPCs
+      const anonPartners = await client.query('SELECT slug FROM public.partners_sponsors');
+      const blkAnonPartnerIns = await expectError(
+        client,
+        "INSERT INTO public.partners_sponsors (name, slug) VALUES ('Fake Sponsor', 'fake-sponsor-verify')",
+        [],
+        'sp_anon_partner_ins'
+      );
+      const blkAnonNotifTpl = await expectError(
+        client,
+        'SELECT * FROM public.notification_templates',
+        [],
+        'sp_anon_notif_tpl'
+      );
+      const blkAnonInvoices = await expectError(
+        client,
+        'SELECT * FROM public.invoices',
+        [],
+        'sp_anon_invoices'
+      );
+      const blkAnonBackups = await expectError(
+        client,
+        'SELECT * FROM public.system_backups',
+        [],
+        'sp_anon_backups'
+      );
+      const blkAnonAnalytics = await expectError(
+        client,
+        'SELECT * FROM public.analytics_events',
+        [],
+        'sp_anon_analytics'
+      );
+      const blkAnonAnalyticsIns = await expectError(
+        client,
+        "INSERT INTO public.analytics_events (session_id, event_type, path) VALUES ('sess-1', 'page_view', '/')",
+        [],
+        'sp_anon_analytics_ins'
+      );
+      const blkAnonVitals = await expectError(
+        client,
+        'SELECT * FROM public.web_vitals_metrics',
+        [],
+        'sp_anon_vitals'
+      );
+      const blkAnonMetricsRpc = await expectError(
+        client,
+        'SELECT public.admin_get_db_storage_metrics()',
+        [],
+        'sp_anon_metrics_rpc'
+      );
+      const blkAnonInvNumRpc = await expectError(
+        client,
+        'SELECT public.generate_invoice_number()',
+        [],
+        'sp_anon_inv_rpc'
+      );
+      check(
+        'Migration 011: anon reads published partners_sponsors (write blocked) & BLOCKED from 5 private tables + 2 admin RPCs',
+        anonPartners.rows.length >= 5 &&
+          blkAnonPartnerIns.blocked &&
+          blkAnonNotifTpl.blocked &&
+          blkAnonInvoices.blocked &&
+          blkAnonBackups.blocked &&
+          blkAnonAnalytics.blocked &&
+          blkAnonAnalyticsIns.blocked &&
+          blkAnonVitals.blocked &&
+          blkAnonMetricsRpc.blocked &&
+          blkAnonInvNumRpc.blocked,
+        `public_partners=${anonPartners.rows.length}; all 9 private vectors denied`
       );
 
       // 9k. Authenticated staff RPC paths: create_event_registration (group + free + invoice) & subscribe_newsletter
@@ -1065,6 +1143,50 @@ async function run() {
           !regRpcResp.ok,
         `statuses=${inqPostResp.status}/${contactPostResp.status}/${a11yPostResp.status}/${subRpcResp.status}/${regRpcResp.status}`
       );
+
+      // Migration 011 PostgREST live checks
+      const [
+        partnersPubResp,
+        notifTplResp,
+        invoicesResp,
+        backupsResp,
+        analyticsResp,
+        vitalsResp,
+        metricsRpcResp,
+        invNumRpcResp,
+      ] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/partners_sponsors?select=slug,name,category`, { headers }),
+        fetch(`${supabaseUrl}/rest/v1/notification_templates?select=*`, { headers }),
+        fetch(`${supabaseUrl}/rest/v1/invoices?select=*`, { headers }),
+        fetch(`${supabaseUrl}/rest/v1/system_backups?select=*`, { headers }),
+        fetch(`${supabaseUrl}/rest/v1/analytics_events?select=*`, { headers }),
+        fetch(`${supabaseUrl}/rest/v1/web_vitals_metrics?select=*`, { headers }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/admin_get_db_storage_metrics`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/generate_invoice_number`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        }),
+      ]);
+      const partnersPubJson = await partnersPubResp.json();
+      check(
+        'PostgREST (011): partners_sponsors public GET succeeds & 5 private tables + 2 admin RPCs BLOCKED for anon',
+        partnersPubResp.ok &&
+          Array.isArray(partnersPubJson) &&
+          partnersPubJson.length >= 5 &&
+          !notifTplResp.ok &&
+          !invoicesResp.ok &&
+          !backupsResp.ok &&
+          !analyticsResp.ok &&
+          !vitalsResp.ok &&
+          !metricsRpcResp.ok &&
+          !invNumRpcResp.ok,
+        `partners=${Array.isArray(partnersPubJson) ? partnersPubJson.length : 0}, blocked=${notifTplResp.status}/${invoicesResp.status}/${backupsResp.status}/${analyticsResp.status}/${vitalsResp.status}/${metricsRpcResp.status}/${invNumRpcResp.status}`
+      );
     } else {
       console.warn('[warn] Skipping PostgREST HTTP checks (SUPABASE_URL or publishable key missing).');
     }
@@ -1214,6 +1336,87 @@ async function run() {
         mig008Pin.rows[0].invalid_pins === 0 &&
         mig008Pin.rows[0].contacts_unique_idx === 1,
       `refs=${mig008Refs.rows.length}, gallery_loc=${galleryHit?.page_or_location || 'n/a'}, unique_idx=${mig008Pin.rows[0].contacts_unique_idx}`
+    );
+
+    // 16. Verify Migration 011: seeded templates, partners, international badges, multi-signatory certs, invoice number format & DB/storage metrics RPC
+    const mig011Seeds = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM public.notification_templates WHERE channel = 'email') AS email_tpls,
+        (SELECT count(*)::int FROM public.notification_templates WHERE channel = 'sms') AS sms_tpls,
+        (SELECT count(*)::int FROM public.partners_sponsors WHERE is_published = true) AS partners,
+        (SELECT count(*)::int FROM public.badge_templates) AS badge_tpls,
+        (SELECT count(*)::int FROM public.certificate_templates) AS cert_tpls,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'badge_templates'
+           AND column_name IN ('preset_standard','print_mode','show_role_band','show_checkin_pin','show_sponsors_strip','show_lanyard_slot','role_colors','event_type')) AS badge_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'certificate_templates'
+           AND column_name IN ('event_type','layout_style','footer_note','cpd_hours_label','show_seal','show_qr','show_border','enable_digital_signatures','background_image_url','seal_text')) AS cert_cols
+    `);
+    const m11 = mig011Seeds.rows[0];
+    check(
+      'Migration 011: 8 notification templates (5 email + 3 SMS), 5 verified partners, 6 badge standards & 4 cert templates seeded',
+      m11.email_tpls >= 5 &&
+        m11.sms_tpls >= 3 &&
+        m11.partners >= 5 &&
+        m11.badge_tpls >= 6 &&
+        m11.cert_tpls >= 4 &&
+        m11.badge_cols === 8 &&
+        m11.cert_cols === 10,
+      JSON.stringify(m11)
+    );
+
+    const dbMetricsRes = await client.query('SELECT public.admin_get_db_storage_metrics() AS m');
+    const dm = dbMetricsRes.rows[0]?.m;
+    const vcRes = await client.query(
+      "SELECT is_valid, rendered_metadata->'template'->>'name' AS tpl_name FROM public.verify_certificate('TSL-CERT-2026-IFRS-0001')"
+    );
+    // Test member (unprivileged authenticated) blocked from admin_get_db_storage_metrics() + verify invoice number format without leaking sequence drift
+    await client.query('BEGIN');
+    let unprivMetricsBlocked = false;
+    let sampleInvNum = '';
+    try {
+      const seqBefore = await client.query('SELECT last_value, is_called FROM public.tsl_invoice_seq');
+      const invGen = await client.query('SELECT public.generate_invoice_number() AS num');
+      sampleInvNum = String(invGen.rows[0]?.num || '');
+      await client.query('SELECT setval($1, $2, $3)', [
+        'public.tsl_invoice_seq',
+        Number(seqBefore.rows[0].last_value),
+        Boolean(seqBefore.rows[0].is_called),
+      ]);
+
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true)");
+      await client.query(
+        "SELECT set_config('request.jwt.claims', $1, true)",
+        [JSON.stringify({ sub: '00000000-0000-4000-8000-000000000099', role: 'authenticated' })]
+      );
+      const blkUnpriv = await expectError(
+        client,
+        'SELECT public.admin_get_db_storage_metrics()',
+        [],
+        'sp_unpriv_metrics'
+      );
+      unprivMetricsBlocked = blkUnpriv.blocked;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 011: admin_get_db_storage_metrics() (41/41 RLS + tsl-media), unprivileged caller blocked, generate_invoice_number() & verify_certificate() template embed',
+      Boolean(dm) &&
+        Number(dm.database_size_bytes) > 0 &&
+        Number(dm.total_public_tables) === EXPECTED_TABLES.length &&
+        Number(dm.rls_enabled_tables) === EXPECTED_TABLES.length &&
+        Array.isArray(dm.tables) &&
+        dm.tables.length === EXPECTED_TABLES.length &&
+        dm.storage?.bucket_id === 'tsl-media' &&
+        Number(dm.storage?.object_count) > 0 &&
+        unprivMetricsBlocked &&
+        /^INV-TSL-[0-9]{4}-[0-9]{4}$/.test(sampleInvNum) &&
+        vcRes.rows[0]?.is_valid === true &&
+        Boolean(vcRes.rows[0]?.tpl_name),
+      `db=${dm?.database_size_pretty}, tables=${dm?.total_public_tables}, storage_objs=${dm?.storage?.object_count}, inv=${sampleInvNum}, unpriv_blocked=${unprivMetricsBlocked}`
     );
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);

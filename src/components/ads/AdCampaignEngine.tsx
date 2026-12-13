@@ -16,6 +16,7 @@ import { getConsent, hasConsent, subscribeConsent } from '../../lib/consent';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { formatNumber } from '../../lib/format';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import { trackCtaClick, trackFunnelEvent } from '../../lib/telemetry';
 import type { AdPlacement, AdThemeVariant } from '../../lib/database.types';
 import {
   PublicFormGuard,
@@ -193,6 +194,11 @@ function CallbackRequestDialog({
       setSubmitted(false);
       setError(null);
       setGuardError(null);
+      trackFunnelEvent('form_open', {
+        ctaId: 'ad_callback_form',
+        ctaLabel: ad?.headline || 'Callback Request',
+        metadata: ad ? { ad_placement: ad.placement } : undefined,
+      });
     }
   }, [open, ad?.id]);
 
@@ -249,6 +255,11 @@ function CallbackRequestDialog({
         return;
       }
       setSubmitted(true);
+      trackFunnelEvent('form_submit', {
+        ctaId: 'ad_callback_form',
+        ctaLabel: ad?.headline || 'Callback Request',
+        metadata: ad ? { ad_placement: ad.placement } : undefined,
+      });
       setFullName('');
       setPhone('');
       setEmail('');
@@ -577,6 +588,9 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
 
   const handlePrimaryAction = () => {
     trackAd(activeAd.id, 'click');
+    trackCtaClick(`ad_${placement}_primary`, activeAd.cta_label || activeAd.headline, {
+      placement,
+    });
     if (
       linkedEvent &&
       (linkedEvent.status === 'registration_open' || linkedEvent.status === 'published')
@@ -614,7 +628,10 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          onClick={() => trackAd(activeAd.id, 'click')}
+          onClick={() => {
+            trackAd(activeAd.id, 'click');
+            trackCtaClick(`ad_${placement}_primary`, label, { placement });
+          }}
           className={cls}
         >
           {label}
@@ -624,7 +641,14 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
     }
 
     return (
-      <Link to={url} onClick={() => trackAd(activeAd.id, 'click')} className={cls}>
+      <Link
+        to={url}
+        onClick={() => {
+          trackAd(activeAd.id, 'click');
+          trackCtaClick(`ad_${placement}_primary`, label, { placement });
+        }}
+        className={cls}
+      >
         {label}
         <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
       </Link>

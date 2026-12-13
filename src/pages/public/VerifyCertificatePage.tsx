@@ -1,7 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  Award,
+  Eye,
+  EyeOff,
+  Printer,
   QrCode,
   Search,
   ShieldCheck,
@@ -14,6 +18,11 @@ import {
   Section,
   Skeleton,
 } from '../../components/ui';
+import {
+  CertificateRenderer,
+  triggerCertificatePrint,
+  type CertificateTemplateConfig,
+} from '../../components/shared/CertificateRenderer';
 import { CertificateQrScannerDialog } from '../../components/sections/engage/CertificateQrScannerDialog';
 import {
   CertificateVerificationCard,
@@ -49,6 +58,49 @@ export function VerifyCertificatePage() {
   const [error, setError] = useState<string | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
+  const [showCertPreview, setShowCertPreview] = useState(true);
+  const certElementId = `tsl-verified-cert-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+  const resolvedCertTemplate = useMemo<CertificateTemplateConfig>(() => {
+    const rawMeta =
+      record?.rendered_metadata && typeof record.rendered_metadata === 'object'
+        ? (record.rendered_metadata as Record<string, unknown>)
+        : null;
+    const snap =
+      rawMeta?.template && typeof rawMeta.template === 'object'
+        ? (rawMeta.template as Partial<CertificateTemplateConfig>)
+        : null;
+
+    return {
+      layout_style: snap?.layout_style || 'classic_institutional',
+      orientation: snap?.orientation === 'portrait' ? 'portrait' : 'landscape',
+      primary_color: snap?.primary_color || '#024526',
+      secondary_color: snap?.secondary_color || '#0C6460',
+      accent_color: snap?.accent_color || '#B45309',
+      logo_url: snap?.logo_url || settings.logo_url,
+      partner_logo_url: snap?.partner_logo_url || null,
+      title_text: snap?.title_text || 'Certificate of Completion',
+      subtitle_text: snap?.subtitle_text || 'This official credential is awarded to',
+      body_template:
+        snap?.body_template ||
+        'For successfully completing the executive curriculum and institutional assessment requirements of {program_title}.',
+      footer_note: snap?.footer_note || null,
+      cpd_hours_label:
+        snap?.cpd_hours_label ||
+        (typeof rawMeta?.cpd_credits === 'string' ? rawMeta.cpd_credits : null),
+      show_seal: snap?.show_seal ?? true,
+      show_qr: snap?.show_qr ?? snap?.show_qr_verification ?? true,
+      show_border: snap?.show_border ?? true,
+      enable_digital_signatures: Boolean(snap?.enable_digital_signatures),
+      signatories: snap?.signatories,
+      background_image_url: snap?.background_image_url || null,
+      seal_text: snap?.seal_text || 'ISSB TRAINING PARTNER',
+    };
+  }, [record, settings.logo_url]);
+
+  const isRecordValid = Boolean(
+    record && record.is_valid && (record.status || '').trim().toLowerCase() === 'valid'
+  );
 
   usePageSeo({
     title: searchedCode
@@ -332,12 +384,116 @@ export function VerifyCertificatePage() {
           ) : null}
 
           {!loading && record ? (
-            <CertificateVerificationCard
-              record={record}
-              orgName={settings.org_name || 'TSL Sustainability'}
-              logoUrl={settings.logo_url}
-              verifiedAtIso={verifiedAtIso}
-            />
+            <div className="space-y-8">
+              <CertificateVerificationCard
+                record={record}
+                orgName={settings.org_name || 'TSL Sustainability'}
+                logoUrl={settings.logo_url}
+                verifiedAtIso={verifiedAtIso}
+              />
+
+              {isRecordValid ? (
+                <section
+                  aria-label="Official printable certificate"
+                  className="no-print rounded-3xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)] sm:p-7"
+                >
+                  <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-4 sm:flex-row sm:items-center">
+                    <div className="flex items-start gap-3">
+                      <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EFFDFC] text-[#0C6460]">
+                        <Award className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
+                      </span>
+                      <div>
+                        <h2 className="text-base font-bold text-slate-900">
+                          Official TSL Academy Certificate
+                        </h2>
+                        <p className="mt-0.5 text-xs text-slate-600">
+                          Verified A4 credential layout ready for institutional archival or printing.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setShowCertPreview((prev) => !prev)}
+                        iconLeft={
+                          showCertPreview ? (
+                            <EyeOff className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <Eye className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                          )
+                        }
+                      >
+                        {showCertPreview ? 'Hide Preview' : 'Preview Certificate'}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        data-cta="verify_print_official_certificate"
+                        onClick={() => {
+                          if (!showCertPreview) {
+                            setShowCertPreview(true);
+                            window.setTimeout(
+                              () =>
+                                triggerCertificatePrint(
+                                  certElementId,
+                                  resolvedCertTemplate.orientation === 'portrait'
+                                    ? 'portrait'
+                                    : 'landscape'
+                                ),
+                              120
+                            );
+                          } else {
+                            triggerCertificatePrint(
+                              certElementId,
+                              resolvedCertTemplate.orientation === 'portrait'
+                                ? 'portrait'
+                                : 'landscape'
+                            );
+                          }
+                        }}
+                        iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                      >
+                        Print Official Certificate
+                      </Button>
+                    </div>
+                  </div>
+
+                  {showCertPreview ? (
+                    <div className="mt-5 overflow-x-auto rounded-2xl bg-slate-100/90 p-3 sm:p-5">
+                      <CertificateRenderer
+                        elementId={certElementId}
+                        template={resolvedCertTemplate}
+                        orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+                        orgLogoUrl={settings.logo_url}
+                        data={{
+                          certificate_code: record.certificate_code,
+                          recipient_name: record.recipient_name,
+                          organization: record.organization,
+                          program_title: record.program_title,
+                          event_title: record.event_title,
+                          completion_date: record.completion_date,
+                          issue_date: record.issue_date,
+                          cpd_credits:
+                            record.rendered_metadata &&
+                            typeof record.rendered_metadata === 'object' &&
+                            typeof (record.rendered_metadata as Record<string, unknown>)
+                              .cpd_credits === 'string'
+                              ? String(
+                                  (record.rendered_metadata as Record<string, unknown>).cpd_credits
+                                )
+                              : null,
+                        }}
+                      />
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+            </div>
           ) : null}
         </div>
 

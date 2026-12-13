@@ -50,6 +50,7 @@ import {
   formatNumber,
 } from '../../lib/format';
 import { usePageSeo } from '../../lib/seo';
+import { trackFunnelEvent } from '../../lib/telemetry';
 import { WEBMCP_EVENTS, type AcademyFilterArgs } from '../../lib/webmcp';
 
 // Backwards-compatible export for any existing call site
@@ -486,9 +487,14 @@ export function AcademyPage() {
             <Button
               variant="inverse"
               size="lg"
+              data-cta="academy_hero_inhouse_cohort"
               onClick={() => {
                 setInquiryProgram(null);
                 setInquiryOpen(true);
+                trackFunnelEvent('form_open', {
+                  ctaId: 'academy_inhouse_cohort',
+                  ctaLabel: 'Request In-House Cohort',
+                });
               }}
               iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
             >
@@ -498,6 +504,7 @@ export function AcademyPage() {
               <ButtonLink
                 to={heroSecondaryCta.url}
                 external={heroSecondaryCta.external}
+                data-cta="academy_hero_secondary"
                 variant="ghost"
                 size="lg"
                 className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
@@ -691,6 +698,7 @@ export function AcademyPage() {
                               <Button
                                 variant="primary"
                                 size="sm"
+                                data-cta={`academy_enrol_${prog.slug}`}
                                 onClick={() => openEventRegistration(nextEvent)}
                                 className="min-h-11 flex-1"
                               >
@@ -700,9 +708,15 @@ export function AcademyPage() {
                               <Button
                                 variant="primary"
                                 size="sm"
+                                data-cta={`academy_enquire_${prog.slug}`}
                                 onClick={() => {
                                   setInquiryProgram(prog);
                                   setInquiryOpen(true);
+                                  trackFunnelEvent('form_open', {
+                                    ctaId: 'academy_program_inquiry',
+                                    ctaLabel: prog.title,
+                                    metadata: { program_slug: prog.slug },
+                                  });
                                 }}
                                 className="min-h-11 flex-1"
                               >
@@ -711,6 +725,7 @@ export function AcademyPage() {
                             )}
                             <ButtonLink
                               to={`/academy/${prog.slug}`}
+                              data-cta={`academy_syllabus_${prog.slug}`}
                               variant="secondary"
                               size="sm"
                               className="min-h-11"

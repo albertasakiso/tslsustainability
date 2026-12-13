@@ -108,12 +108,12 @@ function loadLocalEnvIntoProcess(rootDir: string): void {
 }
 
 async function readRawBody(
-  req: IncomingMessage
+  req: IncomingMessage,
+  maxBytes = 1_048_576
 ): Promise<{ text: string; tooLarge: boolean }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    const maxBytes = 1_048_576;
     let tooLarge = false;
     req.on('data', (chunk: Buffer | string) => {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
@@ -231,7 +231,9 @@ function localApiDevPlugin(): Plugin {
           let rawBodyTooLarge = false;
           const method = (req.method || 'GET').toUpperCase();
           if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-            const readRes = await readRawBody(req);
+            const maxBodyBytes =
+              parsedUrl.pathname === '/api/backup-restore' ? 15 * 1024 * 1024 : 1_048_576;
+            const readRes = await readRawBody(req, maxBodyBytes);
             rawBody = readRes.text;
             rawBodyTooLarge = readRes.tooLarge;
             const contentType = String(req.headers['content-type'] ?? '').toLowerCase();

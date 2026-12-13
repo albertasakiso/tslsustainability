@@ -26,6 +26,10 @@ const CORE_DISALLOW_PATHS = [
   '/api/captcha',
   '/api/unsubscribe',
   '/api/consent',
+  '/api/invoices',
+  '/api/backup-restore',
+  '/api/telemetry',
+  '/api/monitoring',
 ];
 
 function parseExtraDisallow(raw: unknown): string[] {

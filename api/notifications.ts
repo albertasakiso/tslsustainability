@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns';
 import net from 'node:net';
 import tls from 'node:tls';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type { Database, Json } from '../src/lib/database.types';
@@ -13,6 +14,14 @@ import {
   resolveCaptchaRuntime,
 } from './_lib/antiAbuse';
 import { buildIcsCalendar } from './_lib/ics';
+import {
+  ensureInvoiceForRegistration,
+  loadInvoiceSiteSummary,
+  normalizeInvoiceRecord,
+  renderPremiumInvoiceHtml,
+  renderPremiumInvoiceText,
+  type InvoiceEventSummary,
+} from './_lib/invoiceHelpers';
 import { createUnsubscribeToken } from './_lib/unsubscribeToken';
 import {
   applyCors,
@@ -124,6 +133,42 @@ const sendFeaturePhonePassSmsSchema = z.object({
   attendee_id: z.string().uuid(),
 });
 
+const previewTemplateSchema = z.object({
+  action: z.literal('preview_template'),
+  template_id: z.string().uuid().optional(),
+  channel: z.enum(['email', 'sms']).optional(),
+  trigger_key: z.string().trim().max(120).optional(),
+  subject: z.string().max(400).nullable().optional(),
+  preheader: z.string().max(400).nullable().optional(),
+  body_html: z.string().max(200_000).nullable().optional(),
+  body_text: z.string().max(50_000).optional(),
+  sample_vars: z.record(z.string(), z.string()).optional(),
+});
+
+const testTemplateSchema = z.object({
+  action: z.literal('test_template'),
+  template_id: z.string().uuid().optional(),
+  channel: z.enum(['email', 'sms']),
+  recipient: z.string().trim().min(3).max(200),
+  subject: z.string().max(400).nullable().optional(),
+  preheader: z.string().max(400).nullable().optional(),
+  body_html: z.string().max(200_000).nullable().optional(),
+  body_text: z.string().max(50_000).optional(),
+  sample_vars: z.record(z.string(), z.string()).optional(),
+});
+
+const sendInvoiceEmailSchema = z
+  .object({
+    action: z.literal('send_invoice_email'),
+    invoice_id: z.string().uuid().optional(),
+    registration_id: z.string().uuid().optional(),
+    recipient_email: z.string().trim().email().optional(),
+    custom_note: z.string().trim().max(1000).optional(),
+  })
+  .refine((v) => Boolean(v.invoice_id || v.registration_id), {
+    message: 'Provide either invoice_id or registration_id.',
+  });
+
 const notificationRequestSchema = z.discriminatedUnion('action', [
   sendConfirmationSchema,
   sendCalendarInviteSchema,
@@ -133,6 +178,9 @@ const notificationRequestSchema = z.discriminatedUnion('action', [
   getAntiAbuseStatusSchema,
   saveAntiAbuseSettingsSchema,
   sendFeaturePhonePassSmsSchema,
+  previewTemplateSchema,
+  testTemplateSchema,
+  sendInvoiceEmailSchema,
 ]);
 
 interface ProviderRecord {
@@ -202,6 +250,178 @@ function renderTemplate(template: string, vars: Record<string, string>): string 
   return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key: string) => {
     return vars[key] ?? '';
   });
+}
+
+export interface NotificationTemplateRow {
+  id: string;
+  slug: string;
+  name: string;
+  channel: 'email' | 'sms';
+  trigger_key: string;
+  subject: string | null;
+  preheader: string | null;
+  body_html: string | null;
+  body_text: string;
+  merge_variables: unknown;
+  is_active: boolean;
+  is_default: boolean;
+}
+
+export interface RenderedNotificationTemplate {
+  subject: string;
+  preheader: string;
+  body_html: string;
+  body_text: string;
+}
+
+export interface SmsSegmentMetrics {
+  encoding: 'GSM-7' | 'UCS-2';
+  characters: number;
+  septets: number;
+  segments: number;
+  per_segment_limit: number;
+  remaining_in_segment: number;
+}
+
+const GSM7_BASIC_CHARS = new Set(
+  "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+);
+const GSM7_EXTENDED_CHARS = new Set('^{}\\[~]|€');
+
+export function analyzeSmsSegments(text: string): SmsSegmentMetrics {
+  let isGsm7 = true;
+  let septets = 0;
+  for (const ch of text) {
+    if (GSM7_BASIC_CHARS.has(ch)) {
+      septets += 1;
+    } else if (GSM7_EXTENDED_CHARS.has(ch)) {
+      septets += 2;
+    } else {
+      isGsm7 = false;
+      break;
+    }
+  }
+
+  const characters = text.length;
+  if (isGsm7) {
+    if (septets === 0) {
+      return {
+        encoding: 'GSM-7',
+        characters: 0,
+        septets: 0,
+        segments: 1,
+        per_segment_limit: 160,
+        remaining_in_segment: 160,
+      };
+    }
+    const segments = septets <= 160 ? 1 : Math.ceil(septets / 153);
+    const limit = segments === 1 ? 160 : 153;
+    const capacity = segments === 1 ? 160 : segments * 153;
+    return {
+      encoding: 'GSM-7',
+      characters,
+      septets,
+      segments,
+      per_segment_limit: limit,
+      remaining_in_segment: Math.max(0, capacity - septets),
+    };
+  }
+
+  const segments = characters <= 70 ? 1 : Math.ceil(characters / 67);
+  const limit = segments === 1 ? 70 : 67;
+  const capacity = segments === 1 ? 70 : segments * 67;
+  return {
+    encoding: 'UCS-2',
+    characters,
+    septets: characters * 2,
+    segments,
+    per_segment_limit: limit,
+    remaining_in_segment: Math.max(0, capacity - characters),
+  };
+}
+
+/**
+ * Safely renders a custom Email or SMS notification template.
+ * Replaces `{{token}}` with plain text in `subject`/`preheader`/`body_text`
+ * and HTML-escaped text in `body_html` to prevent injection from user-supplied fields.
+ */
+export function renderNotificationTemplate(
+  template: {
+    subject?: string | null;
+    preheader?: string | null;
+    body_html?: string | null;
+    body_text?: string | null;
+  },
+  vars: Record<string, string>
+): RenderedNotificationTemplate {
+  const escapedVars: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vars)) {
+    escapedVars[k] = escapeHtml(v ?? '');
+  }
+  const subject = renderTemplate(template.subject ?? '', vars);
+  const preheader = renderTemplate(template.preheader ?? '', vars);
+  const body_text = renderTemplate(template.body_text ?? '', vars);
+  const body_html = template.body_html
+    ? renderTemplate(template.body_html, escapedVars)
+    : `<div style="font-family:Inter,Arial,sans-serif;line-height:1.6;color:#0f172a">${escapeHtml(body_text).replace(/\n/g, '<br/>')}</div>`;
+
+  return { subject, preheader, body_html, body_text };
+}
+
+function buildDefaultSampleVars(siteUrl: string): Record<string, string> {
+  return {
+    participant_name: 'Dr. Kwame Mensah',
+    full_name: 'Dr. Kwame Mensah',
+    organization: 'Gold Coast Sustainable Holdings',
+    event_title: 'IFRS S1 & S2 Executive Preparers Workshop',
+    event_date: '14 Dec 2026',
+    event_location: 'Accra, Ghana (Hybrid)',
+    registration_code: 'TSL-REG-2026-DEMO',
+    checkin_pin: '482910',
+    invoice_number: 'INV-TSL-2026-0042',
+    amount_paid: 'GHS 2,500.00',
+    certificate_code: 'TSL-CERT-2026-IFRS-0001',
+    verify_url: `${siteUrl}/verify/TSL-CERT-2026-IFRS-0001`,
+    unsubscribe_url: `${siteUrl}/unsubscribe`,
+  };
+}
+
+async function loadActiveDefaultTemplate(
+  triggerKeys: string | string[],
+  channel: 'email' | 'sms'
+): Promise<NotificationTemplateRow | null> {
+  try {
+    const keys = Array.isArray(triggerKeys) ? triggerKeys : [triggerKeys];
+    const untyped = getAdminSupabase() as unknown as SupabaseClient;
+    const { data, error } = await untyped
+      .from('notification_templates')
+      .select('*')
+      .eq('channel', channel)
+      .eq('is_active', true)
+      .in('trigger_key', keys)
+      .order('is_default', { ascending: false })
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (!error && data) return data as NotificationTemplateRow;
+
+    // Secondary lookup by slug in case caller passed template slug
+    const { data: bySlug } = await untyped
+      .from('notification_templates')
+      .select('*')
+      .eq('channel', channel)
+      .eq('is_active', true)
+      .in('slug', keys)
+      .order('is_default', { ascending: false })
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    return (bySlug as NotificationTemplateRow | null) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function wrapBase64(input: string): string {
@@ -1499,8 +1719,45 @@ async function handleSendConfirmation(
             : undefined;
 
         const calendarDownloadUrl = `${siteUrl}/api/calendar?registration=${encodeURIComponent(reg.registration_code)}`;
-        const subject = `Registration Confirmation & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
-        const text = [
+        const eventDateText = eventInfo?.start_date
+          ? new Date(eventInfo.start_date).toLocaleDateString('en-GB', {
+              day: 'numeric',
+              month: 'short',
+              year: 'numeric',
+              timeZone: 'Africa/Accra',
+            })
+          : 'Scheduled Date';
+        const eventLocationText =
+          eventInfo?.location_name || (eventInfo?.delivery_mode === 'virtual' ? 'Online' : 'Accra, Ghana');
+        const primaryPin = (attendees ?? [])[0]?.checkin_pin || '';
+        const unsubToken = createUnsubscribeToken({
+          email: reg.primary_contact_email,
+          phone: reg.primary_contact_phone,
+        });
+        const unsubscribeUrl = `${siteUrl}/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+
+        const templateVars: Record<string, string> = {
+          participant_name: reg.primary_contact_name,
+          full_name: reg.primary_contact_name,
+          organization: reg.organization || '',
+          event_title: eventTitle,
+          event_date: eventDateText,
+          event_location: eventLocationText,
+          registration_code: reg.registration_code,
+          checkin_pin: primaryPin,
+          invoice_number: reg.invoice_number || 'Pending',
+          amount_paid: amountText,
+          verify_url: `${siteUrl}/verify`,
+          unsubscribe_url: unsubscribeUrl,
+        };
+
+        const activeEmailTpl =
+          (reg.payment_status === 'paid'
+            ? await loadActiveDefaultTemplate('payment_invoice_receipt', 'email')
+            : null) || (await loadActiveDefaultTemplate('event_registration_confirmed', 'email'));
+
+        let subject = `Registration Confirmation & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
+        let text = [
           `Hello ${reg.primary_contact_name},`,
           '',
           `Thank you for registering for ${eventTitle} with TSL Academy.`,
@@ -1523,7 +1780,7 @@ async function handleSendConfirmation(
           .filter(Boolean)
           .join('\n');
 
-        const html = `
+        let html = `
           <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
             <div style="background:#0C6460;color:#ffffff;padding:24px;border-radius:8px 8px 0 0">
               <h1 style="margin:0;font-size:20px">TSL Sustainability &amp; TSL Academy</h1>
@@ -1546,6 +1803,17 @@ async function handleSendConfirmation(
             </div>
           </div>`;
 
+        if (activeEmailTpl) {
+          const rendered = renderNotificationTemplate(activeEmailTpl, templateVars);
+          if (rendered.subject.trim()) subject = rendered.subject;
+          if (rendered.body_text.trim()) {
+            text = `${rendered.body_text}${attendeeListText ? `\n\nDelegate Ticket Codes:\n${attendeeListText}` : ''}\n\nCalendar download: ${calendarDownloadUrl}`;
+          }
+          if (rendered.body_html.trim()) {
+            html = `${rendered.body_html}${attendeeListHtml ? `<div style="max-width:600px;margin:12px auto 0;font-family:Inter,Arial,sans-serif;font-size:14px;color:#0f172a"><h3 style="font-size:14px;margin-bottom:6px">Delegate Ticket Codes &amp; Check-In PINs</h3><ul>${attendeeListHtml}</ul></div>` : ''}`;
+          }
+        }
+
         results.email = await dispatchEmail(emailProvider, {
           to: reg.primary_contact_email,
           toName: reg.primary_contact_name,
@@ -1566,7 +1834,36 @@ async function handleSendConfirmation(
       if (!smsProvider) {
         results.sms = { skipped: true, reason: 'No active SMS provider configured.' };
       } else {
-        const smsText = `TSL Academy: Confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}, status: ${reg.payment_status}). Invoice: ${reg.invoice_number || 'N/A'}.`;
+        const primaryPin = (attendees ?? [])[0]?.checkin_pin || '';
+        const eventDateText = eventInfo?.start_date
+          ? new Date(eventInfo.start_date).toLocaleDateString('en-GB', {
+              day: 'numeric',
+              month: 'short',
+              year: 'numeric',
+              timeZone: 'Africa/Accra',
+            })
+          : 'Scheduled Date';
+        const eventLocationText =
+          eventInfo?.location_name || (eventInfo?.delivery_mode === 'virtual' ? 'Online' : 'Accra');
+        const activeSmsTpl =
+          (reg.payment_status === 'paid'
+            ? await loadActiveDefaultTemplate(['payment_confirmed', 'payment_confirmed_sms'], 'sms')
+            : null) ||
+          (await loadActiveDefaultTemplate(['event_pass_pin', 'event_pass_pin_sms'], 'sms'));
+        const smsVars: Record<string, string> = {
+          participant_name: reg.primary_contact_name,
+          event_title: eventTitle,
+          event_date: eventDateText,
+          event_location: eventLocationText,
+          registration_code: reg.registration_code,
+          checkin_pin: primaryPin,
+          invoice_number: reg.invoice_number || 'N/A',
+          amount_paid: amountText,
+          unsubscribe_url: `${siteUrl}/unsubscribe`,
+        };
+        const smsText = activeSmsTpl
+          ? renderNotificationTemplate(activeSmsTpl, smsVars).body_text
+          : `TSL Academy: Confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}, status: ${reg.payment_status}). Invoice: ${reg.invoice_number || 'N/A'}.`;
         results.sms = await dispatchSms(smsProvider, {
           to: reg.primary_contact_phone,
           message: smsText,
@@ -2479,7 +2776,29 @@ async function handleSendFeaturePhonePassSms(
     : 'Scheduled Date';
   const venue = evInfo?.location_name || (evInfo?.delivery_mode === 'virtual' ? 'Online' : 'Accra');
   const regCode = regInfo?.registration_code || attendee.ticket_qr_code;
-  const passText = `TSL Pass: ${evInfo?.title || 'TSL Academy Event'} | ${dateText} | ${venue} | Code: ${regCode} | Check-In PIN: ${attendee.checkin_pin}. Present this 6-digit PIN at registration desk.`;
+  const siteUrl = getSiteUrl();
+  const activePassTpl = await loadActiveDefaultTemplate(
+    ['event_pass_pin', 'event_pass_pin_sms'],
+    'sms'
+  );
+  let passText = `TSL Pass: ${evInfo?.title || 'TSL Academy Event'} | ${dateText} | ${venue} | Code: ${regCode} | Check-In PIN: ${attendee.checkin_pin}. Present this 6-digit PIN at registration desk.`;
+  if (activePassTpl) {
+    const rendered = renderNotificationTemplate(activePassTpl, {
+      participant_name: attendee.full_name,
+      event_title: evInfo?.title || 'TSL Academy Event',
+      event_date: dateText,
+      event_location: venue,
+      registration_code: regCode,
+      checkin_pin: attendee.checkin_pin || '',
+      unsubscribe_url: `${siteUrl}/unsubscribe`,
+    }).body_text.trim();
+    if (rendered) {
+      passText =
+        attendee.checkin_pin && !rendered.includes(attendee.checkin_pin)
+          ? `${rendered} PIN: ${attendee.checkin_pin}`
+          : rendered;
+    }
+  }
 
   const smsProvider = await getDefaultProvider('sms');
   if (!smsProvider) {
@@ -2526,6 +2845,372 @@ async function handleSendFeaturePhonePassSms(
   });
 }
 
+async function handlePreviewTemplate(
+  req: VercelRequest,
+  payload: z.infer<typeof previewTemplateSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, [
+    'marketing.manage',
+    'marketing.view',
+    'settings.manage',
+    'settings.view',
+    'events.manage',
+    'events.view',
+  ]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const siteUrl = getSiteUrl();
+  let tpl: Partial<NotificationTemplateRow> = {
+    channel: payload.channel ?? 'email',
+    subject: payload.subject ?? '',
+    preheader: payload.preheader ?? '',
+    body_html: payload.body_html ?? null,
+    body_text: payload.body_text ?? '',
+  };
+
+  if (payload.template_id) {
+    const untyped = getAdminSupabase() as unknown as SupabaseClient;
+    const { data, error } = await untyped
+      .from('notification_templates')
+      .select('*')
+      .eq('id', payload.template_id)
+      .maybeSingle();
+    if (error || !data) {
+      sendJson(res, 404, { ok: false, error: 'Notification template not found.' });
+      return;
+    }
+    const row = data as NotificationTemplateRow;
+    tpl = {
+      channel: payload.channel ?? row.channel,
+      subject: payload.subject !== undefined ? payload.subject : row.subject,
+      preheader: payload.preheader !== undefined ? payload.preheader : row.preheader,
+      body_html: payload.body_html !== undefined ? payload.body_html : row.body_html,
+      body_text: payload.body_text !== undefined ? payload.body_text : row.body_text,
+    };
+  }
+
+  const vars: Record<string, string> = {
+    ...buildDefaultSampleVars(siteUrl),
+    ...(payload.sample_vars ?? {}),
+  };
+
+  const rendered = renderNotificationTemplate(tpl, vars);
+  const channel = tpl.channel ?? 'email';
+  const smsMetrics = channel === 'sms' ? analyzeSmsSegments(rendered.body_text) : null;
+
+  sendJson(res, 200, {
+    ok: true,
+    channel,
+    subject: rendered.subject,
+    preheader: rendered.preheader,
+    body_html: rendered.body_html,
+    body_text: rendered.body_text,
+    sms_metrics: smsMetrics,
+    sample_vars_used: vars,
+  });
+}
+
+async function handleTestTemplate(
+  req: VercelRequest,
+  payload: z.infer<typeof testTemplateSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, [
+    'marketing.manage',
+    'settings.manage',
+    'events.manage',
+  ]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const siteUrl = getSiteUrl();
+  let tpl: Partial<NotificationTemplateRow> = {
+    channel: payload.channel,
+    subject: payload.subject ?? '',
+    preheader: payload.preheader ?? '',
+    body_html: payload.body_html ?? null,
+    body_text: payload.body_text ?? '',
+  };
+
+  if (payload.template_id) {
+    const untyped = getAdminSupabase() as unknown as SupabaseClient;
+    const { data, error } = await untyped
+      .from('notification_templates')
+      .select('*')
+      .eq('id', payload.template_id)
+      .maybeSingle();
+    if (error || !data) {
+      sendJson(res, 404, { ok: false, error: 'Notification template not found.' });
+      return;
+    }
+    const row = data as NotificationTemplateRow;
+    tpl = {
+      channel: payload.channel,
+      subject: payload.subject !== undefined ? payload.subject : row.subject,
+      preheader: payload.preheader !== undefined ? payload.preheader : row.preheader,
+      body_html: payload.body_html !== undefined ? payload.body_html : row.body_html,
+      body_text: payload.body_text !== undefined ? payload.body_text : row.body_text,
+    };
+  }
+
+  const vars: Record<string, string> = {
+    ...buildDefaultSampleVars(siteUrl),
+    ...(payload.sample_vars ?? {}),
+  };
+  const rendered = renderNotificationTemplate(tpl, vars);
+
+  if (payload.channel === 'email') {
+    let safeRecipient = '';
+    try {
+      safeRecipient = assertSafeEmailAddress(payload.recipient, 'test recipient');
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Please provide a valid email address.' });
+      return;
+    }
+
+    const emailProvider = await getDefaultProvider('email');
+    if (!emailProvider) {
+      sendJson(res, 400, { ok: false, error: 'No active email provider configured.' });
+      return;
+    }
+
+    const emailGate = await assertOutboundEmailAllowed({
+      isAdminAction: true,
+      isVerifiedPaidTransaction: false,
+      recipientEmail: safeRecipient,
+      providerKey: emailProvider.provider_key,
+      context: `test_template:${payload.template_id || 'inline'}`,
+    });
+    if (!emailGate.allowed) {
+      sendJson(res, 403, { ok: false, code: emailGate.code, error: emailGate.reason });
+      return;
+    }
+
+    const subject = rendered.subject.trim()
+      ? rendered.subject.startsWith('[TEST]')
+        ? rendered.subject
+        : `[TEST] ${rendered.subject}`
+      : '[TEST] TSL Sustainability Template Preview';
+
+    const delivery = await dispatchEmail(emailProvider, {
+      to: safeRecipient,
+      subject,
+      html: rendered.body_html,
+      text: rendered.body_text,
+    });
+
+    await logAuditEvent({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: 'notification_template.test_send',
+      entityType: 'notification_templates',
+      entityId: payload.template_id ?? null,
+      summary: `Sent test email template to ${safeRecipient} (${delivery.status})`,
+      metadata: { channel: 'email', recipient: safeRecipient, provider_key: delivery.providerKey },
+    });
+
+    sendJson(res, delivery.ok ? 200 : 502, {
+      ok: delivery.ok,
+      channel: 'email',
+      recipient: safeRecipient,
+      subject,
+      delivery,
+      ...(delivery.error ? { error: delivery.error } : {}),
+    });
+    return;
+  }
+
+  // SMS channel test
+  const smsMetrics = analyzeSmsSegments(rendered.body_text);
+  const smsProvider = await getDefaultProvider('sms');
+  if (!smsProvider) {
+    sendJson(res, 200, {
+      ok: false,
+      not_configured: true,
+      channel: 'sms',
+      recipient: payload.recipient,
+      body_text: rendered.body_text,
+      sms_metrics: smsMetrics,
+      error: 'No active SMS provider configured in System Configuration.',
+    });
+    return;
+  }
+
+  const delivery = await dispatchSms(smsProvider, {
+    to: payload.recipient,
+    message: rendered.body_text,
+  });
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'notification_template.test_send',
+    entityType: 'notification_templates',
+    entityId: payload.template_id ?? null,
+    summary: `Sent test SMS template to ${payload.recipient} (${delivery.status})`,
+    metadata: { channel: 'sms', recipient: payload.recipient, provider_key: delivery.providerKey },
+  });
+
+  sendJson(res, delivery.ok || delivery.notConfigured ? 200 : 502, {
+    ok: delivery.ok,
+    not_configured: Boolean(delivery.notConfigured),
+    channel: 'sms',
+    recipient: payload.recipient,
+    body_text: rendered.body_text,
+    sms_metrics: smsMetrics,
+    delivery,
+    ...(delivery.error ? { error: delivery.error } : {}),
+  });
+}
+
+async function handleSendInvoiceEmail(
+  req: VercelRequest,
+  payload: z.infer<typeof sendInvoiceEmailSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, [
+    'finance.manage',
+    'events.manage',
+    'marketing.manage',
+    'settings.manage',
+  ]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const untyped = supabase as unknown as SupabaseClient;
+  const siteUrl = getSiteUrl();
+
+  let invoice = null;
+  let eventSummary: InvoiceEventSummary | null = null;
+
+  if (payload.invoice_id) {
+    const { data, error } = await untyped
+      .from('invoices')
+      .select('*')
+      .eq('id', payload.invoice_id)
+      .maybeSingle();
+    if (error || !data) {
+      sendJson(res, 404, { ok: false, error: 'Invoice not found.' });
+      return;
+    }
+    invoice = normalizeInvoiceRecord(data as Record<string, unknown>);
+    if (invoice.event_id) {
+      const { data: ev } = await supabase
+        .from('events')
+        .select('id, slug, title, start_date, end_date, location_name, delivery_mode')
+        .eq('id', invoice.event_id)
+        .maybeSingle();
+      if (ev) eventSummary = ev as InvoiceEventSummary;
+    }
+  } else if (payload.registration_id) {
+    try {
+      const ensured = await ensureInvoiceForRegistration(payload.registration_id, {
+        createdBy: auth.user.id,
+      });
+      invoice = ensured.invoice;
+      eventSummary = ensured.event;
+    } catch (err) {
+      sendJson(res, 404, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Registration not found.',
+      });
+      return;
+    }
+  }
+
+  if (!invoice) {
+    sendJson(res, 404, { ok: false, error: 'Invoice could not be resolved.' });
+    return;
+  }
+
+  const rawRecipient = (payload.recipient_email || invoice.bill_to_email || '').trim();
+  let safeRecipient = '';
+  try {
+    safeRecipient = assertSafeEmailAddress(rawRecipient, 'invoice recipient');
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'No valid recipient email address found for this invoice.' });
+    return;
+  }
+
+  const emailProvider = await getDefaultProvider('email');
+  if (!emailProvider) {
+    sendJson(res, 400, { ok: false, error: 'No active email provider configured.' });
+    return;
+  }
+
+  const emailGate = await assertOutboundEmailAllowed({
+    isAdminAction: true,
+    isVerifiedPaidTransaction: invoice.status === 'paid',
+    recipientEmail: safeRecipient,
+    providerKey: emailProvider.provider_key,
+    context: `send_invoice_email:${invoice.invoice_number}`,
+  });
+  if (!emailGate.allowed) {
+    sendJson(res, 403, { ok: false, code: emailGate.code, error: emailGate.reason });
+    return;
+  }
+
+  const site = await loadInvoiceSiteSummary();
+  const introHtml = payload.custom_note
+    ? `<p>${escapeHtml(payload.custom_note)}</p>`
+    : `<p>Dear <strong>${escapeHtml(invoice.bill_to_name)}</strong>, please find below your official ${invoice.status === 'paid' ? 'payment receipt and invoice' : 'invoice'} from ${escapeHtml(site.org_name)}.</p>`;
+
+  const html = renderPremiumInvoiceHtml({
+    invoice,
+    event: eventSummary,
+    site,
+    introHtml,
+    siteUrl,
+  });
+  const text = renderPremiumInvoiceText({
+    invoice,
+    event: eventSummary,
+    site,
+    siteUrl,
+  });
+  const subject = `${invoice.status === 'paid' ? 'Payment Receipt & Invoice' : 'Official Invoice'} ${invoice.invoice_number} — ${eventSummary?.title || site.org_name}`;
+
+  const delivery = await dispatchEmail(emailProvider, {
+    to: safeRecipient,
+    toName: invoice.bill_to_name,
+    subject,
+    html,
+    text,
+  });
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'invoice.email_sent',
+    entityType: 'invoices',
+    entityId: invoice.id,
+    summary: `Emailed invoice ${invoice.invoice_number} to ${safeRecipient} (${delivery.status})`,
+    metadata: {
+      invoice_number: invoice.invoice_number,
+      recipient_email: safeRecipient,
+      provider_key: delivery.providerKey,
+    },
+  });
+
+  sendJson(res, delivery.ok ? 200 : 502, {
+    ok: delivery.ok,
+    invoice_id: invoice.id,
+    invoice_number: invoice.invoice_number,
+    recipient: safeRecipient,
+    delivery,
+    ...(delivery.error ? { error: delivery.error } : {}),
+  });
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -2568,6 +3253,15 @@ export default async function handler(
         return;
       case 'send_feature_phone_pass_sms':
         await handleSendFeaturePhonePassSms(req, parsed.data, res);
+        return;
+      case 'preview_template':
+        await handlePreviewTemplate(req, parsed.data, res);
+        return;
+      case 'test_template':
+        await handleTestTemplate(req, parsed.data, res);
+        return;
+      case 'send_invoice_email':
+        await handleSendInvoiceEmail(req, parsed.data, res);
         return;
     }
   } catch (err) {

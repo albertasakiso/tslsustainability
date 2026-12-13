@@ -79,6 +79,57 @@ export type InquiryType =
   | 'event_sponsorship'
   | 'callback';
 export type InquiryStatus = 'new' | 'in_progress' | 'resolved' | 'archived';
+export type NotificationTemplateChannel = 'email' | 'sms';
+export type InvoiceStatus =
+  | 'draft'
+  | 'issued'
+  | 'paid'
+  | 'partially_paid'
+  | 'overdue'
+  | 'void';
+export type PartnerSponsorCategory =
+  | 'strategic_partner'
+  | 'regulatory_partner'
+  | 'training_partner'
+  | 'platinum_sponsor'
+  | 'gold_sponsor'
+  | 'silver_sponsor'
+  | 'institutional_sponsor'
+  | 'media_partner';
+export type BadgePresetStandard =
+  | 'cr80_pvc_landscape'
+  | 'cr80_pvc_portrait'
+  | 'iso_a6_summit'
+  | 'thermal_4x6'
+  | 'conference_4x3'
+  | 'conference_90x125'
+  | 'thermal_label_62x100'
+  | 'custom';
+export type BadgePrintMode = 'thermal_single' | 'pvc_direct' | 'a4_sheet_cropmarks';
+export type CertificateLayoutStyle =
+  | 'classic_institutional'
+  | 'modern_executive'
+  | 'gold_seal_summit'
+  | 'minimal_academic';
+export type AnalyticsEventType =
+  | 'page_view'
+  | 'cta_click'
+  | 'form_open'
+  | 'form_submit'
+  | 'registration_started'
+  | 'registration_completed'
+  | 'payment_completed'
+  | 'search'
+  | 'outbound_click';
+export type TrafficSource =
+  | 'organic_search'
+  | 'ai_search'
+  | 'direct'
+  | 'social'
+  | 'referral'
+  | 'campaign';
+export type WebVitalMetricName = 'LCP' | 'INP' | 'CLS' | 'FCP' | 'TTFB';
+export type WebVitalRating = 'good' | 'needs-improvement' | 'poor';
 
 export interface Database {
   public: {
@@ -393,6 +444,14 @@ export interface Database {
           show_photo: boolean;
           show_organization: boolean;
           show_role_ribbon: boolean;
+          preset_standard?: string;
+          print_mode?: string;
+          show_role_band?: boolean;
+          show_checkin_pin?: boolean;
+          show_sponsors_strip?: boolean;
+          show_lanyard_slot?: boolean;
+          role_colors?: Json;
+          event_type?: string | null;
           custom_fields: Json;
           layout_config: Json;
           is_default: boolean;
@@ -414,6 +473,14 @@ export interface Database {
           show_photo?: boolean;
           show_organization?: boolean;
           show_role_ribbon?: boolean;
+          preset_standard?: string;
+          print_mode?: string;
+          show_role_band?: boolean;
+          show_checkin_pin?: boolean;
+          show_sponsors_strip?: boolean;
+          show_lanyard_slot?: boolean;
+          role_colors?: Json;
+          event_type?: string | null;
           custom_fields?: Json;
           layout_config?: Json;
           is_default?: boolean;
@@ -428,6 +495,8 @@ export interface Database {
           id: string;
           name: string;
           program_type: string | null;
+          event_type: string;
+          layout_style: string;
           description: string | null;
           orientation: 'landscape' | 'portrait';
           primary_color: string | null;
@@ -435,11 +504,19 @@ export interface Database {
           accent_color: string | null;
           border_style: string | null;
           background_pattern: string | null;
+          background_image_url: string | null;
           logo_url: string | null;
           partner_logo_url: string | null;
           title_text: string | null;
           subtitle_text: string | null;
           body_template: string | null;
+          footer_note: string | null;
+          cpd_hours_label: string | null;
+          seal_text: string | null;
+          show_seal: boolean;
+          show_qr: boolean;
+          show_border: boolean;
+          enable_digital_signatures: boolean;
           signatories: Json;
           show_qr_verification: boolean;
           layout_config: Json;
@@ -451,6 +528,8 @@ export interface Database {
           id?: string;
           name: string;
           program_type?: string | null;
+          event_type?: string;
+          layout_style?: string;
           description?: string | null;
           orientation?: 'landscape' | 'portrait';
           primary_color?: string | null;
@@ -458,11 +537,19 @@ export interface Database {
           accent_color?: string | null;
           border_style?: string | null;
           background_pattern?: string | null;
+          background_image_url?: string | null;
           logo_url?: string | null;
           partner_logo_url?: string | null;
           title_text?: string | null;
           subtitle_text?: string | null;
           body_template?: string | null;
+          footer_note?: string | null;
+          cpd_hours_label?: string | null;
+          seal_text?: string | null;
+          show_seal?: boolean;
+          show_qr?: boolean;
+          show_border?: boolean;
+          enable_digital_signatures?: boolean;
           signatories?: Json;
           show_qr_verification?: boolean;
           layout_config?: Json;
@@ -1395,6 +1482,240 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['opt_out_logs']['Insert']>;
         Relationships: [];
       };
+      notification_templates: {
+        Row: {
+          id: string;
+          slug: string;
+          name: string;
+          channel: NotificationTemplateChannel;
+          trigger_key: string;
+          subject: string | null;
+          preheader: string | null;
+          body_html: string | null;
+          body_text: string;
+          merge_variables: Json;
+          is_active: boolean;
+          is_default: boolean;
+          created_by: string | null;
+          updated_by: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          slug: string;
+          name: string;
+          channel: NotificationTemplateChannel;
+          trigger_key: string;
+          subject?: string | null;
+          preheader?: string | null;
+          body_html?: string | null;
+          body_text: string;
+          merge_variables?: Json;
+          is_active?: boolean;
+          is_default?: boolean;
+          created_by?: string | null;
+          updated_by?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['notification_templates']['Insert']>;
+        Relationships: [];
+      };
+      invoices: {
+        Row: {
+          id: string;
+          invoice_number: string;
+          registration_id: string | null;
+          event_id: string | null;
+          bill_to_name: string;
+          bill_to_email: string | null;
+          bill_to_phone: string | null;
+          bill_to_organization: string | null;
+          bill_to_address: string | null;
+          bill_to_tin: string | null;
+          currency: string;
+          line_items: Json;
+          subtotal: number;
+          discount_total: number;
+          tax_rate: number;
+          tax_amount: number;
+          total_amount: number;
+          amount_paid: number;
+          status: InvoiceStatus;
+          payment_method: string | null;
+          payment_reference: string | null;
+          due_date: string | null;
+          issued_at: string;
+          paid_at: string | null;
+          notes: string | null;
+          bank_details: Json;
+          created_by: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          invoice_number?: string;
+          registration_id?: string | null;
+          event_id?: string | null;
+          bill_to_name: string;
+          bill_to_email?: string | null;
+          bill_to_phone?: string | null;
+          bill_to_organization?: string | null;
+          bill_to_address?: string | null;
+          bill_to_tin?: string | null;
+          currency?: string;
+          line_items?: Json;
+          subtotal?: number;
+          discount_total?: number;
+          tax_rate?: number;
+          tax_amount?: number;
+          total_amount?: number;
+          amount_paid?: number;
+          status?: InvoiceStatus;
+          payment_method?: string | null;
+          payment_reference?: string | null;
+          due_date?: string | null;
+          issued_at?: string;
+          paid_at?: string | null;
+          notes?: string | null;
+          bank_details?: Json;
+          created_by?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['invoices']['Insert']>;
+        Relationships: [];
+      };
+      partners_sponsors: {
+        Row: {
+          id: string;
+          name: string;
+          slug: string;
+          category: PartnerSponsorCategory;
+          logo_url: string | null;
+          website_url: string | null;
+          description: string | null;
+          event_id: string | null;
+          featured_on_home: boolean;
+          is_published: boolean;
+          display_order: number;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          name: string;
+          slug: string;
+          category?: PartnerSponsorCategory;
+          logo_url?: string | null;
+          website_url?: string | null;
+          description?: string | null;
+          event_id?: string | null;
+          featured_on_home?: boolean;
+          is_published?: boolean;
+          display_order?: number;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['partners_sponsors']['Insert']>;
+        Relationships: [];
+      };
+      system_backups: {
+        Row: {
+          id: string;
+          label: string;
+          backup_type: string;
+          schema_version: string;
+          table_counts: Json;
+          total_rows: number;
+          byte_size: number;
+          sha256_hash: string;
+          status: string;
+          notes: string | null;
+          restored_at: string | null;
+          created_by: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          label: string;
+          backup_type?: string;
+          schema_version?: string;
+          table_counts?: Json;
+          total_rows?: number;
+          byte_size?: number;
+          sha256_hash: string;
+          status?: string;
+          notes?: string | null;
+          restored_at?: string | null;
+          created_by?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['system_backups']['Insert']>;
+        Relationships: [];
+      };
+      analytics_events: {
+        Row: {
+          id: string;
+          session_id: string;
+          event_type: AnalyticsEventType;
+          path: string;
+          cta_id: string | null;
+          cta_label: string | null;
+          referrer_host: string | null;
+          traffic_source: TrafficSource;
+          utm_source: string | null;
+          utm_medium: string | null;
+          utm_campaign: string | null;
+          device_type: string;
+          metadata: Json;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          session_id: string;
+          event_type: AnalyticsEventType;
+          path: string;
+          cta_id?: string | null;
+          cta_label?: string | null;
+          referrer_host?: string | null;
+          traffic_source?: TrafficSource;
+          utm_source?: string | null;
+          utm_medium?: string | null;
+          utm_campaign?: string | null;
+          device_type?: string;
+          metadata?: Json;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['analytics_events']['Insert']>;
+        Relationships: [];
+      };
+      web_vitals_metrics: {
+        Row: {
+          id: string;
+          path: string;
+          metric_name: WebVitalMetricName;
+          metric_value: number;
+          rating: WebVitalRating;
+          device_type: string;
+          navigation_type: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          path: string;
+          metric_name: WebVitalMetricName;
+          metric_value: number;
+          rating: WebVitalRating;
+          device_type?: string;
+          navigation_type?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['web_vitals_metrics']['Insert']>;
+        Relationships: [];
+      };
     };
     Views: {
       public_payment_providers: {
@@ -1559,6 +1880,14 @@ export interface Database {
           p_role: string;
           p_permissions: string[];
         };
+        Returns: Json;
+      };
+      generate_invoice_number: {
+        Args: Record<string, never>;
+        Returns: string;
+      };
+      admin_get_db_storage_metrics: {
+        Args: Record<string, never>;
         Returns: Json;
       };
     };

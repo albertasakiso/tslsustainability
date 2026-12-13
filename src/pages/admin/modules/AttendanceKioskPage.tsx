@@ -47,6 +47,13 @@ import {
   logAudit,
   type AdminActor,
 } from '../../../components/admin/adminUtils';
+import {
+  BadgePrintSheet,
+  triggerBadgePrint,
+  type BadgePrintMode,
+  type BadgeSponsorLogo,
+  type BadgeTemplateConfig,
+} from '../../../components/shared/BadgePrintEngine';
 
 type EventRow = Pick<
   TableRow<'events'>,
@@ -78,24 +85,6 @@ interface ArrivalCardState {
 
 const ROSTER_PREVIEW_LIMIT = 40;
 
-function getBadgePrintDimensions(tpl: BadgeTemplateRow): {
-  widthMm: number;
-  heightMm: number;
-  isLandscape: boolean;
-} {
-  const isLandscape = tpl.orientation === 'landscape';
-  const rawW = Number(tpl.width_mm);
-  const rawH = Number(tpl.height_mm);
-  let widthMm = Number.isFinite(rawW) && rawW > 0 ? rawW : isLandscape ? 125 : 90;
-  let heightMm = Number.isFinite(rawH) && rawH > 0 ? rawH : isLandscape ? 90 : 125;
-  if (isLandscape && widthMm < heightMm) {
-    [widthMm, heightMm] = [heightMm, widthMm];
-  } else if (!isLandscape && widthMm > heightMm) {
-    [widthMm, heightMm] = [heightMm, widthMm];
-  }
-  return { widthMm, heightMm, isLandscape };
-}
-
 type StationFilter = 'awaiting' | 'all' | 'checked_in';
 
 const SESSION_PRESETS = [
@@ -121,6 +110,14 @@ const FALLBACK_TEMPLATE: BadgeTemplateRow = {
   show_photo: false,
   show_organization: true,
   show_role_ribbon: true,
+  preset_standard: 'conference_90x125',
+  print_mode: 'thermal_single',
+  show_role_band: true,
+  show_checkin_pin: true,
+  show_sponsors_strip: false,
+  show_lanyard_slot: true,
+  role_colors: {},
+  event_type: null,
   is_default: true,
   custom_fields: [],
   layout_config: {},
@@ -238,7 +235,7 @@ function getAccessibleInkColor(hexColor: string): string {
 }
 
 export function AttendanceKioskPage() {
-  const { settings } = useCms();
+  const { settings, partnersSponsors } = useCms();
   const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
   const brandName = settings.org_name || 'TSL Sustainability';
   const { eventId: routeEventId } = useParams<{ eventId?: string }>();
@@ -384,6 +381,7 @@ export function AttendanceKioskPage() {
   const [busyAttendeeId, setBusyAttendeeId] = useState<string | null>(null);
 
   // Instant Physical Tag Printing
+  const [kioskPrintMode, setKioskPrintMode] = useState<BadgePrintMode>('thermal_single');
   const [printTarget, setPrintTarget] = useState<{
     attendee: KioskAttendee;
     qrDataUrl: string;
@@ -510,7 +508,27 @@ export function AttendanceKioskPage() {
     return badgeTemplates.find((b) => b.is_default) ?? badgeTemplates[0] ?? FALLBACK_TEMPLATE;
   }, [activeEvent, badgeTemplates]);
 
-  // Print Single Physical Tag directly from Kiosk
+  const activeTemplateConfig = useMemo<BadgeTemplateConfig>(
+    () => ({
+      ...activeTemplate,
+      role_colors:
+        activeTemplate.role_colors &&
+        typeof activeTemplate.role_colors === 'object' &&
+        !Array.isArray(activeTemplate.role_colors)
+          ? (activeTemplate.role_colors as Record<string, string>)
+          : undefined,
+    }),
+    [activeTemplate]
+  );
+
+  const activeSponsors = useMemo<BadgeSponsorLogo[]>(() => {
+    return partnersSponsors
+      .filter((p) => p.is_published && (!p.event_id || p.event_id === selectedEventId))
+      .slice(0, 4)
+      .map((p) => ({ name: p.name, logo_url: p.logo_url }));
+  }, [partnersSponsors, selectedEventId]);
+
+  // Print Single Physical Tag directly from Kiosk (via BadgePrintEngine)
   const printSingleTag = useCallback(
     async (att: KioskAttendee) => {
       if (!canCheckIn) {
@@ -522,10 +540,10 @@ export function AttendanceKioskPage() {
         return;
       }
       try {
-        const qrDataUrl = await QRCode.toDataURL(att.ticket_qr_code, { width: 160, margin: 1 });
+        const qrDataUrl = await QRCode.toDataURL(att.ticket_qr_code, { width: 220, margin: 1 });
         setPrintTarget({ attendee: att, qrDataUrl });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        window.print();
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        triggerBadgePrint('tsl-kiosk-badge-print-sheet', activeTemplateConfig, kioskPrintMode);
         const nowIso = new Date().toISOString();
         const { error: printErr } = await supabase
           .from('registration_attendees')
@@ -547,14 +565,18 @@ export function AttendanceKioskPage() {
           action: 'attendance.kiosk_print_tag',
           entityType: 'registration_attendees',
           entityId: att.id,
-          summary: `Printed lanyard tag for ${att.full_name} (PIN ${att.checkin_pin}) from Front-Desk Kiosk`,
-          metadata: { event_id: att.event_id, template_id: activeTemplate.id },
+          summary: `Printed ${kioskPrintMode} physical badge for ${att.full_name} (PIN ${att.checkin_pin}) from Front-Desk Kiosk`,
+          metadata: {
+            event_id: att.event_id,
+            template_id: activeTemplate.id,
+            print_mode: kioskPrintMode,
+          },
         });
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Unable to print lanyard tag.');
       }
     },
-    [activeTemplate.id, actor, canCheckIn, showNotice]
+    [activeTemplate.id, activeTemplateConfig, actor, canCheckIn, kioskPrintMode, showNotice]
   );
 
   // Core Kiosk Check-In Action (Sequential & Atomic)
@@ -892,7 +914,6 @@ export function AttendanceKioskPage() {
     ? filteredStationAttendees.slice(0, ROSTER_PREVIEW_LIMIT)
     : filteredStationAttendees;
 
-  const badgePrintDim = getBadgePrintDimensions(activeTemplate);
   const ribbonBg = activeTemplate.accent_color || '#B45309';
   const ribbonInk = getAccessibleInkColor(ribbonBg);
   const exitHref = selectedEventId
@@ -980,6 +1001,20 @@ export function AttendanceKioskPage() {
                     className="min-h-[44px] w-40 px-3 py-1.5 text-sm bg-emerald-950 text-white placeholder:text-emerald-300/70 border border-emerald-600/70 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
                   />
                 )}
+
+                <label htmlFor={`${fid}-kprintmode`} className="sr-only">
+                  Badge printer output mode
+                </label>
+                <select
+                  id={`${fid}-kprintmode`}
+                  value={kioskPrintMode}
+                  onChange={(e) => setKioskPrintMode(e.target.value as BadgePrintMode)}
+                  className="min-h-[44px] px-3 py-1.5 text-xs font-semibold bg-emerald-950/90 text-emerald-100 border border-emerald-600/70 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+                >
+                  <option value="thermal_single">Thermal Single Roll</option>
+                  <option value="pvc_direct">PVC Direct-to-Card</option>
+                  <option value="a4_sheet_cropmarks">A4 Cut-Sheet + Crop Marks</option>
+                </select>
               </div>
             </div>
 
@@ -1616,140 +1651,34 @@ export function AttendanceKioskPage() {
         </main>
       </div>
 
-      {/* PRINT-ONLY PHYSICAL TAG FOR INSTANT KIOSK PRINTING */}
+      {/* PRINT-ONLY PHYSICAL TAG FOR INSTANT KIOSK PRINTING (BadgePrintEngine) */}
       {printTarget && (
-        <div
-          className="hidden print:grid print-badge-sheet"
-          style={{
-            gridTemplateColumns:
-              badgePrintDim.widthMm * 2 + 8 <= 194
-                ? `repeat(2, ${badgePrintDim.widthMm}mm)`
-                : `repeat(1, ${badgePrintDim.widthMm}mm)`,
-          }}
-        >
-          <div
-            className="print-badge-card"
-            style={{
-              inlineSize: `${badgePrintDim.widthMm}mm`,
-              blockSize: `${badgePrintDim.heightMm}mm`,
-            }}
-          >
-            <KioskLanyardTagCard
-              template={activeTemplate}
-              attendee={printTarget.attendee}
-              qrDataUrl={printTarget.qrDataUrl}
-            />
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function KioskLanyardTagCard({
-  template,
-  attendee,
-  qrDataUrl,
-}: {
-  template: BadgeTemplateRow;
-  attendee: KioskAttendee;
-  qrDataUrl: string;
-}) {
-  const isLandscape = template.orientation === 'landscape';
-  const primaryBg = template.primary_color || '#0C6460';
-  const primaryInk = getAccessibleInkColor(primaryBg);
-  const ribbonBg = template.accent_color || '#B45309';
-  const ribbonInk = getAccessibleInkColor(ribbonBg);
-
-  return (
-    <div
-      className="w-full h-full flex flex-col justify-between overflow-hidden"
-      style={{ backgroundColor: template.background_color || '#FFFFFF' }}
-    >
-      <div
-        className={`px-4 ${isLandscape ? 'py-2' : 'py-3'} flex flex-col items-center text-center`}
-        style={{ backgroundColor: primaryBg, color: primaryInk }}
-      >
-        <div
-          className="w-12 h-2 rounded-full mb-1.5"
-          style={{
-            backgroundColor:
-              primaryInk === '#FFFFFF' ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.2)',
-          }}
-          aria-hidden="true"
+        <BadgePrintSheet
+          sheetId="tsl-kiosk-badge-print-sheet"
+          attendees={[
+            {
+              id: printTarget.attendee.id,
+              full_name: printTarget.attendee.full_name,
+              organization: printTarget.attendee.organization,
+              job_title: printTarget.attendee.job_title,
+              role: 'delegate',
+              ticket_qr_code: printTarget.attendee.ticket_qr_code,
+              checkin_pin: printTarget.attendee.checkin_pin,
+              email: printTarget.attendee.email,
+            },
+          ]}
+          template={activeTemplateConfig}
+          eventTitle={printTarget.attendee.event_title}
+          eventDates={activeEvent?.start_date ? formatDate(activeEvent.start_date) : undefined}
+          eventLocation={activeEvent?.location_name ?? undefined}
+          orgName={brandName}
+          orgLogoUrl={brandLogoUrl}
+          sponsors={activeSponsors}
+          printMode={kioskPrintMode}
+          showCropMarks={kioskPrintMode === 'a4_sheet_cropmarks'}
+          qrMap={{ [printTarget.attendee.ticket_qr_code]: printTarget.qrDataUrl }}
+          printOnly
         />
-        {template.logo_url ? (
-          <img
-            src={template.logo_url}
-            alt="TSL Sustainability"
-            width={96}
-            height={28}
-            className="h-6 w-auto object-contain mb-1 bg-white/95 rounded px-1.5 py-0.5"
-          />
-        ) : (
-          <p className="text-[11px] font-bold tracking-widest uppercase">
-            TSL Sustainability Academy
-          </p>
-        )}
-        <p className="text-[11px] opacity-90 line-clamp-1 mt-0.5">{attendee.event_title}</p>
-      </div>
-
-      <div
-        className={`px-4 flex-1 flex ${
-          isLandscape
-            ? 'flex-row items-center justify-between text-left gap-3 py-2'
-            : 'flex-col items-center justify-center text-center gap-1 py-3'
-        }`}
-      >
-        <div className={isLandscape ? 'min-w-0 flex-1 space-y-0.5' : 'space-y-0.5'}>
-          <p className={`${isLandscape ? 'text-base' : 'text-lg'} font-bold text-slate-900 leading-tight`}>
-            {attendee.full_name}
-          </p>
-          {attendee.job_title && (
-            <p className="text-xs font-medium text-slate-600">{attendee.job_title}</p>
-          )}
-          {template.show_organization && attendee.organization && (
-            <p className="text-xs font-semibold text-[#0C6460]">{attendee.organization}</p>
-          )}
-        </div>
-        <div
-          className={`${isLandscape ? 'shrink-0' : 'mt-2'} flex items-center justify-center gap-2.5`}
-        >
-          {template.show_qr && qrDataUrl && (
-            <img
-              src={qrDataUrl}
-              alt={`Check-in QR code for ${attendee.full_name}`}
-              width={isLandscape ? 68 : 80}
-              height={isLandscape ? 68 : 80}
-              className={`${
-                isLandscape ? 'w-[68px] h-[68px]' : 'w-[80px] h-[80px]'
-              } border border-slate-200 rounded p-0.5 bg-white`}
-            />
-          )}
-          <div className="text-left">
-            <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-500">
-              Check-In PIN
-            </span>
-            <span
-              className="inline-block font-mono text-sm font-bold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 rounded px-2 py-0.5 tracking-widest tabular-nums"
-              translate="no"
-            >
-              {attendee.checkin_pin}
-            </span>
-            <span className="block text-[9px] font-mono text-slate-500 mt-1" translate="no">
-              {attendee.ticket_qr_code}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {template.show_role_ribbon && (
-        <div
-          className="px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-widest"
-          style={{ backgroundColor: ribbonBg, color: ribbonInk }}
-        >
-          Accredited Delegate
-        </div>
       )}
     </div>
   );

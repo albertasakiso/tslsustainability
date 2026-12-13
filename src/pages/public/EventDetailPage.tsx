@@ -19,6 +19,7 @@ import {
 import { CalendarSyncMenu } from '../../components/events/CalendarSyncMenu';
 import { isPosterOrFlyerImage } from '../../components/events/calendarSync';
 import { EarlyBirdCountdown } from '../../components/sections/programs/EarlyBirdCountdown';
+import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
 import { ShareActions } from '../../components/sections/programs/ShareActions';
 import {
   SpeakerProfileDialog,
@@ -52,6 +53,7 @@ import {
   normalizePhoneHref,
 } from '../../lib/format';
 import { usePageSeo } from '../../lib/seo';
+import { trackFunnelEvent } from '../../lib/telemetry';
 
 interface AgendaItem extends Record<string, unknown> {
   day?: string;
@@ -137,6 +139,13 @@ export function EventDetailPage() {
         const displayRef = reference || transactionId || '';
         const statusLabel = data.status ?? data.payment_status ?? (isVerified ? 'paid' : 'unverified');
         if (!cancelled) {
+          if (isVerified) {
+            trackFunnelEvent('payment_completed', {
+              ctaId: 'payment_callback_verified',
+              ctaLabel: slug || 'event_payment',
+              metadata: { event_slug: slug || '', provider: provider || 'gateway' },
+            });
+          }
           setCallbackStatus({
             checked: true,
             ok: isVerified,
@@ -443,6 +452,7 @@ export function EventDetailPage() {
               <Button
                 variant="inverse"
                 size="lg"
+                data-cta={`event_detail_hero_register_${event.slug}`}
                 onClick={() => openEventRegistration(event)}
                 iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
               >
@@ -699,7 +709,10 @@ export function EventDetailPage() {
                 </Card>
               ) : null}
 
-              {/* Partners & Sponsors */}
+              {/* Live Event Sponsors & Institutional Partners */}
+              <PartnersSponsorsSection mode="event_detail" eventId={event.id} embedded />
+
+              {/* Legacy Event-Level Partner Alignment Badges (when configured on event record) */}
               {partners.length > 0 ? (
                 <Card tone="plain" padding="lg">
                   <h2 className="text-xl font-bold text-slate-900">
@@ -911,6 +924,7 @@ export function EventDetailPage() {
                       <Button
                         variant="primary"
                         size="lg"
+                        data-cta={`event_detail_sidebar_register_${event.slug}`}
                         onClick={() => openEventRegistration(event)}
                         className="w-full"
                         iconRight={

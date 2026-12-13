@@ -30,6 +30,7 @@ import {
   formatDeliveryMode,
 } from '../../lib/format';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import { trackFunnelEvent } from '../../lib/telemetry';
 import type { AttendanceMode, BookingType, PaymentProviderKey } from '../../lib/database.types';
 import {
   Badge,
@@ -40,6 +41,11 @@ import {
   usePublicFormGuard,
   type TabItem,
 } from '../ui';
+import {
+  InvoiceModal,
+  type InvoiceBankDetails,
+  type InvoiceRecord,
+} from '../shared/InvoiceModal';
 import { CalendarSyncMenu } from './CalendarSyncMenu';
 
 interface AttendeeInput {
@@ -193,6 +199,10 @@ export function EventRegistrationModal({
   const [confirmation, setConfirmation] = useState<RegistrationConfirmation | null>(null);
   const [qrMap, setQrMap] = useState<Record<string, string>>({});
   const [printView, setPrintView] = useState<'pass' | 'invoice' | 'badge'>('pass');
+  const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+  const [invoiceLoading, setInvoiceLoading] = useState(false);
+  const [invoiceError, setInvoiceError] = useState<string | null>(null);
+  const [activeInvoice, setActiveInvoice] = useState<InvoiceRecord | null>(null);
 
   const open = Boolean(event);
   const regGuard = usePublicFormGuard({ active: open && step !== 'confirmation' });
@@ -276,6 +286,16 @@ export function EventRegistrationModal({
     setConfirmation(null);
     setQrMap({});
     setPrintView('pass');
+    setInvoiceModalOpen(false);
+    setActiveInvoice(null);
+    setInvoiceError(null);
+    if (open) {
+      trackFunnelEvent('registration_started', {
+        ctaId: 'event_registration_open',
+        ctaLabel: event.title,
+        metadata: { event_slug: event.slug },
+      });
+    }
   }, [event?.id, event?.delivery_mode, open]);
 
   // Scroll modal body to top when advancing between steps
@@ -604,9 +624,123 @@ export function EventRegistrationModal({
       setStep2ReverifyNeeded(false);
       setGuardError(null);
       setLiveStatus(`Registration confirmed. Reference code ${regResult.registration_code}.`);
+      trackFunnelEvent('registration_completed', {
+        ctaId: 'event_registration_submit',
+        ctaLabel: event.title,
+        metadata: {
+          event_slug: event.slug,
+          booking_type: attendeePayload.length > 1 ? 'group' : 'individual',
+          participant_count: regResult.participant_count,
+          payment_provider: requirePayment ? effectiveProvider : 'waived',
+        },
+      });
       void regGuard.resetChallenge(false);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleOpenOfficialInvoice() {
+    if (!event || !confirmation) return;
+    setInvoiceModalOpen(true);
+    setInvoiceError(null);
+
+    const bankProviderCfg =
+      providers.find((p) => p.provider_key === 'bank_transfer')?.public_config ?? {};
+    const fallbackBankDetails: InvoiceBankDetails = {
+      ...(bankProviderCfg as InvoiceBankDetails),
+      ...(confirmation.paymentInit?.bank_details as InvoiceBankDetails | undefined),
+      instructions:
+        customPaymentInstructions ||
+        (typeof bankProviderCfg.instructions === 'string'
+          ? bankProviderCfg.instructions
+          : undefined),
+    };
+
+    const subtotal =
+      Math.round(confirmation.unit_price * confirmation.participant_count * 100) / 100;
+    const fallbackRecord: InvoiceRecord = {
+      invoice_number: confirmation.invoice_number,
+      registration_id: confirmation.registration_id,
+      registration_code: confirmation.registration_code,
+      event_id: event.id,
+      event_title: event.title,
+      event_dates: formatDateRange(event.start_date, event.end_date),
+      event_location: event.location_name || 'Accra, Ghana',
+      bill_to_name: primaryName.trim(),
+      bill_to_email: primaryEmail.trim().toLowerCase(),
+      bill_to_phone: primaryPhone.trim() || null,
+      bill_to_organization: organization.trim() || null,
+      currency: confirmation.currency || event.currency || 'GHS',
+      line_items: [
+        {
+          description: `${event.title} (${formatDeliveryMode(event.delivery_mode)})`,
+          quantity: confirmation.participant_count,
+          unit_price: confirmation.unit_price,
+          total: subtotal,
+          note:
+            confirmation.attendees.length > 0
+              ? `Delegates: ${confirmation.attendees.map((a) => a.full_name).join(', ')}`
+              : null,
+        },
+      ],
+      subtotal,
+      discount_total: Number(confirmation.discount_amount || 0),
+      total_amount: Number(confirmation.total_amount || 0),
+      amount_paid:
+        confirmation.payment_status === 'paid' ? Number(confirmation.total_amount || 0) : 0,
+      status:
+        confirmation.payment_status === 'paid'
+          ? 'paid'
+          : confirmation.payment_status === 'waived'
+            ? 'waived'
+            : 'issued',
+      payment_method: confirmation.paymentInit?.provider_key || confirmation.payment_provider || selectedProvider,
+      payment_reference: confirmation.paymentInit?.reference || null,
+      due_date: event.start_date,
+      issued_at: new Date().toISOString(),
+      notes: customPaymentInstructions,
+      bank_details: fallbackBankDetails,
+    };
+
+    setActiveInvoice(fallbackRecord);
+    setInvoiceLoading(true);
+
+    try {
+      const res = await fetch('/api/invoices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'public_get',
+          registration_code: confirmation.registration_code,
+          email: primaryEmail.trim().toLowerCase(),
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          invoice?: Partial<InvoiceRecord>;
+          data?: Partial<InvoiceRecord>;
+        } | null;
+        const remote = json?.invoice ?? json?.data;
+        if (remote && remote.invoice_number) {
+          setActiveInvoice({
+            ...fallbackRecord,
+            ...remote,
+            line_items:
+              Array.isArray(remote.line_items) && remote.line_items.length > 0
+                ? remote.line_items
+                : fallbackRecord.line_items,
+            bank_details:
+              remote.bank_details && typeof remote.bank_details === 'object'
+                ? { ...fallbackBankDetails, ...remote.bank_details }
+                : fallbackBankDetails,
+          });
+        }
+      }
+    } catch {
+      // Keep cleanly constructed confirmation-backed invoice if offline/local preview
+    } finally {
+      setInvoiceLoading(false);
     }
   }
 
@@ -661,9 +795,10 @@ export function EventRegistrationModal({
   ];
 
   return (
+    <>
     <dialog
       ref={dialogRef}
-      data-printable="true"
+      data-printable={invoiceModalOpen ? 'false' : 'true'}
       aria-labelledby={headingId}
       style={{ maxInlineSize: 'min(56rem, calc(100vw - 1.5rem))' }}
       className="w-full p-0"
@@ -1556,21 +1691,37 @@ export function EventRegistrationModal({
                     </div>
                   </div>
 
-                  {(confirmation.paymentInit?.authorization_url ||
-                    confirmation.paymentInit?.checkout_url) ? (
-                    <a
-                      href={
-                        confirmation.paymentInit.authorization_url ||
-                        confirmation.paymentInit.checkout_url
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#B45309] px-5 py-2.5 text-sm font-bold text-white shadow-xs transition-colors hover:bg-[#92400E]"
-                    >
-                      Complete Online Payment
-                      <ExternalLink className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                    </a>
-                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {requirePayment && confirmation.payment_status !== 'waived' ? (
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="md"
+                        data-cta="event_confirmation_view_invoice"
+                        onClick={() => void handleOpenOfficialInvoice()}
+                        iconLeft={<Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                      >
+                        View / Print Official Invoice
+                      </Button>
+                    ) : null}
+
+                    {(confirmation.paymentInit?.authorization_url ||
+                      confirmation.paymentInit?.checkout_url) ? (
+                      <a
+                        href={
+                          confirmation.paymentInit.authorization_url ||
+                          confirmation.paymentInit.checkout_url
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-cta="event_confirmation_pay_online"
+                        className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#B45309] px-5 py-2.5 text-sm font-bold text-white shadow-xs transition-colors hover:bg-[#92400E]"
+                      >
+                        Complete Online Payment
+                        <ExternalLink className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      </a>
+                    ) : null}
+                  </div>
                 </div>
 
                 {confirmation.paymentInit?.message ? (
@@ -1640,14 +1791,26 @@ export function EventRegistrationModal({
                   className="min-w-0 flex-1"
                 />
 
-                <Button
-                  variant="secondary"
-                  size="md"
-                  onClick={() => window.print()}
-                  iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-                >
-                  Print / Save PDF
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {requirePayment && confirmation.payment_status !== 'waived' ? (
+                    <Button
+                      variant="primary"
+                      size="md"
+                      onClick={() => void handleOpenOfficialInvoice()}
+                      iconLeft={<Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                    >
+                      Official A4 Invoice
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    onClick={() => window.print()}
+                    iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    Print / Save PDF
+                  </Button>
+                </div>
               </div>
 
               {/* VIEW A: Digital QR Tickets */}
@@ -1913,5 +2076,19 @@ export function EventRegistrationModal({
         </div>
       </div>
     </dialog>
+
+    <InvoiceModal
+      open={invoiceModalOpen}
+      invoice={activeInvoice}
+      loading={invoiceLoading}
+      error={invoiceError}
+      onClose={() => setInvoiceModalOpen(false)}
+      orgName={settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd'}
+      orgAddress={settings.address}
+      orgEmail={settings.primary_email}
+      orgPhone={settings.support_phone}
+      orgLogoUrl={settings.logo_url}
+    />
+    </>
   );
 }

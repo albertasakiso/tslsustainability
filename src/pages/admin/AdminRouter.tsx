@@ -12,12 +12,16 @@ import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-route
 import {
   AlertTriangle,
   Award,
+  BarChart3,
   Briefcase,
   Calendar,
   ChevronLeft,
   ChevronRight,
+  DatabaseBackup,
   ExternalLink,
+  FileCode2,
   GraduationCap,
+  Handshake,
   Inbox,
   KeyRound,
   Layers,
@@ -110,6 +114,24 @@ const MyAccountManager = lazy(() =>
 );
 const SystemConfigManager = lazy(() =>
   import('./modules/SystemConfigManager').then((m) => ({ default: m.SystemConfigManager }))
+);
+const PartnersSponsorsManager = lazy(() =>
+  import('./modules/PartnersSponsorsManager').then((m) => ({
+    default: m.PartnersSponsorsManager,
+  }))
+);
+const NotificationTemplatesManager = lazy(() =>
+  import('./modules/NotificationTemplatesManager').then((m) => ({
+    default: m.NotificationTemplatesManager,
+  }))
+);
+const MonitoringFunnelsManager = lazy(() =>
+  import('./modules/MonitoringFunnelsManager').then((m) => ({
+    default: m.MonitoringFunnelsManager,
+  }))
+);
+const BackupRestoreManager = lazy(() =>
+  import('./modules/BackupRestoreManager').then((m) => ({ default: m.BackupRestoreManager }))
 );
 
 interface NavItem {
@@ -212,6 +234,22 @@ const NAV_GROUPS: NavGroup[] = [
         keywords: 'contacts email sms newsletter',
       },
       {
+        to: '/admin/templates',
+        label: 'Email & SMS Templates',
+        icon: FileCode2,
+        permission: 'marketing.view',
+        anyPermissions: ['marketing.view', 'marketing.manage', 'settings.manage', 'events.manage'],
+        keywords: 'email sms templates merge tags gsm7 html preview test send notifications',
+      },
+      {
+        to: '/admin/partners',
+        label: 'Partners & Sponsors',
+        icon: Handshake,
+        permission: 'cms.view',
+        anyPermissions: ['cms.view', 'cms.edit', 'events.view', 'events.manage'],
+        keywords: 'partners sponsors strategic platinum gold silver media logos tiers',
+      },
+      {
         to: '/admin/ads',
         label: 'Interactive Ads',
         icon: Megaphone,
@@ -253,6 +291,22 @@ const NAV_GROUPS: NavGroup[] = [
         keywords: 'profile password sessions',
       },
       {
+        to: '/admin/analytics',
+        label: 'SEO, Vitals & Monitoring',
+        icon: BarChart3,
+        permission: 'settings.view',
+        anyPermissions: ['settings.view', 'settings.manage', 'marketing.view', 'marketing.manage'],
+        keywords:
+          'seo core web vitals lcp inp cls fcp ttfb funnels supabase storage db monitoring analytics ai mcp llms',
+      },
+      {
+        to: '/admin/backups',
+        label: 'Backup & Restore',
+        icon: DatabaseBackup,
+        permission: 'settings.manage',
+        keywords: 'backup restore snapshot json sha256 disaster recovery export dry run',
+      },
+      {
         to: '/admin/system',
         label: 'System Configuration',
         icon: Settings,
@@ -274,11 +328,15 @@ const ROUTE_TITLES: Record<string, string> = {
   '/admin/kiosk': 'Front-Desk Attendance Kiosk',
   '/admin/certificates': 'Certificates & Verification',
   '/admin/marketing': 'Participant CRM & Campaigns',
+  '/admin/templates': 'Email & SMS Templates',
+  '/admin/partners': 'Partners & Sponsors',
   '/admin/ads': 'Interactive Ads',
   '/admin/content': 'Media, Careers & Inquiries',
   '/admin/compliance': 'Compliance & Accessibility',
   '/admin/users': 'Users & RBAC',
   '/admin/account': 'My Account & Security',
+  '/admin/analytics': 'SEO, Vitals & Monitoring',
+  '/admin/backups': 'Backup & Restore',
   '/admin/system': 'System Configuration',
 };
 
@@ -1100,6 +1158,22 @@ export default function AdminRouter() {
                   )}
                 />
                 <Route
+                  path="templates"
+                  element={renderGuarded(
+                    ['marketing.view', 'marketing.manage', 'settings.manage', 'events.manage'],
+                    'Email & SMS Templates',
+                    <NotificationTemplatesManager />
+                  )}
+                />
+                <Route
+                  path="partners"
+                  element={renderGuarded(
+                    ['cms.view', 'cms.edit', 'events.view', 'events.manage'],
+                    'Partners & Sponsors',
+                    <PartnersSponsorsManager />
+                  )}
+                />
+                <Route
                   path="ads"
                   element={renderGuarded('ads.manage', 'Interactive Ads', <AdCampaignsManager />)}
                 />
@@ -1128,6 +1202,22 @@ export default function AdminRouter() {
                   )}
                 />
                 <Route path="account" element={<MyAccountManager />} />
+                <Route
+                  path="analytics"
+                  element={renderGuarded(
+                    ['settings.view', 'settings.manage', 'marketing.view', 'marketing.manage'],
+                    'SEO, Vitals & Monitoring',
+                    <MonitoringFunnelsManager />
+                  )}
+                />
+                <Route
+                  path="backups"
+                  element={renderGuarded(
+                    'settings.manage',
+                    'Backup & Restore',
+                    <BackupRestoreManager />
+                  )}
+                />
                 <Route
                   path="system"
                   element={renderGuarded(
