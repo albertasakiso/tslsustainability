@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import { useAdminModuleActive } from './AdminContext';
 
 export interface AdminDialogProps {
   open: boolean;
@@ -39,23 +40,28 @@ export function AdminDialog({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   const closingProgrammaticallyRef = useRef(false);
+  const isModuleActive = useAdminModuleActive();
   const titleId = useId();
   const descId = useId();
 
   onCloseRef.current = onClose;
 
+  // Pause the native top-layer <dialog> while its keep-alive parent module is hidden
+  // without invoking onClose(), so open modal drafts restore intact when returning.
+  const shouldBeOpen = open && isModuleActive;
+
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
 
-    if (open && !dlg.open) {
+    if (shouldBeOpen && !dlg.open) {
       closingProgrammaticallyRef.current = false;
       dlg.showModal();
-    } else if (!open && dlg.open) {
+    } else if (!shouldBeOpen && dlg.open) {
       closingProgrammaticallyRef.current = true;
       dlg.close();
     }
-  }, [open]);
+  }, [shouldBeOpen]);
 
   useEffect(() => {
     const dlg = dialogRef.current;

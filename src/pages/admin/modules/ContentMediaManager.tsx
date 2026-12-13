@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   Archive,
@@ -39,7 +39,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { InquiryStatus, Json, TableRow } from '../../../lib/database.types';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
@@ -131,7 +131,7 @@ function humanizeImageFileName(originalName: string): string {
 
 export function ContentMediaManager() {
   const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: ContentTab =
     rawTab === 'gallery' || rawTab === 'careers' || rawTab === 'inquiries' ? rawTab : 'news';

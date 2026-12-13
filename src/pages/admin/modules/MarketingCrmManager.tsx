@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
   Edit3,
@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { TableRow } from '../../../lib/database.types';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -80,7 +80,7 @@ function parseCsvOptInFlag(raw: string | undefined): boolean | null {
 export function MarketingCrmManager() {
   const { actor, hasPermission, notify } = useAdmin();
   const canManageMarketing = hasPermission('marketing.manage');
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const activeTab: CrmTab = searchParams.get('tab') === 'campaigns' ? 'campaigns' : 'contacts';
   const fid = useId();
   const tabRefs = useRef<Partial<Record<CrmTab, HTMLButtonElement | null>>>({});

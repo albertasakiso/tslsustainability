@@ -1,5 +1,4 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useState, type FormEvent } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import {
   Check,
   CheckCircle2,
@@ -22,7 +21,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { TableRow, UserRole } from '../../../lib/database.types';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
@@ -63,7 +62,7 @@ interface BulkResultItem {
 
 export function UsersManagementManager() {
   const { actor, hasPermission, isSuperAdmin, notify, refreshProfile } = useAdmin();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const activeTab = searchParams.get('tab') === 'roles' ? 'roles' : 'users';
   const fid = useId();
 

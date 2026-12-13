@@ -8,7 +8,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
@@ -75,7 +74,11 @@ import {
   type BadgeSponsorLogo,
   type BadgeTemplateConfig,
 } from '../../../components/shared/BadgePrintEngine';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminModuleActive,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -480,13 +483,14 @@ function normalizeApiInvoice(
 
 export function EventsOperationsManager() {
   const { actor, hasPermission, notify } = useAdmin();
+  const isModuleActive = useAdminModuleActive();
   const { settings, partnersSponsors } = useCms();
   const canManageEvents = hasPermission('events.manage');
   const canManageRegistrations =
     hasPermission('events.manage') || hasPermission('finance.manage');
   const canCheckIn = hasPermission('events.checkin');
   const canManageBadges = canManageEvents && canCheckIn;
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: EventsTab =
     rawTab === 'registrations'
@@ -695,13 +699,13 @@ export function EventsOperationsManager() {
   }, []);
 
   useEffect(() => {
-    if (activeTab !== 'checkin') {
+    if (!isModuleActive || activeTab !== 'checkin') {
       void stopCamera();
     }
     return () => {
       void stopCamera();
     };
-  }, [activeTab, stopCamera]);
+  }, [isModuleActive, activeTab, stopCamera]);
 
   const setTab = (tab: EventsTab) => {
     const next = new URLSearchParams(searchParams);

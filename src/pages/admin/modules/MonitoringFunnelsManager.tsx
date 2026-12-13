@@ -7,7 +7,7 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -32,7 +32,7 @@ import {
   Tablet,
   TrendingUp,
 } from 'lucide-react';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import {
   AdminEmptyState,
   AdminKpiCard,
@@ -308,7 +308,7 @@ type TableSortField = 'table_name' | 'row_estimate' | 'total_bytes' | 'index_byt
 
 export function MonitoringFunnelsManager() {
   const { notify } = useAdmin();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const fid = useId();
   const tabRefs = useRef<Partial<Record<MonitoringTab, HTMLButtonElement | null>>>({});
 

@@ -8,7 +8,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import {
   Award,
   Check,
@@ -33,7 +32,7 @@ import {
 import { supabase } from '../../../lib/supabase';
 import type { Json, TableRow } from '../../../lib/database.types';
 import { useCms } from '../../../context/CmsContext';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -313,7 +312,7 @@ export function CertificatesManager() {
   const { settings } = useCms();
   const { actor, hasPermission, notify } = useAdmin();
   const canManageCerts = hasPermission('certificates.manage');
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const activeTab: CertTab = searchParams.get('tab') === 'issued' ? 'issued' : 'designer';
   const fid = useId();
   const tabRefs = useRef<Partial<Record<CertTab, HTMLButtonElement | null>>>({});

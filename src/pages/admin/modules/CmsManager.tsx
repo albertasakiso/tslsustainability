@@ -8,7 +8,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowDown,
@@ -47,7 +46,7 @@ import {
   type FooterColumnConfig,
   type NavItemConfig,
 } from '../../../context/CmsContext';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import { AdminImageUploader } from '../../../components/admin/AdminImageUploader';
@@ -597,7 +596,7 @@ function serializeStructuredItems(drafts: StructuredCardDraft[]): string {
 
 export function CmsManager() {
   const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: CmsTab =
     rawTab === 'settings' ? 'settings' : rawTab === 'navigation' ? 'navigation' : 'sections';

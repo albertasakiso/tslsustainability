@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
@@ -56,7 +56,11 @@ import {
   type BadgeSponsorLogo,
   type BadgeTemplateConfig,
 } from '../../../components/shared/BadgePrintEngine';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminModuleActive,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -238,8 +242,9 @@ function playFeedbackChime(kind: 'success' | 'warning' | 'error', muted: boolean
 export function AttendancePassManager() {
   const { settings, partnersSponsors } = useCms();
   const { actor, hasPermission, notify } = useAdmin();
+  const isModuleActive = useAdminModuleActive();
   const canCheckIn = hasPermission('events.checkin');
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const fid = useId();
 
   const rawTab = searchParams.get('tab');
@@ -565,10 +570,10 @@ export function AttendancePassManager() {
   }, []);
 
   useEffect(() => {
-    if (activeTab !== 'scanner' && cameraActive) {
+    if ((!isModuleActive || activeTab !== 'scanner') && cameraActive) {
       void stopCamera();
     }
-  }, [activeTab, cameraActive, stopCamera]);
+  }, [isModuleActive, activeTab, cameraActive, stopCamera]);
 
   useEffect(() => {
     return () => {

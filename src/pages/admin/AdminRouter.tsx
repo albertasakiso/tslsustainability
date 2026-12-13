@@ -43,9 +43,14 @@ import {
   X,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase, subscribeToTableChanges } from '../../lib/supabase';
+import type { Session } from '@supabase/supabase-js';
 import { useCms } from '../../context/CmsContext';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
-import { AdminContext, type AdminDensity } from '../../components/admin/AdminContext';
+import {
+  AdminContext,
+  AdminModuleActiveContext,
+  type AdminDensity,
+} from '../../components/admin/AdminContext';
 import {
   AdminBackToTop,
   AdminCommandPalette,
@@ -342,6 +347,147 @@ const ROUTE_TITLES: Record<string, string> = {
 
 const DENSITY_STORAGE_KEY = 'tsl_admin_density';
 
+interface AdminModuleSpec {
+  path: string;
+  label: string;
+  required?: string | string[];
+  render: () => ReactNode;
+}
+
+const ADMIN_MODULES: readonly AdminModuleSpec[] = [
+  { path: '/admin', label: 'Operations Overview', render: () => <DashboardOverview /> },
+  {
+    path: '/admin/cms',
+    label: 'Site & Page CMS',
+    required: ['cms.view', 'cms.edit'],
+    render: () => <CmsManager />,
+  },
+  {
+    path: '/admin/services',
+    label: 'Advisory Services',
+    required: 'services.manage',
+    render: () => <ServicesManager />,
+  },
+  {
+    path: '/admin/academy',
+    label: 'TSL Academy',
+    required: 'academy.manage',
+    render: () => <AcademyManager />,
+  },
+  {
+    path: '/admin/events',
+    label: 'Events, Calendar & Badges',
+    required: ['events.view', 'events.manage', 'events.checkin'],
+    render: () => <EventsOperationsManager />,
+  },
+  {
+    path: '/admin/attendance',
+    label: 'Event Passes & Attendance',
+    required: ['events.view', 'events.checkin', 'events.manage'],
+    render: () => <AttendancePassManager />,
+  },
+  {
+    path: '/admin/certificates',
+    label: 'Certificates & Verification',
+    required: 'certificates.manage',
+    render: () => <CertificatesManager />,
+  },
+  {
+    path: '/admin/marketing',
+    label: 'Participant CRM & Campaigns',
+    required: ['marketing.view', 'marketing.manage'],
+    render: () => <MarketingCrmManager />,
+  },
+  {
+    path: '/admin/templates',
+    label: 'Email & SMS Templates',
+    required: ['marketing.view', 'marketing.manage', 'settings.manage', 'events.manage'],
+    render: () => <NotificationTemplatesManager />,
+  },
+  {
+    path: '/admin/partners',
+    label: 'Partners & Sponsors',
+    required: ['cms.view', 'cms.edit', 'events.view', 'events.manage'],
+    render: () => <PartnersSponsorsManager />,
+  },
+  {
+    path: '/admin/ads',
+    label: 'Interactive Ads',
+    required: 'ads.manage',
+    render: () => <AdCampaignsManager />,
+  },
+  {
+    path: '/admin/content',
+    label: 'Media, Careers & Inquiries',
+    required: ['media.manage', 'careers.manage', 'inquiries.manage'],
+    render: () => <ContentMediaManager />,
+  },
+  {
+    path: '/admin/compliance',
+    label: 'Compliance & Accessibility',
+    required: 'consent.view',
+    render: () => <ComplianceManager />,
+  },
+  {
+    path: '/admin/users',
+    label: 'Users & RBAC',
+    required: ['users.view', 'users.manage'],
+    render: () => <UsersManagementManager />,
+  },
+  { path: '/admin/account', label: 'My Account & Security', render: () => <MyAccountManager /> },
+  {
+    path: '/admin/analytics',
+    label: 'SEO, Vitals & Monitoring',
+    required: ['settings.view', 'settings.manage', 'marketing.view', 'marketing.manage'],
+    render: () => <MonitoringFunnelsManager />,
+  },
+  {
+    path: '/admin/backups',
+    label: 'Backup & Restore',
+    required: 'settings.manage',
+    render: () => <BackupRestoreManager />,
+  },
+  {
+    path: '/admin/system',
+    label: 'System Configuration',
+    required: ['settings.view', 'settings.manage', 'finance.manage'],
+    render: () => <SystemConfigManager />,
+  },
+];
+
+const ADMIN_MODULE_MAP = new Map<string, AdminModuleSpec>(
+  ADMIN_MODULES.map((spec) => [spec.path, spec])
+);
+
+function areActorsEqual(a: AdminActor | null, b: AdminActor | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.email === b.email &&
+    a.full_name === b.full_name &&
+    a.role === b.role &&
+    a.avatar_url === b.avatar_url &&
+    a.phone === b.phone &&
+    a.organization === b.organization &&
+    a.job_title === b.job_title &&
+    a.department === b.department &&
+    a.must_change_password === b.must_change_password &&
+    a.mfa_enrolled === b.mfa_enrolled &&
+    a.last_sign_in_at === b.last_sign_in_at &&
+    a.created_at === b.created_at
+  );
+}
+
+function areStringListsEqual(a: string[], b: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export default function AdminRouter() {
   const { settings } = useCms();
   const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
@@ -362,6 +508,16 @@ export default function AdminRouter() {
   );
   const [authError, setAuthError] = useState<string | null>(null);
   const [loginNoticeError, setLoginNoticeError] = useState<string | null>(null);
+
+  const hasBootstrappedAuthRef = useRef(false);
+  const actorRef = useRef<AdminActor | null>(null);
+  const permissionsRef = useRef<string[]>([]);
+  const authRequestSeqRef = useRef(0);
+
+  const [visitedRoutes, setVisitedRoutes] = useState<string[]>([]);
+  const [lastSearchByRoute, setLastSearchByRoute] = useState<Record<string, string>>({});
+  const scrollPositionsRef = useRef<Record<string, number>>({});
+  const prevNormalizedPathRef = useRef<string>(location.pathname.replace(/\/+$/, '').toLowerCase());
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -413,90 +569,181 @@ export default function AdminRouter() {
     setPendingAttentionCount((inqRes.count ?? 0) + (a11yRes.count ?? 0));
   }, []);
 
-  const resolveSession = useCallback(async () => {
-    if (!isSupabaseConfigured) {
-      setActor(null);
-      setPermissions([]);
-      setUnauthorizedUser(null);
-      setAuthLoading(false);
-      return;
-    }
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      if (!session?.user) {
+  const resolveSession = useCallback(
+    async (options?: { silent?: boolean; sessionOverride?: Session | null }) => {
+      if (!isSupabaseConfigured) {
+        actorRef.current = null;
+        permissionsRef.current = [];
+        hasBootstrappedAuthRef.current = true;
         setActor(null);
         setPermissions([]);
         setUnauthorizedUser(null);
+        setAuthLoading(false);
         return;
       }
 
-      const { data: profile, error } = await supabase
-        .from('user_profiles')
-        .select('*')
-        .eq('id', session.user.id)
-        .maybeSingle();
+      const requestSeq = ++authRequestSeqRef.current;
+      // Never unmount the active Admin workspace behind a loading screen once bootstrapped.
+      const isSilent =
+        Boolean(options?.silent) ||
+        (hasBootstrappedAuthRef.current && Boolean(actorRef.current));
 
-      if (error) {
-        setActor(null);
-        setPermissions([]);
-        setAuthError(error.message);
-        return;
+      if (!isSilent) {
+        setAuthLoading(true);
       }
+      setAuthError(null);
 
-      if (!profile || !profile.is_active || !isAdminRole(profile.role)) {
-        const roleLabel = profile?.role ? ROLE_LABELS[profile.role] : 'Member / Inactive';
-        setActor(null);
-        setPermissions([]);
-        setUnauthorizedUser({
-          email: session.user.email || 'Unknown account',
-          role: roleLabel,
-        });
-        setLoginNoticeError(
-          profile && !profile.is_active
-            ? `Your account (${session.user.email || 'Unknown account'}) has been deactivated. Contact a Super Administrator for assistance.`
-            : `Access denied for role "${roleLabel}". An active staff account is required to use the Admin Console.`
-        );
-        return;
+      try {
+        const session =
+          options && 'sessionOverride' in options
+            ? (options.sessionOverride ?? null)
+            : (await supabase.auth.getSession()).data.session;
+
+        if (requestSeq !== authRequestSeqRef.current) return;
+
+        if (!session?.user) {
+          actorRef.current = null;
+          permissionsRef.current = [];
+          setActor(null);
+          setPermissions([]);
+          setUnauthorizedUser(null);
+          return;
+        }
+
+        const { data: profile, error } = await supabase
+          .from('user_profiles')
+          .select('*')
+          .eq('id', session.user.id)
+          .maybeSingle();
+
+        if (requestSeq !== authRequestSeqRef.current) return;
+
+        if (error) {
+          // Preserve active workspace on transient network failures during background syncs.
+          if (isSilent && actorRef.current) {
+            return;
+          }
+          actorRef.current = null;
+          permissionsRef.current = [];
+          setActor(null);
+          setPermissions([]);
+          setAuthError(error.message);
+          return;
+        }
+
+        if (!profile || !profile.is_active || !isAdminRole(profile.role)) {
+          const roleLabel = profile?.role ? ROLE_LABELS[profile.role] : 'Member / Inactive';
+          actorRef.current = null;
+          permissionsRef.current = [];
+          setActor(null);
+          setPermissions([]);
+          setUnauthorizedUser({
+            email: session.user.email || 'Unknown account',
+            role: roleLabel,
+          });
+          setLoginNoticeError(
+            profile && !profile.is_active
+              ? `Your account (${session.user.email || 'Unknown account'}) has been deactivated. Contact a Super Administrator for assistance.`
+              : `Access denied for role "${roleLabel}". An active staff account is required to use the Admin Console.`
+          );
+          return;
+        }
+
+        const { data: permRows } = await supabase
+          .from('role_permissions')
+          .select('permission')
+          .eq('role', profile.role);
+
+        if (requestSeq !== authRequestSeqRef.current) return;
+
+        const nextPermissions = (permRows ?? []).map((p) => p.permission);
+        const nextActor: AdminActor = {
+          id: profile.id,
+          email: profile.email,
+          full_name: profile.full_name,
+          role: profile.role,
+          avatar_url: profile.avatar_url,
+          phone: profile.phone,
+          organization: profile.organization,
+          job_title: profile.job_title,
+          department: profile.department,
+          must_change_password: profile.must_change_password,
+          mfa_enrolled: profile.mfa_enrolled,
+          last_sign_in_at: profile.last_sign_in_at,
+          created_at: profile.created_at,
+        };
+
+        if (!areStringListsEqual(permissionsRef.current, nextPermissions)) {
+          permissionsRef.current = nextPermissions;
+          setPermissions(nextPermissions);
+        }
+        setUnauthorizedUser(null);
+        setLoginNoticeError(null);
+        if (!areActorsEqual(actorRef.current, nextActor)) {
+          actorRef.current = nextActor;
+          setActor(nextActor);
+        }
+      } finally {
+        if (requestSeq === authRequestSeqRef.current) {
+          hasBootstrappedAuthRef.current = true;
+          setAuthLoading(false);
+        }
       }
+    },
+    []
+  );
 
-      const { data: permRows } = await supabase
-        .from('role_permissions')
-        .select('permission')
-        .eq('role', profile.role);
-
-      setPermissions((permRows ?? []).map((p) => p.permission));
-      setUnauthorizedUser(null);
-      setLoginNoticeError(null);
-      setActor({
-        id: profile.id,
-        email: profile.email,
-        full_name: profile.full_name,
-        role: profile.role,
-        avatar_url: profile.avatar_url,
-        phone: profile.phone,
-        organization: profile.organization,
-        job_title: profile.job_title,
-        department: profile.department,
-        must_change_password: profile.must_change_password,
-        mfa_enrolled: profile.mfa_enrolled,
-        last_sign_in_at: profile.last_sign_in_at,
-        created_at: profile.created_at,
-      });
-    } finally {
-      setAuthLoading(false);
-    }
-  }, []);
+  const refreshProfile = useCallback(
+    () => resolveSession({ silent: true }),
+    [resolveSession]
+  );
 
   useEffect(() => {
-    void resolveSession();
+    void resolveSession({ silent: false });
     if (!isSupabaseConfigured) return;
-    const { data: sub } = supabase.auth.onAuthStateChange(() => {
-      void resolveSession();
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT') {
+        authRequestSeqRef.current += 1;
+        actorRef.current = null;
+        permissionsRef.current = [];
+        hasBootstrappedAuthRef.current = true;
+        setActor(null);
+        setPermissions([]);
+        setUnauthorizedUser(null);
+        setAuthLoading(false);
+        return;
+      }
+
+      if (event === 'TOKEN_REFRESHED') {
+        // Supabase rotates access tokens silently on tab focus/timers; avoid touching UI state.
+        if (actorRef.current && session?.user?.id === actorRef.current.id) {
+          return;
+        }
+        if (!actorRef.current && session?.user) {
+          void resolveSession({ silent: false, sessionOverride: session });
+        }
+        return;
+      }
+
+      if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+        // GoTrue re-emits SIGNED_IN when a background browser tab regains visibility.
+        // Ignore duplicate events for the already-authenticated staff user to preserve form drafts.
+        if (actorRef.current && session?.user?.id === actorRef.current.id) {
+          return;
+        }
+        if (!session?.user && event === 'INITIAL_SESSION' && hasBootstrappedAuthRef.current && !actorRef.current) {
+          return;
+        }
+        void resolveSession({
+          silent: Boolean(actorRef.current),
+          sessionOverride: session,
+        });
+        return;
+      }
+
+      if (event === 'USER_UPDATED') {
+        void resolveSession({ silent: true, sessionOverride: session });
+      }
     });
     return () => {
       sub.subscription.unsubscribe();
@@ -506,10 +753,30 @@ export default function AdminRouter() {
   const normalizedPath = location.pathname.replace(/\/+$/, '').toLowerCase();
   const isKioskRoute =
     normalizedPath === '/admin/kiosk' || normalizedPath.startsWith('/admin/kiosk/');
+  const activeModuleSpec = !isKioskRoute ? (ADMIN_MODULE_MAP.get(normalizedPath) ?? null) : null;
+  const actorId = actor?.id ?? null;
+
+  // Reset cached keep-alive panels & scroll state whenever the authenticated user changes or signs out
+  useEffect(() => {
+    setVisitedRoutes([]);
+    setLastSearchByRoute({});
+    scrollPositionsRef.current = {};
+  }, [actorId]);
+
+  // Register visited Admin module paths & remember each module's active query string (sub-tab/filter)
+  useEffect(() => {
+    if (!actorId || !activeModuleSpec) return;
+    setVisitedRoutes((prev) => (prev.includes(normalizedPath) ? prev : [...prev, normalizedPath]));
+    setLastSearchByRoute((prev) =>
+      prev[normalizedPath] === location.search
+        ? prev
+        : { ...prev, [normalizedPath]: location.search }
+    );
+  }, [actorId, activeModuleSpec, normalizedPath, location.search]);
 
   // Global Ctrl+K / Cmd+K shortcut for Command Palette (disabled in distraction-free Kiosk mode)
   useEffect(() => {
-    if (!actor || isKioskRoute) return;
+    if (!actorId || isKioskRoute) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -518,14 +785,20 @@ export default function AdminRouter() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actor, isKioskRoute]);
+  }, [actorId, isKioskRoute]);
 
+  // Update document title on route changes without churning Realtime subscriptions
   useEffect(() => {
-    if (!actor) return;
+    if (!actorId) return;
     const currentLabel = isKioskRoute
       ? ROUTE_TITLES['/admin/kiosk']
       : (ROUTE_TITLES[normalizedPath] ?? 'Admin Console');
     document.title = `${currentLabel} | TSL Sustainability Admin`;
+  }, [actorId, isKioskRoute, normalizedPath]);
+
+  // Subscribe once per signed-in session for live maintenance status & attention badge updates
+  useEffect(() => {
+    if (!actorId) return;
     void refreshMaintenance();
     const unsubscribe = subscribeToTableChanges(
       'admin-maintenance-watch',
@@ -535,14 +808,26 @@ export default function AdminRouter() {
       }
     );
     return unsubscribe;
-  }, [actor, isKioskRoute, normalizedPath, refreshMaintenance]);
+  }, [actorId, refreshMaintenance]);
 
   useEffect(() => {
     setMobileMenuOpen(false);
   }, [location.pathname, location.search]);
 
+  // Preserve & restore each Admin module's scroll position when navigating between modules
   useEffect(() => {
-    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+    const container = scrollContainerRef.current;
+    const prevPath = prevNormalizedPathRef.current;
+    if (container && prevPath !== normalizedPath) {
+      scrollPositionsRef.current[prevPath] = container.scrollTop;
+    }
+    prevNormalizedPathRef.current = normalizedPath;
+    if (!container) return;
+    const targetTop = scrollPositionsRef.current[normalizedPath] ?? 0;
+    const rafId = window.requestAnimationFrame(() => {
+      scrollContainerRef.current?.scrollTo({ top: targetTop, behavior: 'auto' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [normalizedPath]);
 
   useEffect(() => {
@@ -636,12 +921,14 @@ export default function AdminRouter() {
     const navCommands: CommandPaletteItem[] = visibleNavGroups.flatMap((group) =>
       group.items.map((item) => {
         const Icon = item.icon;
+        const savedSearch =
+          item.to === normalizedPath ? location.search : lastSearchByRoute[item.to];
         return {
           id: `nav-${item.to}`,
           label: item.label,
           group: group.group,
           keywords: item.keywords,
-          to: item.to,
+          to: savedSearch ? `${item.to}${savedSearch}` : item.to,
           icon: <Icon className="w-4 h-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />,
         };
       })
@@ -686,14 +973,65 @@ export default function AdminRouter() {
       }
     );
     return navCommands;
-  }, [visibleNavGroups, actor, isSuperAdmin, permissions, density, setDensity]);
+  }, [
+    visibleNavGroups,
+    actor,
+    isSuperAdmin,
+    permissions,
+    density,
+    setDensity,
+    normalizedPath,
+    location.search,
+    lastSearchByRoute,
+  ]);
 
   const handleSignOut = async () => {
+    authRequestSeqRef.current += 1;
     await supabase.auth.signOut();
+    actorRef.current = null;
+    permissionsRef.current = [];
     setActor(null);
     setPermissions([]);
     setUnauthorizedUser(null);
+    setVisitedRoutes([]);
+    setLastSearchByRoute({});
+    scrollPositionsRef.current = {};
   };
+
+  const adminContextValue = useMemo(
+    () =>
+      actor
+        ? {
+            actor,
+            permissions,
+            hasPermission,
+            isSuperAdmin,
+            density,
+            setDensity,
+            notify,
+            refreshMaintenance,
+            refreshProfile,
+          }
+        : null,
+    [
+      actor,
+      permissions,
+      hasPermission,
+      isSuperAdmin,
+      density,
+      setDensity,
+      notify,
+      refreshMaintenance,
+      refreshProfile,
+    ]
+  );
+
+  const mountedModulePaths = useMemo(() => {
+    if (!activeModuleSpec) return visitedRoutes;
+    return visitedRoutes.includes(activeModuleSpec.path)
+      ? visitedRoutes
+      : [...visitedRoutes, activeModuleSpec.path];
+  }, [visitedRoutes, activeModuleSpec]);
 
   // Dedicated password-reset & invite-acceptance routes must work regardless of session state
   if (normalizedPath === '/admin/forgot-password') {
@@ -724,7 +1062,7 @@ export default function AdminRouter() {
     );
   }
 
-  if (!actor) {
+  if (!actor || !adminContextValue) {
     return (
       <AdminLogin
         externalError={authError || loginNoticeError}
@@ -738,18 +1076,6 @@ export default function AdminRouter() {
       />
     );
   }
-
-  const adminContextValue = {
-    actor,
-    permissions,
-    hasPermission,
-    isSuperAdmin,
-    density,
-    setDensity,
-    notify,
-    refreshMaintenance,
-    refreshProfile: resolveSession,
-  };
 
   if (isKioskRoute) {
     return (
@@ -862,10 +1188,13 @@ export default function AdminRouter() {
             <ul role="list" className="space-y-0.5">
               {group.items.map((item) => {
                 const Icon = item.icon;
+                const savedSearch =
+                  item.to === normalizedPath ? location.search : lastSearchByRoute[item.to];
+                const navTarget = savedSearch ? `${item.to}${savedSearch}` : item.to;
                 return (
                   <li key={item.to}>
                     <NavLink
-                      to={item.to}
+                      to={navTarget}
                       end={item.end}
                       title={collapsed ? item.label : undefined}
                       className={({ isActive }) =>
@@ -1113,131 +1442,37 @@ export default function AdminRouter() {
               tabIndex={-1}
               className="p-4 sm:p-6 lg:p-8 pb-20 max-w-[1600px] w-full mx-auto min-w-0"
             >
-            <Suspense
-              fallback={
-                <div className="py-16 text-center text-sm font-medium text-slate-500">
-                  Loading module…
-                </div>
-              }
-            >
-              <Routes>
-                <Route index element={<DashboardOverview />} />
-                <Route
-                  path="cms"
-                  element={renderGuarded(['cms.view', 'cms.edit'], 'Site & Page CMS', <CmsManager />)}
-                />
-                <Route
-                  path="services"
-                  element={renderGuarded('services.manage', 'Advisory Services', <ServicesManager />)}
-                />
-                <Route
-                  path="academy"
-                  element={renderGuarded('academy.manage', 'TSL Academy', <AcademyManager />)}
-                />
-                <Route
-                  path="events"
-                  element={renderGuarded(
-                    ['events.view', 'events.manage', 'events.checkin'],
-                    'Events, Calendar & Badges',
-                    <EventsOperationsManager />
-                  )}
-                />
-                <Route
-                  path="attendance"
-                  element={renderGuarded(
-                    ['events.view', 'events.checkin', 'events.manage'],
-                    'Event Passes & Attendance',
-                    <AttendancePassManager />
-                  )}
-                />
-                <Route
-                  path="certificates"
-                  element={renderGuarded(
-                    'certificates.manage',
-                    'Certificates & Verification',
-                    <CertificatesManager />
-                  )}
-                />
-                <Route
-                  path="marketing"
-                  element={renderGuarded(
-                    ['marketing.view', 'marketing.manage'],
-                    'Participant CRM & Campaigns',
-                    <MarketingCrmManager />
-                  )}
-                />
-                <Route
-                  path="templates"
-                  element={renderGuarded(
-                    ['marketing.view', 'marketing.manage', 'settings.manage', 'events.manage'],
-                    'Email & SMS Templates',
-                    <NotificationTemplatesManager />
-                  )}
-                />
-                <Route
-                  path="partners"
-                  element={renderGuarded(
-                    ['cms.view', 'cms.edit', 'events.view', 'events.manage'],
-                    'Partners & Sponsors',
-                    <PartnersSponsorsManager />
-                  )}
-                />
-                <Route
-                  path="ads"
-                  element={renderGuarded('ads.manage', 'Interactive Ads', <AdCampaignsManager />)}
-                />
-                <Route
-                  path="content"
-                  element={renderGuarded(
-                    ['media.manage', 'careers.manage', 'inquiries.manage'],
-                    'Media, Careers & Inquiries',
-                    <ContentMediaManager />
-                  )}
-                />
-                <Route
-                  path="compliance"
-                  element={renderGuarded(
-                    'consent.view',
-                    'Compliance & Accessibility',
-                    <ComplianceManager />
-                  )}
-                />
-                <Route
-                  path="users"
-                  element={renderGuarded(
-                    ['users.view', 'users.manage'],
-                    'Users & RBAC',
-                    <UsersManagementManager />
-                  )}
-                />
-                <Route path="account" element={<MyAccountManager />} />
-                <Route
-                  path="analytics"
-                  element={renderGuarded(
-                    ['settings.view', 'settings.manage', 'marketing.view', 'marketing.manage'],
-                    'SEO, Vitals & Monitoring',
-                    <MonitoringFunnelsManager />
-                  )}
-                />
-                <Route
-                  path="backups"
-                  element={renderGuarded(
-                    'settings.manage',
-                    'Backup & Restore',
-                    <BackupRestoreManager />
-                  )}
-                />
-                <Route
-                  path="system"
-                  element={renderGuarded(
-                    ['settings.view', 'settings.manage', 'finance.manage'],
-                    'System Configuration',
-                    <SystemConfigManager />
-                  )}
-                />
-                <Route path="*" element={<Navigate to="/admin" replace />} />
-              </Routes>
-            </Suspense>
+            {!activeModuleSpec ? (
+              <Navigate to="/admin" replace />
+            ) : (
+              mountedModulePaths.map((modulePath) => {
+                const spec = ADMIN_MODULE_MAP.get(modulePath);
+                if (!spec) return null;
+                const isActive = modulePath === normalizedPath;
+                return (
+                  <div
+                    key={modulePath}
+                    hidden={!isActive}
+                    aria-hidden={!isActive || undefined}
+                    className={isActive ? 'block' : 'hidden print:hidden'}
+                  >
+                    <AdminModuleActiveContext.Provider value={isActive}>
+                      <Suspense
+                        fallback={
+                          <div className="py-16 text-center text-sm font-medium text-slate-500">
+                            Loading module…
+                          </div>
+                        }
+                      >
+                        {spec.required
+                          ? renderGuarded(spec.required, spec.label, spec.render())
+                          : spec.render()}
+                      </Suspense>
+                    </AdminModuleActiveContext.Provider>
+                  </div>
+                );
+              })
+            )}
             </main>
           </div>
         </div>

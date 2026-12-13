@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { TableRow } from '../../../lib/database.types';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
@@ -260,7 +260,7 @@ function classifyAuditAction(row: AuditLogRow): {
 
 export function SystemConfigManager() {
   const { actor, hasPermission, isSuperAdmin, notify, refreshMaintenance } = useAdmin();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useAdminSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: SystemTab =
     rawTab === 'email' ||
