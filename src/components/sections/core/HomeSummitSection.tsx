@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 import { ButtonLink, Section, SectionHeader, Stat } from '../../ui';
+import { resolveCmsCta } from '../../../lib/cmsSafety';
 import { asRecordArray } from '../../../lib/format';
 import type { CmsSectionRow, GalleryMediaRow } from '../../../context/CmsContext';
 
@@ -13,6 +14,14 @@ export function HomeSummitSection({
 }) {
   const summitFacts = asRecordArray<{ label?: string; value?: string }>(summit?.items);
   const mosaic = photos.slice(0, 5);
+  const primaryCta = resolveCmsCta(summit, 'primary', {
+    label: 'Summit Recap',
+    url: '/events/africa-global-esg-summit-2025',
+  });
+  const secondaryCta = resolveCmsCta(summit, 'secondary', {
+    label: 'Open Media Gallery',
+    url: '/gallery',
+  });
 
   return (
     <Section tone="plain" padding="md" border="bottom" container="default">
@@ -25,23 +34,31 @@ export function HomeSummitSection({
           'Held on 1–2 September 2025 at the Mövenpick Ambassador Hotel in Accra, the 1st Africa Global ESG & Sustainability Reporting Summit brought together over 200 delegates from ministries, financial institutions, assurance firms, and listed companies.'
         }
         action={
-          <div className="flex flex-wrap items-center gap-4">
-            <ButtonLink
-              to={summit?.cta_primary_url || '/events/africa-global-esg-summit-2025'}
-              variant="secondary"
-              size="sm"
-            >
-              {summit?.cta_primary_label || 'Summit Recap'}
-            </ButtonLink>
-            <ButtonLink
-              to={summit?.cta_secondary_url || '/gallery'}
-              variant="link"
-              className="min-h-11 py-2"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              {summit?.cta_secondary_label || 'Open Media Gallery'}
-            </ButtonLink>
-          </div>
+          primaryCta || secondaryCta ? (
+            <div className="flex flex-wrap items-center gap-4">
+              {primaryCta ? (
+                <ButtonLink
+                  to={primaryCta.url}
+                  external={primaryCta.external}
+                  variant="secondary"
+                  size="sm"
+                >
+                  {primaryCta.label}
+                </ButtonLink>
+              ) : null}
+              {secondaryCta ? (
+                <ButtonLink
+                  to={secondaryCta.url}
+                  external={secondaryCta.external}
+                  variant="link"
+                  className="min-h-11 py-2"
+                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {secondaryCta.label}
+                </ButtonLink>
+              ) : null}
+            </div>
+          ) : undefined
         }
       />
 

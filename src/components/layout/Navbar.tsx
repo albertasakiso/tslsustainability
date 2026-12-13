@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
   ArrowRight,
@@ -14,7 +14,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { useCms } from '../../context/CmsContext';
+import { useCms, type NavItemConfig } from '../../context/CmsContext';
+import { isExternalCmsHref } from '../../lib/cmsSafety';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { formatDeliveryMode, normalizePhoneHref } from '../../lib/format';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
@@ -47,17 +48,33 @@ function getConfiguredSocials(raw: unknown): SocialEntry[] {
   return out;
 }
 
+const MAX_INLINE_DESKTOP_NAV = 8;
+
+function isNavItemActive(item: NavItemConfig, pathname: string): boolean {
+  if (item.external || isExternalCmsHref(item.path)) return false;
+  if (item.path === '/') return pathname === '/';
+  const basePath = item.path.split('?')[0].split('#')[0];
+  if (pathname === basePath || pathname.startsWith(`${basePath}/`)) return true;
+  if (item.children?.some((c) => !c.external && pathname.startsWith(c.path.split('?')[0]))) {
+    return true;
+  }
+  return false;
+}
+
 export function Navbar() {
   const { settings, navItems, services, programs, openSearch } = useCms();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
-  const [openMenu, setOpenMenu] = useState<'services' | 'academy' | null>(null);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
 
   const drawerRef = useRef<HTMLDialogElement>(null);
   const headerRef = useRef<HTMLElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const lastNavWidthRef = useRef<number>(0);
   const drawerHeadingId = useId();
   const servicesMenuId = useId();
   const academyMenuId = useId();
+  const moreMenuId = useId();
   const location = useLocation();
 
   useModalDialog(drawerRef, mobileOpen, () => setMobileOpen(false), { lightDismiss: true });
@@ -104,10 +121,60 @@ export function Navbar() {
   const socials = getConfiguredSocials(settings.social_links);
   const featuredServices = services.slice(0, 6);
   const featuredPrograms = programs.slice(0, 4);
-  const publicNavItems = navItems.filter(
-    (item) =>
-      !item.path.trim().toLowerCase().startsWith('/admin') &&
-      !item.label.trim().toLowerCase().includes('admin portal')
+  const publicNavItems = useMemo(
+    () =>
+      navItems.filter(
+        (item) =>
+          !item.path.trim().toLowerCase().startsWith('/admin') &&
+          !item.label.trim().toLowerCase().includes('admin portal')
+      ),
+    [navItems]
+  );
+
+  const maxInlineForList = Math.min(MAX_INLINE_DESKTOP_NAV, publicNavItems.length);
+  const [inlineLimit, setInlineLimit] = useState<number>(maxInlineForList);
+  const navSignature = useMemo(
+    () => publicNavItems.map((i) => `${i.label}|${i.path}`).join('||'),
+    [publicNavItems]
+  );
+
+  // Reset inline limit whenever CMS nav items change so measurement starts from the 8-item cap
+  useEffect(() => {
+    setInlineLimit(maxInlineForList);
+  }, [navSignature, maxInlineForList]);
+
+  // Dynamic overflow guard: if wide CMS labels still overflow desktop <nav>, move items cleanly into More
+  useLayoutEffect(() => {
+    const el = navRef.current;
+    if (!el || el.clientWidth <= 0) return;
+    if (el.scrollWidth > el.clientWidth + 2 && inlineLimit > 1) {
+      setInlineLimit((prev) => Math.max(1, prev - 1));
+    }
+  }, [inlineLimit, navSignature]);
+
+  useEffect(() => {
+    const el = navRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? el.clientWidth;
+      if (width <= 0) return;
+      if (width > lastNavWidthRef.current + 12) {
+        // Viewport grew wider — re-measure from maxInlineForList
+        setInlineLimit(maxInlineForList);
+      } else if (el.scrollWidth > el.clientWidth + 2) {
+        setInlineLimit((prev) => Math.max(1, prev - 1));
+      }
+      lastNavWidthRef.current = width;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [maxInlineForList]);
+
+  const effectiveInlineCount = Math.min(inlineLimit, maxInlineForList);
+  const inlineNavItems = publicNavItems.slice(0, effectiveInlineCount);
+  const overflowNavItems = publicNavItems.slice(effectiveInlineCount);
+  const isOverflowActive = overflowNavItems.some((item) =>
+    isNavItemActive(item, location.pathname)
   );
 
   return (
@@ -189,7 +256,7 @@ export function Navbar() {
       >
         <Link
           to="/"
-          className="flex shrink-0 items-center gap-2 rounded-lg py-1 whitespace-nowrap transition-opacity hover:opacity-95"
+          className="flex min-w-0 shrink-0 items-center gap-2 rounded-lg py-1 whitespace-nowrap transition-opacity hover:opacity-95"
         >
           <img
             src={settings.logo_url || TSL_DEFAULT_LOGO_URL}
@@ -199,9 +266,10 @@ export function Navbar() {
             decoding="async"
             className="h-9 w-9 shrink-0 rounded-full border border-slate-200 bg-white object-cover sm:h-10 sm:w-10"
           />
-          <div className="shrink-0">
+          <div className="min-w-0 shrink-0">
             <span
-              className="block font-display text-[15px] font-bold tracking-tight whitespace-nowrap text-slate-900"
+              className="block max-w-[10rem] truncate font-display text-[15px] font-bold tracking-tight whitespace-nowrap text-slate-900 sm:max-w-[13rem]"
+              title={settings.org_name}
               translate="no"
             >
               {settings.org_name}
@@ -209,25 +277,32 @@ export function Navbar() {
           </div>
         </Link>
 
-        {/* Desktop Links with CMS-driven Services & Academy Dropdowns in Natural DOM Focus Order */}
+        {/* Desktop Links with CMS-driven Dropdowns & Automatic More Overflow Protection */}
         <nav
+          ref={navRef}
           aria-label="Primary navigation"
           className="hidden min-w-0 flex-1 items-center justify-center gap-0.5 xl:flex min-[1400px]:gap-1"
         >
-          {publicNavItems.map((item) => {
-            const isServices = item.path === '/services';
-            const isAcademy = item.path === '/academy';
+          {inlineNavItems.map((item, idx) => {
+            const itemKey = `${item.path}-${idx}`;
+            const isServices = !item.external && item.path === '/services';
+            const isAcademy = !item.external && item.path === '/academy';
+            const hasCustomChildren = Boolean(item.children && item.children.length > 0);
+            const hasRichMega =
+              (isServices && featuredServices.length > 0) ||
+              (isAcademy && featuredPrograms.length > 0);
 
-            if ((isServices && featuredServices.length > 0) || (isAcademy && featuredPrograms.length > 0)) {
+            if (hasRichMega) {
               const key = isServices ? 'services' : 'academy';
               const menuId = isServices ? servicesMenuId : academyMenuId;
               const isOpen = openMenu === key;
-              const isActive = location.pathname.startsWith(item.path);
+              const isActive = isNavItemActive(item, location.pathname);
 
               return (
-                <div key={item.path} className="flex shrink-0 items-center">
+                <div key={itemKey} className="flex shrink-0 items-center">
                   <button
                     type="button"
+                    title={item.label}
                     aria-expanded={isOpen}
                     aria-controls={menuId}
                     onClick={() => setOpenMenu((prev) => (prev === key ? null : key))}
@@ -237,9 +312,11 @@ export function Navbar() {
                         : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                     }`}
                   >
-                    <span>{item.label}</span>
+                    <span className="max-w-[9rem] truncate min-[1440px]:max-w-[10.5rem]">
+                      {item.label}
+                    </span>
                     <ChevronDown
-                      className={`h-3.5 w-3.5 motion-safe:transition-transform motion-safe:duration-200 ${
+                      className={`h-3.5 w-3.5 shrink-0 motion-safe:transition-transform motion-safe:duration-200 ${
                         isOpen ? 'rotate-180' : ''
                       }`}
                       strokeWidth={1.75}
@@ -378,11 +455,124 @@ export function Navbar() {
               );
             }
 
+            if (hasCustomChildren && item.children) {
+              const menuKey = `child:${itemKey}`;
+              const childMenuId = `${moreMenuId}-sub-${idx}`;
+              const isOpen = openMenu === menuKey;
+              const isActive = isNavItemActive(item, location.pathname);
+
+              return (
+                <div key={itemKey} className="relative flex shrink-0 items-center">
+                  <button
+                    type="button"
+                    title={item.label}
+                    aria-expanded={isOpen}
+                    aria-controls={childMenuId}
+                    onClick={() => setOpenMenu((prev) => (prev === menuKey ? null : menuKey))}
+                    className={`inline-flex min-h-11 items-center gap-1 rounded-lg px-1.5 py-2 text-[13px] font-medium whitespace-nowrap transition-colors min-[1360px]:px-2 min-[1440px]:px-2.5 ${
+                      isActive || isOpen
+                        ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
+                        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <span className="max-w-[9rem] truncate min-[1440px]:max-w-[10.5rem]">
+                      {item.label}
+                    </span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 shrink-0 motion-safe:transition-transform motion-safe:duration-200 ${
+                        isOpen ? 'rotate-180' : ''
+                      }`}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {isOpen ? (
+                    <div
+                      id={childMenuId}
+                      className="absolute top-full left-0 z-[var(--z-dropdown)] mt-1 w-60 max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-2 shadow-[var(--shadow-lg)]"
+                    >
+                      <ul role="list" className="space-y-0.5">
+                        <li>
+                          {item.external || isExternalCmsHref(item.path) ? (
+                            <a
+                              href={item.path}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => setOpenMenu(null)}
+                              className="flex min-h-11 items-center rounded-xl px-3 py-2 text-xs font-semibold text-[#0C6460] transition-colors hover:bg-[#EFFDFC]"
+                            >
+                              <span className="min-w-0 break-words">{item.label} Overview</span>
+                            </a>
+                          ) : (
+                            <Link
+                              to={item.path}
+                              onClick={() => setOpenMenu(null)}
+                              className="flex min-h-11 items-center rounded-xl px-3 py-2 text-xs font-semibold text-[#0C6460] transition-colors hover:bg-[#EFFDFC]"
+                            >
+                              <span className="min-w-0 break-words">{item.label} Overview</span>
+                            </Link>
+                          )}
+                        </li>
+                        {item.children.map((child, cIdx) => (
+                          <li key={`${child.path}-${cIdx}`}>
+                            {child.external || isExternalCmsHref(child.path) ? (
+                              <a
+                                href={child.path}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() => setOpenMenu(null)}
+                                className="flex min-h-11 items-center rounded-xl px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                              >
+                                <span className="min-w-0 break-words">{child.label}</span>
+                              </a>
+                            ) : (
+                              <NavLink
+                                to={child.path}
+                                onClick={() => setOpenMenu(null)}
+                                className={({ isActive: childActive }) =>
+                                  `flex min-h-11 items-center rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                                    childActive
+                                      ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
+                                      : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                                  }`
+                                }
+                              >
+                                <span className="min-w-0 break-words">{child.label}</span>
+                              </NavLink>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            }
+
+            if (item.external || isExternalCmsHref(item.path)) {
+              return (
+                <a
+                  key={itemKey}
+                  href={item.path}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={item.label}
+                  className="inline-flex min-h-11 shrink-0 items-center rounded-lg px-1.5 py-2 text-[13px] font-medium whitespace-nowrap text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 min-[1360px]:px-2 min-[1440px]:px-2.5"
+                >
+                  <span className="max-w-[9rem] truncate min-[1440px]:max-w-[10.5rem]">
+                    {item.label}
+                  </span>
+                </a>
+              );
+            }
+
             return (
               <NavLink
-                key={item.path}
+                key={itemKey}
                 to={item.path}
                 end={item.path === '/'}
+                title={item.label}
                 className={({ isActive }) =>
                   `inline-flex min-h-11 shrink-0 items-center rounded-lg px-1.5 py-2 text-[13px] font-medium whitespace-nowrap transition-colors min-[1360px]:px-2 min-[1440px]:px-2.5 ${
                     isActive
@@ -391,10 +581,105 @@ export function Navbar() {
                   }`
                 }
               >
-                {item.label}
+                <span className="max-w-[9rem] truncate min-[1440px]:max-w-[10.5rem]">
+                  {item.label}
+                </span>
               </NavLink>
             );
           })}
+
+          {/* Automatic Overflow Menu when CMS defines >8 links or extra-long labels */}
+          {overflowNavItems.length > 0 ? (
+            <div className="relative flex shrink-0 items-center">
+              <button
+                type="button"
+                aria-expanded={openMenu === 'more'}
+                aria-controls={moreMenuId}
+                onClick={() => setOpenMenu((prev) => (prev === 'more' ? null : 'more'))}
+                className={`inline-flex min-h-11 items-center gap-1 rounded-lg px-2 py-2 text-[13px] font-medium whitespace-nowrap transition-colors min-[1440px]:px-2.5 ${
+                  openMenu === 'more' || isOverflowActive
+                    ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <span>More</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 motion-safe:transition-transform motion-safe:duration-200 ${
+                    openMenu === 'more' ? 'rotate-180' : ''
+                  }`}
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+              </button>
+
+              {openMenu === 'more' ? (
+                <div
+                  id={moreMenuId}
+                  className="absolute top-full right-0 z-[var(--z-dropdown)] mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-2 shadow-[var(--shadow-lg)]"
+                >
+                  <ul role="list" className="space-y-0.5">
+                    {overflowNavItems.map((item, idx) => (
+                      <li key={`more-${item.path}-${idx}`}>
+                        {item.external || isExternalCmsHref(item.path) ? (
+                          <a
+                            href={item.path}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => setOpenMenu(null)}
+                            className="flex min-h-11 items-center rounded-xl px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                          >
+                            <span className="min-w-0 break-words">{item.label}</span>
+                          </a>
+                        ) : (
+                          <NavLink
+                            to={item.path}
+                            end={item.path === '/'}
+                            onClick={() => setOpenMenu(null)}
+                            className={({ isActive }) =>
+                              `flex min-h-11 items-center rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                                isActive
+                                  ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
+                                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                              }`
+                            }
+                          >
+                            <span className="min-w-0 break-words">{item.label}</span>
+                          </NavLink>
+                        )}
+                        {item.children && item.children.length > 0 ? (
+                          <ul role="list" className="ml-3 space-y-0.5 border-l border-slate-200 pl-2">
+                            {item.children.map((child, cIdx) => (
+                              <li key={`more-child-${child.path}-${cIdx}`}>
+                                {child.external || isExternalCmsHref(child.path) ? (
+                                  <a
+                                    href={child.path}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={() => setOpenMenu(null)}
+                                    className="flex min-h-10 items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                                  >
+                                    <span className="min-w-0 break-words">{child.label}</span>
+                                  </a>
+                                ) : (
+                                  <Link
+                                    to={child.path}
+                                    onClick={() => setOpenMenu(null)}
+                                    className="flex min-h-10 items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                                  >
+                                    <span className="min-w-0 break-words">{child.label}</span>
+                                  </Link>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </nav>
 
         {/* Actions */}
@@ -460,21 +745,63 @@ export function Navbar() {
 
           <nav aria-label="Mobile navigation" className="flex-1 overflow-y-auto px-4 py-4">
             <ul role="list" className="space-y-1">
-              {publicNavItems.map((item) => (
-                <li key={item.path}>
-                  <NavLink
-                    to={item.path}
-                    end={item.path === '/'}
-                    className={({ isActive }) =>
-                      `flex min-h-12 items-center rounded-xl px-4 text-base font-medium transition-colors ${
-                        isActive
-                          ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
-                          : 'text-slate-800 hover:bg-slate-100'
-                      }`
-                    }
-                  >
-                    {item.label}
-                  </NavLink>
+              {publicNavItems.map((item, idx) => (
+                <li key={`mob-${item.path}-${idx}`}>
+                  {item.external || isExternalCmsHref(item.path) ? (
+                    <a
+                      href={item.path}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex min-h-12 items-center rounded-xl px-4 py-2 text-base font-medium text-slate-800 transition-colors hover:bg-slate-100"
+                    >
+                      <span className="min-w-0 break-words">{item.label}</span>
+                    </a>
+                  ) : (
+                    <NavLink
+                      to={item.path}
+                      end={item.path === '/'}
+                      className={({ isActive }) =>
+                        `flex min-h-12 items-center rounded-xl px-4 py-2 text-base font-medium transition-colors ${
+                          isActive
+                            ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
+                            : 'text-slate-800 hover:bg-slate-100'
+                        }`
+                      }
+                    >
+                      <span className="min-w-0 break-words">{item.label}</span>
+                    </NavLink>
+                  )}
+                  {item.children && item.children.length > 0 ? (
+                    <ul role="list" className="mt-1 ml-4 space-y-0.5 border-l border-slate-200 pl-3">
+                      {item.children.map((child, cIdx) => (
+                        <li key={`mob-child-${child.path}-${cIdx}`}>
+                          {child.external || isExternalCmsHref(child.path) ? (
+                            <a
+                              href={child.path}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex min-h-11 items-center rounded-lg px-3 py-1.5 text-sm text-slate-700 transition-colors hover:bg-slate-100"
+                            >
+                              <span className="min-w-0 break-words">{child.label}</span>
+                            </a>
+                          ) : (
+                            <NavLink
+                              to={child.path}
+                              className={({ isActive }) =>
+                                `flex min-h-11 items-center rounded-lg px-3 py-1.5 text-sm transition-colors ${
+                                  isActive
+                                    ? 'bg-[#EFFDFC] font-semibold text-[#0C6460]'
+                                    : 'text-slate-700 hover:bg-slate-100'
+                                }`
+                              }
+                            >
+                              <span className="min-w-0 break-words">{child.label}</span>
+                            </NavLink>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
                 </li>
               ))}
             </ul>

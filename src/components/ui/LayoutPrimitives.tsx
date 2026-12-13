@@ -121,10 +121,10 @@ export function SectionHeader({
           : 'flex flex-col justify-between gap-4 sm:flex-row sm:items-end'
       } ${className}`}
     >
-      <div className={align === 'center' ? '' : 'max-w-2xl min-w-0'}>
+      <div className={align === 'center' ? 'min-w-0' : 'max-w-2xl min-w-0'}>
         {eyebrow ? (
           <p
-            className={`text-xs font-semibold tracking-[0.14em] uppercase ${
+            className={`text-xs font-semibold tracking-[0.14em] uppercase break-words [overflow-wrap:anywhere] ${
               isDark ? 'text-emerald-200' : 'text-[#0C6460]'
             }`}
           >
@@ -133,7 +133,7 @@ export function SectionHeader({
         ) : null}
         <h2
           id={headingId}
-          className={`mt-2 text-2xl font-bold tracking-tight sm:text-3xl ${
+          className={`mt-2 text-2xl font-bold tracking-tight break-words [overflow-wrap:anywhere] sm:text-3xl ${
             isDark ? 'text-white' : 'text-slate-900'
           }`}
         >
@@ -141,7 +141,7 @@ export function SectionHeader({
         </h2>
         {text ? (
           <p
-            className={`mt-3 text-base leading-relaxed ${
+            className={`mt-3 text-base leading-relaxed break-words [overflow-wrap:anywhere] ${
               isDark ? 'text-emerald-100/90' : 'text-slate-600'
             }`}
           >
@@ -267,7 +267,7 @@ export function PageHero({
         >
           <div className={aside || showInlineMedia ? 'min-w-0 lg:col-span-7' : 'min-w-0'}>
             {eyebrow ? (
-              <p className="mb-3 inline-flex items-center gap-2 rounded-full border border-emerald-300/30 bg-[#0C6460]/65 px-3.5 py-1 text-xs font-semibold tracking-[0.12em] text-emerald-50 uppercase">
+              <p className="mb-3 inline-flex max-w-full items-center gap-2 rounded-full border border-emerald-300/30 bg-[#0C6460]/65 px-3.5 py-1 text-xs font-semibold tracking-[0.12em] text-emerald-50 uppercase break-words [overflow-wrap:anywhere]">
                 {eyebrow}
               </p>
             ) : null}
@@ -275,13 +275,13 @@ export function PageHero({
             <h1
               id="main-content"
               tabIndex={-1}
-              className="text-3xl font-bold tracking-tight text-white sm:text-4xl lg:text-[2.75rem]"
+              className="text-3xl font-bold tracking-tight text-white break-words [overflow-wrap:anywhere] sm:text-4xl lg:text-[2.75rem]"
             >
               {title}
             </h1>
 
             {leadText ? (
-              <p className="mt-5 text-base leading-relaxed text-emerald-50/92 sm:text-lg">
+              <p className="mt-5 text-base leading-relaxed text-emerald-50/92 break-words [overflow-wrap:anywhere] sm:text-lg">
                 {leadText}
               </p>
             ) : null}
@@ -367,7 +367,7 @@ export interface CtaBandProps {
   eyebrow?: string | null;
   title: string;
   lede?: string | null;
-  primaryAction: React.ReactNode;
+  primaryAction?: React.ReactNode;
   secondaryAction?: React.ReactNode;
   tone?: 'teal' | 'forest' | 'tint';
   className?: string;
@@ -399,7 +399,7 @@ export function CtaBand({
         <div className="max-w-2xl min-w-0">
           {eyebrow ? (
             <p
-              className={`text-xs font-semibold tracking-[0.14em] uppercase ${
+              className={`text-xs font-semibold tracking-[0.14em] uppercase break-words [overflow-wrap:anywhere] ${
                 isDark ? 'text-amber-200' : 'text-[#0C6460]'
               }`}
             >
@@ -407,7 +407,7 @@ export function CtaBand({
             </p>
           ) : null}
           <h2
-            className={`mt-2 text-2xl font-bold tracking-tight sm:text-3xl ${
+            className={`mt-2 text-2xl font-bold tracking-tight break-words [overflow-wrap:anywhere] sm:text-3xl ${
               isDark ? 'text-white' : 'text-slate-900'
             }`}
           >
@@ -415,7 +415,7 @@ export function CtaBand({
           </h2>
           {lede ? (
             <p
-              className={`mt-3 text-sm leading-relaxed sm:text-base ${
+              className={`mt-3 text-sm leading-relaxed break-words [overflow-wrap:anywhere] sm:text-base ${
                 isDark ? 'text-emerald-100/90' : 'text-slate-600'
               }`}
             >
@@ -423,10 +423,12 @@ export function CtaBand({
             </p>
           ) : null}
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-3">
-          {primaryAction}
-          {secondaryAction}
-        </div>
+        {primaryAction || secondaryAction ? (
+          <div className="flex shrink-0 flex-wrap items-center gap-3">
+            {primaryAction}
+            {secondaryAction}
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -1,5 +1,6 @@
 import { ArrowRight, CalendarClock } from 'lucide-react';
 import { Badge, ButtonLink, Section, SectionHeader } from '../../ui';
+import { resolveCmsCta } from '../../../lib/cmsSafety';
 import { asRecordArray } from '../../../lib/format';
 import type { CmsSectionRow } from '../../../context/CmsContext';
 
@@ -39,6 +40,12 @@ const VERIFIED_ROADMAP_PHASES: RoadmapPhaseItem[] = [
 export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
   const cmsPhases = asRecordArray<RoadmapPhaseItem>(roadmap?.items);
   const phases = cmsPhases.length > 0 ? cmsPhases : VERIFIED_ROADMAP_PHASES;
+  const headerCta =
+    resolveCmsCta(roadmap, 'secondary', null) ?? {
+      label: 'Read ESG Hub Guidance',
+      url: '/esg#icag-roadmap',
+      external: false,
+    };
 
   return (
     <Section tone="ink" padding="md" container="default">
@@ -52,13 +59,16 @@ export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
         }
         tone="dark"
         action={
-          <ButtonLink
-            to="/esg#icag-roadmap"
-            variant="inverse"
-            iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-          >
-            Read ESG Hub Guidance
-          </ButtonLink>
+          headerCta ? (
+            <ButtonLink
+              to={headerCta.url}
+              external={headerCta.external}
+              variant="inverse"
+              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              {headerCta.label}
+            </ButtonLink>
+          ) : undefined
         }
       />
 

@@ -10,33 +10,46 @@ import {
   Section,
   SectionHeader,
 } from '../../ui';
+import { resolveCmsCta } from '../../../lib/cmsSafety';
 import { formatDate } from '../../../lib/format';
-import type { NewsArticleRow } from '../../../context/CmsContext';
+import type { CmsSectionRow, NewsArticleRow } from '../../../context/CmsContext';
 
 export function HomeInsightsSection({
+  insightsHeader,
   articles,
   loading,
 }: {
+  insightsHeader?: CmsSectionRow;
   articles: NewsArticleRow[];
   loading: boolean;
 }) {
   const latest = articles.slice(0, 3);
+  const headerCta = resolveCmsCta(insightsHeader, 'primary', {
+    label: 'Read All Insights',
+    url: '/insights',
+  });
 
   return (
     <Section tone="plain" padding="md" border="bottom" container="default">
       <SectionHeader
-        eyebrow="Technical Memos & Briefings"
-        title="Latest Insights from TSL Sustainability"
-        lede="Regulatory commentary, GHG accounting notes, and summit briefings authored by TSL Sustainability advisors and fellows."
+        eyebrow={insightsHeader?.eyebrow || 'Technical Memos & Briefings'}
+        title={insightsHeader?.title || 'Latest Insights from TSL Sustainability'}
+        lede={
+          insightsHeader?.subtitle ||
+          'Regulatory commentary, GHG accounting notes, and summit briefings authored by TSL Sustainability advisors and fellows.'
+        }
         action={
-          <ButtonLink
-            to="/insights"
-            variant="link"
-            className="min-h-11 py-2"
-            iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-          >
-            Read All Insights
-          </ButtonLink>
+          headerCta ? (
+            <ButtonLink
+              to={headerCta.url}
+              external={headerCta.external}
+              variant="link"
+              className="min-h-11 py-2"
+              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              {headerCta.label}
+            </ButtonLink>
+          ) : undefined
         }
       />
 

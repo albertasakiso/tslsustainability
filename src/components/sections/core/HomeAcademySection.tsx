@@ -9,6 +9,7 @@ import {
   Users,
 } from 'lucide-react';
 import { Badge, ButtonLink, IconBadge, Section, Skeleton } from '../../ui';
+import { resolveCmsCta } from '../../../lib/cmsSafety';
 import {
   asRecordArray,
   formatCurrency,
@@ -79,6 +80,14 @@ export function HomeAcademySection({
   const cmsFormats = asRecordArray<{ title?: string; description?: string }>(academySection?.items);
   const formats = cmsFormats.length > 0 ? cmsFormats : VERIFIED_FORMATS;
   const featuredPrograms = programs.slice(0, 3);
+  const primaryCta = resolveCmsCta(academySection, 'primary', {
+    label: 'Explore TSL Academy',
+    url: '/academy',
+  });
+  const secondaryCta = resolveCmsCta(academySection, 'secondary', {
+    label: 'Verify Certificate',
+    url: '/verify',
+  });
 
   return (
     <Section tone="plain" padding="md" border="both" container="default" className="bg-white">
@@ -94,12 +103,12 @@ export function HomeAcademySection({
             <span>{academySection?.eyebrow || 'TSL Academy'}</span>
           </p>
 
-          <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
+          <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
             {academySection?.title ||
               'TSL Academy: Executive Capacity Building for Preparers, Boards & Auditors'}
           </h2>
 
-          <p className="mt-4 text-sm leading-relaxed text-slate-700 sm:text-base">
+          <p className="mt-4 text-sm leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere] sm:text-base">
             {academySection?.body ||
               'TSL Academy equips CFOs, finance controllers, ESG managers, internal auditors, risk officers, and company secretaries with practical reporting mechanics, disclosure drafting clinics, technical memos, and verifiable credentials.'}
           </p>
@@ -129,22 +138,30 @@ export function HomeAcademySection({
             </ul>
           </div>
 
-          <div className="mt-8 flex flex-wrap gap-3">
-            <ButtonLink
-              to={academySection?.cta_primary_url || '/academy'}
-              variant="primary"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              {academySection?.cta_primary_label || 'Explore TSL Academy'}
-            </ButtonLink>
-            <ButtonLink
-              to={academySection?.cta_secondary_url || '/verify'}
-              variant="secondary"
-              iconLeft={<Award className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              {academySection?.cta_secondary_label || 'Verify Certificate'}
-            </ButtonLink>
-          </div>
+          {primaryCta || secondaryCta ? (
+            <div className="mt-8 flex flex-wrap gap-3">
+              {primaryCta ? (
+                <ButtonLink
+                  to={primaryCta.url}
+                  external={primaryCta.external}
+                  variant="primary"
+                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {primaryCta.label}
+                </ButtonLink>
+              ) : null}
+              {secondaryCta ? (
+                <ButtonLink
+                  to={secondaryCta.url}
+                  external={secondaryCta.external}
+                  variant="secondary"
+                  iconLeft={<Award className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {secondaryCta.label}
+                </ButtonLink>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         <div className="min-w-0 lg:col-span-7">

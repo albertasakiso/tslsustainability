@@ -21,6 +21,7 @@ import { CareersPracticeSection } from '../../components/sections/engage/Careers
 import { mapEmploymentTypeToSchema } from '../../components/sections/engage/engageUtils';
 import { useCms, type CareerOpeningRow } from '../../context/CmsContext';
 import { prefersReducedMotion } from '../../lib/a11y';
+import { resolveCmsCta } from '../../lib/cmsSafety';
 import { formatDate, formatNumber } from '../../lib/format';
 import { TSL_DEFAULT_LOGO_URL, TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { usePageSeo } from '../../lib/seo';
@@ -62,12 +63,20 @@ function parsePositivePage(raw: string | null): number {
 }
 
 export function CareersPage() {
-  const { careers, settings, loading } = useCms();
+  const { careers, settings, loading, getSection, isSectionVisible } = useCms();
   const { slug: routeRoleSlug } = useParams<{ slug?: string }>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [applyingRole, setApplyingRole] = useState<CareerOpeningRow | null>(null);
   const resultsTopRef = useRef<HTMLDivElement>(null);
+
+  const heroSection = getSection('careers', 'hero');
+  const practiceSection = getSection('careers', 'practice_overview');
+  const showPracticeSection = isSectionVisible('careers', 'practice_overview');
+  const heroPrimaryCta = resolveCmsCta(heroSection, 'primary', {
+    label: 'View Open Positions',
+    url: '#open-positions',
+  });
 
   const selectedDept = searchParams.get('department') || 'all';
   const selectedType = searchParams.get('type') || 'all';
@@ -327,27 +336,45 @@ export function CareersPage() {
   return (
     <>
       <PageHero
-        eyebrow="Careers & Practice"
-        title="Careers at TSL Sustainability"
-        lede={openPositionsSummary}
+        eyebrow={heroSection?.eyebrow || 'Careers & Practice'}
+        title={heroSection?.title || 'Careers at TSL Sustainability'}
+        lede={heroSection?.subtitle || openPositionsSummary}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Careers' }]}
-        mediaUrl={`${TSL_STORAGE_PUBLIC_BASE}/academy/training-1.webp`}
-        mediaAlt="TSL Sustainability professionals collaborating during an executive session in Accra"
+        mediaUrl={heroSection?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/academy/training-1.webp`}
+        mediaAlt={
+          heroSection?.media_alt ||
+          'TSL Sustainability professionals collaborating during an executive session in Accra'
+        }
         actions={
-          <a
-            href="#open-positions"
-            className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-white px-5 py-2.5 text-sm font-semibold text-[#024526] shadow-[var(--shadow-xs)] transition-colors hover:bg-emerald-50"
-          >
-            View Open Positions
-            <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-          </a>
+          heroPrimaryCta ? (
+            heroPrimaryCta.url.startsWith('#') ? (
+              <a
+                href={heroPrimaryCta.url}
+                className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-white px-5 py-2.5 text-sm font-semibold text-[#024526] shadow-[var(--shadow-xs)] transition-colors hover:bg-emerald-50"
+              >
+                {heroPrimaryCta.label}
+                <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              </a>
+            ) : (
+              <ButtonLink
+                to={heroPrimaryCta.url}
+                external={heroPrimaryCta.external}
+                variant="inverse"
+                iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                {heroPrimaryCta.label}
+              </ButtonLink>
+            )
+          ) : undefined
         }
       />
 
       {/* How TSL Works — Accra Hybrid */}
-      <Section tone="tint" padding="md" border="bottom" container="default">
-        <CareersPracticeSection />
-      </Section>
+      {showPracticeSection ? (
+        <Section tone="tint" padding="md" border="bottom" container="default">
+          <CareersPracticeSection section={practiceSection} />
+        </Section>
+      ) : null}
 
       {/* Open Positions Directory Grouped by Department */}
       <Section id="open-positions" tone="plain" padding="md" container="default">

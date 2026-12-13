@@ -27,6 +27,7 @@ import {
   Stat,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
+import { resolveCmsCta } from '../../lib/cmsSafety';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { asRecordArray, normalizePhoneHref } from '../../lib/format';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
@@ -138,14 +139,52 @@ const FALLBACK_OVERVIEW_FACTS = [
 ];
 
 export function AboutPage() {
-  const { settings, getSection } = useCms();
+  const { settings, getSection, isSectionVisible } = useCms();
   const [selectedMember, setSelectedMember] = useState<LeadershipMember | null>(null);
 
+  const heroSection = getSection('about', 'hero');
   const overview = getSection('about', 'overview');
+  const missionApproach = getSection('about', 'mission_approach');
   const teamSection = getSection('about', 'team');
+  const partnersHeader = getSection('about', 'partners_header');
   const partnersSection = getSection('about', 'partners_and_ecosystem');
+  const academyLinkSection = getSection('about', 'academy_link');
+  const ctaSection = getSection('about', 'cta');
   const reasonsSection = getSection('home', 'partner_reasons');
   const academySection = getSection('home', 'academy_overview');
+
+  const heroSource = heroSection ?? overview;
+  const heroPrimaryCta = resolveCmsCta(heroSource, 'primary', {
+    label: 'Explore Our Services',
+    url: '/services',
+  });
+  const heroSecondaryCta = resolveCmsCta(heroSource, 'secondary', {
+    label: 'Contact Our Office',
+    url: '/contact',
+  });
+  const academySource = academyLinkSection ?? academySection;
+  const academyPrimaryCta = resolveCmsCta(academySource, 'primary', {
+    label: 'Explore TSL Academy',
+    url: '/academy',
+  });
+  const academySecondaryCta = resolveCmsCta(academySource, 'secondary', {
+    label: 'Verify a Certificate',
+    url: '/verify',
+  });
+  const ctaPrimary = resolveCmsCta(ctaSection, 'primary', {
+    label: 'Contact TSL Sustainability',
+    url: '/contact',
+  });
+  const ctaSecondary = resolveCmsCta(ctaSection, 'secondary', {
+    label: 'Browse Advisory Services',
+    url: '/services',
+  });
+
+  const showMissionApproach = isSectionVisible('about', 'mission_approach');
+  const showTeamSection = isSectionVisible('about', 'team');
+  const showPartnersSection = isSectionVisible('about', 'partners_and_ecosystem');
+  const showAcademyLink = isSectionVisible('about', 'academy_link');
+  const showCtaSection = isSectionVisible('about', 'cta');
 
   const cmsOverviewFacts = asRecordArray<{ label?: string; value?: string }>(overview?.items);
   const overviewFacts = cmsOverviewFacts.length > 0 ? cmsOverviewFacts : FALLBACK_OVERVIEW_FACTS;
@@ -193,32 +232,40 @@ export function AboutPage() {
   return (
     <>
       <PageHero
-        eyebrow={overview?.eyebrow || 'Who We Are'}
-        title={overview?.title || 'About TSL Sustainability'}
+        eyebrow={heroSource?.eyebrow || 'Who We Are'}
+        title={heroSource?.title || 'About TSL Sustainability'}
         lede={
-          overview?.subtitle ||
+          heroSource?.subtitle ||
           'Advancing credible ESG governance, IFRS S1 and S2 reporting readiness, and executive sustainability education across Ghana and West Africa.'
         }
-        mediaUrl={overview?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group.webp`}
-        mediaAlt={overview?.media_alt || 'TSL Sustainability delegates and leadership in Accra'}
+        mediaUrl={heroSource?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group.webp`}
+        mediaAlt={heroSource?.media_alt || 'TSL Sustainability delegates and leadership in Accra'}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'About' }]}
         actions={
-          <>
-            <ButtonLink
-              to={overview?.cta_primary_url || '/services'}
-              variant="inverse"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              {overview?.cta_primary_label || 'Explore Our Services'}
-            </ButtonLink>
-            <ButtonLink
-              to={overview?.cta_secondary_url || '/contact'}
-              variant="ghost"
-              className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-            >
-              {overview?.cta_secondary_label || 'Contact Our Office'}
-            </ButtonLink>
-          </>
+          heroPrimaryCta || heroSecondaryCta ? (
+            <>
+              {heroPrimaryCta ? (
+                <ButtonLink
+                  to={heroPrimaryCta.url}
+                  external={heroPrimaryCta.external}
+                  variant="inverse"
+                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {heroPrimaryCta.label}
+                </ButtonLink>
+              ) : null}
+              {heroSecondaryCta ? (
+                <ButtonLink
+                  to={heroSecondaryCta.url}
+                  external={heroSecondaryCta.external}
+                  variant="ghost"
+                  className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                >
+                  {heroSecondaryCta.label}
+                </ButtonLink>
+              ) : null}
+            </>
+          ) : undefined
         }
       />
 
@@ -272,45 +319,47 @@ export function AboutPage() {
               />
 
               {/* Mission and Approach in Prose */}
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-[var(--shadow-xs)] sm:p-7">
-                <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
-                  Mission &amp; Advisory Approach
-                </p>
-                <h3 className="mt-2 text-xl font-bold tracking-tight text-slate-900">
-                  Standards-Grounded Practice for Developing Economies
-                </h3>
-                <Prose className="mt-3 text-sm sm:text-base">
-                  <p>
-                    Our work is shaped by applied research into how structured sustainability
-                    reporting strengthens enterprise resilience across Ghana and African capital
-                    markets. Every engagement links board oversight directly to accounting records,
-                    internal controls, and operational measurement rather than standalone narrative
-                    statements.
+              {showMissionApproach ? (
+                <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-[var(--shadow-xs)] sm:p-7">
+                  <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
+                    {missionApproach?.eyebrow || 'Mission & Advisory Approach'}
                   </p>
-                  {approachItems.length > 0 ? (
+                  <h3 className="mt-2 text-xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere]">
+                    {missionApproach?.title || 'Standards-Grounded Practice for Developing Economies'}
+                  </h3>
+                  <Prose className="mt-3 text-sm sm:text-base">
                     <p>
-                      {approachItems
-                        .map((item) => item.description)
-                        .filter(Boolean)
-                        .slice(0, 2)
-                        .join(' ')}
+                      {missionApproach?.subtitle ||
+                        'Our work is shaped by applied research into how structured sustainability reporting strengthens enterprise resilience across Ghana and African capital markets. Every engagement links board oversight directly to accounting records, internal controls, and operational measurement rather than standalone narrative statements.'}
                     </p>
-                  ) : (
-                    <p>
-                      Advisory methodologies reflect the Institute of Chartered Accountants, Ghana
-                      (ICAG) phased adoption schedule for IFRS&nbsp;S1 and IFRS&nbsp;S2, helping
-                      Significant Public Interest Entities and Other Mandatory Adopters prepare
-                      defensible disclosures ahead of mandatory limited assurance under
-                      ISSA&nbsp;5000.
-                    </p>
-                  )}
-                </Prose>
-              </div>
+                    {missionApproach?.body ? (
+                      <p>{missionApproach.body}</p>
+                    ) : approachItems.length > 0 ? (
+                      <p>
+                        {approachItems
+                          .map((item) => item.description)
+                          .filter(Boolean)
+                          .slice(0, 2)
+                          .join(' ')}
+                      </p>
+                    ) : (
+                      <p>
+                        Advisory methodologies reflect the Institute of Chartered Accountants, Ghana
+                        (ICAG) phased adoption schedule for IFRS&nbsp;S1 and IFRS&nbsp;S2, helping
+                        Significant Public Interest Entities and Other Mandatory Adopters prepare
+                        defensible disclosures ahead of mandatory limited assurance under
+                        ISSA&nbsp;5000.
+                      </p>
+                    )}
+                  </Prose>
+                </div>
+              ) : null}
             </div>
         </div>
       </Section>
 
       {/* 2. Leadership Team — Uniform aspect-[4/5] Portraits + Native Profile Dialog */}
+      {showTeamSection ? (
       <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
         <SectionHeader
           eyebrow={teamSection?.eyebrow || 'Our People'}
@@ -382,8 +431,10 @@ export function AboutPage() {
           ))}
         </div>
       </Section>
+      ) : null}
 
-      {/* 3. Institutional Partners, Sponsors & Media Partners */}
+      {/* 3. Institutional Partners, Sponsors & Media Partners (optional — hides cleanly if unpublished) */}
+      {showPartnersSection ? (
       <Section
         id="partners"
         tone="tint"
@@ -393,12 +444,16 @@ export function AboutPage() {
         className="scroll-mt-24"
       >
         <SectionHeader
-          eyebrow={partnersSection?.eyebrow || 'Ecosystem & Convening Track Record'}
+          eyebrow={
+            partnersHeader?.eyebrow || partnersSection?.eyebrow || 'Ecosystem & Convening Track Record'
+          }
           title={
+            partnersHeader?.title ||
             partnersSection?.title ||
             'Institutional Partners, Sponsors & Participating Organizations'
           }
           lede={
+            partnersHeader?.subtitle ||
             partnersSection?.body ||
             partnersSection?.subtitle ||
             'Our summits, roundtables, and technical workshops bring together ministries, regulators, assurance firms, industry associations, and national media organizations across Ghana.'
@@ -431,60 +486,72 @@ export function AboutPage() {
           ))}
         </div>
       </Section>
+      ) : null}
 
       {/* 4. Relationship with TSL Academy */}
+      {showAcademyLink ? (
       <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
         <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-12">
           <div className="min-w-0 lg:col-span-7">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge label="ISSB Training Partner" tone="teal" size="md" />
-              <Badge label="Capacity Building Arm" tone="slate" size="md" />
+              <Badge
+                label={academyLinkSection?.eyebrow || 'ISSB Training Partner'}
+                tone="teal"
+                size="md"
+              />
+              {!academyLinkSection?.eyebrow ? (
+                <Badge label="Capacity Building Arm" tone="slate" size="md" />
+              ) : null}
             </div>
 
-            <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-              How TSL Sustainability Works Alongside <span translate="no">TSL Academy</span>
+            <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
+              {academyLinkSection?.title || 'How TSL Sustainability Works Alongside TSL Academy'}
             </h2>
 
             <Prose className="mt-4">
+              {academyLinkSection?.subtitle ? <p>{academyLinkSection.subtitle}</p> : null}
               <p>
-                {academySection?.body ||
+                {academyLinkSection?.body ||
+                  academySection?.body ||
                   'TSL Academy operates as the dedicated executive education and capacity-building arm of TSL Sustainability. Accredited as an ISSB Training Partner, the Academy translates technical standards into practical workshops, seminars, webinars, technical memos, and applied research for Ghanaian corporate teams.'}
-              </p>
-              <p>
-                While our advisory division assists boards and reporting leads with materiality
-                assessments, Scope&nbsp;1 and&nbsp;2 inventories, and ISSA&nbsp;5000 pre-assurance
-                controls, <span translate="no">TSL Academy</span> equips internal finance, risk,
-                audit, and sustainability personnel to sustain those disclosure systems
-                independently through in-person, virtual, and hybrid cohorts with QR-verifiable
-                certificates.
               </p>
             </Prose>
 
-            <div className="mt-7 flex flex-wrap items-center gap-3">
-              <ButtonLink
-                to="/academy"
-                variant="primary"
-                iconLeft={<GraduationCap className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-              >
-                Explore TSL Academy
-              </ButtonLink>
-              <ButtonLink
-                to="/verify"
-                variant="secondary"
-                iconLeft={<Award className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
-              >
-                Verify a Certificate
-              </ButtonLink>
-            </div>
+            {academyPrimaryCta || academySecondaryCta ? (
+              <div className="mt-7 flex flex-wrap items-center gap-3">
+                {academyPrimaryCta ? (
+                  <ButtonLink
+                    to={academyPrimaryCta.url}
+                    external={academyPrimaryCta.external}
+                    variant="primary"
+                    iconLeft={<GraduationCap className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {academyPrimaryCta.label}
+                  </ButtonLink>
+                ) : null}
+                {academySecondaryCta ? (
+                  <ButtonLink
+                    to={academySecondaryCta.url}
+                    external={academySecondaryCta.external}
+                    variant="secondary"
+                    iconLeft={<Award className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {academySecondaryCta.label}
+                  </ButtonLink>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           <div className="min-w-0 lg:col-span-5">
             <MediaFrame
               src={
+                academyLinkSection?.media_url ||
                 academySection?.media_url ||
                 `${TSL_STORAGE_PUBLIC_BASE}/academy/training-2.webp`
               }
               alt={
+                academyLinkSection?.media_alt ||
                 academySection?.media_alt ||
                 'Corporate participants collaborating during a TSL Academy technical workshop in Accra'
               }
@@ -496,35 +563,48 @@ export function AboutPage() {
           </div>
         </div>
       </Section>
+      ) : null}
 
       {/* 5. Contact & Office CTA */}
       <Section tone="plain" padding="md" container="default">
+        {showCtaSection ? (
         <CtaBand
-          eyebrow="Accra Office & Advisory Desk"
-          title="Engage Our Advisory or Academy Coordination Desk"
-          lede="Contact our office in Teshie-Nungua Estates, Accra to discuss corporate ESG advisory proposals, board briefings, or institutional workshop nominations."
+          eyebrow={ctaSection?.eyebrow || 'Accra Office & Advisory Desk'}
+          title={ctaSection?.title || 'Engage Our Advisory or Academy Coordination Desk'}
+          lede={
+            ctaSection?.subtitle ||
+            ctaSection?.body ||
+            'Contact our office in Teshie-Nungua Estates, Accra to discuss corporate ESG advisory proposals, board briefings, or institutional workshop nominations.'
+          }
           tone="forest"
           primaryAction={
-            <ButtonLink
-              to="/contact"
-              variant="inverse"
-              size="lg"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              Contact TSL Sustainability
-            </ButtonLink>
+            ctaPrimary ? (
+              <ButtonLink
+                to={ctaPrimary.url}
+                external={ctaPrimary.external}
+                variant="inverse"
+                size="lg"
+                iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                {ctaPrimary.label}
+              </ButtonLink>
+            ) : undefined
           }
           secondaryAction={
-            <ButtonLink
-              to="/services"
-              variant="ghost"
-              size="lg"
-              className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-            >
-              Browse Advisory Services
-            </ButtonLink>
+            ctaSecondary ? (
+              <ButtonLink
+                to={ctaSecondary.url}
+                external={ctaSecondary.external}
+                variant="ghost"
+                size="lg"
+                className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+              >
+                {ctaSecondary.label}
+              </ButtonLink>
+            ) : undefined
           }
         />
+        ) : null}
 
         <ul role="list" className="mt-6 grid gap-4 sm:grid-cols-3">
           <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">

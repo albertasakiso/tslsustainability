@@ -178,8 +178,11 @@ function isUpcomingEvent(ev: EventRow): boolean {
 }
 
 export function EventsPage() {
-  const { events, articles, loading, openEventRegistration } = useCms();
+  const { events, articles, loading, getSection, isSectionVisible, openEventRegistration } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
+  const heroSection = getSection('events', 'hero');
+  const calendarBar = getSection('events', 'calendar_bar');
+  const showCalendarBar = isSectionVisible('events', 'calendar_bar');
   const resultsTopRef = useRef<HTMLDivElement>(null);
   const [callbackStatus, setCallbackStatus] = useState<{
     checked: boolean;
@@ -561,11 +564,14 @@ export function EventsPage() {
   return (
     <>
       <PageHero
-        eyebrow="Workshops, Roundtables & Summits"
-        title="TSL Sustainability & TSL Academy Events"
-        lede="Register for upcoming IFRS S1 and S2 executive workshops and virtual clinics, or browse archives of our Accra roundtables and the Africa Global ESG Summit."
-        mediaUrl={`${TSL_STORAGE_PUBLIC_BASE}/events/panel.webp`}
-        mediaAlt="Panel speakers during a TSL Sustainability summit in Accra"
+        eyebrow={heroSection?.eyebrow || 'Workshops, Roundtables & Summits'}
+        title={heroSection?.title || 'TSL Sustainability & TSL Academy Events'}
+        lede={
+          heroSection?.subtitle ||
+          'Register for upcoming IFRS S1 and S2 executive workshops and virtual clinics, or browse archives of our Accra roundtables and the Africa Global ESG Summit.'
+        }
+        mediaUrl={heroSection?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/panel.webp`}
+        mediaAlt={heroSection?.media_alt || 'Panel speakers during a TSL Sustainability summit in Accra'}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Events' }]}
       />
 
@@ -585,20 +591,23 @@ export function EventsPage() {
         ) : null}
 
         {/* Live Calendar Feed Utility Bar */}
-        <div className="mb-6 flex flex-col justify-between gap-4 rounded-2xl border border-[#0C6460]/20 bg-[#EFFDFC]/70 p-4 sm:flex-row sm:items-center sm:px-6">
-          <div className="min-w-0">
-            <p className="text-xs font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
-              Calendar Sync
-            </p>
-            <p className="mt-0.5 text-sm text-slate-700">
-              Subscribe to the live <span translate="no">TSL Academy</span> events feed to receive
-              new workshop cohorts and roundtables directly in your calendar application.
-            </p>
+        {showCalendarBar ? (
+          <div className="mb-6 flex flex-col justify-between gap-4 rounded-2xl border border-[#0C6460]/20 bg-[#EFFDFC]/70 p-4 sm:flex-row sm:items-center sm:px-6">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold tracking-[0.12em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
+                {calendarBar?.eyebrow || 'Calendar Sync'}
+              </p>
+              <p className="mt-0.5 text-sm text-slate-700 break-words [overflow-wrap:anywhere]">
+                {calendarBar?.subtitle ||
+                  calendarBar?.title ||
+                  'Subscribe to the live TSL Academy events feed to receive new workshop cohorts and roundtables directly in your calendar application.'}
+              </p>
+            </div>
+            <div className="shrink-0">
+              <CalendarFeedSubscribeButton />
+            </div>
           </div>
-          <div className="shrink-0">
-            <CalendarFeedSubscribeButton />
-          </div>
-        </div>
+        ) : null}
 
         {/* URL-Synced Status Tabs + Unified Search, Multi-Facet Filters & Sort */}
         <div ref={resultsTopRef} className="scroll-mt-24 space-y-4">

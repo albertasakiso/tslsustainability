@@ -53,9 +53,10 @@ function getPublishedTimestamp(publishedAt: string | null, createdAt: string): n
 }
 
 export function NewsPage() {
-  const { articles, loading } = useCms();
+  const { articles, loading, getSection } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const resultsTopRef = useRef<HTMLDivElement>(null);
+  const heroSection = getSection('insights', 'hero');
 
   const selectedCategory = searchParams.get('category') || 'all';
   const selectedTag = searchParams.get('tag') || 'all';
@@ -267,9 +268,14 @@ export function NewsPage() {
   return (
     <>
       <PageHero
-        eyebrow="Editorial & Research"
-        title="Insights, Technical Memos & Summit Reports"
-        lede="Practical guidance on IFRS S1 and S2 preparation, Ghana’s mandatory sustainability reporting milestones, Scope 1 and 2 greenhouse gas accounting, and flagship convening reports."
+        eyebrow={heroSection?.eyebrow || 'Editorial & Research'}
+        title={heroSection?.title || 'Insights, Technical Memos & Summit Reports'}
+        lede={
+          heroSection?.subtitle ||
+          'Practical guidance on IFRS S1 and S2 preparation, Ghana’s mandatory sustainability reporting milestones, Scope 1 and 2 greenhouse gas accounting, and flagship convening reports.'
+        }
+        mediaUrl={heroSection?.media_url}
+        mediaAlt={heroSection?.media_alt}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Insights' }]}
       />
 

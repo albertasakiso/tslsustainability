@@ -22,6 +22,7 @@ import {
   formatNumber,
 } from '../../../lib/format';
 import type { CmsSectionRow, EventRow } from '../../../context/CmsContext';
+import { resolveCmsCta, safeCmsHref } from '../../../lib/cmsSafety';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../../lib/mediaDefaults';
 
 function DateBlock({ startDate }: { startDate: string }) {
@@ -54,17 +55,28 @@ function DateBlock({ startDate }: { startDate: string }) {
 
 export function HomeEventsSection({
   spotlight,
+  eventsHeader,
   upcomingEvents,
   loading,
   onRegister,
 }: {
   spotlight?: CmsSectionRow;
+  eventsHeader?: CmsSectionRow;
   upcomingEvents: EventRow[];
   loading: boolean;
   onRegister: (event: EventRow) => void;
 }) {
   const spotlightFacts = asRecordArray<{ label?: string; value?: string }>(spotlight?.items);
   const flagshipEvent = upcomingEvents[0];
+  const spotlightPrimaryUrl = safeCmsHref(spotlight?.cta_primary_url, '/events') || '/events';
+  const spotlightSecondaryCta = resolveCmsCta(spotlight, 'secondary', {
+    label: 'View Programme & Fees',
+    url: spotlightPrimaryUrl,
+  });
+  const eventsHeaderCta = resolveCmsCta(eventsHeader, 'primary', {
+    label: 'View All Events',
+    url: '/events',
+  });
 
   return (
     <Section tone="tint" padding="md" border="bottom" container="default">
@@ -92,16 +104,18 @@ export function HomeEventsSection({
                 <Badge label="ISSB Training Partner" tone="teal" />
               </div>
 
-              <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
+              <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
                 {spotlight.title}
               </h2>
 
               {spotlight.subtitle ? (
-                <p className="mt-2 text-sm font-semibold text-[#0C6460]">{spotlight.subtitle}</p>
+                <p className="mt-2 text-sm font-semibold text-[#0C6460] break-words [overflow-wrap:anywhere]">
+                  {spotlight.subtitle}
+                </p>
               ) : null}
 
               {spotlight.body ? (
-                <p className="mt-3 text-sm leading-relaxed text-slate-700 sm:text-base">
+                <p className="mt-3 text-sm leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere] sm:text-base">
                   {spotlight.body}
                 </p>
               ) : null}
@@ -131,28 +145,31 @@ export function HomeEventsSection({
                       <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                     }
                   >
-                    {spotlight.cta_primary_label || 'Book Individual or Group Seats'}
+                    {spotlight.cta_primary_label?.trim() || 'Book Individual or Group Seats'}
                   </Button>
-                ) : (
+                ) : spotlight.cta_primary_label?.trim() ? (
                   <ButtonLink
-                    to={spotlight.cta_primary_url || '/events'}
+                    to={spotlightPrimaryUrl}
                     variant="primary"
                     size="lg"
                     iconRight={
                       <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                     }
                   >
-                    {spotlight.cta_primary_label || 'View Upcoming Events'}
+                    {spotlight.cta_primary_label.trim()}
                   </ButtonLink>
-                )}
+                ) : null}
 
-                <ButtonLink
-                  to={spotlight.cta_primary_url || '/events'}
-                  variant="secondary"
-                  size="lg"
-                >
-                  View Programme &amp; Fees
-                </ButtonLink>
+                {spotlightSecondaryCta ? (
+                  <ButtonLink
+                    to={spotlightSecondaryCta.url}
+                    external={spotlightSecondaryCta.external}
+                    variant="secondary"
+                    size="lg"
+                  >
+                    {spotlightSecondaryCta.label}
+                  </ButtonLink>
+                ) : null}
               </div>
             </div>
           </div>
@@ -160,18 +177,24 @@ export function HomeEventsSection({
       ) : null}
 
       <SectionHeader
-        eyebrow="Workshops & Executive Cohorts"
-        title="Upcoming TSL Events & Registration"
-        lede="Reserve individual or corporate group seats with documented early-bird rates, 10% savings for teams of three or more, and proforma invoicing."
+        eyebrow={eventsHeader?.eyebrow || 'Workshops & Executive Cohorts'}
+        title={eventsHeader?.title || 'Upcoming TSL Events & Registration'}
+        lede={
+          eventsHeader?.subtitle ||
+          'Reserve individual or corporate group seats with documented early-bird rates, 10% savings for teams of three or more, and proforma invoicing.'
+        }
         action={
-          <ButtonLink
-            to="/events"
-            variant="link"
-            className="min-h-11 py-2"
-            iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-          >
-            View All Events
-          </ButtonLink>
+          eventsHeaderCta ? (
+            <ButtonLink
+              to={eventsHeaderCta.url}
+              external={eventsHeaderCta.external}
+              variant="link"
+              className="min-h-11 py-2"
+              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              {eventsHeaderCta.label}
+            </ButtonLink>
+          ) : undefined
         }
       />
 

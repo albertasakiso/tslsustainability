@@ -18,6 +18,7 @@ import {
   Section,
   usePublicFormGuard,
 } from '../../components/ui';
+import { useCms } from '../../context/CmsContext';
 import { usePageSeo } from '../../lib/seo';
 
 type ChannelOption = 'email' | 'sms' | 'both';
@@ -34,8 +35,10 @@ interface TokenState {
 }
 
 export function UnsubscribePage() {
+  const { getSection } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const token = (searchParams.get('token') ?? '').trim();
+  const heroSection = getSection('unsubscribe', 'hero');
 
   const identifierId = useId();
 
@@ -258,9 +261,12 @@ export function UnsubscribePage() {
   return (
     <>
       <PageHero
-        eyebrow="Communication Preferences · Ghana Act 843"
-        title="Manage Email & SMS Subscriptions"
-        lede="Unsubscribe from TSL Sustainability technical briefings, workshop announcements, or SMS alerts with one click — no account or password required."
+        eyebrow={heroSection?.eyebrow || 'Communication Preferences · Ghana Act 843'}
+        title={heroSection?.title || 'Manage Email & SMS Subscriptions'}
+        lede={
+          heroSection?.subtitle ||
+          'Unsubscribe from TSL Sustainability technical briefings, workshop announcements, or SMS alerts with one click — no account or password required.'
+        }
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Subscriptions & Opt-Out' }]}
         compact
       />

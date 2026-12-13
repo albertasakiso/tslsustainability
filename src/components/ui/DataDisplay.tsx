@@ -44,7 +44,7 @@ const BUTTON_SIZES: Record<ButtonSize, string> = {
 };
 
 const BUTTON_BASE =
-  'inline-flex items-center justify-center font-semibold transition-colors whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-60';
+  'inline-flex max-w-full items-center justify-center text-center font-semibold transition-colors whitespace-normal sm:whitespace-nowrap break-words disabled:cursor-not-allowed disabled:opacity-60';
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
@@ -333,11 +333,13 @@ export function Card({
       className={`flex min-w-0 flex-col overflow-hidden rounded-2xl border shadow-[var(--shadow-xs)] ${CARD_TONES[tone]} ${hoverCls} ${className}`}
     >
       {media ? <div className="shrink-0">{media}</div> : null}
-      <div className={`flex min-w-0 flex-1 flex-col ${CARD_PADDINGS[padding]}`}>
-        {header ? <div className="mb-3">{header}</div> : null}
+      <div
+        className={`flex min-w-0 flex-1 flex-col break-words [overflow-wrap:anywhere] ${CARD_PADDINGS[padding]}`}
+      >
+        {header ? <div className="mb-3 min-w-0">{header}</div> : null}
         {children}
         {footer ? (
-          <div className="mt-auto border-t border-slate-100 pt-4">{footer}</div>
+          <div className="mt-auto min-w-0 border-t border-slate-100 pt-4">{footer}</div>
         ) : null}
       </div>
     </TagName>

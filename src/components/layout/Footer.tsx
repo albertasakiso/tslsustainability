@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCms } from '../../context/CmsContext';
+import { isExternalCmsHref, safeCmsHref } from '../../lib/cmsSafety';
 import { openCookiePreferences } from '../../lib/consent';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { normalizePhoneHref } from '../../lib/format';
@@ -79,13 +80,28 @@ export function Footer() {
   const publicFooterColumns = footerColumns
     .map((col) => ({
       ...col,
-      links: col.links.filter(
-        (link) =>
-          !link.path.trim().toLowerCase().startsWith('/admin') &&
-          !link.label.trim().toLowerCase().includes('admin portal')
-      ),
+      links: col.links
+        .map((link) => {
+          const safePath = safeCmsHref(link.path, null);
+          return safePath ? { ...link, path: safePath } : null;
+        })
+        .filter(
+          (link): link is NonNullable<typeof link> =>
+            Boolean(link) &&
+            !link!.path.toLowerCase().startsWith('/admin') &&
+            !link!.label.trim().toLowerCase().includes('admin portal')
+        ),
     }))
     .filter((col) => col.links.length > 0);
+
+  const footerGridColsClass =
+    publicFooterColumns.length <= 1
+      ? 'sm:grid-cols-1 max-w-sm'
+      : publicFooterColumns.length === 2
+        ? 'sm:grid-cols-2'
+        : publicFooterColumns.length === 3
+          ? 'sm:grid-cols-3'
+          : 'sm:grid-cols-2 xl:grid-cols-4';
 
   const academyEmail =
     settings.social_links &&
@@ -246,7 +262,9 @@ export function Footer() {
 
         {/* Main Brand, Contact & CMS Columns */}
         <div className="grid gap-10 lg:grid-cols-12">
-          <div className="min-w-0 lg:col-span-4">
+          <div
+            className={`min-w-0 ${publicFooterColumns.length > 0 ? 'lg:col-span-4' : 'lg:col-span-12 max-w-2xl'}`}
+          >
             <Link to="/" className="inline-flex max-w-full items-center gap-3">
               <img
                 src={settings.logo_url || TSL_DEFAULT_LOGO_URL}
@@ -258,11 +276,16 @@ export function Footer() {
                 className="h-12 w-12 shrink-0 rounded-full border border-white/20 bg-white object-cover"
               />
               <div className="min-w-0">
-                <p className="font-display text-lg font-bold tracking-tight text-white" translate="no">
+                <p
+                  className="font-display text-lg font-bold tracking-tight text-white break-words [overflow-wrap:anywhere]"
+                  translate="no"
+                >
                   {settings.org_name}
                 </p>
                 {settings.tagline ? (
-                  <p className="text-xs font-medium text-emerald-200">{settings.tagline}</p>
+                  <p className="text-xs font-medium text-emerald-200 break-words [overflow-wrap:anywhere]">
+                    {settings.tagline}
+                  </p>
                 ) : null}
               </div>
             </Link>
@@ -366,39 +389,41 @@ export function Footer() {
             </div>
           </div>
 
-          {/* CMS-Driven Navigation Columns */}
-          <div className="grid gap-8 sm:grid-cols-3 lg:col-span-8">
-            {publicFooterColumns.map((col) => (
-              <div key={col.title} className="min-w-0">
-                <h2 className="text-xs font-semibold tracking-[0.14em] text-emerald-300 uppercase">
-                  {col.title}
-                </h2>
-                <ul role="list" className="mt-4 space-y-2.5">
-                  {col.links.map((link) => (
-                    <li key={`${col.title}-${link.path}`}>
-                      {link.external || link.path.startsWith('http') ? (
-                        <a
-                          href={link.path}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-sm text-emerald-100/90 transition-colors hover:text-white hover:underline"
-                        >
-                          {link.label}
-                        </a>
-                      ) : (
-                        <Link
-                          to={link.path}
-                          className="text-sm text-emerald-100/90 transition-colors hover:text-white hover:underline"
-                        >
-                          {link.label}
-                        </Link>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
-          </div>
+          {/* CMS-Driven Navigation Columns (collapses cleanly when 0 columns configured) */}
+          {publicFooterColumns.length > 0 ? (
+            <div className={`grid min-w-0 gap-8 lg:col-span-8 ${footerGridColsClass}`}>
+              {publicFooterColumns.map((col, colIdx) => (
+                <div key={`${col.title}-${colIdx}`} className="min-w-0">
+                  <h2 className="text-xs font-semibold tracking-[0.14em] text-emerald-300 uppercase break-words [overflow-wrap:anywhere]">
+                    {col.title}
+                  </h2>
+                  <ul role="list" className="mt-4 space-y-2.5">
+                    {col.links.map((link, linkIdx) => (
+                      <li key={`${col.title}-${link.path}-${linkIdx}`} className="min-w-0">
+                        {link.external || isExternalCmsHref(link.path) ? (
+                          <a
+                            href={link.path}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-block max-w-full text-sm text-emerald-100/90 break-words [overflow-wrap:anywhere] transition-colors hover:text-white hover:underline"
+                          >
+                            {link.label}
+                          </a>
+                        ) : (
+                          <Link
+                            to={link.path}
+                            className="inline-block max-w-full text-sm text-emerald-100/90 break-words [overflow-wrap:anywhere] transition-colors hover:text-white hover:underline"
+                          >
+                            {link.label}
+                          </Link>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         {/* Bottom Governance, Legal & Platform Credit Row */}

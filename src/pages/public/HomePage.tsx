@@ -32,6 +32,7 @@ import {
   usePublicFormGuard,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
+import { resolveCmsCta } from '../../lib/cmsSafety';
 import { asRecordArray, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
@@ -50,6 +51,7 @@ export function HomePage() {
   const {
     settings,
     getSection,
+    isSectionVisible,
     services,
     events,
     programs,
@@ -60,12 +62,50 @@ export function HomePage() {
   } = useCms();
 
   const hero = getSection('home', 'hero');
+  const servicesHeader = getSection('home', 'services_header');
+  const eventsHeader = getSection('home', 'events_header');
+  const insightsHeader = getSection('home', 'insights_header');
+  const finalCta = getSection('home', 'final_cta');
+  const newsletterSection = getSection('home', 'newsletter');
   const spotlight = getSection('home', 'workshop_spotlight');
   const reasons = getSection('home', 'partner_reasons');
   const academySection = getSection('home', 'academy_overview');
   const summit = getSection('home', 'summit_showcase');
   const partnersSection = getSection('about', 'partners_and_ecosystem');
   const roadmapSection = getSection('esg', 'ghana_ifrs_roadmap');
+
+  const showPartnersBand = isSectionVisible('about', 'partners_and_ecosystem');
+  const showAcademySection = isSectionVisible('home', 'academy_overview');
+  const showSummitSection = isSectionVisible('home', 'summit_showcase');
+  const showRoadmapSection = isSectionVisible('esg', 'ghana_ifrs_roadmap');
+  const showReasonsSection = isSectionVisible('home', 'partner_reasons') && Boolean(reasons);
+  const showFinalCta = isSectionVisible('home', 'final_cta');
+  const showNewsletter = isSectionVisible('home', 'newsletter');
+
+  const heroPrimaryCta = resolveCmsCta(hero, 'primary', {
+    label: 'Register for IFRS S1 & S2 Workshop',
+    url: '/events/ifrs-s1-s2-preparers-workshop-dec-2026',
+  });
+  const heroSecondaryCta = resolveCmsCta(hero, 'secondary', {
+    label: 'Explore Advisory Services',
+    url: '/services',
+  });
+  const servicesHeaderCta = resolveCmsCta(servicesHeader, 'primary', {
+    label: `Explore All ${formatNumber(services.length || 9)} Practices`,
+    url: '/services',
+  });
+  const reasonsCta = resolveCmsCta(reasons, 'primary', {
+    label: 'About Our Leadership',
+    url: '/about',
+  });
+  const finalCtaPrimary = resolveCmsCta(finalCta, 'primary', {
+    label: 'Request Technical Proposal',
+    url: '/contact?tab=rfp',
+  });
+  const finalCtaSecondary = resolveCmsCta(finalCta, 'secondary', {
+    label: 'Contact Accra Office',
+    url: '/contact',
+  });
 
   const cmsHeroFacts = asRecordArray<{ label?: string; value?: string }>(hero?.items);
   const heroMetaItems = cmsHeroFacts.length > 0 ? cmsHeroFacts : FALLBACK_HERO_FACTS;
@@ -193,55 +233,65 @@ export function HomePage() {
         <Container className="relative py-14 sm:py-20 lg:py-24">
           <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
             <div className="min-w-0 lg:col-span-7">
-              <p className="inline-flex items-center gap-2 rounded-full border border-emerald-300/30 bg-[#0C6460]/70 px-3.5 py-1.5 text-xs font-semibold tracking-[0.12em] text-emerald-50 uppercase">
+              <p className="inline-flex max-w-full items-center gap-2 rounded-full border border-emerald-300/30 bg-[#0C6460]/70 px-3.5 py-1.5 text-xs font-semibold tracking-[0.12em] text-emerald-50 uppercase">
                 <ShieldCheck
                   className="h-4 w-4 shrink-0 text-amber-200"
                   strokeWidth={1.75}
                   aria-hidden="true"
                 />
-                <span>{hero?.eyebrow || 'TSL Sustainability & TSL Academy — ISSB Training Partner'}</span>
+                <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                  {hero?.eyebrow || 'TSL Sustainability & TSL Academy — ISSB Training Partner'}
+                </span>
               </p>
 
               <h1
                 id="main-content"
                 tabIndex={-1}
-                className="mt-5 text-3xl font-bold tracking-tight text-white sm:text-5xl lg:text-[3.25rem]"
+                className="mt-5 text-3xl font-bold tracking-tight text-white break-words [overflow-wrap:anywhere] sm:text-5xl lg:text-[3.25rem]"
               >
                 {hero?.title || 'Tomorrow’s Prosperity, Today’s Responsibility'}
               </h1>
 
-              <p className="mt-5 max-w-2xl text-base leading-relaxed text-emerald-50/95 sm:text-lg">
+              <p className="mt-5 max-w-2xl text-base leading-relaxed text-emerald-50/95 break-words [overflow-wrap:anywhere] sm:text-lg">
                 {hero?.subtitle ||
                   'ESG strategy, IFRS S1 & S2 sustainability reporting, Scope 1 & 2 greenhouse gas accounting, limited assurance readiness, and ISSB Training Partner executive education across Ghana and Africa.'}
               </p>
 
               {(hero ? hero.body : FALLBACK_HERO_BODY) ? (
-                <p className="mt-3 max-w-2xl text-sm leading-relaxed text-emerald-100/85">
+                <p className="mt-3 max-w-2xl text-sm leading-relaxed text-emerald-100/85 break-words [overflow-wrap:anywhere]">
                   {hero ? hero.body : FALLBACK_HERO_BODY}
                 </p>
               ) : null}
 
-              <div className="mt-8 flex flex-wrap items-center gap-3">
-                <ButtonLink
-                  to={hero?.cta_primary_url || '/events/ifrs-s1-s2-preparers-workshop-dec-2026'}
-                  variant="inverse"
-                  size="lg"
-                  iconRight={
-                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                  }
-                >
-                  {hero?.cta_primary_label || 'Register for IFRS S1 & S2 Workshop'}
-                </ButtonLink>
+              {heroPrimaryCta || heroSecondaryCta ? (
+                <div className="mt-8 flex flex-wrap items-center gap-3">
+                  {heroPrimaryCta ? (
+                    <ButtonLink
+                      to={heroPrimaryCta.url}
+                      external={heroPrimaryCta.external}
+                      variant="inverse"
+                      size="lg"
+                      iconRight={
+                        <ArrowRight className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      }
+                    >
+                      {heroPrimaryCta.label}
+                    </ButtonLink>
+                  ) : null}
 
-                <ButtonLink
-                  to={hero?.cta_secondary_url || '/services'}
-                  variant="ghost"
-                  size="lg"
-                  className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-                >
-                  {hero?.cta_secondary_label || 'Explore Advisory Services'}
-                </ButtonLink>
-              </div>
+                  {heroSecondaryCta ? (
+                    <ButtonLink
+                      to={heroSecondaryCta.url}
+                      external={heroSecondaryCta.external}
+                      variant="ghost"
+                      size="lg"
+                      className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                    >
+                      {heroSecondaryCta.label}
+                    </ButtonLink>
+                  ) : null}
+                </div>
+              ) : null}
 
               <dl className="mt-10 grid grid-cols-2 gap-x-5 gap-y-4 border-t border-white/15 pt-7 sm:grid-cols-4">
                 {heroMetaItems.map((item, idx) => (
@@ -295,23 +345,29 @@ export function HomePage() {
       </section>
 
       {/* 2. Restrained Institutional Partners & Summit Sponsors Band */}
-      <HomeCredibilityBand partnersSection={partnersSection} />
+      {showPartnersBand ? <HomeCredibilityBand partnersSection={partnersSection} /> : null}
 
       {/* 3. Advisory Services Overview */}
       <Section tone="plain" padding="md" container="default">
         <SectionHeader
-          eyebrow="Advisory Practice Areas"
-          title="Technical ESG & Sustainability Services"
-          lede="Structured advisory mandates assisting corporate boards, finance teams, and sustainability officers from materiality review through ISSA 5000 limited assurance readiness."
+          eyebrow={servicesHeader?.eyebrow || 'Advisory Practice Areas'}
+          title={servicesHeader?.title || 'Technical ESG & Sustainability Services'}
+          lede={
+            servicesHeader?.subtitle ||
+            'Structured advisory mandates assisting corporate boards, finance teams, and sustainability officers from materiality review through ISSA 5000 limited assurance readiness.'
+          }
           action={
-            <ButtonLink
-              to="/services"
-              variant="link"
-              className="min-h-11 py-2"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              Explore All {formatNumber(services.length || 9)} Practices
-            </ButtonLink>
+            servicesHeaderCta ? (
+              <ButtonLink
+                to={servicesHeaderCta.url}
+                external={servicesHeaderCta.external}
+                variant="link"
+                className="min-h-11 py-2"
+                iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                {servicesHeaderCta.label}
+              </ButtonLink>
+            ) : undefined
           }
         />
 
@@ -387,34 +443,37 @@ export function HomePage() {
       </Section>
 
       {/* 4. TSL Academy Feature Block with Delivery Modes */}
-      <HomeAcademySection academySection={academySection} programs={programs} loading={loading} />
+      {showAcademySection ? (
+        <HomeAcademySection academySection={academySection} programs={programs} loading={loading} />
+      ) : null}
 
       {/* 5. Upcoming Events & Flagship Workshop Spotlight */}
       <HomeEventsSection
         spotlight={spotlight}
+        eventsHeader={eventsHeader}
         upcomingEvents={upcomingEvents}
         loading={loading}
         onRegister={openEventRegistration}
       />
 
       {/* 6. 2025 Africa Global ESG Summit Story & Gallery Mosaic */}
-      <HomeSummitSection summit={summit} photos={galleryPreview} />
+      {showSummitSection ? <HomeSummitSection summit={summit} photos={galleryPreview} /> : null}
 
       {/* 7. Regulatory Timeline Teaser (ICAG 2027 / 2028) */}
-      <HomeRegulatoryTeaser roadmap={roadmapSection} />
+      {showRoadmapSection ? <HomeRegulatoryTeaser roadmap={roadmapSection} /> : null}
 
-      {/* 8. Institutional Practice Overview (CMS-managed) */}
-      {reasons ? (
+      {/* 8. Institutional Practice Overview (CMS-managed — hidden cleanly if unpublished) */}
+      {showReasonsSection && reasons ? (
         <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
           <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
             <div className="min-w-0 lg:col-span-5">
-              <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
+              <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
                 {reasons.eyebrow || 'Institutional Practice'}
               </p>
-              <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
+              <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
                 {reasons.title}
               </h2>
-              <p className="mt-4 text-sm leading-relaxed text-slate-700 sm:text-base">
+              <p className="mt-4 text-sm leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere] sm:text-base">
                 {reasons.body || reasons.subtitle}
               </p>
               {reasons.media_url ? (
@@ -427,25 +486,28 @@ export function HomePage() {
                   className="mt-6"
                 />
               ) : null}
-              <div className="mt-6 flex flex-wrap gap-3">
-                <ButtonLink
-                  to={reasons.cta_primary_url || '/about'}
-                  variant="secondary"
-                  size="sm"
-                  iconRight={
-                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                  }
-                >
-                  {reasons.cta_primary_label || 'About Our Leadership'}
-                </ButtonLink>
-              </div>
+              {reasonsCta ? (
+                <div className="mt-6 flex flex-wrap gap-3">
+                  <ButtonLink
+                    to={reasonsCta.url}
+                    external={reasonsCta.external}
+                    variant="secondary"
+                    size="sm"
+                    iconRight={
+                      <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                    }
+                  >
+                    {reasonsCta.label}
+                  </ButtonLink>
+                </div>
+              ) : null}
             </div>
 
             <ol role="list" className="grid gap-5 sm:grid-cols-2 lg:col-span-7">
               {reasonItems.map((item, idx) => (
                 <li
                   key={`${item.title}-${idx}`}
-                  className="flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-[var(--surface-page)] p-6"
+                  className="flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-[var(--surface-page)] p-6 break-words [overflow-wrap:anywhere]"
                 >
                   <span className="font-mono text-xs font-semibold text-[#0C6460] tabular-nums">
                     {String(idx + 1).padStart(2, '0')}
@@ -460,53 +522,77 @@ export function HomePage() {
       ) : null}
 
       {/* 9. Latest Technical Memos & Insights */}
-      <HomeInsightsSection articles={articles} loading={loading} />
+      <HomeInsightsSection
+        insightsHeader={insightsHeader}
+        articles={articles}
+        loading={loading}
+      />
 
       {/* 10. Consultation CTA Band & Technical Memos Briefing Subscription */}
-      <Section tone="plain" padding="md" container="default">
-        <CtaBand
-          eyebrow="Advisory & Corporate Training"
-          title="Prepare Your Organization for Mandatory IFRS S1 & S2 Reporting"
-          lede="Speak with our Accra advisory desk regarding gap assessments, Scope 1 and 2 emissions accounting, ISSA 5000 pre-assurance preparation, or in-house TSL Academy cohorts."
-          tone="forest"
-          primaryAction={
-            <ButtonLink
-              to="/contact?tab=rfp"
-              variant="inverse"
-              size="lg"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              Request Technical Proposal
-            </ButtonLink>
-          }
-          secondaryAction={
-            <ButtonLink
-              to="/contact"
-              variant="ghost"
-              size="lg"
-              className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-            >
-              Contact Accra Office
-            </ButtonLink>
-          }
-        />
+      {showFinalCta || showNewsletter ? (
+        <Section tone="plain" padding="md" container="default">
+          {showFinalCta ? (
+            <CtaBand
+              eyebrow={finalCta?.eyebrow || 'Advisory & Corporate Training'}
+              title={
+                finalCta?.title ||
+                'Prepare Your Organization for Mandatory IFRS S1 & S2 Reporting'
+              }
+              lede={
+                finalCta?.subtitle ||
+                finalCta?.body ||
+                'Speak with our Accra advisory desk regarding gap assessments, Scope 1 and 2 emissions accounting, ISSA 5000 pre-assurance preparation, or in-house TSL Academy cohorts.'
+              }
+              tone="forest"
+              primaryAction={
+                finalCtaPrimary ? (
+                  <ButtonLink
+                    to={finalCtaPrimary.url}
+                    external={finalCtaPrimary.external}
+                    variant="inverse"
+                    size="lg"
+                    iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {finalCtaPrimary.label}
+                  </ButtonLink>
+                ) : undefined
+              }
+              secondaryAction={
+                finalCtaSecondary ? (
+                  <ButtonLink
+                    to={finalCtaSecondary.url}
+                    external={finalCtaSecondary.external}
+                    variant="ghost"
+                    size="lg"
+                    className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                  >
+                    {finalCtaSecondary.label}
+                  </ButtonLink>
+                ) : undefined
+              }
+            />
+          ) : null}
 
-        <div className="mt-8 rounded-2xl border border-slate-200 bg-white p-6 shadow-[var(--shadow-xs)] sm:p-8">
-          <div className="grid items-center gap-8 lg:grid-cols-12">
-            <div className="min-w-0 lg:col-span-5">
-              <p className="inline-flex items-center gap-2 text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
-                <Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                <span>Technical Memos &amp; Cohort Notices</span>
-              </p>
-              <h2 className="mt-2 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
-                Receive Ghana IFRS&nbsp;S1 &amp; S2 Regulatory Briefings
-              </h2>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Receive ICAG implementation updates, <span translate="no">TSL Academy</span>{' '}
-                technical memos on Scope&nbsp;1 and&nbsp;2 disclosures, and upcoming workshop
-                enrolment dates.
-              </p>
-            </div>
+          {showNewsletter ? (
+            <div
+              className={`${showFinalCta ? 'mt-8 ' : ''}rounded-2xl border border-slate-200 bg-white p-6 shadow-[var(--shadow-xs)] sm:p-8`}
+            >
+              <div className="grid items-center gap-8 lg:grid-cols-12">
+                <div className="min-w-0 lg:col-span-5">
+                  <p className="inline-flex items-center gap-2 text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
+                    <Mail className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="break-words [overflow-wrap:anywhere]">
+                      {newsletterSection?.eyebrow || 'Technical Memos & Cohort Notices'}
+                    </span>
+                  </p>
+                  <h2 className="mt-2 text-xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-2xl">
+                    {newsletterSection?.title || 'Receive Ghana IFRS S1 & S2 Regulatory Briefings'}
+                  </h2>
+                  <p className="mt-2 text-sm leading-relaxed text-slate-600 break-words [overflow-wrap:anywhere]">
+                    {newsletterSection?.subtitle ||
+                      'Receive ICAG implementation updates, TSL Academy technical memos on Scope 1 and 2 disclosures, and upcoming workshop enrolment dates.'}
+                  </p>
+                </div>
 
             <form
               onSubmit={handleNewsletterSubmit}
@@ -591,7 +677,7 @@ export function HomePage() {
                   loadingText="Subscribing…"
                   className="shrink-0"
                 >
-                  Subscribe
+                  {newsletterSection?.cta_primary_label?.trim() || 'Subscribe'}
                 </Button>
               </div>
 
@@ -628,7 +714,9 @@ export function HomePage() {
             </form>
           </div>
         </div>
-      </Section>
+          ) : null}
+        </Section>
+      ) : null}
     </>
   );
 }

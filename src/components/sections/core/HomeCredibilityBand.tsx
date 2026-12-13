@@ -58,14 +58,14 @@ export function HomeCredibilityBand({
       <Container>
         <div className="flex flex-col justify-between gap-3 border-b border-slate-200/80 pb-5 sm:flex-row sm:items-end">
           <div className="min-w-0">
-            <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
-              2025 Africa Global ESG Summit · Accra
+            <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
+              {partnersSection?.eyebrow || '2025 Africa Global ESG Summit · Accra'}
             </p>
             <h2
               id="credibility-band-heading"
-              className="mt-1 text-base font-bold tracking-tight text-slate-900 sm:text-lg"
+              className="mt-1 text-base font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-lg"
             >
-              Institutional Partners &amp; Summit Sponsors
+              {partnersSection?.title || 'Institutional Partners & Summit Sponsors'}
             </h2>
           </div>
           <Link

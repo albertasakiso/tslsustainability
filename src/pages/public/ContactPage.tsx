@@ -53,7 +53,9 @@ export function ContactPage() {
   const { notify } = useToast();
   const errorSummaryRef = useRef<HTMLDivElement>(null);
 
+  const heroSection = getSection('contact', 'hero');
   const contactSection = getSection('contact', 'office_and_verticals');
+  const heroSource = heroSection ?? contactSection;
 
   const rawTab = searchParams.get('tab') || searchParams.get('type') || 'general';
   const activeTab: ContactTab =
@@ -888,15 +890,15 @@ export function ContactPage() {
   return (
     <>
       <PageHero
-        eyebrow={contactSection?.eyebrow || 'Contact & Request for Proposal'}
-        title={contactSection?.title || 'Engage TSL Sustainability & TSL Academy'}
+        eyebrow={heroSource?.eyebrow || 'Contact & Request for Proposal'}
+        title={heroSource?.title || 'Engage TSL Sustainability & TSL Academy'}
         lede={
-          contactSection?.subtitle ||
+          heroSource?.subtitle ||
           'Speak with our Accra advisory and training coordination desk for ESG proposals, corporate cohort nominations, or institutional enquiries.'
         }
-        mediaUrl={contactSection?.media_url}
+        mediaUrl={heroSource?.media_url}
         mediaAlt={
-          contactSection?.media_alt ||
+          heroSource?.media_alt ||
           'Corporate executives exchanging insights at a TSL Sustainability convening in Accra'
         }
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Contact' }]}

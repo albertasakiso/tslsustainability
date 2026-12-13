@@ -25,6 +25,7 @@ import {
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
 import { prefersReducedMotion } from '../../lib/a11y';
+import { resolveCmsCta } from '../../lib/cmsSafety';
 import { formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { usePageSeo } from '../../lib/seo';
@@ -79,7 +80,7 @@ function parseServiceSort(raw: string | null): ServiceSortKey {
 }
 
 export function ServicesPage() {
-  const { services, loading, getSection } = useCms();
+  const { services, loading, getSection, isSectionVisible } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const resultsTopRef = useRef<HTMLDivElement>(null);
 
@@ -92,6 +93,25 @@ export function ServicesPage() {
   const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
 
   const heroSection = getSection('services', 'hero');
+  const ctaSection = getSection('services', 'cta');
+  const showCtaSection = isSectionVisible('services', 'cta');
+
+  const heroPrimaryCta = resolveCmsCta(heroSection, 'primary', {
+    label: 'Request Technical Proposal',
+    url: '/contact?tab=rfp',
+  });
+  const heroSecondaryCta = resolveCmsCta(heroSection, 'secondary', {
+    label: 'Read Ghana ICAG Roadmap',
+    url: '/esg',
+  });
+  const ctaPrimary = resolveCmsCta(ctaSection, 'primary', {
+    label: 'Submit Proposal Request',
+    url: '/contact?tab=rfp',
+  });
+  const ctaSecondary = resolveCmsCta(ctaSection, 'secondary', {
+    label: 'Explore TSL Academy',
+    url: '/academy',
+  });
 
   const categoryCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -337,24 +357,32 @@ export function ServicesPage() {
         }
         mediaAlt={heroSection?.media_alt || 'TSL Sustainability advisory practitioners and executives'}
         actions={
-          <>
-            <ButtonLink
-              to="/contact?tab=rfp"
-              variant="inverse"
-              size="lg"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              Request Technical Proposal
-            </ButtonLink>
-            <ButtonLink
-              to="/esg"
-              variant="ghost"
-              size="lg"
-              className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-            >
-              Read Ghana ICAG Roadmap
-            </ButtonLink>
-          </>
+          heroPrimaryCta || heroSecondaryCta ? (
+            <>
+              {heroPrimaryCta ? (
+                <ButtonLink
+                  to={heroPrimaryCta.url}
+                  external={heroPrimaryCta.external}
+                  variant="inverse"
+                  size="lg"
+                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {heroPrimaryCta.label}
+                </ButtonLink>
+              ) : null}
+              {heroSecondaryCta ? (
+                <ButtonLink
+                  to={heroSecondaryCta.url}
+                  external={heroSecondaryCta.external}
+                  variant="ghost"
+                  size="lg"
+                  className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                >
+                  {heroSecondaryCta.label}
+                </ButtonLink>
+              ) : null}
+            </>
+          ) : undefined
         }
       />
 
@@ -528,34 +556,48 @@ export function ServicesPage() {
 
         <AdCampaignEngine placement="inline_banner" />
 
-        <div className="mt-12">
-          <CtaBand
-            eyebrow="Tailored Advisory Mandates"
-            title="Need a Scope Proposal for Your Board or Reporting Team?"
-            lede="Share your reporting deadline, sector, and assurance objectives to receive a formal scope and workplan from our Accra practice."
-            tone="forest"
-            primaryAction={
-              <ButtonLink
-                to="/contact?tab=rfp"
-                variant="inverse"
-                size="lg"
-                iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-              >
-                Submit Proposal Request
-              </ButtonLink>
-            }
-            secondaryAction={
-              <ButtonLink
-                to="/academy"
-                variant="ghost"
-                size="lg"
-                className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-              >
-                Explore TSL Academy
-              </ButtonLink>
-            }
-          />
-        </div>
+        {showCtaSection ? (
+          <div className="mt-12">
+            <CtaBand
+              eyebrow={ctaSection?.eyebrow || 'Tailored Advisory Mandates'}
+              title={
+                ctaSection?.title || 'Need a Scope Proposal for Your Board or Reporting Team?'
+              }
+              lede={
+                ctaSection?.subtitle ||
+                ctaSection?.body ||
+                'Share your reporting deadline, sector, and assurance objectives to receive a formal scope and workplan from our Accra practice.'
+              }
+              tone="forest"
+              primaryAction={
+                ctaPrimary ? (
+                  <ButtonLink
+                    to={ctaPrimary.url}
+                    external={ctaPrimary.external}
+                    variant="inverse"
+                    size="lg"
+                    iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {ctaPrimary.label}
+                  </ButtonLink>
+                ) : undefined
+              }
+              secondaryAction={
+                ctaSecondary ? (
+                  <ButtonLink
+                    to={ctaSecondary.url}
+                    external={ctaSecondary.external}
+                    variant="ghost"
+                    size="lg"
+                    className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                  >
+                    {ctaSecondary.label}
+                  </ButtonLink>
+                ) : undefined
+              }
+            />
+          </div>
+        ) : null}
       </Section>
     </>
   );

@@ -33,7 +33,8 @@ export function VerifyCertificatePage() {
   const { code: paramCode } = useParams<{ code?: string }>();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { settings } = useCms();
+  const { settings, getSection } = useCms();
+  const heroSection = getSection('verify', 'hero');
 
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -153,9 +154,12 @@ export function VerifyCertificatePage() {
     <>
       <div className="no-print">
         <PageHero
-          eyebrow="TSL Academy Registry"
-          title="Verify Certificate Authenticity"
-          lede="Employers, regulators, audit committees, and participants can confirm the authenticity and standing of any certificate issued by TSL Sustainability and TSL Academy."
+          eyebrow={heroSection?.eyebrow || 'TSL Academy Registry'}
+          title={heroSection?.title || 'Verify Certificate Authenticity'}
+          lede={
+            heroSection?.subtitle ||
+            'Employers, regulators, audit committees, and participants can confirm the authenticity and standing of any certificate issued by TSL Sustainability and TSL Academy.'
+          }
           breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Verify Certificate' }]}
         />
       </div>

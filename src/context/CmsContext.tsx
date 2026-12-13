@@ -6,6 +6,7 @@ import {
   supabase,
 } from '../lib/supabase';
 import type { TableRow } from '../lib/database.types';
+import { safeCmsHref, safeCmsText } from '../lib/cmsSafety';
 import { TSL_DEFAULT_LOGO_URL, TSL_DEFAULT_OG_IMAGE_URL } from '../lib/mediaDefaults';
 import { setSiteSeoFallback } from '../lib/seo';
 
@@ -23,7 +24,8 @@ export type CareerOpeningRow = TableRow<'career_openings'>;
 export interface NavItemConfig {
   label: string;
   path: string;
-  children?: { label: string; path: string }[];
+  external?: boolean;
+  children?: { label: string; path: string; external?: boolean }[];
 }
 
 export interface FooterColumnConfig {
@@ -115,11 +117,19 @@ interface CmsContextValue {
   media: GalleryMediaRow[];
   careers: CareerOpeningRow[];
   loading: boolean;
+  /** True once live CMS sections have finished their initial fetch from Supabase. */
+  cmsReady: boolean;
   realtimeConnected: boolean;
   lastUpdatedAt: string | null;
   refreshAll: () => Promise<void>;
   getPageSections: (pageSlug: string) => CmsSectionRow[];
   getSection: (pageSlug: string, sectionKey: string) => CmsSectionRow | undefined;
+  /**
+   * Returns true while initial CMS load is pending (to prevent CLS), or when the
+   * section is currently published in live `cms_sections`. Returns false when an
+   * admin unpublishes or removes an optional section so hardcoded copy does not reappear.
+   */
+  isSectionVisible: (pageSlug: string, sectionKey: string) => boolean;
   navItems: NavItemConfig[];
   footerColumns: FooterColumnConfig[];
   openSearch: (initialQuery?: string) => void;
@@ -145,6 +155,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   const [media, setMedia] = useState<GalleryMediaRow[]>([]);
   const [careers, setCareers] = useState<CareerOpeningRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [sectionsFetched, setSectionsFetched] = useState<boolean>(false);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
 
@@ -165,12 +176,15 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
 
   const fetchSections = useCallback(async () => {
     if (!isSupabaseConfigured) return;
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('cms_sections')
       .select('*')
       .eq('is_published', true)
       .order('sort_order', { ascending: true });
-    if (data) setSections(data);
+    if (!error && data) {
+      setSections(data);
+      setSectionsFetched(true);
+    }
   }, []);
 
   const fetchAds = useCallback(async () => {
@@ -387,6 +401,8 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchCareers,
   ]);
 
+  const cmsReady = !loading && sectionsFetched;
+
   const getPageSections = useCallback(
     (pageSlug: string) =>
       sections
@@ -401,64 +417,111 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     [sections]
   );
 
+  const isSectionVisible = useCallback(
+    (pageSlug: string, sectionKey: string) => {
+      if (!cmsReady) return true;
+      return sections.some((s) => s.page_slug === pageSlug && s.section_key === sectionKey);
+    },
+    [cmsReady, sections]
+  );
+
   const navItems = useMemo<NavItemConfig[]>(() => {
     const raw = settings.nav_items as unknown;
-    const isPublicItem = (item: { label: string; path: string }) =>
-      Boolean(item.label && item.path) &&
-      !item.path.trim().toLowerCase().startsWith('/admin') &&
-      !item.label.trim().toLowerCase().includes('admin portal');
-    if (Array.isArray(raw) && raw.length > 0) {
-      const normalized = raw
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item): NavItemConfig => {
-          const rawChildren = Array.isArray(item.children)
-            ? item.children
-                .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
-                .map((c) => ({
-                  label: String(c.label ?? ''),
-                  path: String(c.path ?? c.href ?? '/'),
-                }))
-                .filter(isPublicItem)
-            : undefined;
-          return {
-            label: String(item.label ?? ''),
-            path: String(item.path ?? item.href ?? '/'),
-            ...(rawChildren && rawChildren.length > 0 ? { children: rawChildren } : {}),
-          };
-        })
-        .filter(isPublicItem);
-      if (normalized.length > 0) return normalized;
+    const isFromLiveSettings = settings.id !== 'fallback-settings';
+    const isPublicLink = (label: string, path: string | null): path is string =>
+      Boolean(label && path) &&
+      !path!.toLowerCase().startsWith('/admin') &&
+      !label.toLowerCase().includes('admin portal');
+
+    if (Array.isArray(raw)) {
+      if (raw.length === 0 && isFromLiveSettings) {
+        return [];
+      }
+      if (raw.length > 0) {
+        const normalized: NavItemConfig[] = [];
+        for (const item of raw) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const label = safeCmsText(rec.label);
+          const safePath = safeCmsHref(rec.path ?? rec.href, null);
+          if (!isPublicLink(label, safePath)) continue;
+
+          const children: { label: string; path: string; external?: boolean }[] = [];
+          if (Array.isArray(rec.children)) {
+            for (const child of rec.children) {
+              if (!child || typeof child !== 'object') continue;
+              const childRec = child as Record<string, unknown>;
+              const childLabel = safeCmsText(childRec.label);
+              const childPath = safeCmsHref(childRec.path ?? childRec.href, null);
+              if (!isPublicLink(childLabel, childPath)) continue;
+              children.push({
+                label: childLabel,
+                path: childPath,
+                external: Boolean(childRec.external) || /^(https?:|mailto:|tel:)/i.test(childPath),
+              });
+            }
+          }
+
+          normalized.push({
+            label,
+            path: safePath,
+            external: Boolean(rec.external) || /^(https?:|mailto:|tel:)/i.test(safePath),
+            ...(children.length > 0 ? { children } : {}),
+          });
+        }
+        if (normalized.length > 0 || isFromLiveSettings) return normalized;
+      }
     }
-    return (FALLBACK_SITE_SETTINGS.nav_items as unknown as NavItemConfig[]).filter(isPublicItem);
-  }, [settings.nav_items]);
+
+    return (FALLBACK_SITE_SETTINGS.nav_items as unknown as NavItemConfig[]).filter((item) =>
+      isPublicLink(item.label, safeCmsHref(item.path, null))
+    );
+  }, [settings.id, settings.nav_items]);
 
   const footerColumns = useMemo<FooterColumnConfig[]>(() => {
     const raw = settings.footer_columns as unknown;
-    const isPublicLink = (l: { label: string; path: string }) =>
-      Boolean(l.label && l.path) &&
-      !l.path.trim().toLowerCase().startsWith('/admin') &&
-      !l.label.trim().toLowerCase().includes('admin portal');
-    if (Array.isArray(raw) && raw.length > 0) {
-      const normalized = raw
-        .filter((col): col is Record<string, unknown> => Boolean(col && typeof col === 'object'))
-        .map((col) => ({
-          title: String(col.heading ?? col.title ?? ''),
-          links: Array.isArray(col.links)
-            ? (col.links as unknown[])
-                .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
-                .map((l) => ({
-                  label: String(l.label ?? ''),
-                  path: String(l.path ?? l.href ?? '/'),
-                  external: Boolean(l.external),
-                }))
-                .filter(isPublicLink)
-            : [],
-        }))
-        .filter((col) => col.title && col.links.length > 0);
-      if (normalized.length > 0) return normalized;
+    const isFromLiveSettings = settings.id !== 'fallback-settings';
+    const isPublicLink = (label: string, path: string | null): path is string =>
+      Boolean(label && path) &&
+      !path!.toLowerCase().startsWith('/admin') &&
+      !label.toLowerCase().includes('admin portal');
+
+    if (Array.isArray(raw)) {
+      if (raw.length === 0 && isFromLiveSettings) {
+        return [];
+      }
+      if (raw.length > 0) {
+        const normalized: FooterColumnConfig[] = [];
+        for (const col of raw) {
+          if (!col || typeof col !== 'object') continue;
+          const colRec = col as Record<string, unknown>;
+          const title = safeCmsText(colRec.heading ?? colRec.title);
+          if (!title) continue;
+          const links: FooterColumnConfig['links'] = [];
+          if (Array.isArray(colRec.links)) {
+            for (const l of colRec.links) {
+              if (!l || typeof l !== 'object') continue;
+              const linkRec = l as Record<string, unknown>;
+              const label = safeCmsText(linkRec.label);
+              const safePath = safeCmsHref(linkRec.path ?? linkRec.href, null);
+              if (!isPublicLink(label, safePath)) continue;
+              links.push({
+                label,
+                path: safePath,
+                external: Boolean(linkRec.external) || /^(https?:|mailto:|tel:)/i.test(safePath),
+              });
+            }
+          }
+          if (links.length > 0) {
+            normalized.push({ title, links });
+          }
+        }
+        if (normalized.length > 0 || isFromLiveSettings) return normalized;
+      }
     }
+
     return FALLBACK_SITE_SETTINGS.footer_columns as unknown as FooterColumnConfig[];
-  }, [settings.footer_columns]);
+  }, [settings.id, settings.footer_columns]);
 
   const openSearch = useCallback((initialQuery = '') => {
     setSearchInitialQuery(initialQuery);
@@ -490,11 +553,13 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       media,
       careers,
       loading,
+      cmsReady,
       realtimeConnected,
       lastUpdatedAt,
       refreshAll,
       getPageSections,
       getSection,
+      isSectionVisible,
       navItems,
       footerColumns,
       openSearch,
@@ -517,11 +582,13 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       media,
       careers,
       loading,
+      cmsReady,
       realtimeConnected,
       lastUpdatedAt,
       refreshAll,
       getPageSections,
       getSection,
+      isSectionVisible,
       navItems,
       footerColumns,
       openSearch,

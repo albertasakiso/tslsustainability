@@ -102,10 +102,11 @@ function getMasonryAspect(photo: GalleryMediaRow, index: number): {
 }
 
 export function GalleryPage() {
-  const { albums, media, loading } = useCms();
+  const { albums, media, loading, getSection } = useCms();
   const { slug: routeAlbumSlug } = useParams<{ slug?: string }>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const heroSection = getSection('gallery', 'hero');
   const [showAllTopics, setShowAllTopics] = useState(false);
   const photoButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const archiveTopRef = useRef<HTMLDivElement>(null);
@@ -517,12 +518,13 @@ export function GalleryPage() {
 
   const heroTitle = activeAlbum
     ? activeAlbum.title
-    : 'Summit, Roundtable & TSL Academy Gallery';
+    : heroSection?.title || 'Summit, Roundtable & TSL Academy Gallery';
 
   const heroLede = activeAlbum
     ? activeAlbum.description ||
       'Selected photography documented at TSL Sustainability convenings and executive programmes in Accra.'
-    : 'Browse official photography archives from the 1st Africa Global ESG & Sustainability Reporting Summit at Mövenpick Ambassador Hotel, executive roundtables, and TSL Academy workshops in Accra.';
+    : heroSection?.subtitle ||
+      'Browse official photography archives from the 1st Africa Global ESG & Sustainability Reporting Summit at Mövenpick Ambassador Hotel, executive roundtables, and TSL Academy workshops in Accra.';
 
   const breadcrumbs = activeAlbum
     ? [
@@ -561,12 +563,13 @@ export function GalleryPage() {
   return (
     <>
       <PageHero
-        eyebrow="Media Archives"
+        eyebrow={activeAlbum ? 'Media Archives' : heroSection?.eyebrow || 'Media Archives'}
         title={heroTitle}
         lede={heroLede}
         breadcrumbs={breadcrumbs}
         mediaUrl={
           activeAlbum?.cover_image_url ||
+          heroSection?.media_url ||
           `${TSL_STORAGE_PUBLIC_BASE}/events/group2.webp`
         }
         mediaKind={
@@ -582,7 +585,8 @@ export function GalleryPage() {
         mediaAlt={
           activeAlbum
             ? activeAlbum.title
-            : 'Delegates gathered at the 1st Africa Global ESG and Sustainability Reporting Summit in Accra'
+            : heroSection?.media_alt ||
+              'Delegates gathered at the 1st Africa Global ESG and Sustainability Reporting Summit in Accra'
         }
         actions={
           !isPhotoMode && media.length > 0 ? (

@@ -4,6 +4,7 @@
 
 [build.environment]
   NODE_VERSION = "22"
+  NPM_FLAGS = "--no-audit --no-fund"
 
 # Public AI / Agent Discovery, Opt-Out & Sitemap Endpoints
 [[redirects]]

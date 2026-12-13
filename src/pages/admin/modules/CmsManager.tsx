@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Building2,
@@ -22,6 +23,7 @@ import {
   ExternalLink,
   EyeOff,
   Globe,
+  Info,
   Layers,
   ListChecks,
   MapPin,
@@ -79,6 +81,7 @@ const STANDARD_PAGES = [
   'careers',
   'contact',
   'verify',
+  'unsubscribe',
   'privacy',
   'terms',
   'cookies',
@@ -97,6 +100,7 @@ const PAGE_LABELS: Record<string, string> = {
   careers: 'Careers',
   contact: 'Contact',
   verify: 'Verify',
+  unsubscribe: 'Unsubscribe',
   privacy: 'Privacy',
   terms: 'Terms',
   cookies: 'Cookies',
@@ -110,17 +114,134 @@ const PUBLIC_ROUTE_SUGGESTIONS: readonly string[] = [
   '/esg',
   '/academy',
   '/events',
+  '/calendar.ics',
+  '/insights',
   '/news',
   '/gallery',
   '/careers',
   '/contact',
   '/contact?tab=rfp',
+  '/contact?tab=academy',
   '/verify',
+  '/unsubscribe',
   '/privacy',
   '/terms',
   '/cookies',
   '/accessibility',
 ];
+
+const RECOMMENDED_NAV_LABEL_MAX = 18;
+const RECOMMENDED_HERO_TITLE_MAX = 90;
+const RECOMMENDED_CTA_LABEL_MAX = 28;
+const DESKTOP_PRIMARY_NAV_INLINE_MAX = 8;
+
+const DANGEROUS_URL_SCHEME_RE = /^(javascript|vbscript|data):/i;
+const SAFE_URL_PREFIX_RE = /^(https?:\/\/|mailto:|tel:|\/|#)/i;
+
+interface CmsUrlValidationResult {
+  valid: boolean;
+  normalized: string;
+  wasNormalized?: boolean;
+  error?: string;
+}
+
+function validateAndNormalizeCmsUrl(raw: string, allowEmpty = false): CmsUrlValidationResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return allowEmpty
+      ? { valid: true, normalized: '' }
+      : {
+          valid: false,
+          normalized: '',
+          error: 'Enter an internal route path (e.g. /services) or an https:// URL.',
+        };
+  }
+
+  // Strip ASCII control characters and spaces before inspecting the URI scheme
+  // eslint-disable-next-line no-control-regex
+  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, '');
+  if (DANGEROUS_URL_SCHEME_RE.test(schemeProbe)) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: 'Unsafe URL protocol blocked. javascript:, vbscript:, and data: URLs are not permitted.',
+    };
+  }
+
+  if (trimmed.startsWith('//')) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: 'Protocol-relative URLs (//…) are not permitted. Use https:// or an internal /path.',
+    };
+  }
+
+  if (SAFE_URL_PREFIX_RE.test(trimmed)) {
+    return { valid: true, normalized: trimmed };
+  }
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(schemeProbe)) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error:
+        'Unsupported URL protocol. Use an internal /path, #anchor, https://, http://, mailto:, or tel: link.',
+    };
+  }
+
+  const normalized = `/${trimmed.replace(/^\/+/, '')}`;
+  return { valid: true, normalized, wasNormalized: true };
+}
+
+function findUnsafeJsonUrl(value: unknown, pathLabel = 'items'): string | null {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const err = findUnsafeJsonUrl(value[i], `${pathLabel}[${i}]`);
+      if (err) return err;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof v === 'string' && /(url|href|link)$/i.test(k) && v.trim()) {
+        // eslint-disable-next-line no-control-regex
+        const probe = v.trim().replace(/[\u0000-\u0020]+/g, '');
+        if (DANGEROUS_URL_SCHEME_RE.test(probe)) {
+          return `${pathLabel}.${k} contains an unsafe URL protocol (javascript:, vbscript:, and data: URLs are blocked).`;
+        }
+      } else if (v && typeof v === 'object') {
+        const err = findUnsafeJsonUrl(v, `${pathLabel}.${k}`);
+        if (err) return err;
+      }
+    }
+  }
+  return null;
+}
+
+function SoftLengthMeter({
+  length,
+  max,
+  overHint,
+}: {
+  length: number;
+  max: number;
+  overHint: string;
+}) {
+  const exceeded = length > max;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 text-[11px] font-medium tabular-nums ${
+        exceeded ? 'text-[#92400E]' : 'text-slate-600'
+      }`}
+      aria-live={exceeded ? 'polite' : undefined}
+    >
+      <span>
+        {formatNumber(length)}/{formatNumber(max)} chars
+      </span>
+      {exceeded && <span>· {overHint}</span>}
+    </span>
+  );
+}
 
 interface SectionPreset {
   key: string;
@@ -365,6 +486,9 @@ const SOCIAL_CHANNELS: readonly SocialChannelMeta[] = [
 function resolveSocialPreviewHref(key: SocialChannelKey, rawValue: string): string | null {
   const trimmed = rawValue.trim();
   if (!trimmed) return null;
+  // eslint-disable-next-line no-control-regex
+  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, '');
+  if (DANGEROUS_URL_SCHEME_RE.test(schemeProbe)) return null;
   if (key === 'whatsapp') {
     if (/^https?:\/\/(wa\.me|api\.whatsapp\.com)\//i.test(trimmed)) return trimmed;
     const digits = trimmed.replace(/[^\d]/g, '');
@@ -737,14 +861,21 @@ export function CmsManager() {
     }
 
     const cleanNav: NavItemDraft[] = [];
+    let normalizedPathCount = 0;
     for (let i = 0; i < navItemsDraft.length; i += 1) {
       const label = navItemsDraft[i].label.trim();
-      const path = navItemsDraft[i].path.trim();
-      if (!label || !path) {
+      const rawPath = navItemsDraft[i].path.trim();
+      if (!label || !rawPath) {
         notify('error', `Header link #${i + 1} requires both a label and a URL or route path.`);
         return;
       }
-      cleanNav.push({ label, path });
+      const checked = validateAndNormalizeCmsUrl(rawPath, false);
+      if (!checked.valid) {
+        notify('error', `Header link #${i + 1} (“${label}”): ${checked.error}`);
+        return;
+      }
+      if (checked.wasNormalized) normalizedPathCount += 1;
+      cleanNav.push({ label, path: checked.normalized });
     }
 
     const cleanFooter: FooterColumnDraft[] = [];
@@ -758,17 +889,28 @@ export function CmsManager() {
       for (let li = 0; li < footerColumnsDraft[ci].links.length; li += 1) {
         const l = footerColumnsDraft[ci].links[li];
         const label = l.label.trim();
-        const path = l.path.trim();
-        if (!label || !path) {
+        const rawPath = l.path.trim();
+        if (!label || !rawPath) {
           notify(
             'error',
             `Footer column “${title}”, link #${li + 1} requires both a label and a URL or route path.`
           );
           return;
         }
-        cleanLinks.push({ label, path, external: Boolean(l.external) });
+        const checked = validateAndNormalizeCmsUrl(rawPath, false);
+        if (!checked.valid) {
+          notify('error', `Footer column “${title}”, link #${li + 1} (“${label}”): ${checked.error}`);
+          return;
+        }
+        if (checked.wasNormalized) normalizedPathCount += 1;
+        cleanLinks.push({ label, path: checked.normalized, external: Boolean(l.external) });
       }
       cleanFooter.push({ title, links: cleanLinks });
+    }
+
+    if (normalizedPathCount > 0) {
+      setNavItemsDraft(cleanNav);
+      setFooterColumnsDraft(cleanFooter);
     }
 
     if (!settingsRow && settingsLoadError) {
@@ -854,8 +996,21 @@ export function CmsManager() {
           'error',
           ch.key === 'whatsapp'
             ? 'WhatsApp must be a valid https://wa.me/… link or an international phone number.'
-            : `${ch.label} must start with https:// or http://.`
+            : `${ch.label} must start with https:// or http:// (javascript:, vbscript:, and data: URLs are blocked).`
         );
+        return;
+      }
+    }
+
+    for (const [label, rawUrl] of [
+      ['Primary Logo URL', logoUrl],
+      ['Dark-Background Logo URL', darkLogoUrl],
+      ['OpenGraph Image URL', seoOgImage],
+    ] as const) {
+      if (!rawUrl.trim()) continue;
+      const checked = validateAndNormalizeCmsUrl(rawUrl, true);
+      if (!checked.valid) {
+        notify('error', `${label}: ${checked.error}`);
         return;
       }
     }
@@ -1115,16 +1270,56 @@ export function CmsManager() {
       return;
     }
 
+    const primaryUrlCheck = validateAndNormalizeCmsUrl(formState.cta_primary_url, true);
+    if (!primaryUrlCheck.valid) {
+      notify('error', `Primary CTA URL: ${primaryUrlCheck.error}`);
+      return;
+    }
+
+    const secondaryUrlCheck = validateAndNormalizeCmsUrl(formState.cta_secondary_url, true);
+    if (!secondaryUrlCheck.valid) {
+      notify('error', `Secondary CTA URL: ${secondaryUrlCheck.error}`);
+      return;
+    }
+
+    const mediaUrlCheck = validateAndNormalizeCmsUrl(formState.media_url, true);
+    if (!mediaUrlCheck.valid) {
+      notify('error', `Section Media URL: ${mediaUrlCheck.error}`);
+      return;
+    }
+
+    let normalizedStructuredItems = structuredItems;
+    if (itemsEditorMode === 'structured') {
+      const nextItems: StructuredCardDraft[] = [];
+      for (let i = 0; i < structuredItems.length; i += 1) {
+        const it = structuredItems[i];
+        const urlCheck = validateAndNormalizeCmsUrl(it.url, true);
+        if (!urlCheck.valid) {
+          notify('error', `Structured Item #${i + 1} URL: ${urlCheck.error}`);
+          return;
+        }
+        nextItems.push(urlCheck.wasNormalized ? { ...it, url: urlCheck.normalized } : it);
+      }
+      normalizedStructuredItems = nextItems;
+    }
+
     let parsedItems: Json = [];
     const rawJsonToParse =
       itemsEditorMode === 'structured'
-        ? serializeStructuredItems(structuredItems)
+        ? serializeStructuredItems(normalizedStructuredItems)
         : formState.items_json.trim() || '[]';
 
     try {
       parsedItems = JSON.parse(rawJsonToParse) as Json;
     } catch (err) {
       setJsonError(err instanceof Error ? err.message : 'Structured items must be valid JSON.');
+      return;
+    }
+
+    const unsafeJsonErr = findUnsafeJsonUrl(parsedItems);
+    if (unsafeJsonErr) {
+      setJsonError(unsafeJsonErr);
+      notify('error', unsafeJsonErr);
       return;
     }
 
@@ -1138,10 +1333,10 @@ export function CmsManager() {
         subtitle: formState.subtitle.trim() || null,
         body: formState.body.trim() || null,
         cta_primary_label: formState.cta_primary_label.trim() || null,
-        cta_primary_url: formState.cta_primary_url.trim() || null,
+        cta_primary_url: primaryUrlCheck.normalized || null,
         cta_secondary_label: formState.cta_secondary_label.trim() || null,
-        cta_secondary_url: formState.cta_secondary_url.trim() || null,
-        media_url: formState.media_url.trim() || null,
+        cta_secondary_url: secondaryUrlCheck.normalized || null,
+        media_url: mediaUrlCheck.normalized || null,
         media_alt: formState.media_alt.trim() || null,
         items: parsedItems,
         sort_order: Number(formState.sort_order) || 0,
@@ -1212,7 +1407,12 @@ export function CmsManager() {
       entityId: row.id,
       summary: `${nextVal ? 'Published' : 'Unpublished'} CMS section ${row.page_slug}/${row.section_key}`,
     });
-    notify('success', `Section ${row.section_key} ${nextVal ? 'published' : 'unpublished'} live.`);
+    notify(
+      'success',
+      nextVal
+        ? `Section “${row.page_slug}/${row.section_key}” published live.`
+        : `Section “${row.page_slug}/${row.section_key}” set to Draft — optional sections hide cleanly on the live frontend without breaking layout.`
+    );
     await loadData();
   };
 
@@ -1364,6 +1564,11 @@ export function CmsManager() {
           type="button"
           disabled={!canEdit}
           onClick={() => void togglePublishSection(row)}
+          title={
+            row.is_published
+              ? 'Click to unpublish — hides optional sections cleanly on the live frontend without breaking layout'
+              : 'Click to publish this section on the live website'
+          }
           className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
             row.is_published
               ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
@@ -1485,7 +1690,10 @@ export function CmsManager() {
               summary: `Unpublished ${ids.length} CMS section(s)`,
               metadata: { count: ids.length, ids },
             });
-            notify('success', `Unpublished ${ids.length} section${ids.length === 1 ? '' : 's'}.`);
+            notify(
+              'success',
+              `Unpublished ${ids.length} section${ids.length === 1 ? '' : 's'} — optional sections hide cleanly on the live frontend without breaking layout.`
+            );
             clear();
             await loadData();
           },
@@ -1662,11 +1870,11 @@ export function CmsManager() {
         >
           <AdminSectionCard
             title="Page-Grouped CMS Sections"
-            description="Manage sections across all 15 public pages and legal documents, duplicate existing blocks, or run bulk actions."
+            description="Manage sections across all 16 public pages and legal documents, duplicate existing blocks, or run bulk actions."
             icon={<Layers className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           >
             <div className="space-y-4">
-              {/* Page Filter Pills covering all 15 public pages */}
+              {/* Page Filter Pills covering all 16 public pages */}
               <div
                 className="flex flex-wrap items-center gap-1.5"
                 role="group"
@@ -1703,6 +1911,19 @@ export function CmsManager() {
                     </button>
                   );
                 })}
+              </div>
+
+              <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/80 text-xs text-slate-700">
+                <Info
+                  className="w-4 h-4 text-[#0C6460] shrink-0 mt-0.5"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <p className="leading-relaxed">
+                  Toggling a section to <strong className="font-semibold text-slate-900">Draft</strong>{' '}
+                  unpublishes optional blocks cleanly on the live frontend without breaking page layout.
+                  Core page heroes retain a safe structural heading fallback so pages never lose their H1.
+                </p>
               </div>
 
               <AdminDataTable
@@ -1815,110 +2036,186 @@ export function CmsManager() {
               </div>
             }
           >
+            <div className="mb-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3 p-4 rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC]/70 text-slate-800">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Info
+                  className="w-4 h-4 text-[#0C6460] shrink-0 mt-0.5"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <div className="space-y-1 text-xs leading-relaxed">
+                  <p className="font-semibold text-[#024526]">
+                    Desktop Navbar Overflow &amp; Link Guardrails
+                  </p>
+                  <p className="text-slate-700">
+                    The desktop Navbar safely displays up to{' '}
+                    <strong className="font-semibold text-slate-900">
+                      {DESKTOP_PRIMARY_NAV_INLINE_MAX} primary links
+                    </strong>{' '}
+                    inline and automatically moves additional links (link #9 and onward) into an
+                    accessible <strong className="font-semibold text-slate-900">More</strong>{' '}
+                    dropdown menu — while the mobile drawer shows every link — so editing navigation
+                    can never break layout or overlap Search. Keep labels concise (recommended ≤{' '}
+                    {RECOMMENDED_NAV_LABEL_MAX} characters); internal routes missing a leading{' '}
+                    <code className="font-mono text-slate-900">/</code> are normalized automatically
+                    and unsafe URL protocols are blocked.
+                  </p>
+                </div>
+              </div>
+              <span className="inline-flex items-center self-start shrink-0 px-2.5 py-1 rounded-full text-[11px] font-semibold tabular-nums border border-[#0C6460]/30 bg-white text-[#024526]">
+                {navItemsDraft.length <= DESKTOP_PRIMARY_NAV_INLINE_MAX
+                  ? `${formatNumber(navItemsDraft.length)}/${DESKTOP_PRIMARY_NAV_INLINE_MAX} inline desktop`
+                  : `${DESKTOP_PRIMARY_NAV_INLINE_MAX} inline + ${formatNumber(
+                      navItemsDraft.length - DESKTOP_PRIMARY_NAV_INLINE_MAX
+                    )} in More`}
+              </span>
+            </div>
+
             {navItemsDraft.length === 0 ? (
               <p className="text-xs text-slate-600 p-4 bg-slate-50 border border-slate-200 rounded-xl">
                 No header navigation links configured. Add a link above or restore TSL defaults.
               </p>
             ) : (
               <div className="space-y-2.5">
-                {navItemsDraft.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="grid grid-cols-1 md:grid-cols-[auto_1fr_1fr_auto] items-center gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70"
-                  >
-                    <span className="text-xs font-semibold text-slate-600 tabular-nums px-1.5">
-                      #{idx + 1}
-                    </span>
-                    <div>
-                      <label
-                        htmlFor={`${formIdPrefix}-nav-label-${idx}`}
-                        className="sr-only"
-                      >
-                        Header link {idx + 1} label
-                      </label>
-                      <input
-                        id={`${formIdPrefix}-nav-label-${idx}`}
-                        type="text"
-                        required
-                        disabled={!canEdit}
-                        value={item.label}
-                        onChange={(e) => {
-                          setNavItemsDraft((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, label: e.target.value } : row
-                            )
-                          );
-                          setNavDirty(true);
-                        }}
-                        placeholder="Link Label (e.g. TSL Academy)"
-                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${formIdPrefix}-nav-path-${idx}`}
-                        className="sr-only"
-                      >
-                        Header link {idx + 1} URL or route path
-                      </label>
-                      <input
-                        id={`${formIdPrefix}-nav-path-${idx}`}
-                        type="text"
-                        required
-                        spellCheck={false}
-                        disabled={!canEdit}
-                        list={`${formIdPrefix}-route-suggestions`}
-                        value={item.path}
-                        onChange={(e) => {
-                          setNavItemsDraft((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, path: e.target.value } : row
-                            )
-                          );
-                          setNavDirty(true);
-                        }}
-                        placeholder="/academy or https://…"
-                        className="w-full min-h-[44px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      />
-                    </div>
-                    {canEdit && (
-                      <div className="inline-flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => moveNavItem(idx, -1)}
-                          aria-label={`Move header link “${item.label || idx + 1}” up`}
-                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                        >
-                          <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === navItemsDraft.length - 1}
-                          onClick={() => moveNavItem(idx, 1)}
-                          aria-label={`Move header link “${item.label || idx + 1}” down`}
-                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                        >
-                          <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setNavDeleteConfirm({
-                              kind: 'nav_item',
-                              index: idx,
-                              label: item.label.trim() || `Header link #${idx + 1}`,
-                            })
-                          }
-                          aria-label={`Delete header link “${item.label || idx + 1}”`}
-                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-                        >
-                          <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        </button>
+                {navItemsDraft.map((item, idx) => {
+                  const pathCheck = item.path.trim()
+                    ? validateAndNormalizeCmsUrl(item.path, false)
+                    : { valid: true, normalized: '' };
+                  const inMoreMenu = idx >= DESKTOP_PRIMARY_NAV_INLINE_MAX;
+                  return (
+                    <div
+                      key={idx}
+                      className="grid grid-cols-1 md:grid-cols-[auto_1fr_1fr_auto] items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70"
+                    >
+                      <div className="flex md:flex-col items-center md:items-start gap-1.5 pt-2.5 px-1.5">
+                        <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                          #{idx + 1}
+                        </span>
+                        {inMoreMenu && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-200/80 text-slate-700 whitespace-nowrap">
+                            More menu
+                          </span>
+                        )}
                       </div>
-                    )}
-                  </div>
-                ))}
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`${formIdPrefix}-nav-label-${idx}`}
+                          className="sr-only"
+                        >
+                          Header link {idx + 1} label
+                        </label>
+                        <input
+                          id={`${formIdPrefix}-nav-label-${idx}`}
+                          type="text"
+                          required
+                          disabled={!canEdit}
+                          value={item.label}
+                          onChange={(e) => {
+                            setNavItemsDraft((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, label: e.target.value } : row
+                              )
+                            );
+                            setNavDirty(true);
+                          }}
+                          placeholder="Link Label (e.g. TSL Academy)"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                        <div className="mt-1 px-0.5">
+                          <SoftLengthMeter
+                            length={item.label.trim().length}
+                            max={RECOMMENDED_NAV_LABEL_MAX}
+                            overHint="Truncates on desktop"
+                          />
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`${formIdPrefix}-nav-path-${idx}`}
+                          className="sr-only"
+                        >
+                          Header link {idx + 1} URL or route path
+                        </label>
+                        <input
+                          id={`${formIdPrefix}-nav-path-${idx}`}
+                          type="text"
+                          required
+                          spellCheck={false}
+                          disabled={!canEdit}
+                          list={`${formIdPrefix}-route-suggestions`}
+                          value={item.path}
+                          aria-invalid={!pathCheck.valid}
+                          onChange={(e) => {
+                            setNavItemsDraft((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, path: e.target.value } : row
+                              )
+                            );
+                            setNavDirty(true);
+                          }}
+                          onBlur={() => {
+                            const check = validateAndNormalizeCmsUrl(item.path, true);
+                            if (check.valid && check.wasNormalized) {
+                              setNavItemsDraft((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, path: check.normalized } : row
+                                )
+                              );
+                              setNavDirty(true);
+                            }
+                          }}
+                          placeholder="/academy or https://…"
+                          className={`w-full min-h-[44px] px-3 py-2 text-sm font-mono bg-white border rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 ${
+                            !pathCheck.valid
+                              ? 'border-red-500 focus-visible:ring-red-700'
+                              : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                          }`}
+                        />
+                        {!pathCheck.valid && (
+                          <p role="alert" className="mt-1 text-[11px] font-medium text-red-700">
+                            {pathCheck.error}
+                          </p>
+                        )}
+                      </div>
+                      {canEdit && (
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveNavItem(idx, -1)}
+                            aria-label={`Move header link “${item.label || idx + 1}” up`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === navItemsDraft.length - 1}
+                            onClick={() => moveNavItem(idx, 1)}
+                            aria-label={`Move header link “${item.label || idx + 1}” down`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNavDeleteConfirm({
+                                kind: 'nav_item',
+                                index: idx,
+                                label: item.label.trim() || `Header link #${idx + 1}`,
+                              })
+                            }
+                            aria-label={`Delete header link “${item.label || idx + 1}”`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                          >
+                            <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </AdminSectionCard>
@@ -2082,39 +2379,78 @@ export function CmsManager() {
                               className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             />
                           </div>
-                          <div>
+                          <div className="min-w-0">
                             <label
                               htmlFor={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-path`}
                               className="sr-only"
                             >
                               Column {colIdx + 1}, link {linkIdx + 1} path or URL
                             </label>
-                            <input
-                              id={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-path`}
-                              type="text"
-                              required
-                              spellCheck={false}
-                              disabled={!canEdit}
-                              list={`${formIdPrefix}-route-suggestions`}
-                              value={link.path}
-                              onChange={(e) => {
-                                setFooterColumnsDraft((prev) =>
-                                  prev.map((c, ci) =>
-                                    ci === colIdx
-                                      ? {
-                                          ...c,
-                                          links: c.links.map((l, li) =>
-                                            li === linkIdx ? { ...l, path: e.target.value } : l
-                                          ),
-                                        }
-                                      : c
-                                  )
-                                );
-                                setNavDirty(true);
-                              }}
-                              placeholder="/privacy or https://…"
-                              className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                            />
+                            {(() => {
+                              const flCheck = link.path.trim()
+                                ? validateAndNormalizeCmsUrl(link.path, false)
+                                : { valid: true, normalized: '' };
+                              return (
+                                <>
+                                  <input
+                                    id={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-path`}
+                                    type="text"
+                                    required
+                                    spellCheck={false}
+                                    disabled={!canEdit}
+                                    list={`${formIdPrefix}-route-suggestions`}
+                                    value={link.path}
+                                    aria-invalid={!flCheck.valid}
+                                    onChange={(e) => {
+                                      setFooterColumnsDraft((prev) =>
+                                        prev.map((c, ci) =>
+                                          ci === colIdx
+                                            ? {
+                                                ...c,
+                                                links: c.links.map((l, li) =>
+                                                  li === linkIdx ? { ...l, path: e.target.value } : l
+                                                ),
+                                              }
+                                            : c
+                                        )
+                                      );
+                                      setNavDirty(true);
+                                    }}
+                                    onBlur={() => {
+                                      const check = validateAndNormalizeCmsUrl(link.path, true);
+                                      if (check.valid && check.wasNormalized) {
+                                        setFooterColumnsDraft((prev) =>
+                                          prev.map((c, ci) =>
+                                            ci === colIdx
+                                              ? {
+                                                  ...c,
+                                                  links: c.links.map((l, li) =>
+                                                    li === linkIdx
+                                                      ? { ...l, path: check.normalized }
+                                                      : l
+                                                  ),
+                                                }
+                                              : c
+                                          )
+                                        );
+                                        setNavDirty(true);
+                                      }
+                                    }}
+                                    placeholder="/privacy or https://…"
+                                    className={`w-full min-h-[44px] px-3 py-2 text-sm font-mono border rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 ${
+                                      !flCheck.valid
+                                        ? 'border-red-500 focus-visible:ring-red-700'
+                                        : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                                    }`}
+                                  />
+                                  {!flCheck.valid && (
+                                    <p role="alert" className="mt-1 text-[11px] font-medium text-red-700">
+                                      {flCheck.error}
+                                    </p>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                           <label className="inline-flex items-center gap-2 min-h-[44px] px-2 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
                             <input
@@ -2811,12 +3147,19 @@ export function CmsManager() {
               />
             </div>
             <div>
-              <label
-                htmlFor={`${formIdPrefix}-stitle`}
-                className="block text-xs font-semibold text-slate-700 mb-1"
-              >
-                Headline Title
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor={`${formIdPrefix}-stitle`}
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Headline Title
+                </label>
+                <SoftLengthMeter
+                  length={formState.title.trim().length}
+                  max={RECOMMENDED_HERO_TITLE_MAX}
+                  overHint="Recommended ≤ 90 chars for hero & section titles"
+                />
+              </div>
               <input
                 id={`${formIdPrefix}-stitle`}
                 type="text"
@@ -2861,12 +3204,19 @@ export function CmsManager() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label
-                htmlFor={`${formIdPrefix}-c1l`}
-                className="block text-xs font-semibold text-slate-700 mb-1"
-              >
-                Primary CTA Label
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor={`${formIdPrefix}-c1l`}
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Primary CTA Label
+                </label>
+                <SoftLengthMeter
+                  length={formState.cta_primary_label.trim().length}
+                  max={RECOMMENDED_CTA_LABEL_MAX}
+                  overHint="Recommended ≤ 28 chars"
+                />
+              </div>
               <input
                 id={`${formIdPrefix}-c1l`}
                 type="text"
@@ -2882,23 +3232,55 @@ export function CmsManager() {
               >
                 Primary CTA URL
               </label>
-              <input
-                id={`${formIdPrefix}-c1u`}
-                type="text"
-                spellCheck={false}
-                value={formState.cta_primary_url}
-                onChange={(e) => setFormState((p) => ({ ...p, cta_primary_url: e.target.value }))}
-                placeholder="/academy or https://…"
-                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-              />
+              {(() => {
+                const c1Check = validateAndNormalizeCmsUrl(formState.cta_primary_url, true);
+                return (
+                  <>
+                    <input
+                      id={`${formIdPrefix}-c1u`}
+                      type="text"
+                      spellCheck={false}
+                      value={formState.cta_primary_url}
+                      aria-invalid={!c1Check.valid}
+                      onChange={(e) =>
+                        setFormState((p) => ({ ...p, cta_primary_url: e.target.value }))
+                      }
+                      onBlur={() => {
+                        const check = validateAndNormalizeCmsUrl(formState.cta_primary_url, true);
+                        if (check.valid && check.wasNormalized) {
+                          setFormState((p) => ({ ...p, cta_primary_url: check.normalized }));
+                        }
+                      }}
+                      placeholder="/academy or https://…"
+                      className={`w-full min-h-[44px] px-3 py-2 text-sm border rounded-lg focus-visible:outline-none focus-visible:ring-2 ${
+                        !c1Check.valid
+                          ? 'border-red-500 focus-visible:ring-red-700'
+                          : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                      }`}
+                    />
+                    {!c1Check.valid && (
+                      <p role="alert" className="mt-1 text-[11px] font-medium text-red-700">
+                        {c1Check.error}
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div>
-              <label
-                htmlFor={`${formIdPrefix}-c2l`}
-                className="block text-xs font-semibold text-slate-700 mb-1"
-              >
-                Secondary CTA Label
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor={`${formIdPrefix}-c2l`}
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Secondary CTA Label
+                </label>
+                <SoftLengthMeter
+                  length={formState.cta_secondary_label.trim().length}
+                  max={RECOMMENDED_CTA_LABEL_MAX}
+                  overHint="Recommended ≤ 28 chars"
+                />
+              </div>
               <input
                 id={`${formIdPrefix}-c2l`}
                 type="text"
@@ -2916,15 +3298,40 @@ export function CmsManager() {
               >
                 Secondary CTA URL
               </label>
-              <input
-                id={`${formIdPrefix}-c2u`}
-                type="text"
-                spellCheck={false}
-                value={formState.cta_secondary_url}
-                onChange={(e) => setFormState((p) => ({ ...p, cta_secondary_url: e.target.value }))}
-                placeholder="/contact…"
-                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-              />
+              {(() => {
+                const c2Check = validateAndNormalizeCmsUrl(formState.cta_secondary_url, true);
+                return (
+                  <>
+                    <input
+                      id={`${formIdPrefix}-c2u`}
+                      type="text"
+                      spellCheck={false}
+                      value={formState.cta_secondary_url}
+                      aria-invalid={!c2Check.valid}
+                      onChange={(e) =>
+                        setFormState((p) => ({ ...p, cta_secondary_url: e.target.value }))
+                      }
+                      onBlur={() => {
+                        const check = validateAndNormalizeCmsUrl(formState.cta_secondary_url, true);
+                        if (check.valid && check.wasNormalized) {
+                          setFormState((p) => ({ ...p, cta_secondary_url: check.normalized }));
+                        }
+                      }}
+                      placeholder="/contact…"
+                      className={`w-full min-h-[44px] px-3 py-2 text-sm border rounded-lg focus-visible:outline-none focus-visible:ring-2 ${
+                        !c2Check.valid
+                          ? 'border-red-500 focus-visible:ring-red-700'
+                          : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                      }`}
+                    />
+                    {!c2Check.valid && (
+                      <p role="alert" className="mt-1 text-[11px] font-medium text-red-700">
+                        {c2Check.error}
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div className="sm:col-span-2">
               <AdminImageUploader
@@ -3059,19 +3466,53 @@ export function CmsManager() {
                           }
                           className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                         />
-                        <input
-                          type="text"
-                          spellCheck={false}
-                          aria-label={`Item ${idx + 1} URL`}
-                          placeholder="Link URL (optional)…"
-                          value={item.url}
-                          onChange={(e) =>
-                            setStructuredItems((prev) =>
-                              prev.map((it, i) => (i === idx ? { ...it, url: e.target.value } : it))
-                            )
-                          }
-                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
+                        <div className="min-w-0">
+                          {(() => {
+                            const itemUrlCheck = validateAndNormalizeCmsUrl(item.url, true);
+                            return (
+                              <>
+                                <input
+                                  type="text"
+                                  spellCheck={false}
+                                  aria-label={`Item ${idx + 1} URL`}
+                                  aria-invalid={!itemUrlCheck.valid}
+                                  placeholder="Link URL (optional)…"
+                                  value={item.url}
+                                  onChange={(e) =>
+                                    setStructuredItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx ? { ...it, url: e.target.value } : it
+                                      )
+                                    )
+                                  }
+                                  onBlur={() => {
+                                    const check = validateAndNormalizeCmsUrl(item.url, true);
+                                    if (check.valid && check.wasNormalized) {
+                                      setStructuredItems((prev) =>
+                                        prev.map((it, i) =>
+                                          i === idx ? { ...it, url: check.normalized } : it
+                                        )
+                                      );
+                                    }
+                                  }}
+                                  className={`w-full min-h-[44px] px-3 py-2 text-sm bg-white border rounded-lg focus-visible:outline-none focus-visible:ring-2 ${
+                                    !itemUrlCheck.valid
+                                      ? 'border-red-500 focus-visible:ring-red-700'
+                                      : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                                  }`}
+                                />
+                                {!itemUrlCheck.valid && (
+                                  <p
+                                    role="alert"
+                                    className="mt-1 text-[11px] font-medium text-red-700"
+                                  >
+                                    {itemUrlCheck.error}
+                                  </p>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </div>
                       </div>
                     </div>
                   ))
@@ -3123,15 +3564,40 @@ export function CmsManager() {
             {jsonError && <p className="text-xs font-medium text-red-700">{jsonError}</p>}
           </div>
 
-          <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={formState.is_published}
-              onChange={(e) => setFormState((p) => ({ ...p, is_published: e.target.checked }))}
-              className="w-4 h-4 accent-[#0C6460] rounded"
-            />
-            Publish section on live public website
-          </label>
+          <div className="space-y-2">
+            <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={formState.is_published}
+                onChange={(e) => setFormState((p) => ({ ...p, is_published: e.target.checked }))}
+                className="w-4 h-4 accent-[#0C6460] rounded"
+              />
+              Publish section on live public website
+            </label>
+            {!formState.is_published ? (
+              <div
+                role="status"
+                className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs leading-relaxed"
+              >
+                <AlertTriangle
+                  className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <p>
+                  <strong className="font-semibold">Unpublished (Draft):</strong> Unpublishing
+                  hides optional sections cleanly on the live frontend without breaking page layout.
+                  Core page hero sections retain a safe structural heading fallback so pages never
+                  lose their H1.
+                </p>
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-600">
+                Unchecking this hides optional sections cleanly on the live frontend without
+                breaking layout.
+              </p>
+            )}
+          </div>
         </form>
       </AdminDialog>
 

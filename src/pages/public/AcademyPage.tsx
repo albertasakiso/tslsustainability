@@ -40,6 +40,7 @@ import {
 } from '../../components/ui';
 import { useCms, type AcademyProgramRow, type EventRow } from '../../context/CmsContext';
 import { prefersReducedMotion } from '../../lib/a11y';
+import { resolveCmsCta } from '../../lib/cmsSafety';
 import {
   asRecordArray,
   calculateEventPricing,
@@ -177,7 +178,7 @@ function getEffectiveProgramFee(
 }
 
 export function AcademyPage() {
-  const { programs, events, loading, getSection, openEventRegistration } = useCms();
+  const { programs, events, loading, getSection, isSectionVisible, openEventRegistration } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const resultsTopRef = useRef<HTMLDivElement>(null);
   const [inquiryProgram, setInquiryProgram] = useState<AcademyProgramRow | null>(null);
@@ -194,6 +195,16 @@ export function AcademyPage() {
 
   const hero = getSection('academy', 'hero');
   const reasonsSection = getSection('academy', 'offerings_and_reasons');
+  const corporateSection = getSection('academy', 'corporate_training');
+  const showCorporateTraining = isSectionVisible('academy', 'corporate_training');
+  const heroSecondaryCta = resolveCmsCta(hero, 'secondary', {
+    label: 'Verify a Certificate',
+    url: '/verify',
+  });
+  const corpSecondaryCta = resolveCmsCta(corporateSection, 'secondary', {
+    label: 'Contact Advisory Desk',
+    url: '/contact?tab=rfp',
+  });
   const heroFacts = asRecordArray<{ label?: string; value?: string }>(hero?.items);
   const reasons = asRecordArray<{ title?: string; description?: string }>(reasonsSection?.items);
 
@@ -481,15 +492,20 @@ export function AcademyPage() {
               }}
               iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
             >
-              Request In-House Cohort
+              {hero?.cta_primary_label?.trim() || 'Request In-House Cohort'}
             </Button>
-            <Link
-              to="/verify"
-              className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-white/20"
-            >
-              <ShieldCheck className="h-4 w-4 text-amber-300" strokeWidth={1.75} aria-hidden="true" />
-              Verify a Certificate
-            </Link>
+            {heroSecondaryCta ? (
+              <ButtonLink
+                to={heroSecondaryCta.url}
+                external={heroSecondaryCta.external}
+                variant="ghost"
+                size="lg"
+                className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                iconLeft={<ShieldCheck className="h-4 w-4 text-amber-300" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                {heroSecondaryCta.label}
+              </ButtonLink>
+            ) : null}
           </>
         }
         aside={
@@ -793,24 +809,25 @@ export function AcademyPage() {
         </div>
       </Section>
 
-      {/* Corporate & In-House Training Block */}
+      {/* Corporate & In-House Training Block (optional — hides cleanly if unpublished) */}
+      {showCorporateTraining ? (
       <Section tone="tint" padding="md" border="top" container="default">
         <div className="grid gap-8 lg:grid-cols-12 lg:items-start">
-          <div className="lg:col-span-5">
-            <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
-              Institutional Training
+          <div className="min-w-0 lg:col-span-5">
+            <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
+              {corporateSection?.eyebrow || 'Institutional Training'}
             </p>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-              Corporate &amp; In-House Training Programmes
+            <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
+              {corporateSection?.title || 'Corporate & In-House Training Programmes'}
             </h2>
-            <p className="mt-4 text-base leading-relaxed text-slate-700">
-              {reasonsSection?.body ||
+            <p className="mt-4 text-base leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere]">
+              {corporateSection?.subtitle ||
+                reasonsSection?.body ||
                 'TSL Academy delivers tailored in-house workshops for boards of directors, audit committees, finance departments, and cross-functional reporting teams preparing for Ghana’s mandatory IFRS S1 and S2 reporting timetable.'}
             </p>
-            <p className="mt-3 text-sm leading-relaxed text-slate-600">
-              Programmes can be delivered at your offices in Accra, at an executive training venue,
-              or via live virtual classrooms. Institutions nominating three or more delegates to an
-              open cohort receive a 10% group tuition reduction automatically.
+            <p className="mt-3 text-sm leading-relaxed text-slate-600 break-words [overflow-wrap:anywhere]">
+              {corporateSection?.body ||
+                'Programmes can be delivered at your offices in Accra, at an executive training venue, or via live virtual classrooms. Institutions nominating three or more delegates to an open cohort receive a 10% group tuition reduction automatically.'}
             </p>
 
             <div className="mt-6 flex flex-wrap items-center gap-3">
@@ -822,11 +839,17 @@ export function AcademyPage() {
                 }}
                 iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
               >
-                Request Corporate Proposal
+                {corporateSection?.cta_primary_label?.trim() || 'Request Corporate Proposal'}
               </Button>
-              <ButtonLink to="/contact?tab=rfp" variant="secondary">
-                Contact Advisory Desk
-              </ButtonLink>
+              {corpSecondaryCta ? (
+                <ButtonLink
+                  to={corpSecondaryCta.url}
+                  external={corpSecondaryCta.external}
+                  variant="secondary"
+                >
+                  {corpSecondaryCta.label}
+                </ButtonLink>
+              ) : null}
             </div>
           </div>
 
@@ -901,6 +924,7 @@ export function AcademyPage() {
           <AdCampaignEngine placement="inline_banner" />
         </div>
       </Section>
+      ) : null}
 
       <AcademyInquiryDialog
         program={inquiryProgram}

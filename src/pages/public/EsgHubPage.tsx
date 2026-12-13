@@ -27,6 +27,7 @@ import {
   type AccordionItem,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
+import { resolveCmsCta } from '../../lib/cmsSafety';
 import { asRecordArray, formatCurrency, formatDeliveryMode } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { usePageSeo } from '../../lib/seo';
@@ -174,12 +175,41 @@ const GLOSSARY_ENTRIES: { id: string; term: string; category: string; definition
 ];
 
 export function EsgHubPage() {
-  const { getSection, programs, services, loading } = useCms();
+  const { getSection, isSectionVisible, programs, services, loading } = useCms();
   const [activeSectionId, setActiveSectionId] = useState<string>(TOC_ITEMS[0].id);
 
+  const heroSection = getSection('esg', 'hero');
   const overview = getSection('esg', 'overview');
   const roadmap = getSection('esg', 'ghana_ifrs_roadmap');
   const assurance = getSection('esg', 'assurance_and_ghg');
+  const ctaSection = getSection('esg', 'cta');
+
+  const heroSource = heroSection ?? overview;
+  const heroPrimaryCta = resolveCmsCta(heroSource, 'primary', {
+    label: 'Explore IFRS S1 & S2 Advisory',
+    url: '/services/esg-sustainability-reporting-ifrs-s1-s2',
+  });
+  const heroSecondaryCta = resolveCmsCta(heroSource, 'secondary', {
+    label: 'Join an Academy Workshop',
+    url: '/academy',
+  });
+  const roadmapCta = resolveCmsCta(roadmap, 'primary', {
+    label: 'Preparers Workshop',
+    url: '/events/ifrs-s1-s2-preparers-workshop-dec-2026',
+  });
+  const assuranceCta = resolveCmsCta(assurance, 'primary', {
+    label: 'Scope 1 & 2 Advisory Practice',
+    url: '/services/scope-1-2-ghg-accounting-transparency',
+  });
+  const ctaPrimary = resolveCmsCta(ctaSection, 'primary', {
+    label: 'Request Advisory Proposal',
+    url: '/contact?tab=rfp',
+  });
+  const ctaSecondary = resolveCmsCta(ctaSection, 'secondary', {
+    label: 'Register for Preparers Workshop',
+    url: '/events/ifrs-s1-s2-preparers-workshop-dec-2026',
+  });
+  const showCtaSection = isSectionVisible('esg', 'cta');
 
   const cmsPillars = asRecordArray<{ pillar?: string; summary?: string }>(overview?.items);
   const pillars = cmsPillars.length > 0 ? cmsPillars : FALLBACK_PILLARS;
@@ -308,34 +338,42 @@ export function EsgHubPage() {
   return (
     <>
       <PageHero
-        eyebrow={overview?.eyebrow || 'ESG Knowledge Centre'}
-        title={overview?.title || 'ESG & Sustainability Reporting Hub'}
+        eyebrow={heroSource?.eyebrow || 'ESG Knowledge Centre'}
+        title={heroSource?.title || 'ESG & Sustainability Reporting Hub'}
         lede={
-          overview?.subtitle ||
+          heroSource?.subtitle ||
           'Authoritative guidance on Environmental, Social, and Governance pillars, Ghana’s ICAG IFRS S1 and S2 roadmap, Scope 1 and 2 GHG inventories, and ISSA 5000 limited assurance.'
         }
-        mediaUrl={overview?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/services/esg.webp`}
-        mediaAlt={overview?.media_alt || 'Environmental, Social and Governance reporting framework'}
+        mediaUrl={heroSource?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/services/esg.webp`}
+        mediaAlt={heroSource?.media_alt || 'Environmental, Social and Governance reporting framework'}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'ESG Hub' }]}
         actions={
-          <>
-            <ButtonLink
-              to={overview?.cta_primary_url || '/services/esg-sustainability-reporting-ifrs-s1-s2'}
-              variant="inverse"
-              size="lg"
-              iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              {overview?.cta_primary_label || 'Explore IFRS S1 & S2 Advisory'}
-            </ButtonLink>
-            <ButtonLink
-              to={overview?.cta_secondary_url || '/academy'}
-              variant="ghost"
-              size="lg"
-              className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-            >
-              {overview?.cta_secondary_label || 'Join an Academy Workshop'}
-            </ButtonLink>
-          </>
+          heroPrimaryCta || heroSecondaryCta ? (
+            <>
+              {heroPrimaryCta ? (
+                <ButtonLink
+                  to={heroPrimaryCta.url}
+                  external={heroPrimaryCta.external}
+                  variant="inverse"
+                  size="lg"
+                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {heroPrimaryCta.label}
+                </ButtonLink>
+              ) : null}
+              {heroSecondaryCta ? (
+                <ButtonLink
+                  to={heroSecondaryCta.url}
+                  external={heroSecondaryCta.external}
+                  variant="ghost"
+                  size="lg"
+                  className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                >
+                  {heroSecondaryCta.label}
+                </ButtonLink>
+              ) : null}
+            </>
+          ) : undefined
         }
       />
 
@@ -489,14 +527,17 @@ export function EsgHubPage() {
                     {roadmap?.title || 'Ghana ICAG IFRS S1 & S2 Phased Adoption Roadmap'}
                   </h2>
                 </div>
-                <ButtonLink
-                  to={roadmap?.cta_primary_url || '/events/ifrs-s1-s2-preparers-workshop-dec-2026'}
-                  variant="primary"
-                  size="sm"
-                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-                >
-                  {roadmap?.cta_primary_label || 'Preparers Workshop'}
-                </ButtonLink>
+                {roadmapCta ? (
+                  <ButtonLink
+                    to={roadmapCta.url}
+                    external={roadmapCta.external}
+                    variant="primary"
+                    size="sm"
+                    iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {roadmapCta.label}
+                  </ButtonLink>
+                ) : null}
               </div>
 
               <Prose className="mt-4">
@@ -666,13 +707,16 @@ export function EsgHubPage() {
               </ol>
 
               <div className="mt-6 flex flex-wrap gap-3">
-                <ButtonLink
-                  to={assurance?.cta_primary_url || '/services/scope-1-2-ghg-accounting-transparency'}
-                  variant="primary"
-                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-                >
-                  {assurance?.cta_primary_label || 'Scope 1 & 2 Advisory Practice'}
-                </ButtonLink>
+                {assuranceCta ? (
+                  <ButtonLink
+                    to={assuranceCta.url}
+                    external={assuranceCta.external}
+                    variant="primary"
+                    iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {assuranceCta.label}
+                  </ButtonLink>
+                ) : null}
                 <ButtonLink
                   to="/services/limited-assurance-audit-readiness"
                   variant="secondary"
@@ -842,34 +886,46 @@ export function EsgHubPage() {
                 </div>
               ) : null}
 
-              <div className="mt-10">
-                <CtaBand
-                  eyebrow="Advisory & Pre-Assurance"
-                  title="Request an IFRS S1 & S2 Readiness Assessment"
-                  lede="Discuss your entity’s ICAG classification, Scope 1 and 2 emissions inventory boundaries, or ISSA 5000 pre-assurance schedule with our Accra advisory team."
-                  tone="forest"
-                  primaryAction={
-                    <ButtonLink
-                      to="/contact?tab=rfp"
-                      variant="inverse"
-                      size="lg"
-                      iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-                    >
-                      Request Advisory Proposal
-                    </ButtonLink>
-                  }
-                  secondaryAction={
-                    <ButtonLink
-                      to="/events/ifrs-s1-s2-preparers-workshop-dec-2026"
-                      variant="ghost"
-                      size="lg"
-                      className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-                    >
-                      Register for Preparers Workshop
-                    </ButtonLink>
-                  }
-                />
-              </div>
+              {showCtaSection ? (
+                <div className="mt-10">
+                  <CtaBand
+                    eyebrow={ctaSection?.eyebrow || 'Advisory & Pre-Assurance'}
+                    title={ctaSection?.title || 'Request an IFRS S1 & S2 Readiness Assessment'}
+                    lede={
+                      ctaSection?.subtitle ||
+                      ctaSection?.body ||
+                      'Discuss your entity’s ICAG classification, Scope 1 and 2 emissions inventory boundaries, or ISSA 5000 pre-assurance schedule with our Accra advisory team.'
+                    }
+                    tone="forest"
+                    primaryAction={
+                      ctaPrimary ? (
+                        <ButtonLink
+                          to={ctaPrimary.url}
+                          external={ctaPrimary.external}
+                          variant="inverse"
+                          size="lg"
+                          iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                        >
+                          {ctaPrimary.label}
+                        </ButtonLink>
+                      ) : undefined
+                    }
+                    secondaryAction={
+                      ctaSecondary ? (
+                        <ButtonLink
+                          to={ctaSecondary.url}
+                          external={ctaSecondary.external}
+                          variant="ghost"
+                          size="lg"
+                          className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                        >
+                          {ctaSecondary.label}
+                        </ButtonLink>
+                      ) : undefined
+                    }
+                  />
+                </div>
+              ) : null}
 
               <AdCampaignEngine placement="inline_banner" />
             </section>
