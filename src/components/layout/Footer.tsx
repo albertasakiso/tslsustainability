@@ -1,0 +1,402 @@
+import { useId, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  CheckCircle2,
+  Globe,
+  Loader2,
+  Mail,
+  MapPin,
+  Phone,
+  PlayCircle,
+  Share2,
+  ShieldCheck,
+} from 'lucide-react';
+import { useCms } from '../../context/CmsContext';
+import { openCookiePreferences } from '../../lib/consent';
+import { normalizePhoneHref } from '../../lib/format';
+import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+
+interface SocialLinkEntry {
+  key: string;
+  label: string;
+  href: string;
+}
+
+function extractSocialLinks(raw: unknown): SocialLinkEntry[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const rec = raw as Record<string, unknown>;
+  const map: { key: string; label: string }[] = [
+    { key: 'youtube', label: 'YouTube' },
+    { key: 'linkedin', label: 'LinkedIn' },
+    { key: 'twitter', label: 'X' },
+    { key: 'x', label: 'X' },
+    { key: 'facebook', label: 'Facebook' },
+    { key: 'instagram', label: 'Instagram' },
+  ];
+
+  const seen = new Set<string>();
+  const out: SocialLinkEntry[] = [];
+  for (const item of map) {
+    const val = rec[item.key];
+    if (typeof val === 'string' && /^https?:\/\//i.test(val.trim()) && !seen.has(item.label)) {
+      seen.add(item.label);
+      out.push({ key: item.key, label: item.label, href: val.trim() });
+    }
+  }
+  return out;
+}
+
+export function Footer() {
+  const { settings, footerColumns } = useCms();
+  const emailInputId = useId();
+  const feedbackId = useId();
+  const [nlEmail, setNlEmail] = useState('');
+  const [nlSubmitting, setNlSubmitting] = useState(false);
+  const [nlState, setNlState] = useState<'idle' | 'success' | 'error'>('idle');
+  const [nlFeedback, setNlFeedback] = useState('');
+
+  const socials = extractSocialLinks(settings.social_links);
+  const currentYear = new Date().getFullYear();
+  const publicFooterColumns = footerColumns
+    .map((col) => ({
+      ...col,
+      links: col.links.filter(
+        (link) =>
+          !link.path.trim().toLowerCase().startsWith('/admin') &&
+          !link.label.trim().toLowerCase().includes('admin portal')
+      ),
+    }))
+    .filter((col) => col.links.length > 0);
+
+  const academyEmail =
+    settings.social_links &&
+    typeof settings.social_links === 'object' &&
+    typeof (settings.social_links as Record<string, unknown>).academy_contact_email === 'string'
+      ? String((settings.social_links as Record<string, unknown>).academy_contact_email)
+      : 'u.abiba@tslsustainability.com';
+
+  async function handleNewsletterSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = nlEmail.trim().toLowerCase();
+    if (!cleaned || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleaned)) {
+      setNlState('error');
+      setNlFeedback('Enter a valid work email address.');
+      return;
+    }
+
+    setNlSubmitting(true);
+    setNlState('idle');
+    try {
+      if (isSupabaseConfigured) {
+        const { error } = await supabase.rpc('subscribe_newsletter', {
+          p_email: cleaned,
+          p_full_name: '',
+        });
+        if (error) {
+          setNlState('error');
+          setNlFeedback('Unable to subscribe right now. Please try again shortly.');
+          return;
+        }
+      }
+      setNlState('success');
+      setNlFeedback('Subscribed to TSL Sustainability technical briefings and cohort notices.');
+      setNlEmail('');
+    } finally {
+      setNlSubmitting(false);
+    }
+  }
+
+  return (
+    <footer
+      data-theme="dark"
+      className="no-print border-t border-emerald-950/30 bg-[#022c22] text-emerald-50"
+    >
+      <div className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8 lg:py-16">
+        {/* Top Newsletter & Briefing Row */}
+        <div className="mb-12 rounded-2xl border border-white/12 bg-white/[0.04] p-6 sm:p-8">
+          <div className="grid items-center gap-6 lg:grid-cols-12">
+            <div className="min-w-0 lg:col-span-6">
+              <p className="text-xs font-semibold tracking-[0.14em] text-amber-200 uppercase">
+                Technical Briefings &amp; Cohort Notices
+              </p>
+              <h2 className="mt-1.5 font-display text-xl font-bold text-white sm:text-2xl">
+                Receive Ghana IFRS&nbsp;S1 &amp; S2 Regulatory Updates
+              </h2>
+              <p className="mt-1.5 text-sm text-emerald-100/85">
+                Occasional technical memos from <span translate="no">TSL Sustainability</span> and
+                cohort schedules from <span translate="no">TSL Academy</span>.
+              </p>
+            </div>
+
+            <form
+              onSubmit={handleNewsletterSubmit}
+              noValidate
+              className="min-w-0 lg:col-span-6"
+            >
+              <label htmlFor={emailInputId} className="visually-hidden">
+                Work email address for technical briefings
+              </label>
+              <div className="flex flex-col gap-2.5 sm:flex-row">
+                <input
+                  id={emailInputId}
+                  name="newsletter_email"
+                  type="email"
+                  inputMode="email"
+                  autoComplete="email"
+                  spellCheck={false}
+                  aria-invalid={nlState === 'error' ? 'true' : 'false'}
+                  aria-describedby={nlState === 'error' ? feedbackId : undefined}
+                  value={nlEmail}
+                  onChange={(e) => {
+                    setNlEmail(e.target.value);
+                    if (nlState === 'error') {
+                      setNlState('idle');
+                      setNlFeedback('');
+                    }
+                  }}
+                  placeholder="Work email address…"
+                  className="min-w-0 flex-1 rounded-xl border border-white/25 bg-white px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-500"
+                />
+                <button
+                  type="submit"
+                  aria-busy={nlSubmitting}
+                  className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-[#B45309] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#92400E]"
+                >
+                  {nlSubmitting ? (
+                    <Loader2 className="h-4 w-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                  ) : null}
+                  {nlSubmitting ? 'Subscribing…' : 'Subscribe'}
+                </button>
+              </div>
+              <div aria-live="polite" className="mt-2 min-h-5">
+                {nlState === 'success' ? (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-200">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{nlFeedback}</span>
+                  </p>
+                ) : null}
+                {nlState === 'error' ? (
+                  <p id={feedbackId} className="text-xs text-rose-200">
+                    {nlFeedback}
+                  </p>
+                ) : null}
+              </div>
+            </form>
+          </div>
+        </div>
+
+        {/* Main Brand, Contact & CMS Columns */}
+        <div className="grid gap-10 lg:grid-cols-12">
+          <div className="min-w-0 lg:col-span-4">
+            <Link to="/" className="inline-flex max-w-full items-center gap-3">
+              <img
+                src={settings.logo_url || TSL_DEFAULT_LOGO_URL}
+                alt={`${settings.org_name} logo`}
+                width={48}
+                height={48}
+                loading="lazy"
+                decoding="async"
+                className="h-12 w-12 shrink-0 rounded-full border border-white/20 bg-white object-cover"
+              />
+              <div className="min-w-0">
+                <p className="font-display text-lg font-bold tracking-tight text-white" translate="no">
+                  {settings.org_name}
+                </p>
+                {settings.tagline ? (
+                  <p className="text-xs font-medium text-emerald-200">{settings.tagline}</p>
+                ) : null}
+              </div>
+            </Link>
+
+            <p className="mt-4 text-sm leading-relaxed text-emerald-100/85">
+              ESG advisory, IFRS&nbsp;S1 &amp; S2 sustainability disclosure readiness, Scope&nbsp;1
+              &amp; 2 greenhouse gas accounting, limited assurance preparation, and executive
+              education through <span translate="no">TSL Academy</span> (ISSB Training Partner).
+            </p>
+
+            <ul role="list" className="mt-6 space-y-3 text-sm text-emerald-100">
+              {settings.address ? (
+                <li className="flex items-start gap-2.5">
+                  <MapPin
+                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 break-words">{settings.address}</span>
+                </li>
+              ) : null}
+              {settings.support_phone ? (
+                <li className="flex items-start gap-2.5">
+                  <Phone
+                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+                    <a
+                      href={normalizePhoneHref(settings.support_phone)}
+                      className="transition-colors hover:text-white hover:underline"
+                    >
+                      {settings.support_phone}
+                    </a>
+                    {settings.secondary_phone ? (
+                      <a
+                        href={normalizePhoneHref(settings.secondary_phone)}
+                        className="transition-colors hover:text-white hover:underline"
+                      >
+                        {settings.secondary_phone}
+                      </a>
+                    ) : null}
+                  </div>
+                </li>
+              ) : null}
+              {settings.primary_email ? (
+                <li className="flex min-w-0 items-start gap-2.5">
+                  <Mail
+                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 space-y-1">
+                    <a
+                      href={`mailto:${settings.primary_email}`}
+                      className="block break-all transition-colors hover:text-white hover:underline"
+                    >
+                      {settings.primary_email}
+                    </a>
+                    {academyEmail && academyEmail !== settings.primary_email ? (
+                      <a
+                        href={`mailto:${academyEmail}`}
+                        className="block text-xs text-emerald-200/90 break-all transition-colors hover:text-white hover:underline"
+                      >
+                        Academy Desk: {academyEmail}
+                      </a>
+                    ) : null}
+                  </div>
+                </li>
+              ) : null}
+            </ul>
+
+            {/* Configured Social Links + Verify Certificate */}
+            <div className="mt-6 flex flex-wrap items-center gap-2.5">
+              {socials.map((s) => (
+                <a
+                  key={s.key}
+                  href={s.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/15"
+                >
+                  {s.key === 'youtube' ? (
+                    <PlayCircle className="h-4 w-4 text-rose-300" strokeWidth={1.75} aria-hidden="true" />
+                  ) : s.key === 'linkedin' ? (
+                    <Share2 className="h-4 w-4 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Globe className="h-4 w-4 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  <span>{s.label}</span>
+                </a>
+              ))}
+              <Link
+                to="/verify"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-[#0C6460]/60 px-3.5 py-2 text-xs font-semibold text-emerald-50 transition-colors hover:bg-[#0C6460]"
+              >
+                <ShieldCheck className="h-4 w-4 text-amber-300" strokeWidth={1.75} aria-hidden="true" />
+                Verify Certificate
+              </Link>
+            </div>
+          </div>
+
+          {/* CMS-Driven Navigation Columns */}
+          <div className="grid gap-8 sm:grid-cols-3 lg:col-span-8">
+            {publicFooterColumns.map((col) => (
+              <div key={col.title} className="min-w-0">
+                <h2 className="text-xs font-semibold tracking-[0.14em] text-emerald-300 uppercase">
+                  {col.title}
+                </h2>
+                <ul role="list" className="mt-4 space-y-2.5">
+                  {col.links.map((link) => (
+                    <li key={`${col.title}-${link.path}`}>
+                      {link.external || link.path.startsWith('http') ? (
+                        <a
+                          href={link.path}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-sm text-emerald-100/90 transition-colors hover:text-white hover:underline"
+                        >
+                          {link.label}
+                        </a>
+                      ) : (
+                        <Link
+                          to={link.path}
+                          className="text-sm text-emerald-100/90 transition-colors hover:text-white hover:underline"
+                        >
+                          {link.label}
+                        </Link>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Bottom Governance, Legal & Platform Credit Row */}
+        <div className="mt-12 flex flex-col items-start justify-between gap-4 border-t border-white/15 pt-8 text-xs text-emerald-200/90 lg:flex-row lg:items-center">
+          <p>
+            © {currentYear} <span translate="no">{settings.org_name} Ltd</span>. All rights
+            reserved. Ghana Data Protection Act, 2012 (Act&nbsp;843).
+          </p>
+
+          <nav
+            aria-label="Legal and governance links"
+            className="flex flex-wrap items-center gap-x-5 gap-y-1"
+          >
+            <Link
+              to="/privacy"
+              className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
+            >
+              Privacy Policy
+            </Link>
+            <Link
+              to="/cookies"
+              className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
+            >
+              Cookie Policy
+            </Link>
+            <button
+              type="button"
+              onClick={openCookiePreferences}
+              className="inline-flex min-h-11 cursor-pointer items-center bg-transparent py-2 text-xs text-emerald-200/90 underline-offset-4 transition-colors hover:text-white hover:underline"
+            >
+              Cookie Settings
+            </button>
+            <Link
+              to="/terms"
+              className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
+            >
+              Terms of Use
+            </Link>
+            <Link
+              to="/accessibility"
+              className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
+            >
+              Accessibility
+            </Link>
+            <a
+              href="https://www.sectorfusionenterprise.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-11 items-center gap-1 py-2 text-emerald-200/75 transition-colors hover:text-white"
+            >
+              <span>Engineered by</span>
+              <span translate="no">SectorFusion Enterprise</span>
+            </a>
+          </nav>
+        </div>
+      </div>
+    </footer>
+  );
+}

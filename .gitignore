@@ -1,0 +1,57 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Environment files (never commit secrets; keep .env.example)
+.env
+.env.local
+.env.*
+.env*.local
+!.env.example
+*.local
+
+# Build outputs
+dist/
+dist-ssr/
+build/
+.vercel/
+.netlify/
+
+# TypeScript & Vite caches
+*.tsbuildinfo
+.vite/
+.cache/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Testing & Coverage
+coverage/
+playwright-report/
+test-results/
+
+# Python caches & temporary files
+__pycache__/
+*.py[cod]
+*.tmp
+*.temp
+*.bak
+~$*.docx

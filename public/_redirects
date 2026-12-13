@@ -1,0 +1,14 @@
+# Public AI / Agent Discovery & Sitemap Rewrites
+/llms.txt                /api/llms?mode=summary         200!
+/llms-full.txt           /api/llms?mode=full            200!
+/sitemap.xml             /api/sitemap                   200!
+/calendar.ics            /api/calendar                  200!
+/.well-known/mcp.json    /api/mcp?manifest=mcp          200!
+/.well-known/agent.json  /api/mcp?manifest=agent        200!
+/.well-known/ucp.json    /api/ucp?mode=discovery        200!
+/api/ucp/catalog         /api/ucp?mode=catalog          200!
+/api/mcp                 /api/mcp                       200
+/api/render              /api/render                    200
+
+# SPA Client Route Fallback
+/*                       /index.html                    200

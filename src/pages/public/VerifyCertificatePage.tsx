@@ -1,0 +1,369 @@
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import {
+  AlertCircle,
+  QrCode,
+  Search,
+  ShieldCheck,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  Button,
+  PageHero,
+  Section,
+  Skeleton,
+} from '../../components/ui';
+import { CertificateQrScannerDialog } from '../../components/sections/engage/CertificateQrScannerDialog';
+import {
+  CertificateVerificationCard,
+  type VerifiedCertificateRecord,
+} from '../../components/sections/engage/CertificateVerificationCard';
+import {
+  extractCertificateCode,
+  formatCertificateInput,
+} from '../../components/sections/engage/engageUtils';
+import { useCms } from '../../context/CmsContext';
+import { usePageSeo } from '../../lib/seo';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+
+const SAMPLE_VERIFICATION_CODE = 'TSL-CERT-2026-IFRS-0001';
+
+export function VerifyCertificatePage() {
+  const { code: paramCode } = useParams<{ code?: string }>();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { settings } = useCms();
+
+  const inputId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const initialCode = extractCertificateCode(paramCode || searchParams.get('code') || '');
+
+  const [codeInput, setCodeInput] = useState(initialCode);
+  const [loading, setLoading] = useState(false);
+  const [searchedCode, setSearchedCode] = useState<string | null>(null);
+  const [record, setRecord] = useState<VerifiedCertificateRecord | null>(null);
+  const [verifiedAtIso, setVerifiedAtIso] = useState<string>(() => new Date().toISOString());
+  const [error, setError] = useState<string | null>(null);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [liveStatus, setLiveStatus] = useState('');
+
+  usePageSeo({
+    title: searchedCode
+      ? `Certificate Verification: ${searchedCode}`
+      : 'Verify TSL Academy Certificate',
+    description:
+      'Authenticate an official TSL Academy IFRS S1/S2 workshop or ESG executive training certificate using its unique verification code or printed QR seal.',
+    path: initialCode ? `/verify/${encodeURIComponent(initialCode)}` : '/verify',
+    noIndex: Boolean(initialCode || searchedCode),
+  });
+
+  const runVerification = useCallback(async (rawCode: string) => {
+    const clean = extractCertificateCode(rawCode);
+    if (clean.length < 4) {
+      setError(
+        'Enter a valid certificate code of at least 4 characters (for example, TSL-CERT-2026-IFRS-0001).'
+      );
+      setLiveStatus('Enter a valid certificate code of at least 4 characters.');
+      inputRef.current?.focus();
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setSearchedCode(clean);
+    setLiveStatus(`Verifying certificate ${clean}…`);
+
+    try {
+      if (!isSupabaseConfigured) {
+        setError('The certificate verification registry is currently unavailable.');
+        setRecord(null);
+        setLiveStatus('Verification registry is currently unavailable.');
+        return;
+      }
+
+      const { data, error: rpcError } = await supabase.rpc('verify_certificate', {
+        cert_code: clean,
+      });
+
+      if (rpcError) {
+        setError('Could not query the verification registry right now. Please try again.');
+        setRecord(null);
+        setLiveStatus('Could not query the verification registry.');
+      } else {
+        const first = Array.isArray(data)
+          ? (data[0] as VerifiedCertificateRecord | undefined)
+          : undefined;
+        setRecord(first ?? null);
+        setVerifiedAtIso(new Date().toISOString());
+        if (first) {
+          setLiveStatus(
+            first.is_valid
+              ? `Verified authentic credential for ${first.recipient_name}.`
+              : `Credential found with status ${first.status}.`
+          );
+        } else {
+          setLiveStatus(`No matching certificate record found for ${clean}.`);
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initialCode) {
+      setCodeInput(initialCode);
+      void runVerification(initialCode);
+    }
+  }, [initialCode, runVerification]);
+
+  function submitCode(rawValue: string) {
+    const clean = extractCertificateCode(rawValue);
+    setCodeInput(clean);
+    if (clean.length < 4) {
+      setError(
+        'Enter a valid certificate code of at least 4 characters (for example, TSL-CERT-2026-IFRS-0001).'
+      );
+      inputRef.current?.focus();
+      return;
+    }
+    if (clean === initialCode) {
+      void runVerification(clean);
+    } else {
+      navigate(`/verify/${encodeURIComponent(clean)}`, { replace: true });
+    }
+  }
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    submitCode(codeInput);
+  }
+
+  const primaryEmail = settings.primary_email || 'info@tslsustainability.com';
+
+  return (
+    <>
+      <div className="no-print">
+        <PageHero
+          eyebrow="TSL Academy Registry"
+          title="Verify Certificate Authenticity"
+          lede="Employers, regulators, audit committees, and participants can confirm the authenticity and standing of any certificate issued by TSL Sustainability and TSL Academy."
+          breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Verify Certificate' }]}
+        />
+      </div>
+
+      <Section tone="plain" padding="md" container="default" containerClassName="max-w-4xl">
+        <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+          {liveStatus}
+        </div>
+
+        {/* Lookup Card */}
+        <search className="no-print rounded-2xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)] sm:p-8">
+          <form onSubmit={handleSubmit} noValidate>
+            <label htmlFor={inputId} className="block text-sm font-bold text-slate-900">
+              Certificate Verification Code
+            </label>
+            <p id={`${inputId}-hint`} className="mt-1 text-xs leading-relaxed text-slate-600">
+              Enter or paste the code printed beneath the QR verification seal (for example,{' '}
+              <code
+                translate="no"
+                className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-800"
+              >
+                {SAMPLE_VERIFICATION_CODE}
+              </code>
+              ), or scan the certificate QR code using your device camera.
+            </p>
+
+            <div className="mt-3.5 flex flex-col gap-3 md:flex-row">
+              <div className="relative min-w-0 flex-1">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3.5 h-5 w-5 -translate-y-1/2 text-slate-500"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <input
+                  ref={inputRef}
+                  id={inputId}
+                  name="certificate_code"
+                  type="text"
+                  enterKeyHint="search"
+                  spellCheck={false}
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  value={codeInput}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={
+                    error ? `${inputId}-hint ${inputId}-err` : `${inputId}-hint`
+                  }
+                  onChange={(e) => {
+                    setCodeInput(formatCertificateInput(e.target.value));
+                    if (error) setError(null);
+                  }}
+                  placeholder="TSL-CERT-2026-IFRS-0001…"
+                  className={`w-full rounded-xl border bg-white py-3 pr-11 pl-11 font-mono text-sm font-semibold text-slate-900 uppercase placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 sm:text-base ${
+                    error ? 'border-rose-600 bg-rose-50/40' : 'border-slate-300'
+                  }`}
+                />
+                {codeInput ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCodeInput('');
+                      setError(null);
+                      inputRef.current?.focus();
+                    }}
+                    aria-label="Clear certificate code"
+                    className="absolute top-1/2 right-0.5 inline-flex h-11 w-11 -translate-y-1/2 touch-manipulation items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                  >
+                    <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap gap-2.5 sm:flex-nowrap">
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="lg"
+                  loading={loading}
+                  loadingText="Verifying…"
+                  iconLeft={<ShieldCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  className="flex-1 sm:flex-none"
+                >
+                  Verify Credential
+                </Button>
+
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="lg"
+                  onClick={() => setScannerOpen(true)}
+                  iconLeft={<QrCode className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  className="flex-1 sm:flex-none"
+                >
+                  Scan QR
+                </Button>
+              </div>
+            </div>
+
+            {error ? (
+              <p
+                id={`${inputId}-err`}
+                role="alert"
+                className="mt-3 flex items-start gap-2 text-xs font-medium text-rose-700"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>{error}</span>
+              </p>
+            ) : null}
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3.5 text-xs text-slate-600">
+              <span>Want to inspect a live verification statement?</span>
+              <button
+                type="button"
+                onClick={() => submitCode(SAMPLE_VERIFICATION_CODE)}
+                className="inline-flex min-h-11 touch-manipulation items-center font-semibold text-[#0C6460] underline-offset-4 hover:underline"
+              >
+                Check sample code <span translate="no" className="ml-1 font-mono">{SAMPLE_VERIFICATION_CODE}</span>
+              </button>
+            </div>
+          </form>
+        </search>
+
+        {/* Verification Output */}
+        <div className="mt-8">
+          {loading ? (
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-[var(--shadow-xs)] sm:p-8">
+              <Skeleton variant="line" count={5} />
+            </div>
+          ) : null}
+
+          {!loading && searchedCode && !record && !error ? (
+            <div
+              role="status"
+              className="rounded-2xl border border-rose-200 bg-rose-50 p-6 sm:p-8"
+            >
+              <div className="flex items-start gap-4">
+                <XCircle
+                  className="mt-0.5 h-6 w-6 shrink-0 text-rose-700"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold tracking-wider text-rose-800 uppercase">
+                    Status: Not Found
+                  </p>
+                  <h2 className="mt-1 text-lg font-bold text-rose-950">
+                    No Matching Certificate Record Found
+                  </h2>
+                  <p className="mt-2 text-sm leading-relaxed text-rose-900">
+                    Certificate code{' '}
+                    <strong translate="no" className="font-mono">
+                      {searchedCode}
+                    </strong>{' '}
+                    does not match a record in the <span translate="no">TSL Academy</span> registry.
+                    Check the exact characters printed on the certificate (including hyphens and
+                    zeroes versus the letter O), or contact our registry desk at{' '}
+                    <a
+                      href={`mailto:${primaryEmail}`}
+                      translate="no"
+                      className="font-semibold underline underline-offset-2"
+                    >
+                      {primaryEmail}
+                    </a>
+                    .
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {!loading && record ? (
+            <CertificateVerificationCard
+              record={record}
+              orgName={settings.org_name || 'TSL Sustainability'}
+              logoUrl={settings.logo_url}
+              verifiedAtIso={verifiedAtIso}
+            />
+          ) : null}
+        </div>
+
+        {/* Registry Privacy & Verification Policy Note */}
+        <aside
+          aria-label="About certificate verification"
+          className="no-print mt-10 rounded-2xl border border-slate-200 bg-slate-50/80 p-5 text-sm text-slate-700 sm:p-6"
+        >
+          <h2 className="text-base font-bold text-slate-900">
+            About the <span translate="no">TSL Academy</span> Verification Registry
+          </h2>
+          <p className="mt-2 text-sm leading-relaxed text-slate-600">
+            Every certificate issued by <span translate="no">TSL Academy</span> carries a unique
+            alphanumeric identifier and QR code linked directly to this registry. To protect
+            participant privacy under the Ghana Data Protection Act, 2012 (Act 843), public
+            verification requires an exact certificate code and displays only credential standing,
+            recipient name, institutional affiliation where recorded, programme title, and dates.
+          </p>
+        </aside>
+      </Section>
+
+      {/* Camera & Image-Upload Fallback QR Scanner Dialog */}
+      <CertificateQrScannerDialog
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onCodeDetected={(code) => {
+          setScannerOpen(false);
+          submitCode(code);
+        }}
+        onFallbackToManual={() => {
+          setScannerOpen(false);
+          window.requestAnimationFrame(() => {
+            inputRef.current?.focus();
+          });
+        }}
+      />
+    </>
+  );
+}

@@ -1,0 +1,2143 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Calendar,
+  Check,
+  CheckCircle2,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  Eye,
+  KeyRound,
+  Mail,
+  MessageSquare,
+  RefreshCw,
+  Save,
+  Send,
+  Shield,
+  Users,
+  Wrench,
+} from 'lucide-react';
+import { supabase } from '../../../lib/supabase';
+import type { Json, TableRow, TableUpdate } from '../../../lib/database.types';
+import { useAdmin } from '../../../components/admin/AdminContext';
+import { AdminDataTable, type TableColumn } from '../../../components/admin/AdminDataTable';
+import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
+import {
+  AdminKpiCard,
+  AdminKpiGrid,
+  AdminPageHeader,
+  AdminSectionCard,
+  AdminStatusPill,
+  type AdminTone,
+} from '../../../components/admin/AdminPrimitives';
+import {
+  asRecord,
+  callAdminApi,
+  fetchAdminNotificationProviders,
+  fetchAdminPaymentProviders,
+  formatDate,
+  formatNumber,
+  fromLocalDateTimeInput,
+  logAudit,
+  toLocalDateTimeInput,
+  type AdminNotificationProviderViewRow,
+  type AdminPaymentProviderViewRow,
+} from '../../../components/admin/adminUtils';
+
+type SiteSettingsRow = TableRow<'site_settings'>;
+type AuditLogRow = TableRow<'audit_logs'>;
+type SystemTab = 'payments' | 'email' | 'sms' | 'maintenance' | 'audit';
+
+const PAYMENT_SECRET_FIELDS: Record<string, { key: string; label: string }[]> = {
+  paystack: [
+    { key: 'secret_key', label: 'Secret Key (sk_test_… / sk_live_…)' },
+    { key: 'webhook_secret', label: 'Webhook Signing Secret' },
+  ],
+  hubtel: [
+    { key: 'client_id', label: 'Hubtel API Client ID' },
+    { key: 'client_secret', label: 'Hubtel API Client Secret' },
+  ],
+  flutterwave: [
+    { key: 'secret_key', label: 'Secret Key (FLWSECK-…)' },
+    { key: 'encryption_key', label: 'Encryption Key' },
+    { key: 'webhook_hash', label: 'Webhook Secret Hash' },
+  ],
+  stripe: [
+    { key: 'secret_key', label: 'Secret Key (sk_test_… / sk_live_…)' },
+    { key: 'webhook_secret', label: 'Webhook Secret (whsec_…)' },
+  ],
+  bank_transfer: [],
+};
+
+const PAYMENT_PUBLIC_FIELDS: Record<
+  string,
+  { key: string; label: string; placeholder?: string }[]
+> = {
+  paystack: [
+    { key: 'public_key', label: 'Public Key', placeholder: 'pk_test_… or pk_live_…' },
+    { key: 'callback_path', label: 'Callback Path', placeholder: '/events/payment-callback' },
+  ],
+  hubtel: [
+    { key: 'merchant_account_number', label: 'Merchant Account Number (POS Sales ID)' },
+    { key: 'checkout_url', label: 'Checkout Endpoint URL' },
+  ],
+  flutterwave: [
+    { key: 'public_key', label: 'Public Key', placeholder: 'FLWPUBK-…' },
+    {
+      key: 'payment_options',
+      label: 'Payment Options',
+      placeholder: 'card,mobilemoneyghana,banktransfer',
+    },
+  ],
+  stripe: [
+    { key: 'publishable_key', label: 'Publishable Key', placeholder: 'pk_test_… or pk_live_…' },
+  ],
+  bank_transfer: [
+    { key: 'bank_name', label: 'Bank Name', placeholder: 'e.g. Ecobank Ghana / Stanbic Bank' },
+    { key: 'account_name', label: 'Account Name', placeholder: 'TSL Sustainability' },
+    { key: 'account_number', label: 'Account Number' },
+    { key: 'branch', label: 'Branch', placeholder: 'Accra' },
+    { key: 'swift_code', label: 'SWIFT / BIC Code' },
+    { key: 'instructions', label: 'Transfer Instructions' },
+  ],
+};
+
+const NOTIF_SECRET_FIELDS: Record<string, { key: string; label: string }[]> = {
+  brevo: [
+    { key: 'smtp_user', label: 'Brevo SMTP Relay Login (smtp_user)' },
+    { key: 'smtp_pass', label: 'Brevo SMTP Relay Key (smtp_pass)' },
+    { key: 'api_key', label: 'Brevo REST API v3 Key (optional, xkeysib-…)' },
+  ],
+  resend: [{ key: 'api_key', label: 'Resend API Key (re_…)' }],
+  custom_smtp: [
+    { key: 'username', label: 'SMTP Auth Username' },
+    { key: 'password', label: 'SMTP Auth Password' },
+  ],
+  arkesel: [{ key: 'api_key', label: 'Arkesel API Key' }],
+  hubtel_sms: [
+    { key: 'client_id', label: 'Hubtel SMS Client ID' },
+    { key: 'client_secret', label: 'Hubtel SMS Client Secret' },
+  ],
+  mnotify: [{ key: 'api_key', label: 'mNotify API Key' }],
+  twilio: [
+    { key: 'account_sid', label: 'Twilio Account SID' },
+    { key: 'auth_token', label: 'Twilio Auth Token' },
+  ],
+};
+
+type AuditCategoryKey =
+  | 'sign_in'
+  | 'password_changed'
+  | 'user_invited'
+  | 'role_changed'
+  | 'bulk_action'
+  | 'cms'
+  | 'events'
+  | 'providers'
+  | 'compliance'
+  | 'other';
+
+function classifyAuditAction(row: AuditLogRow): {
+  key: AuditCategoryKey;
+  label: string;
+  tone: AdminTone;
+} {
+  const a = (row.action || '').toLowerCase();
+  const e = (row.entity_type || '').toLowerCase();
+  if (a === 'sign_in' || a.includes('sign_in')) {
+    return { key: 'sign_in', label: 'Sign In', tone: 'sky' };
+  }
+  if (a.includes('password')) {
+    return { key: 'password_changed', label: 'Password Security', tone: 'amber' };
+  }
+  if (a.includes('role') || a.includes('rbac') || a.includes('permission')) {
+    return { key: 'role_changed', label: 'Role & Access', tone: 'forest' };
+  }
+  if (
+    a === 'user_invited' ||
+    a.includes('user_invited') ||
+    a.includes('user_created') ||
+    a.includes('user_deactivat') ||
+    a.includes('user_reactivat') ||
+    a.includes('user_delet') ||
+    e === 'user_profiles' ||
+    e === 'user_profile'
+  ) {
+    return { key: 'user_invited', label: 'User Account', tone: 'teal' };
+  }
+  if (a === 'bulk_action' || a.includes('bulk')) {
+    return { key: 'bulk_action', label: 'Bulk Action', tone: 'amber' };
+  }
+  if (
+    e.includes('provider') ||
+    a.includes('payment_provider') ||
+    a.includes('notification_provider')
+  ) {
+    return { key: 'providers', label: 'Provider Config', tone: 'teal' };
+  }
+  if (
+    e.includes('cms') ||
+    e === 'site_settings' ||
+    e === 'services' ||
+    e === 'academy_programs'
+  ) {
+    return { key: 'cms', label: 'CMS & Catalog', tone: 'emerald' };
+  }
+  if (
+    e.includes('event') ||
+    e.includes('certificate') ||
+    e.includes('attendance') ||
+    a.includes('calendar_invite')
+  ) {
+    return { key: 'events', label: 'Events & Certs', tone: 'sky' };
+  }
+  if (
+    e.includes('accessibility') ||
+    e.includes('cookie_consent') ||
+    e.includes('inquir') ||
+    e.includes('career') ||
+    e.includes('news') ||
+    e.includes('gallery')
+  ) {
+    return { key: 'compliance', label: 'Content & Compliance', tone: 'slate' };
+  }
+  return { key: 'other', label: 'System', tone: 'slate' };
+}
+
+export function SystemConfigManager() {
+  const { actor, hasPermission, isSuperAdmin, notify, refreshMaintenance } = useAdmin();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab');
+  const activeTab: SystemTab =
+    rawTab === 'email' ||
+    rawTab === 'sms' ||
+    rawTab === 'maintenance' ||
+    rawTab === 'audit'
+      ? rawTab
+      : rawTab === 'users'
+        ? 'audit'
+        : 'payments';
+
+  const canManageSettings = isSuperAdmin || hasPermission('settings.manage');
+  const canManageFinance = isSuperAdmin || hasPermission('finance.manage');
+  const canManageMarketing = isSuperAdmin || hasPermission('marketing.manage');
+
+  const fid = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const [loading, setLoading] = useState(true);
+  const [paymentProviders, setPaymentProviders] = useState<AdminPaymentProviderViewRow[]>([]);
+  const [notifProviders, setNotifProviders] = useState<AdminNotificationProviderViewRow[]>([]);
+  const [secretStatusMap, setSecretStatusMap] = useState<Record<string, string[]>>({});
+  const [settingsRow, setSettingsRow] = useState<SiteSettingsRow | null>(null);
+  const [audits, setAudits] = useState<AuditLogRow[]>([]);
+  const [inspectAudit, setInspectAudit] = useState<AuditLogRow | null>(null);
+  const [copiedFeed, setCopiedFeed] = useState(false);
+
+  // Provider draft edits
+  const [payPublicDrafts, setPayPublicDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [paySecretDrafts, setPaySecretDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [payMetaDrafts, setPayMetaDrafts] = useState<
+    Record<string, { is_active: boolean; is_default: boolean; mode: 'sandbox' | 'live' }>
+  >({});
+
+  const [notifPublicDrafts, setNotifPublicDrafts] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [notifSecretDrafts, setNotifSecretDrafts] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [notifMetaDrafts, setNotifMetaDrafts] = useState<
+    Record<
+      string,
+      {
+        is_active: boolean;
+        is_default: boolean;
+        sender_name: string;
+        sender_address_or_id: string;
+      }
+    >
+  >({});
+  const [testRecipients, setTestRecipients] = useState<Record<string, string>>({});
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  // Maintenance Controls state
+  const [maintMode, setMaintMode] = useState(false);
+  const [maintTitle, setMaintTitle] = useState('');
+  const [maintMessage, setMaintMessage] = useState('');
+  const [maintStart, setMaintStart] = useState('');
+  const [maintEnd, setMaintEnd] = useState('');
+  const [bannerActive, setBannerActive] = useState(false);
+  const [bannerText, setBannerText] = useState('');
+  const [confirmMaintOpen, setConfirmMaintOpen] = useState(false);
+  const [savingMaint, setSavingMaint] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    const [payRes, notifRes, secRes, setRes, audRes] = await Promise.all([
+      fetchAdminPaymentProviders(),
+      fetchAdminNotificationProviders(),
+      supabase.rpc('admin_get_provider_secret_status'),
+      supabase.from('site_settings').select('*').limit(1).maybeSingle(),
+      supabase
+        .from('audit_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(500),
+    ]);
+
+    setPaymentProviders(payRes.data);
+    setNotifProviders(notifRes.data);
+
+    const pPub: Record<string, Record<string, string>> = {};
+    const pMeta: Record<
+      string,
+      { is_active: boolean; is_default: boolean; mode: 'sandbox' | 'live' }
+    > = {};
+    for (const p of payRes.data) {
+      const rec = asRecord(p.public_config);
+      pPub[p.provider_key] = Object.fromEntries(
+        Object.entries(rec).map(([k, v]) => [k, v === null || v === undefined ? '' : String(v)])
+      );
+      pMeta[p.provider_key] = {
+        is_active: p.is_active,
+        is_default: p.is_default,
+        mode: p.mode,
+      };
+    }
+    setPayPublicDrafts(pPub);
+    setPayMetaDrafts(pMeta);
+
+    const nPub: Record<string, Record<string, string>> = {};
+    const nMeta: Record<
+      string,
+      { is_active: boolean; is_default: boolean; sender_name: string; sender_address_or_id: string }
+    > = {};
+    for (const n of notifRes.data) {
+      const rec = asRecord(n.public_config);
+      nPub[n.provider_key] = Object.fromEntries(
+        Object.entries(rec).map(([k, v]) => [k, v === null || v === undefined ? '' : String(v)])
+      );
+      nMeta[n.provider_key] = {
+        is_active: n.is_active,
+        is_default: n.is_default,
+        sender_name: n.sender_name ?? '',
+        sender_address_or_id: n.sender_address_or_id ?? '',
+      };
+    }
+    setNotifPublicDrafts(nPub);
+    setNotifMetaDrafts(nMeta);
+
+    const secMap: Record<string, string[]> = {};
+    for (const row of secRes.data ?? []) {
+      secMap[`${row.provider_group}:${row.provider_key}`] = row.configured_keys ?? [];
+    }
+    setSecretStatusMap(secMap);
+
+    if (setRes.data) {
+      const s = setRes.data;
+      setSettingsRow(s);
+      setMaintMode(s.maintenance_mode);
+      setMaintTitle(s.maintenance_title ?? 'Scheduled Platform Maintenance');
+      setMaintMessage(
+        s.maintenance_message ??
+          'TSL Sustainability is undergoing a brief scheduled system update. Normal service will resume shortly.'
+      );
+      setMaintStart(toLocalDateTimeInput(s.maintenance_scheduled_start));
+      setMaintEnd(toLocalDateTimeInput(s.maintenance_scheduled_end));
+      setBannerActive(s.downtime_banner_active);
+      setBannerText(s.downtime_banner_text ?? '');
+    }
+
+    setAudits(audRes.data ?? []);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const setTab = (tab: SystemTab) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', tab);
+    setSearchParams(next, { replace: true });
+  };
+
+  const tabs: { key: SystemTab; label: string; icon: typeof CreditCard }[] = [
+    { key: 'payments', label: 'Payment Providers', icon: CreditCard },
+    { key: 'email', label: 'Email & Calendar Sync', icon: Mail },
+    { key: 'sms', label: 'SMS Providers', icon: MessageSquare },
+    { key: 'maintenance', label: 'Maintenance & Downtime', icon: Wrench },
+    { key: 'audit', label: 'Audit Logs & Governance', icon: Shield },
+  ];
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabs.length - 1;
+    else return;
+    e.preventDefault();
+    tabRefs.current[nextIdx]?.focus();
+    setTab(tabs[nextIdx].key);
+  };
+
+  // --- Save & Test Payment Provider ---
+  const savePaymentProvider = async (
+    provider: AdminPaymentProviderViewRow,
+    overrideDefault?: boolean
+  ) => {
+    if (!canManageFinance && !canManageSettings) {
+      notify('error', 'Your account does not have permission to update payment providers.');
+      return;
+    }
+    const key = provider.provider_key;
+    const meta = payMetaDrafts[key] ?? {
+      is_active: provider.is_active,
+      is_default: provider.is_default,
+      mode: provider.mode,
+    };
+    const nextDefault = overrideDefault !== undefined ? overrideDefault : meta.is_default;
+    const secrets = paySecretDrafts[key] ?? {};
+    const nonEmptySecrets = Object.fromEntries(
+      Object.entries(secrets).filter(([, v]) => v.trim().length > 0)
+    );
+
+    setBusyKey(`pay-save-${key}`);
+    const apiRes = await callAdminApi('/api/payments', {
+      action: 'save_provider_config',
+      provider_key: key,
+      is_active: nextDefault ? true : meta.is_active,
+      is_default: nextDefault,
+      mode: meta.mode,
+      public_config: payPublicDrafts[key] ?? {},
+      secret_config: nonEmptySecrets,
+    });
+
+    if (apiRes.ok) {
+      setPaySecretDrafts((prev) => ({ ...prev, [key]: {} }));
+      notify('success', `Saved configuration for ${provider.display_name}.`);
+      setBusyKey(null);
+      await loadAll();
+      return;
+    }
+
+    try {
+      if (nextDefault) {
+        await supabase
+          .from('payment_providers')
+          .update({ is_default: false })
+          .eq('is_default', true)
+          .neq('id', provider.id);
+      }
+      const updatePayload: TableUpdate<'payment_providers'> = {
+        is_active: nextDefault ? true : meta.is_active,
+        is_default: nextDefault,
+        mode: meta.mode,
+        public_config: {
+          ...asRecord(provider.public_config),
+          ...(payPublicDrafts[key] ?? {}),
+        } as Json,
+        ...(Object.keys(nonEmptySecrets).length > 0
+          ? { secret_config: nonEmptySecrets as Json }
+          : {}),
+      };
+      const { error } = await supabase
+        .from('payment_providers')
+        .update(updatePayload)
+        .eq('id', provider.id);
+      if (error) throw error;
+      await logAudit(actor, {
+        action: 'payment_provider.update',
+        entityType: 'payment_providers',
+        entityId: provider.id,
+        summary: `Updated ${provider.display_name} (${meta.mode})`,
+      });
+      setPaySecretDrafts((prev) => ({ ...prev, [key]: {} }));
+      notify('success', `Saved ${provider.display_name}.`);
+      await loadAll();
+    } catch (err) {
+      notify('error', apiRes.error || (err instanceof Error ? err.message : 'Save failed.'));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const testPaymentProvider = async (provider: AdminPaymentProviderViewRow) => {
+    setBusyKey(`pay-test-${provider.provider_key}`);
+    const res = await callAdminApi<{ status?: string; message?: string }>('/api/payments', {
+      action: 'test_provider',
+      provider_key: provider.provider_key,
+    });
+    setBusyKey(null);
+    if (res.ok) {
+      notify('success', res.data?.message || `${provider.display_name} connection passed.`);
+    } else {
+      notify('error', res.data?.message || res.error || 'Provider connection test failed.');
+    }
+    await loadAll();
+  };
+
+  // --- Save & Test Notification Provider (Email & SMS) ---
+  const saveNotifProvider = async (
+    provider: AdminNotificationProviderViewRow,
+    overrideDefault?: boolean
+  ) => {
+    if (!canManageMarketing && !canManageSettings) {
+      notify('error', 'Your account does not have permission to update notification providers.');
+      return;
+    }
+    const key = provider.provider_key;
+    const meta = notifMetaDrafts[key] ?? {
+      is_active: provider.is_active,
+      is_default: provider.is_default,
+      sender_name: provider.sender_name ?? '',
+      sender_address_or_id: provider.sender_address_or_id ?? '',
+    };
+    const nextDefault = overrideDefault !== undefined ? overrideDefault : meta.is_default;
+    const secrets = notifSecretDrafts[key] ?? {};
+    const nonEmptySecrets = Object.fromEntries(
+      Object.entries(secrets).filter(([, v]) => v.trim().length > 0)
+    );
+
+    const rawPub = notifPublicDrafts[key] ?? {};
+    const normalizedPub: Record<string, unknown> = { ...rawPub };
+    if (key === 'custom_smtp') {
+      normalizedPub.port = Number(rawPub.port || 587);
+      normalizedPub.secure = rawPub.secure === 'true';
+      normalizedPub.require_tls = rawPub.require_tls !== 'false';
+      normalizedPub.spf_dkim_verified = rawPub.spf_dkim_verified === 'true';
+    } else if (key === 'brevo') {
+      normalizedPub.smtp_host = (rawPub.smtp_host || 'smtp-relay.brevo.com').trim();
+      normalizedPub.smtp_port = Number(rawPub.smtp_port || 587);
+      normalizedPub.smtp_secure = rawPub.smtp_secure === 'true';
+      normalizedPub.require_tls = true;
+    } else if (key === 'arkesel') {
+      normalizedPub.sandbox = rawPub.sandbox === 'true';
+    }
+
+    setBusyKey(`notif-save-${key}`);
+    const apiRes = await callAdminApi('/api/notifications', {
+      action: 'save_provider_config',
+      provider_key: key,
+      is_active: nextDefault ? true : meta.is_active,
+      is_default: nextDefault,
+      sender_name: meta.sender_name,
+      sender_address_or_id: meta.sender_address_or_id,
+      public_config: normalizedPub,
+      secret_config: nonEmptySecrets,
+    });
+
+    if (apiRes.ok) {
+      setNotifSecretDrafts((prev) => ({ ...prev, [key]: {} }));
+      notify('success', `Saved configuration for ${provider.display_name}.`);
+      setBusyKey(null);
+      await loadAll();
+      return;
+    }
+
+    try {
+      if (nextDefault) {
+        await supabase
+          .from('notification_providers')
+          .update({ is_default: false })
+          .eq('channel', provider.channel)
+          .eq('is_default', true)
+          .neq('id', provider.id);
+      }
+      const updatePayload: TableUpdate<'notification_providers'> = {
+        is_active: nextDefault ? true : meta.is_active,
+        is_default: nextDefault,
+        sender_name: meta.sender_name.trim() || null,
+        sender_address_or_id: meta.sender_address_or_id.trim() || null,
+        public_config: {
+          ...asRecord(provider.public_config),
+          ...normalizedPub,
+        } as Json,
+        ...(Object.keys(nonEmptySecrets).length > 0
+          ? { secret_config: nonEmptySecrets as Json }
+          : {}),
+      };
+      const { error } = await supabase
+        .from('notification_providers')
+        .update(updatePayload)
+        .eq('id', provider.id);
+      if (error) throw error;
+      await logAudit(actor, {
+        action: 'notification_provider.update',
+        entityType: 'notification_providers',
+        entityId: provider.id,
+        summary: `Updated ${provider.display_name}`,
+      });
+      setNotifSecretDrafts((prev) => ({ ...prev, [key]: {} }));
+      notify('success', `Saved ${provider.display_name}.`);
+      await loadAll();
+    } catch (err) {
+      notify('error', apiRes.error || (err instanceof Error ? err.message : 'Save failed.'));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const testNotifProvider = async (provider: AdminNotificationProviderViewRow) => {
+    const key = provider.provider_key;
+    const recipient = (testRecipients[key] ?? '').trim();
+    setBusyKey(`notif-test-${key}`);
+    const res = await callAdminApi<{ status?: string; message?: string }>('/api/notifications', {
+      action: 'test_provider',
+      provider_key: key,
+      ...(recipient ? { test_recipient: recipient } : {}),
+    });
+    setBusyKey(null);
+    if (res.ok) {
+      notify('success', res.data?.message || `${provider.display_name} connection passed.`);
+    } else {
+      notify('error', res.data?.message || res.error || 'Provider test failed.');
+    }
+    await loadAll();
+  };
+
+  // --- Save Maintenance Mode & Downtime Banner ---
+  const commitMaintenanceSettings = async () => {
+    if (!canManageSettings) {
+      notify('error', 'Your account does not have permission to change maintenance settings.');
+      return;
+    }
+    if (!settingsRow) {
+      notify('error', 'Site settings row is not initialised yet.');
+      return;
+    }
+    setSavingMaint(true);
+    try {
+      const { error } = await supabase
+        .from('site_settings')
+        .update({
+          maintenance_mode: maintMode,
+          maintenance_title: maintTitle.trim() || null,
+          maintenance_message: maintMessage.trim() || null,
+          maintenance_scheduled_start: fromLocalDateTimeInput(maintStart),
+          maintenance_scheduled_end: fromLocalDateTimeInput(maintEnd),
+          downtime_banner_active: bannerActive,
+          downtime_banner_text: bannerText.trim() || null,
+        })
+        .eq('id', settingsRow.id);
+      if (error) throw error;
+
+      await logAudit(actor, {
+        action: 'site_settings.maintenance_update',
+        entityType: 'site_settings',
+        entityId: settingsRow.id,
+        summary: `Maintenance Mode=${String(maintMode)}, Downtime Banner=${String(bannerActive)}`,
+      });
+      await refreshMaintenance();
+      notify(
+        'success',
+        maintMode
+          ? 'Maintenance Mode enabled live across public pages.'
+          : 'Maintenance and downtime settings saved live.'
+      );
+      setConfirmMaintOpen(false);
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save maintenance settings.');
+    } finally {
+      setSavingMaint(false);
+    }
+  };
+
+  const siteOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://tslsustainability.com';
+  const calendarFeedUrl = `${siteOrigin}/calendar.ics`;
+
+  const copyCalendarFeedUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(calendarFeedUrl);
+      setCopiedFeed(true);
+      notify('success', 'Copied subscribable /calendar.ics URL.');
+      setTimeout(() => setCopiedFeed(false), 2500);
+    } catch {
+      notify('error', 'Unable to copy to clipboard. Copy the URL directly.');
+    }
+  };
+
+  const summaryKpis = useMemo(() => {
+    const defPay = paymentProviders.find((p) => p.is_default && p.is_active) ??
+      paymentProviders.find((p) => p.is_default);
+    const emailProvs = notifProviders.filter((n) => n.channel === 'email');
+    const smsProvs = notifProviders.filter((n) => n.channel === 'sms');
+    const defEmail = emailProvs.find((p) => p.is_default && p.is_active) ??
+      emailProvs.find((p) => p.is_default);
+    const defSms = smsProvs.find((p) => p.is_default && p.is_active) ??
+      smsProvs.find((p) => p.is_default);
+    const activeEmailCount = emailProvs.filter((p) => p.is_active).length;
+    const activeSmsCount = smsProvs.filter((p) => p.is_active).length;
+    const activePayCount = paymentProviders.filter((p) => p.is_active).length;
+    return {
+      defPay,
+      defEmail,
+      defSms,
+      activeEmailCount,
+      activeSmsCount,
+      activePayCount,
+    };
+  }, [paymentProviders, notifProviders]);
+
+  const auditColumns: TableColumn<AuditLogRow>[] = [
+    {
+      key: 'action',
+      label: 'Action',
+      sortable: true,
+      isRowHeader: true,
+      render: (l) => (
+        <span
+          className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-800 block max-w-[145px] truncate"
+          title={l.action}
+          translate="no"
+        >
+          {l.action}
+        </span>
+      ),
+    },
+    {
+      key: 'category',
+      label: 'Category',
+      sortable: true,
+      sortValue: (l) => classifyAuditAction(l).label,
+      exportValue: (l) => classifyAuditAction(l).label,
+      render: (l) => {
+        const cat = classifyAuditAction(l);
+        return <AdminStatusPill label={cat.label} tone={cat.tone} />;
+      },
+    },
+    {
+      key: 'entity_type',
+      label: 'Entity',
+      sortable: true,
+      render: (l) => (
+        <span
+          className="text-xs font-medium text-slate-700 block max-w-[115px] truncate"
+          title={l.entity_type}
+        >
+          {l.entity_type}
+        </span>
+      ),
+    },
+    {
+      key: 'summary',
+      label: 'Summary',
+      render: (l) => (
+        <span className="text-xs text-slate-800 block max-w-[195px] truncate" title={l.summary ?? ''}>
+          {l.summary || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'actor_email',
+      label: 'Actor',
+      sortable: true,
+      render: (l) => (
+        <span
+          className="text-xs text-slate-600 block max-w-[140px] truncate"
+          title={l.actor_email || 'System'}
+        >
+          {l.actor_email || 'System'}
+        </span>
+      ),
+    },
+    {
+      key: 'created_at',
+      label: 'Timestamp',
+      sortable: true,
+      numeric: true,
+      exportValue: (l) => formatDate(l.created_at, true),
+      render: (l) => (
+        <span
+          className="text-xs text-slate-600 whitespace-nowrap"
+          title={formatDate(l.created_at, true)}
+        >
+          {formatDate(l.created_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Details',
+      align: 'right',
+      render: (l) => (
+        <button
+          type="button"
+          onClick={() => setInspectAudit(l)}
+          aria-label={`Inspect audit entry ${l.action}`}
+          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      ),
+    },
+  ];
+
+  const renderTestStatusBadge = (
+    status: string | null,
+    testedAt: string | null,
+    message: string | null
+  ) => {
+    if (!status) {
+      return (
+        <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+          Connection not tested yet. Use “Test Connection” below to run a live provider check.
+        </p>
+      );
+    }
+    const ok = status === 'passed';
+    const cls = ok
+      ? 'bg-emerald-50 text-emerald-950 border-emerald-200'
+      : status === 'not_configured'
+        ? 'bg-amber-50 text-amber-950 border-amber-200'
+        : 'bg-red-50 text-red-950 border-red-200';
+    return (
+      <div className={`px-3.5 py-2.5 rounded-lg border text-xs ${cls}`}>
+        <div className="flex items-center gap-1.5 font-semibold">
+          {ok ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          )}
+          <span className="capitalize">{status.replace(/_/g, ' ')}</span>
+          {testedAt && (
+            <span className="font-normal opacity-80 tabular-nums">
+              · {formatDate(testedAt, true)}
+            </span>
+          )}
+        </div>
+        {message && <p className="mt-1 leading-snug">{message}</p>}
+      </div>
+    );
+  };
+
+  const renderNotifCards = (channel: 'sms' | 'email') => {
+    const list = notifProviders.filter((p) => p.channel === channel);
+    const canEditNotif = canManageMarketing || canManageSettings;
+
+    return (
+      <div className="space-y-5">
+        {list.map((prov) => {
+          const key = prov.provider_key;
+          const meta = notifMetaDrafts[key] ?? {
+            is_active: prov.is_active,
+            is_default: prov.is_default,
+            sender_name: prov.sender_name ?? '',
+            sender_address_or_id: prov.sender_address_or_id ?? '',
+          };
+          const pub = notifPublicDrafts[key] ?? {};
+          const secDraft = notifSecretDrafts[key] ?? {};
+          const configuredSecrets = secretStatusMap[`notification:${key}`] ?? [];
+          const secretFields = NOTIF_SECRET_FIELDS[key] ?? [];
+          const hasTestRecipient = Boolean((testRecipients[key] ?? '').trim());
+
+          return (
+            <AdminSectionCard
+              key={prov.id}
+              className={
+                prov.is_default ? 'border-[#0C6460] ring-1 ring-[#0C6460]/20' : undefined
+              }
+              title={prov.display_name}
+              description={prov.description ?? undefined}
+              icon={
+                channel === 'email' ? (
+                  <Mail className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <MessageSquare className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+                )
+              }
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  {prov.is_default && (
+                    <AdminStatusPill label={`Default ${channel.toUpperCase()}`} tone="forest" dot />
+                  )}
+                  <AdminStatusPill
+                    label={meta.is_active ? 'Active' : 'Inactive'}
+                    tone={meta.is_active ? 'emerald' : 'slate'}
+                    dot
+                  />
+                  <label className="inline-flex items-center gap-2 min-h-[44px] px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canEditNotif}
+                      checked={meta.is_active}
+                      onChange={(e) =>
+                        setNotifMetaDrafts((prev) => ({
+                          ...prev,
+                          [key]: { ...meta, is_active: e.target.checked },
+                        }))
+                      }
+                      className="w-4 h-4 accent-[#0C6460]"
+                    />
+                    Enabled
+                  </label>
+                  {!prov.is_default && canEditNotif && (
+                    <button
+                      type="button"
+                      disabled={busyKey === `notif-save-${key}`}
+                      onClick={() => void saveNotifProvider(prov, true)}
+                      className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      Set as Default
+                    </button>
+                  )}
+                </div>
+              }
+              footer={
+                <>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div>
+                      <label
+                        htmlFor={`${fid}-${key}-testrcpt`}
+                        className="block text-[11px] font-semibold text-slate-600 mb-1"
+                      >
+                        {channel === 'email'
+                          ? 'Optional Test Recipient (blank = handshake check)'
+                          : 'Optional Test Phone (blank = credential check)'}
+                      </label>
+                      <input
+                        id={`${fid}-${key}-testrcpt`}
+                        type={channel === 'email' ? 'email' : 'tel'}
+                        spellCheck={false}
+                        value={testRecipients[key] ?? ''}
+                        onChange={(e) =>
+                          setTestRecipients((prev) => ({ ...prev, [key]: e.target.value }))
+                        }
+                        placeholder={
+                          channel === 'email' ? 'admin@tslsustainability.com' : '+233240000000'
+                        }
+                        className="min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-64 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyKey === `notif-test-${key}`}
+                      onClick={() => void testNotifProvider(prov)}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      {hasTestRecipient ? (
+                        <Send className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <Activity className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                      {busyKey === `notif-test-${key}`
+                        ? 'Testing…'
+                        : hasTestRecipient
+                          ? channel === 'email'
+                            ? 'Send Test Email'
+                            : 'Send Test SMS'
+                          : 'Test Connection'}
+                    </button>
+                  </div>
+
+                  {canEditNotif && (
+                    <button
+                      type="button"
+                      disabled={busyKey === `notif-save-${key}`}
+                      onClick={() => void saveNotifProvider(prov)}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      {busyKey === `notif-save-${key}` ? 'Saving…' : 'Save Provider'}
+                    </button>
+                  )}
+                </>
+              }
+            >
+              <div className="space-y-5">
+                {/* Credential Status Summary Strip */}
+                {secretFields.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <span className="text-xs font-semibold text-slate-700 mr-1">
+                      Server Secret Status:
+                    </span>
+                    {secretFields.map((sf) => {
+                      const isSet = configuredSecrets.includes(sf.key);
+                      return (
+                        <AdminStatusPill
+                          key={sf.key}
+                          label={`${sf.key}: ${isSet ? 'Configured' : 'Not set'}`}
+                          tone={isSet ? 'emerald' : 'slate'}
+                          dot
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor={`${fid}-${key}-sname`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Sender Name
+                    </label>
+                    <input
+                      id={`${fid}-${key}-sname`}
+                      type="text"
+                      value={meta.sender_name}
+                      onChange={(e) =>
+                        setNotifMetaDrafts((prev) => ({
+                          ...prev,
+                          [key]: { ...meta, sender_name: e.target.value },
+                        }))
+                      }
+                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${fid}-${key}-saddr`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      {channel === 'email'
+                        ? 'Sender Email Address (e.g. info@tslsustainability.com)'
+                        : 'Registered Sender ID / From Number'}
+                    </label>
+                    <input
+                      id={`${fid}-${key}-saddr`}
+                      type="text"
+                      spellCheck={false}
+                      value={meta.sender_address_or_id}
+                      onChange={(e) =>
+                        setNotifMetaDrafts((prev) => ({
+                          ...prev,
+                          [key]: { ...meta, sender_address_or_id: e.target.value },
+                        }))
+                      }
+                      className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                    />
+                  </div>
+
+                  {/* Provider-specific public configuration */}
+                  {key === 'brevo' ? (
+                    <>
+                      <div>
+                        <label
+                          htmlFor={`${fid}-brevo-smtp-host`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Brevo SMTP Relay Host
+                        </label>
+                        <input
+                          id={`${fid}-brevo-smtp-host`}
+                          type="text"
+                          spellCheck={false}
+                          value={pub.smtp_host ?? 'smtp-relay.brevo.com'}
+                          onChange={(e) =>
+                            setNotifPublicDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...pub, smtp_host: e.target.value },
+                            }))
+                          }
+                          placeholder="smtp-relay.brevo.com"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor={`${fid}-brevo-smtp-port`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            SMTP Port
+                          </label>
+                          <input
+                            id={`${fid}-brevo-smtp-port`}
+                            type="number"
+                            value={pub.smtp_port ?? '587'}
+                            onChange={(e) =>
+                              setNotifPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: { ...pub, smtp_port: e.target.value },
+                              }))
+                            }
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`${fid}-brevo-smtp-enc`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            SMTP Transport Security
+                          </label>
+                          <select
+                            id={`${fid}-brevo-smtp-enc`}
+                            value={pub.smtp_secure === 'true' ? 'ssl' : 'tls'}
+                            onChange={(e) =>
+                              setNotifPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: {
+                                  ...pub,
+                                  smtp_secure: e.target.value === 'ssl' ? 'true' : 'false',
+                                },
+                              }))
+                            }
+                            className="w-full min-h-[44px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          >
+                            <option value="tls">STARTTLS (Port 587)</option>
+                            <option value="ssl">Implicit SSL/TLS (Port 465)</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor={`${fid}-brevo-url`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Brevo REST API Base URL (optional)
+                        </label>
+                        <input
+                          id={`${fid}-brevo-url`}
+                          type="url"
+                          spellCheck={false}
+                          value={pub.api_base_url ?? 'https://api.brevo.com/v3'}
+                          onChange={(e) =>
+                            setNotifPublicDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...pub, api_base_url: e.target.value },
+                            }))
+                          }
+                          className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor={`${fid}-brevo-reply`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Reply-To Address
+                        </label>
+                        <input
+                          id={`${fid}-brevo-reply`}
+                          type="email"
+                          spellCheck={false}
+                          value={pub.reply_to ?? ''}
+                          onChange={(e) =>
+                            setNotifPublicDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...pub, reply_to: e.target.value },
+                            }))
+                          }
+                          placeholder="info@tslsustainability.com"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                    </>
+                  ) : key === 'custom_smtp' ? (
+                    <>
+                      <div>
+                        <label
+                          htmlFor={`${fid}-smtp-host`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          SMTP Host
+                        </label>
+                        <input
+                          id={`${fid}-smtp-host`}
+                          type="text"
+                          spellCheck={false}
+                          value={pub.host ?? ''}
+                          onChange={(e) =>
+                            setNotifPublicDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...pub, host: e.target.value },
+                            }))
+                          }
+                          placeholder="smtp-relay.brevo.com or mail.tslsustainability.com"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor={`${fid}-smtp-port`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            SMTP Port
+                          </label>
+                          <input
+                            id={`${fid}-smtp-port`}
+                            type="number"
+                            value={pub.port ?? '587'}
+                            onChange={(e) =>
+                              setNotifPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: { ...pub, port: e.target.value },
+                              }))
+                            }
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`${fid}-smtp-enc`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            Encryption
+                          </label>
+                          <select
+                            id={`${fid}-smtp-enc`}
+                            value={pub.secure === 'true' ? 'ssl' : 'tls'}
+                            onChange={(e) =>
+                              setNotifPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: {
+                                  ...pub,
+                                  secure: e.target.value === 'ssl' ? 'true' : 'false',
+                                  require_tls: 'true',
+                                },
+                              }))
+                            }
+                            className="w-full min-h-[44px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          >
+                            <option value="tls">STARTTLS (Port 587)</option>
+                            <option value="ssl">Implicit SSL/TLS (Port 465)</option>
+                          </select>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <label
+                          htmlFor={`${fid}-${key}-url`}
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          API Base URL
+                        </label>
+                        <input
+                          id={`${fid}-${key}-url`}
+                          type="url"
+                          spellCheck={false}
+                          value={pub.api_base_url ?? ''}
+                          onChange={(e) =>
+                            setNotifPublicDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...pub, api_base_url: e.target.value },
+                            }))
+                          }
+                          className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      {channel === 'sms' ? (
+                        <div>
+                          <label
+                            htmlFor={`${fid}-${key}-cc`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            {key === 'twilio' ? 'Messaging Service SID' : 'Default Country Code'}
+                          </label>
+                          <input
+                            id={`${fid}-${key}-cc`}
+                            type="text"
+                            spellCheck={false}
+                            value={
+                              key === 'twilio'
+                                ? (pub.messaging_service_sid ?? '')
+                                : (pub.country_code ?? '233')
+                            }
+                            onChange={(e) =>
+                              setNotifPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: {
+                                  ...pub,
+                                  [key === 'twilio' ? 'messaging_service_sid' : 'country_code']:
+                                    e.target.value,
+                                },
+                              }))
+                            }
+                            className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <label
+                            htmlFor={`${fid}-${key}-reply`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            Reply-To Address
+                          </label>
+                          <input
+                            id={`${fid}-${key}-reply`}
+                            type="email"
+                            spellCheck={false}
+                            value={pub.reply_to ?? ''}
+                            onChange={(e) =>
+                              setNotifPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: { ...pub, reply_to: e.target.value },
+                              }))
+                            }
+                            placeholder="info@tslsustainability.com"
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {/* Write-only Secret Inputs */}
+                  {secretFields.map((sf) => {
+                    const isSet = configuredSecrets.includes(sf.key);
+                    return (
+                      <div key={sf.key}>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <label
+                            htmlFor={`${fid}-${key}-${sf.key}`}
+                            className="text-xs font-semibold text-slate-700 flex items-center gap-1"
+                          >
+                            <KeyRound
+                              className="w-3.5 h-3.5 text-slate-600 shrink-0"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <span>{sf.label}</span>
+                          </label>
+                          <AdminStatusPill
+                            label={isSet ? 'Configured' : 'Not set'}
+                            tone={isSet ? 'emerald' : 'slate'}
+                            dot
+                          />
+                        </div>
+                        <input
+                          id={`${fid}-${key}-${sf.key}`}
+                          type="password"
+                          autoComplete="new-password"
+                          value={secDraft[sf.key] ?? ''}
+                          onChange={(e) =>
+                            setNotifSecretDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...secDraft, [sf.key]: e.target.value },
+                            }))
+                          }
+                          placeholder={
+                            isSet
+                              ? 'Leave blank to preserve stored secret…'
+                              : 'Enter secret credential…'
+                          }
+                          className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {renderTestStatusBadge(
+                  prov.last_test_status,
+                  prov.last_tested_at,
+                  prov.last_test_message
+                )}
+              </div>
+            </AdminSectionCard>
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <AdminPageHeader
+        eyebrow="Platform Infrastructure & Governance"
+        title="System Configuration & Audit Logs"
+        description="Configure payment gateways, email and SMTP relays, SMS providers, RFC 5545 calendar feeds, maintenance gates, and security audit logs."
+        breadcrumbs={[{ label: 'Overview', to: '/admin' }, { label: 'System Configuration' }]}
+        actions={
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            disabled={loading}
+            className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            <RefreshCw
+              className={`w-4 h-4 ${loading ? 'motion-safe:animate-spin' : ''}`}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            Refresh Status
+          </button>
+        }
+      />
+
+      <AdminKpiGrid columns={4} ariaLabel="System provider status metrics">
+        <AdminKpiCard
+          label="Default Payment Gateway"
+          value={summaryKpis.defPay?.display_name ?? 'None'}
+          hint={
+            summaryKpis.defPay
+              ? `Mode: ${summaryKpis.defPay.mode.toUpperCase()} · ${formatNumber(summaryKpis.activePayCount)} active`
+              : 'Activate a payment gateway'
+          }
+          icon={<CreditCard className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="teal"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Default Email Relay"
+          value={summaryKpis.defEmail?.display_name ?? 'None'}
+          hint={`${formatNumber(summaryKpis.activeEmailCount)} active · .ics invites ready`}
+          icon={<Mail className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="emerald"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Default SMS Provider"
+          value={summaryKpis.defSms?.display_name ?? 'None'}
+          hint={`${formatNumber(summaryKpis.activeSmsCount)} active gateway(s)`}
+          icon={<MessageSquare className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="sky"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Public Site State"
+          value={settingsRow?.maintenance_mode ? 'Maintenance' : 'Operational'}
+          hint={`${formatNumber(audits.length)} audit log records loaded`}
+          icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone={settingsRow?.maintenance_mode ? 'amber' : 'forest'}
+          loading={loading}
+        />
+      </AdminKpiGrid>
+
+      {/* Accessible Single-Row Tablist */}
+      <div
+        role="tablist"
+        aria-label="System Configuration"
+        className="tsl-tablist gap-2 border-b border-slate-200"
+      >
+        {tabs.map((t, idx) => {
+          const Icon = t.icon;
+          const active = activeTab === t.key;
+          return (
+            <button
+              key={t.key}
+              ref={(el) => {
+                tabRefs.current[idx] = el;
+              }}
+              id={`${fid}-tab-${t.key}`}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              tabIndex={active ? 0 : -1}
+              onClick={() => setTab(t.key)}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+              className={`tsl-tab inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-t-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                active
+                  ? 'text-[#0C6460] bg-[#EFFDFC]/60'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: PAYMENT PROVIDERS */}
+      {activeTab === 'payments' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-payments`} className="space-y-5">
+          {loading ? (
+            <p className="text-sm text-slate-600">Loading payment providers…</p>
+          ) : (
+            paymentProviders.map((prov) => {
+              const key = prov.provider_key;
+              const meta = payMetaDrafts[key] ?? {
+                is_active: prov.is_active,
+                is_default: prov.is_default,
+                mode: prov.mode,
+              };
+              const pub = payPublicDrafts[key] ?? {};
+              const secDraft = paySecretDrafts[key] ?? {};
+              const pubFields = PAYMENT_PUBLIC_FIELDS[key] ?? [];
+              const secFields = PAYMENT_SECRET_FIELDS[key] ?? [];
+              const configuredSecrets = secretStatusMap[`payment:${key}`] ?? [];
+              const canEditPay = canManageFinance || canManageSettings;
+
+              return (
+                <AdminSectionCard
+                  key={prov.id}
+                  className={
+                    prov.is_default ? 'border-[#0C6460] ring-1 ring-[#0C6460]/20' : undefined
+                  }
+                  title={prov.display_name}
+                  description={prov.description ?? undefined}
+                  icon={<CreditCard className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  actions={
+                    <div className="flex flex-wrap items-center gap-2">
+                      {prov.is_default && (
+                        <AdminStatusPill label="Default Gateway" tone="forest" dot />
+                      )}
+                      <AdminStatusPill
+                        label={meta.mode === 'live' ? 'Live' : 'Sandbox'}
+                        tone={meta.mode === 'live' ? 'emerald' : 'amber'}
+                        dot
+                      />
+                      {key !== 'bank_transfer' && (
+                        <select
+                          aria-label={`${prov.display_name} environment mode`}
+                          disabled={!canEditPay}
+                          value={meta.mode}
+                          onChange={(e) =>
+                            setPayMetaDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...meta, mode: e.target.value as 'sandbox' | 'live' },
+                            }))
+                          }
+                          className="min-h-[44px] px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg disabled:opacity-60"
+                        >
+                          <option value="sandbox">Sandbox / Test</option>
+                          <option value="live">Live Production</option>
+                        </select>
+                      )}
+                      <label className="inline-flex items-center gap-2 min-h-[44px] px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={!canEditPay}
+                          checked={meta.is_active}
+                          onChange={(e) =>
+                            setPayMetaDrafts((prev) => ({
+                              ...prev,
+                              [key]: { ...meta, is_active: e.target.checked },
+                            }))
+                          }
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        Active
+                      </label>
+                      {!prov.is_default && canEditPay && (
+                        <button
+                          type="button"
+                          disabled={busyKey === `pay-save-${key}`}
+                          onClick={() => void savePaymentProvider(prov, true)}
+                          className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors"
+                        >
+                          Set Default
+                        </button>
+                      )}
+                    </div>
+                  }
+                  footer={
+                    <>
+                      <span className="text-xs text-slate-600 tabular-nums">
+                        Updated {formatDate(prov.updated_at, true)}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyKey === `pay-test-${key}`}
+                          onClick={() => void testPaymentProvider(prov)}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <Activity className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          {busyKey === `pay-test-${key}` ? 'Testing…' : 'Test Connection'}
+                        </button>
+                        {canEditPay && (
+                          <button
+                            type="button"
+                            disabled={busyKey === `pay-save-${key}`}
+                            onClick={() => void savePaymentProvider(prov)}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            {busyKey === `pay-save-${key}` ? 'Saving…' : 'Save Configuration'}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  }
+                >
+                  <div className="space-y-5">
+                    {secFields.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <span className="text-xs font-semibold text-slate-700 mr-1">
+                          Server Key Status:
+                        </span>
+                        {secFields.map((sf) => {
+                          const isSet = configuredSecrets.includes(sf.key);
+                          return (
+                            <AdminStatusPill
+                              key={sf.key}
+                              label={`${sf.key}: ${isSet ? 'Configured' : 'Not set'}`}
+                              tone={isSet ? 'emerald' : 'slate'}
+                              dot
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {pubFields.map((pf) => (
+                        <div key={pf.key}>
+                          <label
+                            htmlFor={`${fid}-${key}-${pf.key}`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            {pf.label}
+                          </label>
+                          <input
+                            id={`${fid}-${key}-${pf.key}`}
+                            type="text"
+                            spellCheck={false}
+                            value={pub[pf.key] ?? ''}
+                            onChange={(e) =>
+                              setPayPublicDrafts((prev) => ({
+                                ...prev,
+                                [key]: { ...pub, [pf.key]: e.target.value },
+                              }))
+                            }
+                            placeholder={pf.placeholder}
+                            className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      ))}
+
+                      {secFields.map((sf) => {
+                        const isSet = configuredSecrets.includes(sf.key);
+                        return (
+                          <div key={sf.key}>
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <label
+                                htmlFor={`${fid}-${key}-${sf.key}`}
+                                className="text-xs font-semibold text-slate-700 flex items-center gap-1"
+                              >
+                                <KeyRound
+                                  className="w-3.5 h-3.5 text-slate-600 shrink-0"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                                <span>{sf.label}</span>
+                              </label>
+                              <AdminStatusPill
+                                label={isSet ? 'Configured' : 'Not set'}
+                                tone={isSet ? 'emerald' : 'slate'}
+                                dot
+                              />
+                            </div>
+                            <input
+                              id={`${fid}-${key}-${sf.key}`}
+                              type="password"
+                              autoComplete="new-password"
+                              value={secDraft[sf.key] ?? ''}
+                              onChange={(e) =>
+                                setPaySecretDrafts((prev) => ({
+                                  ...prev,
+                                  [key]: { ...secDraft, [sf.key]: e.target.value },
+                                }))
+                              }
+                              placeholder={
+                                isSet
+                                  ? 'Leave blank to preserve existing secret…'
+                                  : 'Enter secret key…'
+                              }
+                              className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {renderTestStatusBadge(
+                      prov.last_test_status,
+                      prov.last_tested_at,
+                      prov.last_test_message
+                    )}
+                  </div>
+                </AdminSectionCard>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: EMAIL PROVIDERS & CALENDAR SYNC */}
+      {activeTab === 'email' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-email`} className="space-y-6">
+          {/* Calendar Sync Configuration Card */}
+          <AdminSectionCard
+            title="RFC 5545 Calendar Sync & Email Invites (.ics)"
+            description="Live subscribable event calendar feed and automatic .ics email attachment status for Google Calendar, Outlook, and Apple Calendar."
+            icon={<Calendar className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              <AdminStatusPill
+                label={
+                  summaryKpis.activeEmailCount > 0
+                    ? '.ics Email Attachments Active'
+                    : 'Configure Email Provider for .ics Invites'
+                }
+                tone={summaryKpis.activeEmailCount > 0 ? 'emerald' : 'amber'}
+                dot
+              />
+            }
+          >
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+              <div className="lg:col-span-8 space-y-2.5">
+                <div>
+                  <p className="text-xs font-semibold text-slate-700 mb-1">
+                    Live Subscribable Feed URL (METHOD:PUBLISH · Africa/Accra)
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <code
+                      className="min-w-0 w-full sm:flex-1 px-3 py-2.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-[#0C6460] truncate"
+                      translate="no"
+                    >
+                      {calendarFeedUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void copyCalendarFeedUrl()}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      {copiedFeed ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-700" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                      {copiedFeed ? 'Copied' : 'Copy Feed URL'}
+                    </button>
+                    <a
+                      href="/calendar.ics"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      Test /calendar.ics
+                    </a>
+                  </div>
+                </div>
+                <p className="text-xs text-slate-600">
+                  Single-event downloads are served at{' '}
+                  <code className="font-mono text-slate-800" translate="no">
+                    /api/calendar?slug=&lt;event-slug&gt;
+                  </code>{' '}
+                  and registration-specific invites at{' '}
+                  <code className="font-mono text-slate-800" translate="no">
+                    /api/calendar?registration=&lt;code&gt;
+                  </code>
+                  .
+                </p>
+              </div>
+
+              <div className="lg:col-span-4 p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">MIME Calendar Invites</span>
+                  <AdminStatusPill label="METHOD:REQUEST" tone="teal" />
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Attachment File</span>
+                  <span className="font-mono font-semibold text-slate-800" translate="no">
+                    tsl-event-invite.ics
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Active Email Relay</span>
+                  <span className="font-semibold text-slate-900">
+                    {summaryKpis.defEmail?.display_name ?? 'None'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </AdminSectionCard>
+
+          {renderNotifCards('email')}
+        </div>
+      )}
+
+      {/* TAB 3: SMS PROVIDERS */}
+      {activeTab === 'sms' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-sms`}>
+          {renderNotifCards('sms')}
+        </div>
+      )}
+
+      {/* TAB 4: MAINTENANCE & DOWNTIME CONTROLS */}
+      {activeTab === 'maintenance' && (
+        <div
+          role="tabpanel"
+          aria-labelledby={`${fid}-tab-maintenance`}
+          className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start"
+        >
+          <AdminSectionCard
+            className="xl:col-span-7"
+            title="Maintenance Mode & Scheduled Downtime"
+            description="Control the public site maintenance screen and top downtime notice banner in real time."
+            icon={<Wrench className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            footer={
+              <>
+                <span className="text-xs text-slate-600">
+                  Admin console routes under <code className="font-mono">/admin</code> remain accessible during maintenance.
+                </span>
+                {canManageSettings && (
+                  <button
+                    type="button"
+                    disabled={savingMaint}
+                    onClick={() => {
+                      if (maintMode && !settingsRow?.maintenance_mode) {
+                        setConfirmMaintOpen(true);
+                      } else {
+                        void commitMaintenanceSettings();
+                      }
+                    }}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {savingMaint ? 'Applying Live…' : 'Save & Broadcast State'}
+                  </button>
+                )}
+              </>
+            }
+          >
+            <div className="space-y-5">
+              <div className="flex items-start justify-between gap-4 p-4 rounded-xl border border-amber-200 bg-amber-50/70">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-950">Public Site Maintenance Gate</h3>
+                  <p className="text-xs text-amber-900 mt-0.5 leading-relaxed">
+                    When enabled, public visitors immediately see the maintenance screen via Supabase Realtime.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 min-h-[44px] px-3 text-sm font-bold text-amber-950 shrink-0 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManageSettings}
+                    checked={maintMode}
+                    onChange={(e) => setMaintMode(e.target.checked)}
+                    className="w-5 h-5 accent-amber-700"
+                  />
+                  {maintMode ? 'ENABLED' : 'OFF'}
+                </label>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label
+                    htmlFor={`${fid}-mt`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Maintenance Screen Heading
+                  </label>
+                  <input
+                    id={`${fid}-mt`}
+                    type="text"
+                    value={maintTitle}
+                    onChange={(e) => setMaintTitle(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${fid}-mm`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Maintenance Notice Message
+                  </label>
+                  <textarea
+                    id={`${fid}-mm`}
+                    rows={3}
+                    value={maintMessage}
+                    onChange={(e) => setMaintMessage(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor={`${fid}-ms`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Scheduled Start Window
+                    </label>
+                    <input
+                      id={`${fid}-ms`}
+                      type="datetime-local"
+                      value={maintStart}
+                      onChange={(e) => setMaintStart(e.target.value)}
+                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${fid}-me`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Estimated Completion
+                    </label>
+                    <input
+                      id={`${fid}-me`}
+                      type="datetime-local"
+                      value={maintEnd}
+                      onChange={(e) => setMaintEnd(e.target.value)}
+                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-200 pt-5 space-y-3">
+                <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-semibold text-slate-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManageSettings}
+                    checked={bannerActive}
+                    onChange={(e) => setBannerActive(e.target.checked)}
+                    className="w-4 h-4 accent-[#0C6460]"
+                  />
+                  Display Top Scheduled Downtime / Notice Banner
+                </label>
+                <div>
+                  <label
+                    htmlFor={`${fid}-bt`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Banner Notice Text
+                  </label>
+                  <input
+                    id={`${fid}-bt`}
+                    type="text"
+                    value={bannerText}
+                    onChange={(e) => setBannerText(e.target.value)}
+                    placeholder="Scheduled maintenance window Sunday 02:00–03:00 GMT…"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+            </div>
+          </AdminSectionCard>
+
+          {/* Live Public Previews */}
+          <div className="xl:col-span-5 space-y-4">
+            <AdminSectionCard title="Live Top Downtime Banner Preview" padding="sm">
+              {bannerActive ? (
+                <div className="px-4 py-3 rounded-lg bg-[#92400E] text-amber-50 text-xs font-medium flex items-center gap-2.5">
+                  <AlertTriangle
+                    className="w-4 h-4 shrink-0 text-amber-200"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span>{bannerText || 'Scheduled platform notice text…'}</span>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-600">
+                  Top downtime banner is currently hidden on public pages.
+                </p>
+              )}
+            </AdminSectionCard>
+
+            <AdminSectionCard title="Live Public Maintenance Screen Preview" padding="sm">
+              <div className="rounded-xl bg-[#024526] text-white p-6 text-center space-y-2.5">
+                <Wrench
+                  className="w-8 h-8 mx-auto text-emerald-200"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <h3 className="text-lg font-bold text-white">
+                  {maintTitle || 'Scheduled Platform Maintenance'}
+                </h3>
+                <p className="text-xs text-emerald-100 leading-relaxed">
+                  {maintMessage || 'TSL Sustainability is updating its systems.'}
+                </p>
+                {(maintStart || maintEnd) && (
+                  <p className="text-[11px] font-mono text-emerald-200 pt-1 tabular-nums">
+                    Window:{' '}
+                    {maintStart ? formatDate(fromLocalDateTimeInput(maintStart), true) : 'Now'} →{' '}
+                    {maintEnd ? formatDate(fromLocalDateTimeInput(maintEnd), true) : 'TBD'}
+                  </p>
+                )}
+              </div>
+            </AdminSectionCard>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: AUDIT LOGS & SECURITY GOVERNANCE */}
+      {activeTab === 'audit' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-audit`} className="space-y-6">
+          {/* Quick Links to Dedicated Governance Modules */}
+          <AdminSectionCard
+            title="Identity, Access & Compliance Governance"
+            description="Staff account lifecycle, role-based permissions, and statutory compliance records are managed in dedicated modules."
+            icon={<Users className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <Link
+                to="/admin/users"
+                className="group p-4 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460] hover:bg-[#EFFDFC]/50 transition-colors flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">Users &amp; RBAC Matrix</p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Invite staff, assign roles, enforce password resets, and inspect the 8-role permission matrix.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0C6460]">
+                  Open Users &amp; RBAC
+                  <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </span>
+              </Link>
+
+              <Link
+                to="/admin/compliance"
+                className="group p-4 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460] hover:bg-[#EFFDFC]/50 transition-colors flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">
+                    Compliance &amp; Accessibility
+                  </p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Triage WCAG 2.2 AA feedback reports and export Act 843 cookie consent audit records.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0C6460]">
+                  Open Compliance
+                  <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </span>
+              </Link>
+
+              <Link
+                to="/admin/account"
+                className="group p-4 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460] hover:bg-[#EFFDFC]/50 transition-colors flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">My Account &amp; Security</p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Update your profile, change your password, or sign out of active browser sessions.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0C6460]">
+                  Open Account Security
+                  <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </span>
+              </Link>
+            </div>
+          </AdminSectionCard>
+
+          <AdminSectionCard
+            title={`Administrative Audit Logs (${formatNumber(audits.length)})`}
+            description="Filter security events, account governance changes, bulk actions, provider tests, and CMS updates."
+            icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            <AdminDataTable
+              caption="Administrative Audit Logs"
+              data={audits}
+              columns={auditColumns}
+              getRowId={(l) => l.id}
+              loading={loading}
+              enableSelection={false}
+              searchPlaceholder="Search action, entity, actor email, summary…"
+              searchAccessor={(l) =>
+                `${l.action} ${l.entity_type} ${l.actor_email ?? ''} ${l.summary ?? ''}`
+              }
+              filters={[
+                {
+                  key: 'category',
+                  label: 'Action Category',
+                  options: [
+                    { value: 'sign_in', label: 'Sign-In Events' },
+                    { value: 'password_changed', label: 'Password Changes & Resets' },
+                    { value: 'user_invited', label: 'User Invitations & Accounts' },
+                    { value: 'role_changed', label: 'Role & Permission Changes' },
+                    { value: 'bulk_action', label: 'Bulk Actions' },
+                    { value: 'cms', label: 'CMS & Site Settings' },
+                    { value: 'events', label: 'Events & Certificates' },
+                    { value: 'providers', label: 'Payment & Notification Providers' },
+                    { value: 'compliance', label: 'Compliance & Content' },
+                  ],
+                  predicate: (l, v) => classifyAuditAction(l).key === v,
+                },
+                {
+                  key: 'entity',
+                  label: 'Entity',
+                  options: Array.from(new Set(audits.map((a) => a.entity_type))).map((e) => ({
+                    value: e,
+                    label: e,
+                  })),
+                  predicate: (l, v) => l.entity_type === v,
+                },
+              ]}
+              dateAccessor={(l) => l.created_at}
+              dateFilterLabel="Date"
+              defaultSortKey="created_at"
+              defaultSortDir="desc"
+              csvFilename="tsl-audit-logs.csv"
+            />
+          </AdminSectionCard>
+        </div>
+      )}
+
+      {/* AUDIT METADATA DETAIL DIALOG */}
+      <AdminDialog
+        open={Boolean(inspectAudit)}
+        onClose={() => setInspectAudit(null)}
+        title={`Audit Event: ${inspectAudit?.action ?? ''}`}
+        description={inspectAudit ? formatDate(inspectAudit.created_at, true) : undefined}
+        size="md"
+        footer={
+          <button
+            type="button"
+            onClick={() => setInspectAudit(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+          >
+            Close
+          </button>
+        }
+      >
+        {inspectAudit && (
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">Actor</p>
+                <p className="font-semibold text-slate-900 mt-0.5">
+                  {inspectAudit.actor_email || 'System'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Entity
+                </p>
+                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
+                  {inspectAudit.entity_type}
+                  {inspectAudit.entity_id ? ` / ${inspectAudit.entity_id}` : ''}
+                </p>
+              </div>
+              <div className="sm:col-span-2">
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Summary
+                </p>
+                <p className="text-slate-800 mt-0.5">{inspectAudit.summary || '—'}</p>
+              </div>
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
+                Recorded Metadata
+              </p>
+              <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
+                {JSON.stringify(inspectAudit.metadata ?? {}, null, 2)}
+              </pre>
+            </div>
+          </div>
+        )}
+      </AdminDialog>
+
+      <ConfirmDialog
+        open={confirmMaintOpen}
+        onClose={() => setConfirmMaintOpen(false)}
+        onConfirm={commitMaintenanceSettings}
+        busy={savingMaint}
+        variant="warning"
+        title="Enable Live Maintenance Mode"
+        message="Activating Maintenance Mode immediately locks all public website routes behind the maintenance screen for every visitor. Admin Console access remains available. Proceed?"
+        confirmLabel="Enable Maintenance Mode"
+      />
+    </div>
+  );
+}

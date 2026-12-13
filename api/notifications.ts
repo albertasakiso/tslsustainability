@@ -1,0 +1,1851 @@
+import crypto from 'node:crypto';
+import net from 'node:net';
+import tls from 'node:tls';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { z } from 'zod';
+import type { Json } from '../src/lib/database.types';
+import { buildIcsCalendar } from './_lib/ics';
+import {
+  applyCors,
+  asStringRecord,
+  escapeHtml,
+  formatMoney,
+  getAdminSupabase,
+  getSiteUrl,
+  logAuditEvent,
+  MARKETING_ROLES,
+  parseBody,
+  sendJson,
+  verifyAdminRequest,
+} from './_lib/supabase';
+
+const sendConfirmationSchema = z
+  .object({
+    action: z.literal('send_confirmation'),
+    registration_id: z.string().uuid().optional(),
+    registration_code: z.string().trim().min(4).optional(),
+    channels: z.array(z.enum(['email', 'sms'])).optional(),
+  })
+  .refine((v) => Boolean(v.registration_id || v.registration_code), {
+    message: 'Provide either registration_id or registration_code.',
+  });
+
+const sendCalendarInviteSchema = z
+  .object({
+    action: z.literal('send_calendar_invite'),
+    registration_id: z.string().uuid().optional(),
+    registration_code: z.string().trim().min(4).optional(),
+    event_id: z.string().uuid().optional(),
+    event_slug: z.string().trim().min(2).optional(),
+    recipient_email: z.string().trim().email().optional(),
+    recipient_name: z.string().trim().max(160).optional(),
+  })
+  .refine(
+    (v) =>
+      Boolean(
+        v.registration_id ||
+          v.registration_code ||
+          ((v.event_id || v.event_slug) && v.recipient_email)
+      ),
+    {
+      message:
+        'Provide registration_id/registration_code, or event_id/event_slug together with recipient_email.',
+    }
+  );
+
+const testProviderSchema = z.object({
+  action: z.literal('test_provider'),
+  provider_key: z.string().trim().min(2),
+  test_recipient: z.string().trim().optional(),
+});
+
+const sendCampaignSchema = z.object({
+  action: z.literal('send_campaign'),
+  campaign_id: z.string().uuid(),
+  dry_run: z.boolean().optional(),
+});
+
+const saveProviderSchema = z.object({
+  action: z.literal('save_provider_config'),
+  provider_key: z.string().trim().min(2),
+  is_active: z.boolean().optional(),
+  is_default: z.boolean().optional(),
+  sender_name: z.string().trim().max(120).optional(),
+  sender_address_or_id: z.string().trim().max(160).optional(),
+  public_config: z.record(z.string(), z.unknown()).optional(),
+  secret_config: z.record(z.string(), z.string()).optional(),
+});
+
+const notificationRequestSchema = z.discriminatedUnion('action', [
+  sendConfirmationSchema,
+  sendCalendarInviteSchema,
+  testProviderSchema,
+  sendCampaignSchema,
+  saveProviderSchema,
+]);
+
+interface ProviderRecord {
+  id: string;
+  channel: 'email' | 'sms';
+  provider_key: string;
+  display_name: string;
+  is_active: boolean;
+  is_default: boolean;
+  public_config: Json;
+  secret_config: Json;
+  sender_name: string | null;
+  sender_address_or_id: string | null;
+}
+
+interface CalendarAttachment {
+  filename: string;
+  icsContent: string;
+}
+
+interface DispatchOutcome {
+  ok: boolean;
+  status: 'sent' | 'failed' | 'test';
+  providerKey: string;
+  transport?: string;
+  messageId?: string;
+  calendarAttached?: boolean;
+  error?: string;
+  notConfigured?: boolean;
+}
+
+function resolveNotifSecret(
+  providerKey: string,
+  sec: Record<string, string>,
+  field: string
+): string {
+  const dbVal = (sec[field] ?? '').trim();
+  if (dbVal) return dbVal;
+  const envMap: Record<string, string | undefined> = {
+    'brevo:api_key': process.env.BREVO_API_KEY,
+    'brevo:smtp_user': process.env.BREVO_SMTP_USER,
+    'brevo:smtp_pass': process.env.BREVO_SMTP_PASS,
+    'resend:api_key': process.env.RESEND_API_KEY,
+    'custom_smtp:username': process.env.SMTP_USER || process.env.BREVO_SMTP_USER,
+    'custom_smtp:password': process.env.SMTP_PASS || process.env.BREVO_SMTP_PASS,
+    'arkesel:api_key': process.env.ARKESEL_API_KEY,
+    'hubtel_sms:client_id': process.env.HUBTEL_SMS_CLIENT_ID,
+    'hubtel_sms:client_secret': process.env.HUBTEL_SMS_CLIENT_SECRET,
+    'mnotify:api_key': process.env.MNOTIFY_API_KEY,
+    'twilio:account_sid': process.env.TWILIO_ACCOUNT_SID,
+    'twilio:auth_token': process.env.TWILIO_AUTH_TOKEN,
+  };
+  return (envMap[`${providerKey}:${field}`] ?? '').trim();
+}
+
+function normalizePhone(raw: string, countryCode = '233'): string {
+  const cleaned = raw.replace(/[^\d+]/g, '');
+  if (!cleaned) return '';
+  if (cleaned.startsWith('+')) return cleaned.slice(1);
+  if (cleaned.startsWith('0') && cleaned.length === 10) {
+    return `${countryCode}${cleaned.slice(1)}`;
+  }
+  return cleaned;
+}
+
+function renderTemplate(template: string, vars: Record<string, string>): string {
+  return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key: string) => {
+    return vars[key] ?? '';
+  });
+}
+
+function wrapBase64(input: string): string {
+  const b64 = Buffer.from(input, 'utf8').toString('base64');
+  return b64.replace(/.{1,76}/g, '$&\r\n').trimEnd();
+}
+
+function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function encodeSubjectHeader(subject: string): string {
+  const clean = sanitizeHeaderValue(subject);
+  if (/^[\x20-\x7E]*$/.test(clean)) return clean;
+  return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
+}
+
+/**
+ * Builds an RFC 2045/2046 MIME email message supporting text/plain, text/html,
+ * and optional RFC 5545 text/calendar (METHOD:REQUEST) + .ics attachment so
+ * Gmail, Outlook, and Apple Mail sync events natively.
+ */
+function buildMimeMessage(options: {
+  from: string;
+  fromName: string;
+  replyTo?: string;
+  to: string;
+  toName?: string;
+  subject: string;
+  text: string;
+  html?: string;
+  messageId: string;
+  calendar?: CalendarAttachment;
+}): string {
+  const safeFromName = sanitizeHeaderValue(options.fromName).replace(/"/g, '');
+  const toHeader = options.toName
+    ? `"${sanitizeHeaderValue(options.toName).replace(/"/g, '')}" <${options.to}>`
+    : `<${options.to}>`;
+
+  const headers = [
+    `From: "${safeFromName}" <${options.from}>`,
+    `To: ${toHeader}`,
+    ...(options.replyTo ? [`Reply-To: <${sanitizeHeaderValue(options.replyTo)}>`] : []),
+    `Subject: ${encodeSubjectHeader(options.subject)}`,
+    `Message-ID: ${options.messageId}`,
+    `Date: ${new Date().toUTCString()}`,
+    'MIME-Version: 1.0',
+  ];
+
+  const altBoundary = `tsl_alt_${crypto.randomBytes(8).toString('hex')}`;
+  const htmlBody =
+    options.html ||
+    `<div style="font-family:Inter,Arial,sans-serif;line-height:1.6;color:#0f172a">${escapeHtml(options.text).replace(/\n/g, '<br/>')}</div>`;
+
+  const altParts: string[] = [
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrapBase64(options.text),
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrapBase64(htmlBody),
+  ];
+
+  if (options.calendar) {
+    // Inline text/calendar; method=REQUEST inside multipart/alternative enables native Gmail/Outlook RSVP bar
+    altParts.push(
+      `--${altBoundary}`,
+      'Content-Type: text/calendar; charset=UTF-8; method=REQUEST',
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64(options.calendar.icsContent)
+    );
+  }
+  altParts.push(`--${altBoundary}--`);
+
+  if (!options.calendar) {
+    return [
+      ...headers,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      '',
+      ...altParts,
+    ].join('\r\n');
+  }
+
+  const mixBoundary = `tsl_mix_${crypto.randomBytes(8).toString('hex')}`;
+  const filename = sanitizeHeaderValue(options.calendar.filename || 'tsl-event-invite.ics').replace(
+    /"/g,
+    ''
+  );
+
+  return [
+    ...headers,
+    `Content-Type: multipart/mixed; boundary="${mixBoundary}"`,
+    '',
+    `--${mixBoundary}`,
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    '',
+    ...altParts,
+    `--${mixBoundary}`,
+    `Content-Type: application/ics; name="${filename}"`,
+    `Content-Disposition: attachment; filename="${filename}"`,
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrapBase64(options.calendar.icsContent),
+    `--${mixBoundary}--`,
+  ].join('\r\n');
+}
+
+/**
+ * Production zero-dependency SMTP client over Node `net`/`tls` supporting:
+ * - Implicit TLS (port 465) and explicit STARTTLS (port 587, e.g. smtp-relay.brevo.com)
+ * - AUTH PLAIN and AUTH LOGIN negotiation
+ * - Full MIME multipart/mixed + multipart/alternative + RFC 5545 calendar invite dispatch
+ * - Non-intrusive handshake/AUTH verification (`verifyOnly: true`)
+ */
+async function executeSmtpOnce(options: {
+  host: string;
+  port: number;
+  secure: boolean;
+  username: string;
+  password: string;
+  from: string;
+  fromName: string;
+  replyTo?: string;
+  to?: string;
+  toName?: string;
+  subject?: string;
+  text?: string;
+  html?: string;
+  calendar?: CalendarAttachment;
+  verifyOnly?: boolean;
+}): Promise<{ ok: boolean; message: string; messageId?: string; retryable?: boolean }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: {
+      ok: boolean;
+      message: string;
+      messageId?: string;
+      retryable?: boolean;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
+    let step = 'connect';
+    let socket: net.Socket | tls.TLSSocket = options.secure
+      ? tls.connect({
+          socket: net.connect({ host: options.host, port: options.port, family: 4 }),
+          servername: options.host,
+        })
+      : net.connect({ host: options.host, port: options.port, family: 4 });
+
+    const timeout = setTimeout(() => {
+      finish({
+        ok: false,
+        retryable: step === 'connect' || step === 'greeting',
+        message: `SMTP timed out at step "${step}" (${options.host}:${options.port}).`,
+      });
+    }, 8000);
+
+    const readResponse = (): Promise<{ code: number; text: string }> =>
+      new Promise((resResp, rejResp) => {
+        let buf = '';
+        const cleanup = () => {
+          socket.off('data', onData);
+          socket.off('error', onErr);
+          socket.off('end', onEnd);
+          socket.off('close', onClose);
+        };
+        const onData = (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          if (!buf.endsWith('\n')) return;
+          const lines = buf.split(/\r?\n/).filter(Boolean);
+          const last = lines[lines.length - 1] ?? '';
+          if (/^\d{3}\s/.test(last)) {
+            cleanup();
+            resResp({ code: Number(last.slice(0, 3)), text: buf.trim() });
+          }
+        };
+        const onErr = (err: Error) => {
+          cleanup();
+          rejResp(err);
+        };
+        const onEnd = () => {
+          cleanup();
+          if (buf.trim()) {
+            const lines = buf.split(/\r?\n/).filter(Boolean);
+            const last = lines[lines.length - 1] ?? '';
+            if (/^\d{3}/.test(last)) {
+              resResp({ code: Number(last.slice(0, 3)), text: buf.trim() });
+              return;
+            }
+          }
+          rejResp(new Error(`SMTP server ended stream at step "${step}".`));
+        };
+        const onClose = () => {
+          cleanup();
+          rejResp(new Error(`SMTP server closed connection at step "${step}".`));
+        };
+        socket.on('data', onData);
+        socket.once('error', onErr);
+        socket.once('end', onEnd);
+        socket.once('close', onClose);
+      });
+
+    const sendCmd = async (cmd: string): Promise<{ code: number; text: string }> => {
+      const p = readResponse();
+      socket.write(`${cmd}\r\n`);
+      return p;
+    };
+
+    (async () => {
+      try {
+        step = 'greeting';
+        const greet = await readResponse();
+        if (greet.code >= 400) throw new Error(`SMTP greeting error: ${greet.text}`);
+
+        step = 'ehlo';
+        let ehlo = await sendCmd('EHLO tslsustainability.com');
+        if (ehlo.code >= 400) throw new Error(`SMTP EHLO error: ${ehlo.text}`);
+
+        if (!options.secure && /STARTTLS/i.test(ehlo.text)) {
+          step = 'starttls';
+          const stls = await sendCmd('STARTTLS');
+          if (stls.code !== 220) throw new Error(`STARTTLS failed: ${stls.text}`);
+          step = 'tls_handshake';
+          socket.pause();
+          const upgraded = tls.connect({
+            socket,
+            servername: options.host,
+          });
+          await new Promise<void>((resTls, rejTls) => {
+            upgraded.once('secureConnect', () => resTls());
+            upgraded.once('error', (err) => rejTls(err));
+          });
+          socket = upgraded;
+          step = 'post_tls_ehlo';
+          ehlo = await sendCmd('EHLO tslsustainability.com');
+          if (ehlo.code >= 400) throw new Error(`Post-TLS EHLO error: ${ehlo.text}`);
+        }
+
+        if (options.username && options.password) {
+          step = 'auth';
+          let authenticated = false;
+          if (/AUTH\b[^\r\n]*\bPLAIN\b/i.test(ehlo.text)) {
+            const plainToken = Buffer.from(
+              `\0${options.username}\0${options.password}`,
+              'utf8'
+            ).toString('base64');
+            const plainResp = await sendCmd(`AUTH PLAIN ${plainToken}`);
+            if (plainResp.code === 235) {
+              authenticated = true;
+            }
+          }
+
+          if (!authenticated) {
+            const authStart = await sendCmd('AUTH LOGIN');
+            if (authStart.code !== 334) {
+              throw new Error(`SMTP AUTH rejected: ${authStart.text}`);
+            }
+            const userResp = await sendCmd(
+              Buffer.from(options.username, 'utf8').toString('base64')
+            );
+            if (userResp.code !== 334) {
+              throw new Error(`SMTP username rejected: ${userResp.text}`);
+            }
+            const passResp = await sendCmd(
+              Buffer.from(options.password, 'utf8').toString('base64')
+            );
+            if (passResp.code !== 235) {
+              throw new Error(`SMTP authentication failed: ${passResp.text}`);
+            }
+          }
+        }
+
+        if (options.verifyOnly || !options.to) {
+          step = 'quit';
+          try {
+            socket.write('QUIT\r\n');
+          } catch {
+            // ignore
+          }
+          finish({
+            ok: true,
+            message: `SMTP STARTTLS & AUTH verified cleanly (${options.host}:${options.port}).`,
+          });
+          return;
+        }
+
+        const msgId = `<tsl-${Date.now()}-${crypto.randomBytes(4).toString('hex')}@tslsustainability.com>`;
+        step = 'mail_from';
+        const mailFrom = await sendCmd(`MAIL FROM:<${options.from}>`);
+        if (mailFrom.code >= 400) throw new Error(`MAIL FROM rejected: ${mailFrom.text}`);
+        step = 'rcpt_to';
+        const rcpt = await sendCmd(`RCPT TO:<${options.to}>`);
+        if (rcpt.code >= 400) throw new Error(`RCPT TO rejected: ${rcpt.text}`);
+        step = 'data_init';
+        const dataInit = await sendCmd('DATA');
+        if (dataInit.code !== 354) throw new Error(`DATA rejected: ${dataInit.text}`);
+
+        const mimeMessage = buildMimeMessage({
+          from: options.from,
+          fromName: options.fromName,
+          replyTo: options.replyTo,
+          to: options.to,
+          toName: options.toName,
+          subject: options.subject || 'TSL Sustainability Notification',
+          text: options.text || '',
+          html: options.html,
+          messageId: msgId,
+          calendar: options.calendar,
+        });
+
+        // Dot-stuff lines beginning with '.' per RFC 5321 §4.5.2
+        step = 'data_send';
+        const stuffed = mimeMessage.replace(/^\./gm, '..');
+        const sentResp = readResponse();
+        socket.write(`${stuffed}\r\n.\r\n`);
+        const sent = await sentResp;
+        if (sent.code >= 400) throw new Error(`SMTP DATA send failed: ${sent.text}`);
+
+        try {
+          socket.write('QUIT\r\n');
+        } catch {
+          // ignore
+        }
+        finish({ ok: true, message: 'Email delivered via SMTP.', messageId: msgId });
+      } catch (err) {
+        finish({
+          ok: false,
+          retryable: step === 'connect' || step === 'greeting',
+          message: err instanceof Error ? err.message : 'SMTP error.',
+        });
+      }
+    })();
+  });
+}
+
+async function executeSmtp(
+  options: Parameters<typeof executeSmtpOnce>[0]
+): Promise<{ ok: boolean; message: string; messageId?: string }> {
+  const first = await executeSmtpOnce(options);
+  if (first.ok || !first.retryable) {
+    return { ok: first.ok, message: first.message, messageId: first.messageId };
+  }
+  const second = await executeSmtpOnce(options);
+  return { ok: second.ok, message: second.message, messageId: second.messageId };
+}
+
+async function dispatchEmail(
+  provider: ProviderRecord,
+  params: {
+    to: string;
+    toName?: string;
+    subject: string;
+    html: string;
+    text: string;
+    calendar?: CalendarAttachment;
+  }
+): Promise<DispatchOutcome> {
+  const pub = asStringRecord(provider.public_config);
+  const sec = asStringRecord(provider.secret_config);
+  const senderName =
+    provider.sender_name ||
+    process.env.BREVO_SENDER_NAME ||
+    process.env.EMAIL_FROM_NAME ||
+    'TSL Sustainability & TSL Academy';
+  const senderEmail =
+    provider.sender_address_or_id ||
+    process.env.BREVO_SENDER_EMAIL ||
+    process.env.EMAIL_FROM_ADDRESS ||
+    'info@tslsustainability.com';
+
+  if (provider.provider_key === 'brevo') {
+    const apiKey = resolveNotifSecret('brevo', sec, 'api_key');
+    const smtpHost = (pub.smtp_host || process.env.BREVO_SMTP_HOST || 'smtp-relay.brevo.com').trim();
+    const smtpPort = Number(pub.smtp_port || process.env.BREVO_SMTP_PORT || 587);
+    const smtpUser = resolveNotifSecret('brevo', sec, 'smtp_user');
+    const smtpPass = resolveNotifSecret('brevo', sec, 'smtp_pass');
+
+    // Prefer Brevo REST API when api_key is configured; seamlessly fall back to Brevo SMTP Relay (STARTTLS)
+    if (apiKey) {
+      const baseUrl = (pub.api_base_url || 'https://api.brevo.com/v3').replace(/\/+$/, '');
+      const resp = await fetch(`${baseUrl}/smtp/email`, {
+        method: 'POST',
+        headers: {
+          'api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: senderName, email: senderEmail },
+          to: [{ email: params.to, ...(params.toName ? { name: params.toName } : {}) }],
+          ...(pub.reply_to ? { replyTo: { email: pub.reply_to } } : {}),
+          subject: params.subject,
+          htmlContent: params.html,
+          textContent: params.text,
+          ...(params.calendar
+            ? {
+                attachment: [
+                  {
+                    name: params.calendar.filename,
+                    content: Buffer.from(params.calendar.icsContent, 'utf8').toString('base64'),
+                  },
+                ],
+              }
+            : {}),
+        }),
+      });
+
+      const data = (await resp.json().catch(() => ({}))) as {
+        messageId?: string;
+        message?: string;
+      };
+
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: 'failed',
+          providerKey: 'brevo',
+          transport: 'rest_api',
+          error: data.message || `Brevo HTTP ${resp.status}`,
+        };
+      }
+
+      return {
+        ok: true,
+        status: 'sent',
+        providerKey: 'brevo',
+        transport: 'rest_api',
+        messageId: data.messageId,
+        calendarAttached: Boolean(params.calendar),
+      };
+    }
+
+    if (smtpUser && smtpPass) {
+      const result = await executeSmtp({
+        host: smtpHost,
+        port: smtpPort,
+        secure: pub.smtp_secure === 'true' || smtpPort === 465,
+        username: smtpUser,
+        password: smtpPass,
+        from: senderEmail,
+        fromName: senderName,
+        replyTo: pub.reply_to || senderEmail,
+        to: params.to,
+        toName: params.toName,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+        calendar: params.calendar,
+      });
+
+      return {
+        ok: result.ok,
+        status: result.ok ? 'sent' : 'failed',
+        providerKey: 'brevo',
+        transport: 'smtp_relay',
+        messageId: result.messageId,
+        calendarAttached: Boolean(params.calendar && result.ok),
+        error: result.ok ? undefined : result.message,
+      };
+    }
+
+    return {
+      ok: false,
+      status: 'failed',
+      providerKey: 'brevo',
+      notConfigured: true,
+      error: 'Configure either Brevo api_key or Brevo SMTP relay credentials (smtp_user & smtp_pass).',
+    };
+  }
+
+  if (provider.provider_key === 'resend') {
+    const apiKey = resolveNotifSecret('resend', sec, 'api_key');
+    if (!apiKey) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'resend',
+        notConfigured: true,
+        error: 'Resend api_key is not configured.',
+      };
+    }
+
+    const baseUrl = (pub.api_base_url || 'https://api.resend.com').replace(/\/+$/, '');
+    const resp = await fetch(`${baseUrl}/emails`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: `${senderName} <${senderEmail}>`,
+        to: [params.to],
+        ...(pub.reply_to ? { reply_to: pub.reply_to } : {}),
+        subject: params.subject,
+        html: params.html,
+        text: params.text,
+        ...(params.calendar
+          ? {
+              attachments: [
+                {
+                  filename: params.calendar.filename,
+                  content: Buffer.from(params.calendar.icsContent, 'utf8').toString('base64'),
+                },
+              ],
+            }
+          : {}),
+      }),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      id?: string;
+      message?: string;
+    };
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'resend',
+        transport: 'rest_api',
+        error: data.message || `Resend HTTP ${resp.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'sent',
+      providerKey: 'resend',
+      transport: 'rest_api',
+      messageId: data.id,
+      calendarAttached: Boolean(params.calendar),
+    };
+  }
+
+  if (provider.provider_key === 'custom_smtp') {
+    const host = (pub.host || process.env.SMTP_HOST || process.env.BREVO_SMTP_HOST || '').trim();
+    const port = Number(pub.port || process.env.SMTP_PORT || process.env.BREVO_SMTP_PORT || 587);
+    const secure = pub.secure === 'true' || port === 465;
+    const username = resolveNotifSecret('custom_smtp', sec, 'username');
+    const password = resolveNotifSecret('custom_smtp', sec, 'password');
+
+    if (!host || !username || !password) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'custom_smtp',
+        notConfigured: true,
+        error: 'Custom SMTP host, username, and password must be configured.',
+      };
+    }
+
+    const result = await executeSmtp({
+      host,
+      port,
+      secure,
+      username,
+      password,
+      from: senderEmail,
+      fromName: senderName,
+      replyTo: pub.reply_to || senderEmail,
+      to: params.to,
+      toName: params.toName,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+      calendar: params.calendar,
+    });
+
+    return {
+      ok: result.ok,
+      status: result.ok ? 'sent' : 'failed',
+      providerKey: 'custom_smtp',
+      transport: 'smtp',
+      messageId: result.messageId,
+      calendarAttached: Boolean(params.calendar && result.ok),
+      error: result.ok ? undefined : result.message,
+    };
+  }
+
+  return {
+    ok: false,
+    status: 'failed',
+    providerKey: provider.provider_key,
+    error: `Unsupported email provider: ${provider.provider_key}`,
+  };
+}
+
+async function dispatchSms(
+  provider: ProviderRecord,
+  params: { to: string; message: string }
+): Promise<DispatchOutcome> {
+  const pub = asStringRecord(provider.public_config);
+  const sec = asStringRecord(provider.secret_config);
+  const senderId =
+    provider.sender_address_or_id ||
+    process.env.SMS_DEFAULT_SENDER_ID ||
+    'TSLAcademy';
+  const countryCode = pub.country_code || '233';
+  const normalizedPhone = normalizePhone(params.to, countryCode);
+
+  if (!normalizedPhone) {
+    return {
+      ok: false,
+      status: 'failed',
+      providerKey: provider.provider_key,
+      error: 'Invalid recipient phone number.',
+    };
+  }
+
+  if (provider.provider_key === 'arkesel') {
+    const apiKey = resolveNotifSecret('arkesel', sec, 'api_key');
+    if (!apiKey) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'arkesel',
+        notConfigured: true,
+        error: 'Arkesel api_key is not configured.',
+      };
+    }
+
+    const endpoint = pub.api_base_url || 'https://sms.arkesel.com/api/v2/sms/send';
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'api-key': apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender: senderId,
+        message: params.message,
+        recipients: [normalizedPhone],
+        ...(pub.sandbox === 'true' ? { sandbox: true } : {}),
+      }),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      status?: string;
+      message?: string;
+      data?: { id?: string }[];
+    };
+
+    if (!resp.ok || data.status === 'error') {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'arkesel',
+        error: data.message || `Arkesel HTTP ${resp.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'sent',
+      providerKey: 'arkesel',
+      messageId: data.data?.[0]?.id,
+    };
+  }
+
+  if (provider.provider_key === 'hubtel_sms') {
+    const clientId = resolveNotifSecret('hubtel_sms', sec, 'client_id');
+    const clientSecret = resolveNotifSecret('hubtel_sms', sec, 'client_secret');
+    if (!clientId || !clientSecret) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'hubtel_sms',
+        notConfigured: true,
+        error: 'Hubtel SMS client_id and client_secret are not configured.',
+      };
+    }
+
+    const endpoint = pub.api_base_url || 'https://smsc.hubtel.com/v1/messages/send';
+    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        From: senderId,
+        To: normalizedPhone,
+        Content: params.message,
+      }),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      messageId?: string;
+      statusDescription?: string;
+    };
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'hubtel_sms',
+        error: data.statusDescription || `Hubtel SMS HTTP ${resp.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'sent',
+      providerKey: 'hubtel_sms',
+      messageId: data.messageId,
+    };
+  }
+
+  if (provider.provider_key === 'mnotify') {
+    const apiKey = resolveNotifSecret('mnotify', sec, 'api_key');
+    if (!apiKey) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'mnotify',
+        notConfigured: true,
+        error: 'mNotify api_key is not configured.',
+      };
+    }
+
+    const base = pub.api_base_url || 'https://api.mnotify.com/api/sms/quick';
+    const resp = await fetch(`${base}?key=${encodeURIComponent(apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: [normalizedPhone],
+        sender: senderId,
+        message: params.message,
+      }),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      status?: string;
+      message?: string;
+      summary?: { _id?: string };
+    };
+
+    if (!resp.ok || data.status !== 'success') {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'mnotify',
+        error: data.message || `mNotify HTTP ${resp.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'sent',
+      providerKey: 'mnotify',
+      messageId: data.summary?._id,
+    };
+  }
+
+  if (provider.provider_key === 'twilio') {
+    const sid = resolveNotifSecret('twilio', sec, 'account_sid');
+    const token = resolveNotifSecret('twilio', sec, 'auth_token');
+    const fromNumber = provider.sender_address_or_id || process.env.TWILIO_FROM_NUMBER || '';
+    if (!sid || !token || (!fromNumber && !pub.messaging_service_sid)) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'twilio',
+        notConfigured: true,
+        error: 'Twilio account_sid, auth_token, and From number / MessagingServiceSid are required.',
+      };
+    }
+
+    const base = (pub.api_base_url || 'https://api.twilio.com/2010-04-01').replace(/\/+$/, '');
+    const form = new URLSearchParams();
+    form.set('To', `+${normalizedPhone}`);
+    form.set('Body', params.message);
+    if (pub.messaging_service_sid) {
+      form.set('MessagingServiceSid', pub.messaging_service_sid);
+    } else {
+      form.set('From', fromNumber);
+    }
+
+    const resp = await fetch(`${base}/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${sid}:${token}`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      sid?: string;
+      message?: string;
+    };
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: 'failed',
+        providerKey: 'twilio',
+        error: data.message || `Twilio HTTP ${resp.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'sent',
+      providerKey: 'twilio',
+      messageId: data.sid,
+    };
+  }
+
+  return {
+    ok: false,
+    status: 'failed',
+    providerKey: provider.provider_key,
+    error: `Unsupported SMS provider: ${provider.provider_key}`,
+  };
+}
+
+async function getDefaultProvider(
+  channel: 'email' | 'sms'
+): Promise<ProviderRecord | null> {
+  const supabase = getAdminSupabase();
+  const { data } = await supabase
+    .from('notification_providers')
+    .select('*')
+    .eq('channel', channel)
+    .eq('is_active', true)
+    .order('is_default', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  return (data as ProviderRecord | null) ?? null;
+}
+
+function buildRegistrationCalendarInvite(params: {
+  siteUrl: string;
+  event: {
+    slug: string;
+    title: string;
+    start_date: string;
+    end_date: string;
+    timezone?: string | null;
+    location_name?: string | null;
+    location_address?: string | null;
+    virtual_meeting_url?: string | null;
+    delivery_mode?: string | null;
+    contact_email?: string | null;
+  };
+  registrationCode?: string;
+  invoiceNumber?: string | null;
+  recipientEmail: string;
+  recipientName: string;
+}): CalendarAttachment {
+  const eventUrl = `${params.siteUrl}/events/${params.event.slug}`;
+  const locationParts = [params.event.location_name, params.event.location_address].filter(Boolean);
+  const location =
+    locationParts.length > 0
+      ? locationParts.join(', ')
+      : params.event.delivery_mode === 'virtual'
+        ? params.event.virtual_meeting_url || 'Online (Virtual Workshop)'
+        : 'Accra, Ghana';
+
+  const descLines = [
+    `Event: ${params.event.title}`,
+    ...(params.registrationCode ? [`Registration Code: ${params.registrationCode}`] : []),
+    ...(params.invoiceNumber ? [`Invoice Number: ${params.invoiceNumber}`] : []),
+    `Event Page: ${eventUrl}`,
+    `Certificate Verification Portal: ${params.siteUrl}/verify`,
+  ];
+
+  const icsContent = buildIcsCalendar({
+    method: 'REQUEST',
+    calendarName: params.event.title,
+    timezone: params.event.timezone || 'Africa/Accra',
+    events: [
+      {
+        uid: params.registrationCode
+          ? `${params.registrationCode.toLowerCase()}@tslsustainability.com`
+          : `invite-${params.event.slug}-${crypto.randomBytes(4).toString('hex')}@tslsustainability.com`,
+        title: params.event.title,
+        description: descLines.join('\n'),
+        location,
+        url: eventUrl,
+        startDate: params.event.start_date,
+        endDate: params.event.end_date,
+        organizerName: 'TSL Sustainability & TSL Academy',
+        organizerEmail:
+          params.event.contact_email ||
+          process.env.BREVO_SENDER_EMAIL ||
+          'info@tslsustainability.com',
+        attendees: [{ name: params.recipientName, email: params.recipientEmail }],
+      },
+    ],
+  });
+
+  return {
+    filename: 'tsl-event-invite.ics',
+    icsContent,
+  };
+}
+
+async function handleSendConfirmation(
+  payload: z.infer<typeof sendConfirmationSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const supabase = getAdminSupabase();
+  const siteUrl = getSiteUrl();
+
+  let query = supabase
+    .from('event_registrations')
+    .select(
+      '*, events(title, slug, start_date, end_date, timezone, delivery_mode, location_name, location_address, virtual_meeting_url, contact_email)'
+    )
+    .limit(1);
+
+  query = payload.registration_id
+    ? query.eq('id', payload.registration_id)
+    : query.eq('registration_code', payload.registration_code!);
+
+  const { data: reg, error } = await query.maybeSingle();
+  if (error || !reg) {
+    sendJson(res, 404, { ok: false, error: 'Event registration not found.' });
+    return;
+  }
+
+  const { data: attendees } = await supabase
+    .from('registration_attendees')
+    .select('full_name, email, ticket_qr_code')
+    .eq('registration_id', reg.id);
+
+  const eventInfo = Array.isArray(reg.events) ? reg.events[0] : reg.events;
+  const eventTitle = eventInfo?.title || 'TSL Academy Event';
+  const amountText = formatMoney(reg.total_amount, reg.currency);
+  const channels = payload.channels ?? ['email', 'sms'];
+
+  const results: Record<string, DispatchOutcome | { skipped: true; reason: string }> = {};
+
+  if (channels.includes('email') && reg.primary_contact_email) {
+    const emailProvider = await getDefaultProvider('email');
+    if (!emailProvider) {
+      results.email = { skipped: true, reason: 'No active email provider configured.' };
+    } else {
+      const attendeeListText = (attendees ?? [])
+        .map((a) => `- ${a.full_name} (QR Ticket: ${a.ticket_qr_code})`)
+        .join('\n');
+      const attendeeListHtml = (attendees ?? [])
+        .map(
+          (a) =>
+            `<li><strong>${escapeHtml(a.full_name)}</strong> — QR Ticket Code: <code>${escapeHtml(a.ticket_qr_code)}</code></li>`
+        )
+        .join('');
+
+      const calendar =
+        eventInfo?.start_date && eventInfo?.end_date && eventInfo?.slug
+          ? buildRegistrationCalendarInvite({
+              siteUrl,
+              event: eventInfo,
+              registrationCode: reg.registration_code,
+              invoiceNumber: reg.invoice_number,
+              recipientEmail: reg.primary_contact_email,
+              recipientName: reg.primary_contact_name,
+            })
+          : undefined;
+
+      const calendarDownloadUrl = `${siteUrl}/api/calendar?registration=${encodeURIComponent(reg.registration_code)}`;
+      const subject = `Registration Confirmation & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
+      const text = [
+        `Hello ${reg.primary_contact_name},`,
+        '',
+        `Thank you for registering for ${eventTitle} with TSL Academy.`,
+        `Registration Code: ${reg.registration_code}`,
+        `Invoice Number: ${reg.invoice_number || 'Pending'}`,
+        `Delegates: ${reg.participant_count}`,
+        `Total Amount: ${amountText} (${reg.payment_status})`,
+        eventInfo?.location_name ? `Venue: ${eventInfo.location_name}` : '',
+        '',
+        'A calendar invite (.ics) is attached to this email so you can add this session directly to Google Calendar, Outlook, or Apple Calendar.',
+        `Direct calendar download: ${calendarDownloadUrl}`,
+        '',
+        'Delegate Ticket Codes:',
+        attendeeListText,
+        '',
+        `View event details: ${siteUrl}/events/${eventInfo?.slug || ''}`,
+        'Warm regards,',
+        'TSL Sustainability & TSL Academy',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const html = `
+        <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
+          <div style="background:#0C6460;color:#ffffff;padding:24px;border-radius:8px 8px 0 0">
+            <h1 style="margin:0;font-size:20px">TSL Sustainability &amp; TSL Academy</h1>
+            <p style="margin:6px 0 0;color:#d1fae5">Registration Confirmation &amp; Calendar Invite</p>
+          </div>
+          <div style="border:1px solid #dde5e1;border-top:0;padding:24px;border-radius:0 0 8px 8px">
+            <p>Hello <strong>${escapeHtml(reg.primary_contact_name)}</strong>,</p>
+            <p>Your registration for <strong>${escapeHtml(eventTitle)}</strong> has been recorded. An RFC 5545 calendar invite (<code>tsl-event-invite.ics</code>) is attached to sync directly with your calendar.</p>
+            <table style="width:100%;border-collapse:collapse;margin:16px 0">
+              <tr><td style="padding:6px 0;color:#475569">Registration Code</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.registration_code)}</td></tr>
+              <tr><td style="padding:6px 0;color:#475569">Invoice Number</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.invoice_number || 'N/A')}</td></tr>
+              <tr><td style="padding:6px 0;color:#475569">Delegates</td><td style="padding:6px 0">${reg.participant_count}</td></tr>
+              <tr><td style="padding:6px 0;color:#475569">Amount &amp; Status</td><td style="padding:6px 0">${escapeHtml(amountText)} (${escapeHtml(reg.payment_status)})</td></tr>
+            </table>
+            ${attendeeListHtml ? `<h2 style="font-size:15px;margin-top:20px">Delegate QR Ticket Codes</h2><ul>${attendeeListHtml}</ul>` : ''}
+            <p style="margin-top:20px">
+              <a href="${escapeHtml(siteUrl)}/events/${escapeHtml(eventInfo?.slug || '')}" style="background:#0C6460;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;margin-right:8px">View Event &amp; Tickets</a>
+              <a href="${escapeHtml(calendarDownloadUrl)}" style="background:#f3f6f4;color:#0f172a;border:1px solid #cbd5e1;padding:10px 16px;border-radius:6px;text-decoration:none;display:inline-block">Download .ics Invite</a>
+            </p>
+          </div>
+        </div>`;
+
+      results.email = await dispatchEmail(emailProvider, {
+        to: reg.primary_contact_email,
+        toName: reg.primary_contact_name,
+        subject,
+        html,
+        text,
+        calendar,
+      });
+    }
+  }
+
+  if (channels.includes('sms') && reg.primary_contact_phone) {
+    if (!reg.sms_opt_in) {
+      results.sms = { skipped: true, reason: 'Registrant opted out of SMS notifications.' };
+    } else {
+      const smsProvider = await getDefaultProvider('sms');
+      if (!smsProvider) {
+        results.sms = { skipped: true, reason: 'No active SMS provider configured.' };
+      } else {
+        const smsText = `TSL Academy: Confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}, status: ${reg.payment_status}). Invoice: ${reg.invoice_number || 'N/A'}.`;
+        results.sms = await dispatchSms(smsProvider, {
+          to: reg.primary_contact_phone,
+          message: smsText,
+        });
+      }
+    }
+  }
+
+  sendJson(res, 200, {
+    ok: true,
+    registration_code: reg.registration_code,
+    calendar_url: `${siteUrl}/api/calendar?registration=${encodeURIComponent(reg.registration_code)}`,
+    deliveries: results,
+  });
+}
+
+async function handleSendCalendarInvite(
+  req: VercelRequest,
+  payload: z.infer<typeof sendCalendarInviteSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, MARKETING_ROLES);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  // Delegate to confirmation flow when registration_id/code is specified
+  if (payload.registration_id || payload.registration_code) {
+    await handleSendConfirmation(
+      {
+        action: 'send_confirmation',
+        registration_id: payload.registration_id,
+        registration_code: payload.registration_code,
+        channels: ['email'],
+      },
+      res
+    );
+    await logAuditEvent({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: 'calendar_invite.resend',
+      entityType: 'event_registrations',
+      entityId: payload.registration_id ?? payload.registration_code ?? null,
+      summary: `Resent registration confirmation & .ics calendar invite`,
+    });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const siteUrl = getSiteUrl();
+
+  let evQuery = supabase.from('events').select('*').limit(1);
+  evQuery = payload.event_id
+    ? evQuery.eq('id', payload.event_id)
+    : evQuery.eq('slug', payload.event_slug!);
+
+  const { data: ev, error } = await evQuery.maybeSingle();
+  if (error || !ev) {
+    sendJson(res, 404, { ok: false, error: 'Event not found.' });
+    return;
+  }
+
+  const emailProvider = await getDefaultProvider('email');
+  if (!emailProvider) {
+    sendJson(res, 400, { ok: false, error: 'No active email provider configured.' });
+    return;
+  }
+
+  const recipientEmail = payload.recipient_email!;
+  const recipientName = payload.recipient_name || recipientEmail.split('@')[0];
+  const calendar = buildRegistrationCalendarInvite({
+    siteUrl,
+    event: ev,
+    recipientEmail,
+    recipientName,
+  });
+
+  const outcome = await dispatchEmail(emailProvider, {
+    to: recipientEmail,
+    toName: recipientName,
+    subject: `Calendar Invite: ${ev.title} — TSL Sustainability Academy`,
+    text: `Hello ${recipientName},\n\nAttached is your calendar invitation for ${ev.title}.\nDates: ${ev.start_date} to ${ev.end_date}\nDetails: ${siteUrl}/events/${ev.slug}\n\nWarm regards,\nTSL Sustainability & TSL Academy`,
+    html: `<p>Hello <strong>${escapeHtml(recipientName)}</strong>,</p><p>Attached is your calendar invitation for <strong>${escapeHtml(ev.title)}</strong>.</p><p><a href="${escapeHtml(siteUrl)}/events/${escapeHtml(ev.slug)}">View Event Details</a></p>`,
+    calendar,
+  });
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'calendar_invite.send',
+    entityType: 'events',
+    entityId: ev.id,
+    summary: `Sent .ics calendar invite for "${ev.title}" to ${recipientEmail} (${outcome.status})`,
+    metadata: { recipient_email: recipientEmail, provider_key: outcome.providerKey },
+  });
+
+  sendJson(res, outcome.ok ? 200 : 502, {
+    ok: outcome.ok,
+    event_slug: ev.slug,
+    recipient: recipientEmail,
+    delivery: outcome,
+  });
+}
+
+async function handleTestProvider(
+  req: VercelRequest,
+  payload: z.infer<typeof testProviderSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, MARKETING_ROLES);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: row, error } = await supabase
+    .from('notification_providers')
+    .select('*')
+    .eq('provider_key', payload.provider_key)
+    .maybeSingle();
+
+  if (error || !row) {
+    sendJson(res, 404, { ok: false, error: 'Notification provider not found.' });
+    return;
+  }
+
+  const provider = row as ProviderRecord;
+  const pub = asStringRecord(provider.public_config);
+  const sec = asStringRecord(provider.secret_config);
+  let testStatus: 'passed' | 'not_configured' | 'failed' = 'not_configured';
+  let testMessage = '';
+
+  try {
+    if (provider.channel === 'email') {
+      if (payload.test_recipient) {
+        const sent = await dispatchEmail(provider, {
+          to: payload.test_recipient,
+          subject: `TSL Sustainability Test Notification (${provider.display_name})`,
+          html: `<p>This is a live configuration test from <strong>TSL Sustainability Admin Portal</strong> using <strong>${escapeHtml(provider.display_name)}</strong> at ${escapeHtml(new Date().toISOString())}.</p>`,
+          text: `Live configuration test from TSL Sustainability Admin Portal via ${provider.display_name}.`,
+        });
+        testStatus = sent.ok ? 'passed' : sent.notConfigured ? 'not_configured' : 'failed';
+        testMessage = sent.ok
+          ? `Test email dispatched to ${payload.test_recipient} via ${sent.transport || provider.provider_key}${sent.messageId ? ` (ID: ${sent.messageId})` : ''}.`
+          : sent.error || 'Email test dispatch failed.';
+      } else if (provider.provider_key === 'brevo') {
+        const apiKey = resolveNotifSecret('brevo', sec, 'api_key');
+        const smtpHost = (pub.smtp_host || process.env.BREVO_SMTP_HOST || 'smtp-relay.brevo.com').trim();
+        const smtpPort = Number(pub.smtp_port || process.env.BREVO_SMTP_PORT || 587);
+        const smtpUser = resolveNotifSecret('brevo', sec, 'smtp_user');
+        const smtpPass = resolveNotifSecret('brevo', sec, 'smtp_pass');
+
+        if (apiKey) {
+          const base = (pub.api_base_url || 'https://api.brevo.com/v3').replace(/\/+$/, '');
+          const resp = await fetch(`${base}/account`, { headers: { 'api-key': apiKey } });
+          if (resp.ok) {
+            testStatus = 'passed';
+            testMessage = 'Brevo REST API key verified against /v3/account.';
+          } else {
+            testStatus = 'failed';
+            testMessage = `Brevo REST API rejected key (HTTP ${resp.status}).`;
+          }
+        } else if (smtpUser && smtpPass) {
+          const check = await executeSmtp({
+            host: smtpHost,
+            port: smtpPort,
+            secure: pub.smtp_secure === 'true' || smtpPort === 465,
+            username: smtpUser,
+            password: smtpPass,
+            from:
+              provider.sender_address_or_id ||
+              process.env.BREVO_SENDER_EMAIL ||
+              'info@tslsustainability.com',
+            fromName: provider.sender_name || 'TSL Sustainability & TSL Academy',
+            verifyOnly: true,
+          });
+          testStatus = check.ok ? 'passed' : 'failed';
+          testMessage = check.ok
+            ? `Brevo SMTP Relay authenticated cleanly (${smtpHost}:${smtpPort} STARTTLS).`
+            : check.message;
+        } else {
+          testStatus = 'not_configured';
+          testMessage = 'Brevo requires either api_key or SMTP relay credentials (smtp_user & smtp_pass).';
+        }
+      } else if (provider.provider_key === 'resend') {
+        const apiKey = resolveNotifSecret('resend', sec, 'api_key');
+        if (!apiKey) {
+          testStatus = 'not_configured';
+          testMessage = 'Resend api_key is not configured yet.';
+        } else {
+          const base = (pub.api_base_url || 'https://api.resend.com').replace(/\/+$/, '');
+          const resp = await fetch(`${base}/domains`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          });
+          if (resp.ok) {
+            testStatus = 'passed';
+            testMessage = 'Resend API key verified against /domains.';
+          } else {
+            testStatus = 'failed';
+            testMessage = `Resend API rejected key (HTTP ${resp.status}).`;
+          }
+        }
+      } else if (provider.provider_key === 'custom_smtp') {
+        const host = (pub.host || process.env.SMTP_HOST || process.env.BREVO_SMTP_HOST || '').trim();
+        const port = Number(pub.port || process.env.SMTP_PORT || process.env.BREVO_SMTP_PORT || 587);
+        const username = resolveNotifSecret('custom_smtp', sec, 'username');
+        const password = resolveNotifSecret('custom_smtp', sec, 'password');
+        if (!host || !username || !password) {
+          testStatus = 'not_configured';
+          testMessage = 'Custom SMTP requires host, username, and password.';
+        } else {
+          const check = await executeSmtp({
+            host,
+            port,
+            secure: pub.secure === 'true' || port === 465,
+            username,
+            password,
+            from: provider.sender_address_or_id || 'info@tslsustainability.com',
+            fromName: provider.sender_name || 'TSL Sustainability',
+            verifyOnly: true,
+          });
+          testStatus = check.ok ? 'passed' : 'failed';
+          testMessage = check.message;
+        }
+      }
+    } else {
+      // SMS Provider test
+      if (payload.test_recipient) {
+        const sent = await dispatchSms(provider, {
+          to: payload.test_recipient,
+          message: `TSL Sustainability SMS test via ${provider.display_name} (${new Date().toISOString().slice(0, 16)}Z).`,
+        });
+        testStatus = sent.ok ? 'passed' : sent.notConfigured ? 'not_configured' : 'failed';
+        testMessage = sent.ok
+          ? `Test SMS dispatched to ${payload.test_recipient}.`
+          : sent.error || 'SMS test dispatch failed.';
+      } else {
+        const requiredKeyMap: Record<string, string[]> = {
+          arkesel: ['api_key'],
+          hubtel_sms: ['client_id', 'client_secret'],
+          mnotify: ['api_key'],
+          twilio: ['account_sid', 'auth_token'],
+        };
+        const reqKeys = requiredKeyMap[provider.provider_key] ?? ['api_key'];
+        const missing = reqKeys.filter(
+          (k) => !resolveNotifSecret(provider.provider_key, sec, k)
+        );
+        if (missing.length > 0) {
+          testStatus = 'not_configured';
+          testMessage = `Missing SMS credentials for ${provider.display_name}: ${missing.join(', ')}.`;
+        } else {
+          testStatus = 'passed';
+          testMessage = `Credentials present for ${provider.display_name}. Supply a test_recipient phone number to dispatch a live SMS probe.`;
+        }
+      }
+    }
+  } catch (err) {
+    testStatus = 'failed';
+    testMessage = err instanceof Error ? err.message : 'Notification provider test failed.';
+  }
+
+  const nowIso = new Date().toISOString();
+  await supabase
+    .from('notification_providers')
+    .update({
+      last_tested_at: nowIso,
+      last_test_status: testStatus,
+      last_test_message: testMessage,
+    })
+    .eq('id', provider.id);
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'notification_provider.test',
+    entityType: 'notification_providers',
+    entityId: provider.id,
+    summary: `Tested ${provider.display_name}: ${testStatus}`,
+    metadata: {
+      provider_key: provider.provider_key,
+      channel: provider.channel,
+      test_status: testStatus,
+      test_message: testMessage,
+    },
+  });
+
+  sendJson(res, 200, {
+    ok: testStatus === 'passed',
+    provider_key: provider.provider_key,
+    channel: provider.channel,
+    status: testStatus,
+    message: testMessage,
+    tested_at: nowIso,
+  });
+}
+
+async function handleSendCampaign(
+  req: VercelRequest,
+  payload: z.infer<typeof sendCampaignSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, MARKETING_ROLES);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: campaign, error: campErr } = await supabase
+    .from('marketing_campaigns')
+    .select('*')
+    .eq('id', payload.campaign_id)
+    .maybeSingle();
+
+  if (campErr || !campaign) {
+    sendJson(res, 404, { ok: false, error: 'Marketing campaign not found.' });
+    return;
+  }
+
+  let contactsQuery = supabase.from('contacts').select('*');
+  const validSources = [
+    'event_registration',
+    'academy_inquiry',
+    'newsletter',
+    'manual_import',
+    'contact_form',
+  ] as const;
+  type ContactSource = (typeof validSources)[number];
+  if (
+    campaign.target_source &&
+    (validSources as readonly string[]).includes(campaign.target_source)
+  ) {
+    contactsQuery = contactsQuery.eq('source', campaign.target_source as ContactSource);
+  }
+  if (campaign.target_tags && campaign.target_tags.length > 0) {
+    contactsQuery = contactsQuery.overlaps('tags', campaign.target_tags);
+  }
+
+  const { data: allContacts, error: cErr } = await contactsQuery;
+  if (cErr) {
+    sendJson(res, 500, { ok: false, error: cErr.message });
+    return;
+  }
+
+  let contacts = allContacts ?? [];
+
+  let eventTitle = '';
+  if (campaign.target_event_id) {
+    const [evRes, regRes] = await Promise.all([
+      supabase
+        .from('events')
+        .select('title')
+        .eq('id', campaign.target_event_id)
+        .maybeSingle(),
+      supabase
+        .from('event_registrations')
+        .select('primary_contact_email')
+        .eq('event_id', campaign.target_event_id),
+    ]);
+    eventTitle = evRes.data?.title || '';
+    const emails = new Set(
+      (regRes.data ?? []).map((r) => r.primary_contact_email.toLowerCase())
+    );
+    contacts = contacts.filter((c) => c.email && emails.has(c.email.toLowerCase()));
+  }
+
+  const wantEmail = campaign.channel === 'email' || campaign.channel === 'both';
+  const wantSms = campaign.channel === 'sms' || campaign.channel === 'both';
+
+  const emailEligible = wantEmail
+    ? contacts.filter((c) => c.email_opt_in && Boolean(c.email))
+    : [];
+  const smsEligible = wantSms
+    ? contacts.filter((c) => c.sms_opt_in && Boolean(c.phone))
+    : [];
+
+  if (payload.dry_run) {
+    sendJson(res, 200, {
+      ok: true,
+      dry_run: true,
+      campaign_id: campaign.id,
+      email_recipients: emailEligible.length,
+      sms_recipients: smsEligible.length,
+    });
+    return;
+  }
+
+  const [emailProvider, smsProvider] = await Promise.all([
+    wantEmail ? getDefaultProvider('email') : Promise.resolve(null),
+    wantSms ? getDefaultProvider('sms') : Promise.resolve(null),
+  ]);
+
+  await supabase
+    .from('marketing_campaigns')
+    .update({
+      status: 'sending',
+      recipient_count: emailEligible.length + smsEligible.length,
+    })
+    .eq('id', campaign.id);
+
+  let deliveredCount = 0;
+  let failedCount = 0;
+
+  for (const contact of emailEligible) {
+    const vars = {
+      full_name: contact.full_name || 'Colleague',
+      organization: contact.organization || '',
+      event_title: eventTitle,
+    };
+    const renderedText = renderTemplate(campaign.body_template, vars);
+    const renderedHtml = `<div style="font-family:Inter,Arial,sans-serif;line-height:1.6;color:#0f172a">${escapeHtml(renderedText).replace(/\n/g, '<br/>')}</div>`;
+
+    const outcome: DispatchOutcome = emailProvider
+      ? await dispatchEmail(emailProvider, {
+          to: contact.email!,
+          toName: contact.full_name,
+          subject: campaign.subject || campaign.title,
+          html: renderedHtml,
+          text: renderedText,
+        })
+      : {
+          ok: false,
+          status: 'failed',
+          providerKey: 'none',
+          error: 'No active email provider configured.',
+        };
+
+    if (outcome.ok) deliveredCount += 1;
+    else failedCount += 1;
+
+    await supabase.from('campaign_deliveries').insert({
+      campaign_id: campaign.id,
+      contact_id: contact.id,
+      channel: 'email',
+      recipient_address: contact.email!,
+      provider_key: outcome.providerKey,
+      status: outcome.ok ? 'sent' : 'failed',
+      provider_message_id: outcome.messageId ?? null,
+      error_message: outcome.error ?? null,
+    });
+  }
+
+  for (const contact of smsEligible) {
+    const vars = {
+      full_name: contact.full_name || 'Colleague',
+      organization: contact.organization || '',
+      event_title: eventTitle,
+    };
+    const renderedText = renderTemplate(campaign.body_template, vars);
+
+    const outcome: DispatchOutcome = smsProvider
+      ? await dispatchSms(smsProvider, {
+          to: contact.phone!,
+          message: renderedText,
+        })
+      : {
+          ok: false,
+          status: 'failed',
+          providerKey: 'none',
+          error: 'No active SMS provider configured.',
+        };
+
+    if (outcome.ok) deliveredCount += 1;
+    else failedCount += 1;
+
+    await supabase.from('campaign_deliveries').insert({
+      campaign_id: campaign.id,
+      contact_id: contact.id,
+      channel: 'sms',
+      recipient_address: contact.phone!,
+      provider_key: outcome.providerKey,
+      status: outcome.ok ? 'sent' : 'failed',
+      provider_message_id: outcome.messageId ?? null,
+      error_message: outcome.error ?? null,
+    });
+  }
+
+  const finalStatus =
+    deliveredCount === 0 && failedCount > 0 ? 'failed' : 'sent';
+  const nowIso = new Date().toISOString();
+
+  await supabase
+    .from('marketing_campaigns')
+    .update({
+      status: finalStatus,
+      sent_at: nowIso,
+      recipient_count: emailEligible.length + smsEligible.length,
+      delivered_count: deliveredCount,
+      failed_count: failedCount,
+    })
+    .eq('id', campaign.id);
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'marketing_campaign.send',
+    entityType: 'marketing_campaigns',
+    entityId: campaign.id,
+    summary: `Dispatched campaign "${campaign.title}" (${deliveredCount} sent, ${failedCount} failed)`,
+    metadata: {
+      channel: campaign.channel,
+      delivered_count: deliveredCount,
+      failed_count: failedCount,
+    },
+  });
+
+  sendJson(res, 200, {
+    ok: finalStatus === 'sent',
+    campaign_id: campaign.id,
+    status: finalStatus,
+    recipient_count: emailEligible.length + smsEligible.length,
+    delivered_count: deliveredCount,
+    failed_count: failedCount,
+    sent_at: nowIso,
+  });
+}
+
+async function handleSaveProviderConfig(
+  req: VercelRequest,
+  payload: z.infer<typeof saveProviderSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, MARKETING_ROLES);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: existing, error } = await supabase
+    .from('notification_providers')
+    .select('*')
+    .eq('provider_key', payload.provider_key)
+    .maybeSingle();
+
+  if (error || !existing) {
+    sendJson(res, 404, { ok: false, error: 'Notification provider not found.' });
+    return;
+  }
+
+  if (payload.is_default === true) {
+    await supabase
+      .from('notification_providers')
+      .update({ is_default: false })
+      .eq('channel', existing.channel)
+      .neq('provider_key', payload.provider_key);
+  }
+
+  const mergedPublic = {
+    ...(typeof existing.public_config === 'object' &&
+    existing.public_config &&
+    !Array.isArray(existing.public_config)
+      ? existing.public_config
+      : {}),
+    ...(payload.public_config ?? {}),
+  };
+
+  const mergedSecret: Record<string, string> = {
+    ...asStringRecord(existing.secret_config),
+  };
+  if (payload.secret_config) {
+    for (const [k, v] of Object.entries(payload.secret_config)) {
+      if (v.trim() !== '') {
+        mergedSecret[k] = v.trim();
+      }
+    }
+  }
+
+  const { data: updated, error: updErr } = await supabase
+    .from('notification_providers')
+    .update({
+      ...(payload.is_active !== undefined ? { is_active: payload.is_active } : {}),
+      ...(payload.is_default !== undefined ? { is_default: payload.is_default } : {}),
+      ...(payload.sender_name !== undefined ? { sender_name: payload.sender_name } : {}),
+      ...(payload.sender_address_or_id !== undefined
+        ? { sender_address_or_id: payload.sender_address_or_id }
+        : {}),
+      public_config: mergedPublic as Json,
+      secret_config: mergedSecret as Json,
+    })
+    .eq('id', existing.id)
+    .select(
+      'id, channel, provider_key, display_name, is_active, is_default, sender_name, sender_address_or_id, public_config, last_tested_at, last_test_status, last_test_message, updated_at'
+    )
+    .single();
+
+  if (updErr) {
+    sendJson(res, 500, { ok: false, error: updErr.message });
+    return;
+  }
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'notification_provider.update',
+    entityType: 'notification_providers',
+    entityId: existing.id,
+    summary: `Updated configuration for ${existing.display_name}`,
+    metadata: {
+      provider_key: payload.provider_key,
+      channel: existing.channel,
+      updated_secret_keys: Object.keys(payload.secret_config ?? {}).filter(
+        (k) => (payload.secret_config?.[k] ?? '').trim() !== ''
+      ),
+    },
+  });
+
+  sendJson(res, 200, { ok: true, provider: updated });
+}
+
+export default async function handler(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  if (applyCors(req, res, { methods: 'POST, OPTIONS' })) return;
+
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: 'Method not allowed. Use POST.' });
+    return;
+  }
+
+  try {
+    const parsed = parseBody(req, notificationRequestSchema);
+    if (!parsed.ok) {
+      sendJson(res, 400, { ok: false, error: parsed.error, issues: parsed.issues });
+      return;
+    }
+
+    switch (parsed.data.action) {
+      case 'send_confirmation':
+        await handleSendConfirmation(parsed.data, res);
+        return;
+      case 'send_calendar_invite':
+        await handleSendCalendarInvite(req, parsed.data, res);
+        return;
+      case 'test_provider':
+        await handleTestProvider(req, parsed.data, res);
+        return;
+      case 'send_campaign':
+        await handleSendCampaign(req, parsed.data, res);
+        return;
+      case 'save_provider_config':
+        await handleSaveProviderConfig(req, parsed.data, res);
+        return;
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Notification dispatch error.';
+    sendJson(res, 500, { ok: false, error: message });
+  }
+}

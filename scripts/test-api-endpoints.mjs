@@ -1,0 +1,908 @@
+/**
+ * End-to-End Live Verification Suite for TSL Sustainability Serverless API Endpoints
+ *
+ * Compiles api/*.ts on the fly with Vite's bundled `esbuild` (zero extra deps),
+ * loads `.env.local`, and invokes every Vercel handler directly against live Supabase,
+ * Paystack Sandbox API, and Brevo SMTP Relay STARTTLS.
+ *
+ * Usage: node scripts/test-api-endpoints.mjs
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createClient } from '@supabase/supabase-js';
+import { build } from 'esbuild';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function loadEnvFile(filePath) {
+  if (!fs.existsSync(filePath)) return;
+  const content = fs.readFileSync(filePath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (!(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
+function createMockReq({ method = 'GET', query = {}, headers = {}, body = undefined } = {}) {
+  const normalizedHeaders = {};
+  for (const [k, v] of Object.entries(headers)) {
+    normalizedHeaders[k.toLowerCase()] = v;
+  }
+  return {
+    method,
+    query,
+    headers: normalizedHeaders,
+    body,
+    cookies: {},
+    url: '/',
+    socket: { remoteAddress: '127.0.0.1' },
+  };
+}
+
+function createMockRes() {
+  const headers = {};
+  const state = {
+    statusCode: 200,
+    headers,
+    body: undefined,
+    ended: false,
+  };
+
+  const res = {
+    setHeader(name, value) {
+      headers[name.toLowerCase()] = value;
+      return res;
+    },
+    getHeader(name) {
+      return headers[name.toLowerCase()];
+    },
+    status(code) {
+      state.statusCode = code;
+      return res;
+    },
+    json(payload) {
+      state.body = payload;
+      state.ended = true;
+      return res;
+    },
+    send(payload) {
+      state.body = payload;
+      state.ended = true;
+      return res;
+    },
+    end(payload) {
+      if (payload !== undefined) state.body = payload;
+      state.ended = true;
+      return res;
+    },
+  };
+
+  return { res, state };
+}
+
+async function invokeHandler(handler, reqOptions) {
+  const req = createMockReq(reqOptions);
+  const { res, state } = createMockRes();
+  await handler(req, res);
+  return state;
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function main() {
+  loadEnvFile(path.join(ROOT_DIR, '.env.local'));
+
+  const cacheRoot = path.join(ROOT_DIR, 'node_modules', '.cache');
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(cacheRoot, 'tsl-api-test-'));
+
+  const endpoints = [
+    'sitemap',
+    'llms',
+    'mcp',
+    'ucp',
+    'render',
+    'calendar',
+    'payments',
+    'notifications',
+    'admin-users',
+    'consent',
+  ];
+
+  const results = [];
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const publishableKey = (
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+  const secretKey = (process.env.SUPABASE_SECRET_KEY || '').trim();
+
+  const cleanupIds = {
+    disposableUserId: null,
+    consentId: null,
+    a11yFeedbackId: null,
+  };
+
+  try {
+    await build({
+      entryPoints: endpoints.map((name) => path.join(ROOT_DIR, 'api', `${name}.ts`)),
+      outdir: tmpDir,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      packages: 'external',
+      outExtension: { '.js': '.mjs' },
+      sourcemap: false,
+      logLevel: 'silent',
+    });
+
+    const handlers = {};
+    for (const name of endpoints) {
+      const modUrl = pathToFileURL(path.join(tmpDir, `${name}.mjs`)).href;
+      const mod = await import(modUrl);
+      handlers[name] = mod.default;
+    }
+
+    async function runCheck(label, fn) {
+      const started = Date.now();
+      try {
+        const detail = await fn();
+        const ms = Date.now() - started;
+        results.push({ label, ok: true, ms, detail: detail || 'ok' });
+        console.log(`PASS  ${label} (${ms}ms) — ${detail || 'ok'}`);
+      } catch (err) {
+        const ms = Date.now() - started;
+        const msg = err instanceof Error ? err.message : String(err);
+        results.push({ label, ok: false, ms, detail: msg });
+        console.error(`FAIL  ${label} (${ms}ms) — ${msg}`);
+      }
+    }
+
+    // 1. Sitemap XML
+    await runCheck('GET /api/sitemap', async () => {
+      const r = await invokeHandler(handlers.sitemap, { method: 'GET' });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('application/xml'), 'Expected application/xml');
+      const xml = String(r.body ?? '');
+      assert(xml.includes('<urlset') && xml.includes('tslsustainability.com'), 'Missing XML urlset/domain');
+      const urlCount = (xml.match(/<url>/g) || []).length;
+      return `${urlCount} URLs indexed`;
+    });
+
+    // 2. LLMs Summary & Full
+    let summaryLen = 0;
+    await runCheck('GET /api/llms?mode=summary', async () => {
+      const r = await invokeHandler(handlers.llms, { method: 'GET', query: { mode: 'summary' } });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/markdown'), 'Expected text/markdown');
+      const md = String(r.body ?? '');
+      assert(md.includes('# ') && md.includes('/api/mcp'), 'Missing heading or MCP link');
+      summaryLen = md.length;
+      return `${summaryLen} chars Markdown`;
+    });
+
+    await runCheck('GET /api/llms?mode=full', async () => {
+      const r = await invokeHandler(handlers.llms, { method: 'GET', query: { mode: 'full' } });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/markdown'), 'Expected text/markdown');
+      const md = String(r.body ?? '');
+      assert(md.length >= summaryLen, 'Full mode shorter than summary');
+      return `${md.length} chars full Markdown`;
+    });
+
+    // 3. MCP Manifests & Streamable HTTP JSON-RPC
+    await runCheck('GET /api/mcp?manifest=mcp', async () => {
+      const r = await invokeHandler(handlers.mcp, { method: 'GET', query: { manifest: 'mcp' } });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(r.body?.transport === 'streamable-http', 'Missing streamable-http transport');
+      assert(Array.isArray(r.body?.tools) && r.body.tools.length === 8, 'Expected 8 MCP tools');
+      return `${r.body.tools.length} tools declared`;
+    });
+
+    await runCheck('GET /api/mcp?manifest=agent', async () => {
+      const r = await invokeHandler(handlers.mcp, { method: 'GET', query: { manifest: 'agent' } });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(Boolean(r.body?.capabilities?.mcp?.endpoint), 'Missing capabilities.mcp.endpoint');
+      return `Agent Card (${r.body.skills?.length ?? 0} skills)`;
+    });
+
+    await runCheck('POST /api/mcp (initialize)', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', clientInfo: { name: 'verify-cli', version: '1.0' } },
+        },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(Boolean(r.headers['mcp-session-id']), 'Missing Mcp-Session-Id header');
+      assert(r.body?.result?.serverInfo?.name === 'tsl-sustainability-mcp', 'Unexpected serverInfo.name');
+      return `session=${String(r.headers['mcp-session-id']).slice(0, 8)}...`;
+    });
+
+    await runCheck('POST /api/mcp (tools/list)', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      const tools = r.body?.result?.tools;
+      assert(Array.isArray(tools) && tools.length === 8, 'Expected 8 tools in tools/list');
+      return tools.map((t) => t.name).join(', ');
+    });
+
+    await runCheck('POST /api/mcp (tools/call: list_services)', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'list_services', arguments: {} },
+        },
+      });
+      assert(r.statusCode === 200 && r.body?.result?.isError === false, 'list_services failed');
+      return `${r.body.result.structuredContent?.count ?? 0} published services`;
+    });
+
+    await runCheck('POST /api/mcp (tools/call: list_events)', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'list_events', arguments: {} },
+        },
+      });
+      assert(r.statusCode === 200 && r.body?.result?.isError === false, 'list_events failed');
+      return `${r.body.result.structuredContent?.count ?? 0} published events`;
+    });
+
+    await runCheck('POST /api/mcp (tools/call: search_tsl_content "IFRS")', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: { name: 'search_tsl_content', arguments: { query: 'IFRS', max_results: 5 } },
+        },
+      });
+      assert(r.statusCode === 200 && r.body?.result?.isError === false, 'search_tsl_content failed');
+      return `${r.body.result.structuredContent?.count ?? 0} hybrid search hit(s)`;
+    });
+
+    await runCheck('POST /api/mcp (tools/call: verify_certificate)', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'verify_certificate',
+            arguments: { certificate_code: 'TSL-CERT-2026-IFRS-0001' },
+          },
+        },
+      });
+      assert(r.statusCode === 200 && r.body?.result?.isError === false, 'verify_certificate failed');
+      const verified = Boolean(r.body.result.structuredContent?.verified);
+      return `verified=${verified}`;
+    });
+
+    // 4. UCP Discovery & Catalog
+    await runCheck('GET /api/ucp?mode=discovery', async () => {
+      const r = await invokeHandler(handlers.ucp, { method: 'GET', query: { mode: 'discovery' } });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(Boolean(r.body?.ucp_version) && Array.isArray(r.body?.capabilities?.checkout_providers), 'Invalid UCP discovery');
+      return `${r.body.capabilities.checkout_providers.length} active checkout provider(s)`;
+    });
+
+    await runCheck('GET /api/ucp?mode=catalog', async () => {
+      const r = await invokeHandler(handlers.ucp, { method: 'GET', query: { mode: 'catalog' } });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      const c = r.body?.counts;
+      assert(c && typeof c.events === 'number', 'Invalid UCP catalog counts');
+      return `events=${c.events}, programs=${c.academy_programs}, services=${c.services}`;
+    });
+
+    // 5. Edge Bot HTML & Accept: text/markdown Renderer
+    await runCheck('GET /api/render?path=/ (Bot HTML + JSON-LD)', async () => {
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: '/' },
+        headers: { 'user-agent': 'OAI-SearchBot/1.0', accept: 'text/html' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/html'), 'Expected text/html');
+      const html = String(r.body ?? '');
+      assert(html.includes('application/ld+json') && html.includes('<main>'), 'Missing JSON-LD or <main>');
+      return `${html.length} bytes HTML + JSON-LD`;
+    });
+
+    await runCheck('GET /api/render?path=/ (Accept: text/markdown)', async () => {
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: '/' },
+        headers: { accept: 'text/markdown, text/html;q=0.8' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/markdown'), 'Expected text/markdown');
+      const md = String(r.body ?? '');
+      assert(md.startsWith('# '), 'Expected Markdown H1');
+      return `${md.length} chars Markdown`;
+    });
+
+    // 5b. Social Crawler Dynamic OpenGraph Image Resolution & Supabase Storage WebP Checks
+    await runCheck('GET /api/render (WhatsApp crawler on article -> entity Storage WebP OG image)', async () => {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: art } = await adminClient
+        .from('news_articles')
+        .select('slug, cover_image_url')
+        .eq('is_published', true)
+        .not('cover_image_url', 'is', null)
+        .limit(1)
+        .maybeSingle();
+      assert(art?.slug && art?.cover_image_url, 'Expected at least 1 published article with cover_image_url');
+      assert(
+        art.cover_image_url.includes('/storage/v1/object/public/tsl-media/') &&
+          art.cover_image_url.endsWith('.webp'),
+        `Expected Storage WebP cover_image_url, got: ${art.cover_image_url}`
+      );
+
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: `/insights/${art.slug}` },
+        headers: { 'user-agent': 'WhatsApp/2.23.20.76', accept: 'text/html' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      const html = String(r.body ?? '');
+      assert(html.includes(`property="og:image" content="${art.cover_image_url}"`), 'Missing article og:image');
+      assert(html.includes(`property="og:image:secure_url" content="${art.cover_image_url}"`), 'Missing og:image:secure_url');
+      assert(html.includes('property="og:image:width" content="1200"'), 'Missing og:image:width=1200');
+      assert(html.includes('property="og:image:height" content="630"'), 'Missing og:image:height=630');
+      assert(html.includes('property="og:image:alt"'), 'Missing og:image:alt');
+      assert(html.includes('name="twitter:card" content="summary_large_image"'), 'Missing summary_large_image');
+      assert(html.includes(`name="twitter:image" content="${art.cover_image_url}"`), 'Missing twitter:image');
+      assert(html.includes(`"image":"${art.cover_image_url}"`), 'Missing JSON-LD image');
+      assert(!/tslsustainability\.com\/(?:assets\/images|images|uploads)\//i.test(html), 'Legacy external image URL leaked in HTML');
+      return `/insights/${art.slug} -> ${art.cover_image_url.split('/tsl-media/')[1]}`;
+    });
+
+    await runCheck('GET /api/render (Facebook crawler on event -> event Storage WebP banner)', async () => {
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: '/events/ifrs-s1-s2-preparers-workshop-dec-2026' },
+        headers: { 'user-agent': 'facebookexternalhit/1.1', accept: 'text/html' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      const html = String(r.body ?? '');
+      const expectedSuffix = '/storage/v1/object/public/tsl-media/events/ifrs-s1-s2-preparers-banner.webp';
+      assert(html.includes(expectedSuffix), `Expected event banner ${expectedSuffix} in OG tags`);
+      assert(html.includes('property="og:image:secure_url"') && html.includes('name="twitter:image"'), 'Missing secure_url/twitter:image');
+      return 'events/ifrs-s1-s2-preparers-banner.webp emitted';
+    });
+
+    await runCheck('GET /api/render (LinkedInBot on /verify -> brand/tsl-og-default.webp fallback)', async () => {
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: '/verify' },
+        headers: { 'user-agent': 'LinkedInBot/1.0', accept: 'text/html' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      const html = String(r.body ?? '');
+      const expectedFallback = `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-og-default.webp`;
+      assert(html.includes(`property="og:image" content="${expectedFallback}"`), `Expected fallback ${expectedFallback}`);
+      assert(html.includes(`name="twitter:image" content="${expectedFallback}"`), 'Expected twitter:image fallback');
+      assert(html.includes(`"image":"${expectedFallback}"`), 'Expected JSON-LD image fallback');
+      return 'fallback -> brand/tsl-og-default.webp';
+    });
+
+    await runCheck('Supabase Storage public WebP assets respond HTTP 200 image/webp', async () => {
+      const urls = [
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-og-default.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-logo.webp`,
+      ];
+      for (const u of urls) {
+        const resp = await fetch(u, { method: 'HEAD' });
+        const ct = resp.headers.get('content-type') || '';
+        assert(resp.status === 200 && ct.toLowerCase().includes('image/webp'), `Expected 200 image/webp for ${u}, got ${resp.status} (${ct})`);
+      }
+      return 'tsl-og-default.webp & tsl-logo.webp verified (HTTP 200 image/webp)';
+    });
+
+    // 6. RFC 5545 Calendar Feed & Single Event Download
+    await runCheck('GET /api/calendar (live subscribable .ics feed)', async () => {
+      const r = await invokeHandler(handlers.calendar, { method: 'GET' });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/calendar'), 'Expected text/calendar');
+      const ics = String(r.body ?? '');
+      assert(ics.includes('BEGIN:VCALENDAR') && ics.includes('METHOD:PUBLISH'), 'Missing VCALENDAR header');
+      assert(ics.includes('X-WR-TIMEZONE:Africa/Accra'), 'Missing Africa/Accra timezone');
+      const vevents = (ics.match(/BEGIN:VEVENT/g) || []).length;
+      assert(vevents >= 1, 'Expected at least 1 VEVENT');
+      return `${vevents} VEVENT(s), ${ics.length} bytes RFC 5545`;
+    });
+
+    await runCheck('GET /api/calendar?slug=ifrs-s1-s2-preparers-workshop-dec-2026', async () => {
+      const r = await invokeHandler(handlers.calendar, {
+        method: 'GET',
+        query: { slug: 'ifrs-s1-s2-preparers-workshop-dec-2026' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/calendar'), 'Expected text/calendar');
+      assert(String(r.headers['content-disposition']).includes('.ics'), 'Expected attachment filename');
+      const ics = String(r.body ?? '');
+      assert(ics.includes('BEGIN:VCALENDAR') && ics.includes('BEGIN:VEVENT') && ics.includes('BEGIN:VALARM'), 'Missing VEVENT/VALARM');
+      return `${ics.length} bytes single-event .ics`;
+    });
+
+    // 7. Public Providers & Unauthenticated RBAC Gates
+    await runCheck('GET /api/payments?action=list_public_providers', async () => {
+      const r = await invokeHandler(handlers.payments, {
+        method: 'GET',
+        query: { action: 'list_public_providers' },
+      });
+      assert(r.statusCode === 200 && r.body?.ok === true, 'list_public_providers failed');
+      const serialized = JSON.stringify(r.body);
+      assert(!serialized.includes('secret_config'), 'SECURITY FAILURE: secret_config leaked!');
+      assert(!serialized.includes('sb_secret_') && !serialized.includes('sk_test_'), 'SECURITY FAILURE: secret key leaked!');
+      return `${r.body.providers.length} active provider(s), 0 secret leaks`;
+    });
+
+    await runCheck('POST /api/payments (unauthenticated test_provider -> 401)', async () => {
+      const r = await invokeHandler(handlers.payments, {
+        method: 'POST',
+        body: { action: 'test_provider', provider_key: 'paystack' },
+      });
+      assert(r.statusCode === 401, `Expected 401, got ${r.statusCode}`);
+      return 'Admin JWT gate enforced (HTTP 401)';
+    });
+
+    await runCheck('POST /api/notifications (unauthenticated test_provider -> 401)', async () => {
+      const r = await invokeHandler(handlers.notifications, {
+        method: 'POST',
+        body: { action: 'test_provider', provider_key: 'brevo' },
+      });
+      assert(r.statusCode === 401, `Expected 401, got ${r.statusCode}`);
+      return 'Admin JWT gate enforced (HTTP 401)';
+    });
+
+    await runCheck('POST /api/admin-users (unauthenticated -> 401)', async () => {
+      const r = await invokeHandler(handlers['admin-users'], {
+        method: 'POST',
+        body: { action: 'list' },
+      });
+      assert(r.statusCode === 401, `Expected 401, got ${r.statusCode}`);
+      return 'Permission JWT gate enforced (HTTP 401)';
+    });
+
+    // 8. Sign in as Super Admin to verify Live Paystack Sandbox, Live Brevo SMTP Relay, and Admin Users CRUD
+    let adminJwt = '';
+    let adminUserId = '';
+    await runCheck('Supabase Auth sign-in (admin@tslsustainability.com)', async () => {
+      const anonClient = createClient(supabaseUrl, publishableKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const adminEmail =
+        process.env.TEST_ADMIN_EMAIL ||
+        process.env.TSL_ADMIN_EMAIL ||
+        process.env.TSL_BOOTSTRAP_ADMIN_EMAIL ||
+        'admin@tslsustainability.com';
+      const adminPassword =
+        process.env.TEST_ADMIN_PASSWORD ||
+        process.env.TSL_ADMIN_PASSWORD ||
+        process.env.TSL_BOOTSTRAP_ADMIN_PASSWORD ||
+        '';
+      assert(
+        Boolean(adminPassword),
+        'Missing TSL_ADMIN_PASSWORD (or TEST_ADMIN_PASSWORD) in .env.local / environment'
+      );
+      const { data, error } = await anonClient.auth.signInWithPassword({
+        email: adminEmail,
+        password: adminPassword,
+      });
+      assert(!error && data?.session?.access_token, `Admin sign-in failed: ${error?.message || 'no token'}`);
+      adminJwt = data.session.access_token;
+      adminUserId = data.user.id;
+      return `JWT issued for ${data.user.email}`;
+    });
+
+    if (adminJwt) {
+      const authHeaders = { authorization: `Bearer ${adminJwt}` };
+
+      // 8a. Live Paystack Sandbox API Auth Test
+      await runCheck('POST /api/payments (live Paystack sandbox test_provider)', async () => {
+        const r = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'test_provider', provider_key: 'paystack' },
+        });
+        assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+        assert(r.body?.ok === true && r.body?.status === 'passed', `Paystack test failed: ${r.body?.message}`);
+        return r.body.message;
+      });
+
+      // 8b. Live Brevo SMTP Relay STARTTLS + AUTH Handshake Test (no email dispatched)
+      await runCheck('POST /api/notifications (live Brevo SMTP STARTTLS handshake)', async () => {
+        const r = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'test_provider', provider_key: 'brevo' },
+        });
+        assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+        assert(r.body?.ok === true && r.body?.status === 'passed', `Brevo SMTP test failed: ${r.body?.message}`);
+        return r.body.message;
+      });
+
+      // 8c. Live Custom SMTP STARTTLS + AUTH Handshake Test
+      await runCheck('POST /api/notifications (live Custom SMTP STARTTLS handshake)', async () => {
+        const r = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'test_provider', provider_key: 'custom_smtp' },
+        });
+        assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+        assert(r.body?.ok === true && r.body?.status === 'passed', `Custom SMTP test failed: ${r.body?.message}`);
+        return r.body.message;
+      });
+
+      // 8d. Admin Users List
+      await runCheck('POST /api/admin-users (list with admin JWT)', async () => {
+        const r = await invokeHandler(handlers['admin-users'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'list', page: 1, page_size: 25, status: 'all' },
+        });
+        assert(r.statusCode === 200 && r.body?.ok === true, `List failed: ${JSON.stringify(r.body)}`);
+        assert(Array.isArray(r.body.items) && r.body.items.length >= 1, 'Expected at least 1 admin user');
+        return `${r.body.total} user(s) listed`;
+      });
+
+      // 8e. Self-Deactivation Guard
+      await runCheck('POST /api/admin-users (self-deactivate guard -> 409)', async () => {
+        const r = await invokeHandler(handlers['admin-users'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'deactivate', user_id: adminUserId, reason: 'Self test' },
+        });
+        assert(r.statusCode === 409, `Expected 409 Conflict, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+        return r.body.message || r.body.error;
+      });
+
+      // 8f. Disposable User Lifecycle: Create -> Update -> Deactivate -> Reactivate -> Hard Delete
+      const qaEmail = `qa+${Date.now()}@tslsustainability.com`;
+
+      await runCheck(`POST /api/admin-users (create ${qaEmail})`, async () => {
+        const r = await invokeHandler(handlers['admin-users'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'create',
+            email: qaEmail,
+            full_name: 'QA Verification User',
+            role: 'viewer',
+            job_title: 'QA Analyst',
+            department: 'Compliance',
+            must_change_password: true,
+          },
+        });
+        assert(r.statusCode === 201 && r.body?.ok === true, `Create failed: ${JSON.stringify(r.body)}`);
+        assert(Boolean(r.body.user?.id) && Boolean(r.body.temporary_password), 'Missing user.id or temporary_password');
+        cleanupIds.disposableUserId = r.body.user.id;
+        return `id=${r.body.user.id.slice(0, 8)}..., role=${r.body.user.role}`;
+      });
+
+      if (cleanupIds.disposableUserId) {
+        await runCheck('POST /api/admin-users (update role & profile)', async () => {
+          const r = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'update',
+              user_id: cleanupIds.disposableUserId,
+              role: 'content_manager',
+              department: 'Advisory',
+            },
+          });
+          assert(r.statusCode === 200 && r.body?.user?.role === 'content_manager', `Update failed: ${JSON.stringify(r.body)}`);
+          return `role -> ${r.body.user.role}`;
+        });
+
+        await runCheck('POST /api/admin-users (deactivate disposable user)', async () => {
+          const r = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'deactivate',
+              user_id: cleanupIds.disposableUserId,
+              reason: 'Automated QA deactivation verification',
+            },
+          });
+          assert(r.statusCode === 200 && r.body?.ok === true, `Deactivate failed: ${JSON.stringify(r.body)}`);
+          return r.body.message;
+        });
+
+        await runCheck('POST /api/admin-users (reactivate disposable user)', async () => {
+          const r = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'reactivate',
+              user_id: cleanupIds.disposableUserId,
+            },
+          });
+          assert(r.statusCode === 200 && r.body?.ok === true, `Reactivate failed: ${JSON.stringify(r.body)}`);
+          return r.body.message;
+        });
+
+        await runCheck('POST /api/admin-users (assign_role_members -> event_coordinator)', async () => {
+          const r = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'assign_role_members',
+              role: 'event_coordinator',
+              user_ids: [cleanupIds.disposableUserId],
+            },
+          });
+          assert(r.statusCode === 200 && r.body?.ok === true && r.body?.summary?.succeeded === 1, `assign_role_members failed: ${JSON.stringify(r.body)}`);
+          return r.body.results?.[0]?.message || 'Assigned to event_coordinator';
+        });
+
+        await runCheck('POST /api/admin-users (assign_role_members self-demote guard)', async () => {
+          const r = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'assign_role_members',
+              role: 'viewer',
+              user_ids: [adminUserId],
+            },
+          });
+          assert(r.statusCode === 200 && r.body?.summary?.failed === 1, `Self-demote should fail per-item: ${JSON.stringify(r.body)}`);
+          return r.body.results?.[0]?.message || 'Self-demote blocked';
+        });
+
+        await runCheck('POST /api/admin-users (hard delete disposable user)', async () => {
+          const r = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'delete',
+              user_id: cleanupIds.disposableUserId,
+              hard: true,
+              confirmation_token: `DELETE:${qaEmail}`,
+              reason: 'QA cleanup',
+            },
+          });
+          assert(r.statusCode === 200 && r.body?.ok === true && r.body?.mode === 'hard', `Hard delete failed: ${JSON.stringify(r.body)}`);
+          cleanupIds.disposableUserId = null;
+          return r.body.message;
+        });
+      }
+
+      // 8g. Interactive Role Management & Permission Matrix Endpoints (Super Admin Only)
+      await runCheck('POST /api/admin-users (update_role round-trip on viewer)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data: origRole, error: origErr } = await adminClient
+          .from('roles')
+          .select('role, display_name, description, is_staff, rank')
+          .eq('role', 'viewer')
+          .single();
+        assert(!origErr && origRole, 'Could not load viewer role');
+
+        const updatedDesc = `${origRole.description || 'Executive viewer'} [QA]`;
+        try {
+          const r1 = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'update_role',
+              role: 'viewer',
+              display_name: origRole.display_name,
+              description: updatedDesc,
+              is_staff: origRole.is_staff,
+              rank: origRole.rank,
+            },
+          });
+          assert(r1.statusCode === 200 && r1.body?.ok === true && r1.body?.role?.description === updatedDesc, `update_role failed: ${JSON.stringify(r1.body)}`);
+        } finally {
+          // Restore exact original description
+          await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'update_role',
+              role: 'viewer',
+              display_name: origRole.display_name,
+              description: origRole.description,
+              is_staff: origRole.is_staff,
+              rank: origRole.rank,
+            },
+          });
+        }
+        return 'viewer updated & restored cleanly';
+      });
+
+      await runCheck('POST /api/admin-users (update_role super_admin invariant guard -> 400)', async () => {
+        const r = await invokeHandler(handlers['admin-users'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'update_role',
+            role: 'super_admin',
+            display_name: 'Super Administrator',
+            description: 'Attempt to disable staff flag',
+            is_staff: false,
+            rank: 100,
+          },
+        });
+        assert(r.statusCode === 400, `Expected 400, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+        return r.body.error;
+      });
+
+      await runCheck('POST /api/admin-users (set_role_permissions super_admin lock -> 403)', async () => {
+        const r = await invokeHandler(handlers['admin-users'], {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'set_role_permissions',
+            role: 'super_admin',
+            permissions: ['cms.view'],
+          },
+        });
+        assert(r.statusCode === 403, `Expected 403, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+        return r.body.error;
+      });
+
+      await runCheck('POST /api/admin-users (set_role_permissions round-trip on viewer)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data: origRows, error: origErr } = await adminClient
+          .from('role_permissions')
+          .select('permission')
+          .eq('role', 'viewer');
+        assert(!origErr && Array.isArray(origRows), 'Could not load viewer permissions');
+        const origPerms = origRows.map((x) => x.permission);
+        const testPerm = 'ads.manage';
+        const toggledPerms = origPerms.includes(testPerm)
+          ? origPerms.filter((p) => p !== testPerm)
+          : [...origPerms, testPerm];
+
+        try {
+          const r1 = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'set_role_permissions',
+              role: 'viewer',
+              permissions: toggledPerms,
+            },
+          });
+          assert(r1.statusCode === 200 && r1.body?.ok === true, `set_role_permissions failed: ${JSON.stringify(r1.body)}`);
+          assert(r1.body.added.length + r1.body.removed.length === 1, `Expected 1 diff change: ${JSON.stringify(r1.body)}`);
+        } finally {
+          // Restore exact original viewer permissions
+          const rRestore = await invokeHandler(handlers['admin-users'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'set_role_permissions',
+              role: 'viewer',
+              permissions: origPerms,
+            },
+          });
+          assert(rRestore.statusCode === 200 && rRestore.body?.ok === true, 'Failed restoring viewer permissions');
+        }
+        return `toggled ${testPerm} & restored ${origPerms.length} original viewer permissions`;
+      });
+    }
+
+    // 9. Act 843 Cookie Consent & Accessibility Feedback Endpoint
+    await runCheck('POST /api/consent (invalid payload -> 400)', async () => {
+      const r = await invokeHandler(handlers.consent, {
+        method: 'POST',
+        body: { type: 'accessibility_feedback', page_url: '', message: 'no' },
+      });
+      assert(r.statusCode === 400, `Expected 400, got ${r.statusCode}`);
+      return 'Zod validation enforced (HTTP 400)';
+    });
+
+    await runCheck('POST /api/consent (cookie_consent -> 201)', async () => {
+      const r = await invokeHandler(handlers.consent, {
+        method: 'POST',
+        headers: { 'user-agent': 'TSL-QA-Harness/1.0' },
+        body: {
+          type: 'cookie_consent',
+          anonymous_id: `qa-anon-${Date.now()}`,
+          categories: { necessary: true, analytics: true, marketing: false },
+          policy_version: '2026-12',
+        },
+      });
+      assert(r.statusCode === 201 && r.body?.ok === true && r.body?.id, `Cookie consent failed: ${JSON.stringify(r.body)}`);
+      cleanupIds.consentId = r.body.id;
+      return `id=${String(r.body.id).slice(0, 8)}..., policy=${r.body.policy_version}`;
+    });
+
+    await runCheck('POST /api/consent (accessibility_feedback -> 201)', async () => {
+      const r = await invokeHandler(handlers.consent, {
+        method: 'POST',
+        body: {
+          type: 'accessibility_feedback',
+          page_url: 'https://tslsustainability.com/events',
+          message: 'Automated QA check for accessibility feedback recording.',
+          contact: 'qa@tslsustainability.com',
+          assistive_tech: 'Keyboard navigation',
+        },
+      });
+      assert(r.statusCode === 201 && r.body?.ok === true && r.body?.id, `A11y feedback failed: ${JSON.stringify(r.body)}`);
+      cleanupIds.a11yFeedbackId = r.body.id;
+      return `id=${String(r.body.id).slice(0, 8)}...`;
+    });
+
+    const passed = results.filter((r) => r.ok).length;
+    const failed = results.filter((r) => !r.ok).length;
+    console.log(`\nSummary: ${passed} passed, ${failed} failed (${results.length} total).`);
+    if (failed > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    // Clean up any QA test rows so production tables remain spotless
+    if (supabaseUrl && secretKey) {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      if (cleanupIds.disposableUserId) {
+        try {
+          await adminClient.auth.admin.deleteUser(cleanupIds.disposableUserId);
+        } catch {}
+      }
+      if (cleanupIds.consentId) {
+        try {
+          await adminClient.from('cookie_consents').delete().eq('id', cleanupIds.consentId);
+        } catch {}
+      }
+      if (cleanupIds.a11yFeedbackId) {
+        try {
+          await adminClient.from('accessibility_feedback').delete().eq('id', cleanupIds.a11yFeedbackId);
+        } catch {}
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error('Fatal API test harness error:', err);
+  process.exitCode = 1;
+});

@@ -1,0 +1,156 @@
+/* ==========================================================================
+   TSL Sustainability & TSL Academy — Institutional Design System Tokens
+   All foreground/background pairs calibrated for WCAG 2.2 AA/AAA contrast.
+   Keep :root top-level and unscoped per Modern Web Guidance.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Core TSL Brand Tokens */
+  --tsl-teal: #0c6460;
+  --tsl-teal-dark: #094f4c;
+  --tsl-teal-tint: #effdfc;
+  --tsl-forest: #024526;
+  --tsl-forest-deep: #022c22;
+  --tsl-amber: #b45309;
+  --tsl-amber-dark: #92400e;
+  --tsl-amber-soft: #fffbeb;
+  --tsl-ink: #0f172a;
+
+  /* Extended Brand Palette (Preserved for Admin & Public Parity) */
+  --color-forest-950: #022c22;
+  --color-forest-900: #024526;
+  --color-forest-800: #065f46;
+  --color-forest-700: #0c6460;
+  --color-forest-600: #0f766e;
+  --color-forest-100: #d1fae5;
+  --color-forest-50: #effdfc;
+
+  --color-gold-800: #78350f;
+  --color-gold-700: #92400e;
+  --color-gold-600: #b45309;
+  --color-gold-500: #d97706;
+  --color-gold-200: #fde68a;
+  --color-gold-50: #fffbeb;
+
+  --color-slate-950: #0a1210;
+  --color-slate-900: #0f172a;
+  --color-slate-800: #1e293b;
+  --color-slate-700: #334155;
+  --color-slate-600: #475569;
+  --color-slate-500: #64748b;
+  --color-slate-400: #94a3b8;
+  --color-slate-300: #cbd5e1;
+  --color-slate-200: #e2e8f0;
+  --color-slate-100: #f1f5f9;
+  --color-slate-50: #f8fafc;
+
+  /* Semantic Surface & Text Tokens */
+  --surface-page: #fafbf9;
+  --surface-card: #ffffff;
+  --surface-subtle: #f3f6f4;
+  --surface-tint: #effdfc;
+  --surface-muted: #e9efec;
+  --surface-inverse: #024526;
+  --surface-inverse-deep: #022c22;
+  --surface-teal: #0c6460;
+
+  --ink-primary: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #475569;
+  --ink-inverse: #ffffff;
+  --ink-inverse-muted: #d1fae5;
+
+  /* Accessible Borders (Input borders >= 3:1 against white per WCAG 1.4.11) */
+  --border-subtle: #dde5e1;
+  --border-default: #cbd5e1;
+  --border-strong: #64748b;
+  --border-control: #64748b;
+  --border-teal: rgba(12, 100, 96, 0.28);
+
+  /* Semantic Status Colors (Accessible AA contrast on light surfaces) */
+  --status-success: #024526;
+  --status-success-bg: #ecfdf5;
+  --status-warning: #92400e;
+  --status-warning-bg: #fffbeb;
+  --status-danger: #b91c1c;
+  --status-danger-bg: #fef2f2;
+  --status-info: #0c6460;
+  --status-info-bg: #effdfc;
+
+  /* Focus Ring */
+  --focus-ring: #0c6460;
+  --focus-ring-inverse: #fcd34d;
+  --focus-ring-width: 3px;
+  --focus-ring-offset: 2px;
+
+  /* Typography Families */
+  --font-display: 'Space Grotesk', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Fluid Type Scale */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: clamp(1.375rem, 1.15rem + 0.9vw, 1.75rem);
+  --text-3xl: clamp(1.75rem, 1.35rem + 1.4vw, 2.25rem);
+  --text-4xl: clamp(2.125rem, 1.5rem + 2.2vw, 3rem);
+  --text-5xl: clamp(2.375rem, 1.65rem + 2.8vw, 3.5rem);
+
+  /* Layout, Container & Rhythm Scale */
+  --container-narrow: 48rem;
+  --container-max: 80rem;
+  --container-wide: 90rem;
+  --gutter-inline: clamp(1rem, 3vw, 2rem);
+  --header-height: 4.5rem;
+
+  --section-py-sm: clamp(2.5rem, 4vw, 3.5rem);
+  --section-py-md: clamp(3.5rem, 5.5vw, 5rem);
+  --section-py-lg: clamp(4.5rem, 7vw, 6.5rem);
+
+  /* Radius Scale */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.625rem;
+  --radius-lg: 1rem;
+  --radius-xl: 1.375rem;
+  --radius-2xl: 1.75rem;
+  --radius-pill: 9999px;
+
+  /* Elevation / Shadow Scale */
+  --shadow-xs: 0 1px 2px 0 rgb(15 23 42 / 0.05);
+  --shadow-sm: 0 2px 8px -2px rgb(15 23 42 / 0.07), 0 1px 3px -1px rgb(15 23 42 / 0.05);
+  --shadow-md: 0 10px 24px -6px rgb(2 69 38 / 0.1), 0 4px 10px -4px rgb(15 23 42 / 0.06);
+  --shadow-lg: 0 20px 44px -12px rgb(2 44 34 / 0.18), 0 8px 18px -6px rgb(15 23 42 / 0.08);
+
+  /* Z-Index Layer Scale */
+  --z-base: 1;
+  --z-sticky: 40;
+  --z-dropdown: 45;
+  --z-floating: 50;
+  --z-banner: 55;
+  --z-toast: 60;
+  --z-skip: 1000;
+
+  /* Motion Durations & Easing */
+  --duration-fast: 140ms;
+  --duration-base: 220ms;
+  --duration-slow: 340ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Safe-Area Insets (iOS Notch / Home Indicator / Mobile PWA) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  /* Physical Print Dimensions (Badges & Certificates) */
+  --badge-width-portrait: 86mm;
+  --badge-height-portrait: 112mm;
+  --badge-width-cr80: 85.6mm;
+  --badge-height-cr80: 54mm;
+}

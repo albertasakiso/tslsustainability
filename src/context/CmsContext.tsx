@@ -1,0 +1,506 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  isSupabaseConfigured,
+  REALTIME_CMS_TABLES,
+  subscribeToTableChanges,
+  supabase,
+} from '../lib/supabase';
+import type { TableRow } from '../lib/database.types';
+import { TSL_DEFAULT_LOGO_URL, TSL_DEFAULT_OG_IMAGE_URL } from '../lib/mediaDefaults';
+import { setSiteSeoFallback } from '../lib/seo';
+
+export type SiteSettingsRow = TableRow<'site_settings'>;
+export type CmsSectionRow = TableRow<'cms_sections'>;
+export type AdCampaignRow = TableRow<'ad_campaigns'>;
+export type ServiceRow = TableRow<'services'>;
+export type AcademyProgramRow = TableRow<'academy_programs'>;
+export type EventRow = TableRow<'events'>;
+export type NewsArticleRow = TableRow<'news_articles'>;
+export type GalleryAlbumRow = TableRow<'gallery_albums'>;
+export type GalleryMediaRow = TableRow<'gallery_media'>;
+export type CareerOpeningRow = TableRow<'career_openings'>;
+
+export interface NavItemConfig {
+  label: string;
+  path: string;
+  children?: { label: string; path: string }[];
+}
+
+export interface FooterColumnConfig {
+  title: string;
+  links: { label: string; path: string; external?: boolean }[];
+}
+
+export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
+  id: 'fallback-settings',
+  singleton_key: 'default',
+  org_name: 'TSL Sustainability',
+  tagline: "Tomorrow's Prosperity, Today's Responsibility",
+  logo_url: TSL_DEFAULT_LOGO_URL,
+  dark_logo_url: TSL_DEFAULT_LOGO_URL,
+  primary_email: 'info@tslsustainability.com',
+  support_phone: '+233 (0) 535 065 476',
+  secondary_phone: '+233 (0) 555 551 917',
+  address: 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana',
+  social_links: {
+    youtube: 'https://www.youtube.com/channel/UCBFCYxm31dw2EGDFz2QGdAg',
+  },
+  nav_items: [
+    { label: 'Home', path: '/' },
+    { label: 'About', path: '/about' },
+    { label: 'Services', path: '/services' },
+    { label: 'ESG Hub', path: '/esg' },
+    { label: 'TSL Academy', path: '/academy' },
+    { label: 'Events', path: '/events' },
+    { label: 'Insights', path: '/news' },
+    { label: 'Gallery', path: '/gallery' },
+    { label: 'Careers', path: '/careers' },
+    { label: 'Contact', path: '/contact' },
+  ],
+  footer_columns: [
+    {
+      title: 'Advisory & Practice',
+      links: [
+        { label: 'ESG & Sustainability Services', path: '/services' },
+        { label: 'ESG Knowledge Hub', path: '/esg' },
+        { label: 'TSL Academy', path: '/academy' },
+        { label: 'Workshops & Summits', path: '/events' },
+      ],
+    },
+    {
+      title: 'Organization',
+      links: [
+        { label: 'About TSL Sustainability', path: '/about' },
+        { label: 'Insights & Technical Memos', path: '/news' },
+        { label: 'Event & Summit Gallery', path: '/gallery' },
+        { label: 'Careers', path: '/careers' },
+      ],
+    },
+    {
+      title: 'Verification & Governance',
+      links: [
+        { label: 'Verify Certificate', path: '/verify' },
+        { label: 'Request Proposal (RFP)', path: '/contact?tab=rfp' },
+        { label: 'Data & Privacy Policy', path: '/privacy' },
+        { label: 'Accessibility Statement', path: '/accessibility' },
+      ],
+    },
+  ],
+  seo_defaults: {
+    title: 'TSL Sustainability & TSL Academy | ESG Advisory & IFRS S1/S2 Training Ghana',
+    description:
+      'TSL Sustainability and TSL Academy provide ESG strategy, IFRS S1 & S2 disclosure readiness, Scope 1 & 2 GHG accounting, limited assurance advisory, and ISSB-aligned executive training in Ghana and across Africa.',
+    og_image: TSL_DEFAULT_OG_IMAGE_URL,
+  },
+  maintenance_mode: false,
+  maintenance_title: 'Scheduled Platform Maintenance',
+  maintenance_message:
+    'TSL Sustainability is currently performing scheduled platform updates. For urgent workshop nominations or ESG advisory inquiries, contact our Accra office directly.',
+  maintenance_scheduled_start: null,
+  maintenance_scheduled_end: null,
+  downtime_banner_active: false,
+  downtime_banner_text: null,
+  updated_at: new Date().toISOString(),
+};
+
+interface CmsContextValue {
+  settings: SiteSettingsRow;
+  sections: CmsSectionRow[];
+  ads: AdCampaignRow[];
+  services: ServiceRow[];
+  programs: AcademyProgramRow[];
+  events: EventRow[];
+  articles: NewsArticleRow[];
+  albums: GalleryAlbumRow[];
+  media: GalleryMediaRow[];
+  careers: CareerOpeningRow[];
+  loading: boolean;
+  realtimeConnected: boolean;
+  lastUpdatedAt: string | null;
+  refreshAll: () => Promise<void>;
+  getPageSections: (pageSlug: string) => CmsSectionRow[];
+  getSection: (pageSlug: string, sectionKey: string) => CmsSectionRow | undefined;
+  navItems: NavItemConfig[];
+  footerColumns: FooterColumnConfig[];
+  openSearch: (initialQuery?: string) => void;
+  closeSearch: () => void;
+  searchOpen: boolean;
+  searchInitialQuery: string;
+  activeRegistrationEvent: EventRow | null;
+  openEventRegistration: (event: EventRow) => void;
+  closeEventRegistration: () => void;
+}
+
+const CmsContext = createContext<CmsContextValue | null>(null);
+
+export function CmsProvider({ children }: { children: React.ReactNode }) {
+  const [settings, setSettings] = useState<SiteSettingsRow>(FALLBACK_SITE_SETTINGS);
+  const [sections, setSections] = useState<CmsSectionRow[]>([]);
+  const [ads, setAds] = useState<AdCampaignRow[]>([]);
+  const [services, setServices] = useState<ServiceRow[]>([]);
+  const [programs, setPrograms] = useState<AcademyProgramRow[]>([]);
+  const [events, setEvents] = useState<EventRow[]>([]);
+  const [articles, setArticles] = useState<NewsArticleRow[]>([]);
+  const [albums, setAlbums] = useState<GalleryAlbumRow[]>([]);
+  const [media, setMedia] = useState<GalleryMediaRow[]>([]);
+  const [careers, setCareers] = useState<CareerOpeningRow[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
+
+  // Global UX overlays shared across navbar, ad engine, WebMCP, and event pages
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
+  const [activeRegistrationEvent, setActiveRegistrationEvent] = useState<EventRow | null>(null);
+
+  const fetchSettings = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('site_settings')
+      .select('*')
+      .eq('singleton_key', 'default')
+      .maybeSingle();
+    if (data) setSettings(data);
+  }, []);
+
+  const fetchSections = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('cms_sections')
+      .select('*')
+      .eq('is_published', true)
+      .order('sort_order', { ascending: true });
+    if (data) setSections(data);
+  }, []);
+
+  const fetchAds = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('ad_campaigns')
+      .select('*')
+      .eq('is_active', true)
+      .order('priority', { ascending: true });
+    if (data) setAds(data);
+  }, []);
+
+  const fetchServices = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('services')
+      .select('*')
+      .eq('is_published', true)
+      .order('sort_order', { ascending: true });
+    if (data) setServices(data);
+  }, []);
+
+  const fetchPrograms = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('academy_programs')
+      .select('*')
+      .eq('is_published', true)
+      .order('sort_order', { ascending: true });
+    if (data) setPrograms(data);
+  }, []);
+
+  const fetchEvents = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('events')
+      .select('*')
+      .in('status', ['registration_open', 'published', 'sold_out', 'completed'])
+      .order('start_date', { ascending: false });
+    if (data) setEvents(data);
+  }, []);
+
+  const fetchArticles = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('news_articles')
+      .select('*')
+      .eq('is_published', true)
+      .order('published_at', { ascending: false });
+    if (data) setArticles(data);
+  }, []);
+
+  const fetchGallery = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const [albumRes, mediaRes] = await Promise.all([
+      supabase
+        .from('gallery_albums')
+        .select('*')
+        .eq('is_published', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('gallery_media')
+        .select('*')
+        .order('sort_order', { ascending: true }),
+    ]);
+    if (albumRes.data) setAlbums(albumRes.data);
+    if (mediaRes.data) setMedia(mediaRes.data);
+  }, []);
+
+  const fetchCareers = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('career_openings')
+      .select('*')
+      .eq('is_published', true)
+      .order('department', { ascending: true })
+      .order('title', { ascending: true });
+    if (data) setCareers(data);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setLoading(false);
+      return;
+    }
+    try {
+      await Promise.all([
+        fetchSettings(),
+        fetchSections(),
+        fetchAds(),
+        fetchServices(),
+        fetchPrograms(),
+        fetchEvents(),
+        fetchArticles(),
+        fetchGallery(),
+        fetchCareers(),
+      ]);
+      setLastUpdatedAt(new Date().toISOString());
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    fetchSettings,
+    fetchSections,
+    fetchAds,
+    fetchServices,
+    fetchPrograms,
+    fetchEvents,
+    fetchArticles,
+    fetchGallery,
+    fetchCareers,
+  ]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    const seoRec =
+      settings.seo_defaults && typeof settings.seo_defaults === 'object'
+        ? (settings.seo_defaults as Record<string, unknown>)
+        : null;
+    const ogImg = typeof seoRec?.og_image === 'string' ? seoRec.og_image : null;
+    setSiteSeoFallback(ogImg, settings.logo_url);
+  }, [settings.seo_defaults, settings.logo_url]);
+
+  // Live Supabase Realtime subscription across all CMS/public tables for zero-refresh updates
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+
+    const unsubscribe = subscribeToTableChanges(
+      'tsl-public-cms-live',
+      REALTIME_CMS_TABLES,
+      (payload) => {
+        setRealtimeConnected(true);
+        setLastUpdatedAt(new Date().toISOString());
+        switch (payload.table) {
+          case 'site_settings':
+            void fetchSettings();
+            break;
+          case 'cms_sections':
+            void fetchSections();
+            break;
+          case 'ad_campaigns':
+            void fetchAds();
+            break;
+          case 'services':
+            void fetchServices();
+            break;
+          case 'academy_programs':
+            void fetchPrograms();
+            break;
+          case 'events':
+            void fetchEvents();
+            break;
+          case 'news_articles':
+            void fetchArticles();
+            break;
+          case 'gallery_albums':
+          case 'gallery_media':
+            void fetchGallery();
+            break;
+          case 'career_openings':
+            void fetchCareers();
+            break;
+          default:
+            break;
+        }
+      }
+    );
+
+    setRealtimeConnected(true);
+    return () => {
+      setRealtimeConnected(false);
+      unsubscribe();
+    };
+  }, [
+    fetchSettings,
+    fetchSections,
+    fetchAds,
+    fetchServices,
+    fetchPrograms,
+    fetchEvents,
+    fetchArticles,
+    fetchGallery,
+    fetchCareers,
+  ]);
+
+  const getPageSections = useCallback(
+    (pageSlug: string) =>
+      sections
+        .filter((s) => s.page_slug === pageSlug)
+        .sort((a, b) => a.sort_order - b.sort_order),
+    [sections]
+  );
+
+  const getSection = useCallback(
+    (pageSlug: string, sectionKey: string) =>
+      sections.find((s) => s.page_slug === pageSlug && s.section_key === sectionKey),
+    [sections]
+  );
+
+  const navItems = useMemo<NavItemConfig[]>(() => {
+    const raw = settings.nav_items as unknown;
+    const isPublicItem = (item: { label: string; path: string }) =>
+      Boolean(item.label && item.path) &&
+      !item.path.trim().toLowerCase().startsWith('/admin') &&
+      !item.label.trim().toLowerCase().includes('admin portal');
+    if (Array.isArray(raw) && raw.length > 0) {
+      const normalized = raw
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          label: String(item.label ?? ''),
+          path: String(item.path ?? item.href ?? '/'),
+        }))
+        .filter(isPublicItem);
+      if (normalized.length > 0) return normalized;
+    }
+    return (FALLBACK_SITE_SETTINGS.nav_items as unknown as NavItemConfig[]).filter(isPublicItem);
+  }, [settings.nav_items]);
+
+  const footerColumns = useMemo<FooterColumnConfig[]>(() => {
+    const raw = settings.footer_columns as unknown;
+    const isPublicLink = (l: { label: string; path: string }) =>
+      Boolean(l.label && l.path) &&
+      !l.path.trim().toLowerCase().startsWith('/admin') &&
+      !l.label.trim().toLowerCase().includes('admin portal');
+    if (Array.isArray(raw) && raw.length > 0) {
+      const normalized = raw
+        .filter((col): col is Record<string, unknown> => Boolean(col && typeof col === 'object'))
+        .map((col) => ({
+          title: String(col.heading ?? col.title ?? ''),
+          links: Array.isArray(col.links)
+            ? (col.links as unknown[])
+                .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
+                .map((l) => ({
+                  label: String(l.label ?? ''),
+                  path: String(l.path ?? l.href ?? '/'),
+                  external: Boolean(l.external),
+                }))
+                .filter(isPublicLink)
+            : [],
+        }))
+        .filter((col) => col.title && col.links.length > 0);
+      if (normalized.length > 0) return normalized;
+    }
+    return FALLBACK_SITE_SETTINGS.footer_columns as unknown as FooterColumnConfig[];
+  }, [settings.footer_columns]);
+
+  const openSearch = useCallback((initialQuery = '') => {
+    setSearchInitialQuery(initialQuery);
+    setSearchOpen(true);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+  }, []);
+
+  const openEventRegistration = useCallback((event: EventRow) => {
+    setActiveRegistrationEvent(event);
+  }, []);
+
+  const closeEventRegistration = useCallback(() => {
+    setActiveRegistrationEvent(null);
+  }, []);
+
+  const value = useMemo<CmsContextValue>(
+    () => ({
+      settings,
+      sections,
+      ads,
+      services,
+      programs,
+      events,
+      articles,
+      albums,
+      media,
+      careers,
+      loading,
+      realtimeConnected,
+      lastUpdatedAt,
+      refreshAll,
+      getPageSections,
+      getSection,
+      navItems,
+      footerColumns,
+      openSearch,
+      closeSearch,
+      searchOpen,
+      searchInitialQuery,
+      activeRegistrationEvent,
+      openEventRegistration,
+      closeEventRegistration,
+    }),
+    [
+      settings,
+      sections,
+      ads,
+      services,
+      programs,
+      events,
+      articles,
+      albums,
+      media,
+      careers,
+      loading,
+      realtimeConnected,
+      lastUpdatedAt,
+      refreshAll,
+      getPageSections,
+      getSection,
+      navItems,
+      footerColumns,
+      openSearch,
+      closeSearch,
+      searchOpen,
+      searchInitialQuery,
+      activeRegistrationEvent,
+      openEventRegistration,
+      closeEventRegistration,
+    ]
+  );
+
+  return <CmsContext.Provider value={value}>{children}</CmsContext.Provider>;
+}
+
+export function useCms(): CmsContextValue {
+  const ctx = useContext(CmsContext);
+  if (!ctx) {
+    throw new Error('useCms must be used within a CmsProvider.');
+  }
+  return ctx;
+}

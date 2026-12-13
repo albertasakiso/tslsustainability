@@ -1,0 +1,875 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import {
+  AlertTriangle,
+  Award,
+  Briefcase,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  GraduationCap,
+  Inbox,
+  KeyRound,
+  Layers,
+  LayoutDashboard,
+  LogOut,
+  Mail,
+  Megaphone,
+  Menu,
+  Newspaper,
+  Rows3,
+  Search,
+  Settings,
+  Shield,
+  ShieldCheck,
+  UserCog,
+  Users,
+  X,
+} from 'lucide-react';
+import { supabase, subscribeToTableChanges } from '../../lib/supabase';
+import { AdminContext, type AdminDensity } from '../../components/admin/AdminContext';
+import {
+  AdminBackToTop,
+  AdminCommandPalette,
+  type CommandPaletteItem,
+} from '../../components/admin/AdminPrimitives';
+import { AdminToastList, type ToastMessage } from '../../components/admin/AdminToast';
+import {
+  isAdminRole,
+  ROLE_BADGE_CLASSES,
+  ROLE_LABELS,
+  type AdminActor,
+} from '../../components/admin/adminUtils';
+import { AdminLogin } from './AdminLogin';
+import { AdminForgotPassword } from './AdminForgotPassword';
+import { AdminResetPassword } from './AdminResetPassword';
+
+const DashboardOverview = lazy(() =>
+  import('./modules/DashboardOverview').then((m) => ({ default: m.DashboardOverview }))
+);
+const CmsManager = lazy(() =>
+  import('./modules/CmsManager').then((m) => ({ default: m.CmsManager }))
+);
+const ServicesManager = lazy(() =>
+  import('./modules/ServicesManager').then((m) => ({ default: m.ServicesManager }))
+);
+const AcademyManager = lazy(() =>
+  import('./modules/AcademyManager').then((m) => ({ default: m.AcademyManager }))
+);
+const EventsOperationsManager = lazy(() =>
+  import('./modules/EventsOperationsManager').then((m) => ({
+    default: m.EventsOperationsManager,
+  }))
+);
+const CertificatesManager = lazy(() =>
+  import('./modules/CertificatesManager').then((m) => ({ default: m.CertificatesManager }))
+);
+const MarketingCrmManager = lazy(() =>
+  import('./modules/MarketingCrmManager').then((m) => ({ default: m.MarketingCrmManager }))
+);
+const AdCampaignsManager = lazy(() =>
+  import('./modules/AdCampaignsManager').then((m) => ({ default: m.AdCampaignsManager }))
+);
+const ContentMediaManager = lazy(() =>
+  import('./modules/ContentMediaManager').then((m) => ({ default: m.ContentMediaManager }))
+);
+const ComplianceManager = lazy(() =>
+  import('./modules/ComplianceManager').then((m) => ({ default: m.ComplianceManager }))
+);
+const UsersManagementManager = lazy(() =>
+  import('./modules/UsersManagementManager').then((m) => ({
+    default: m.UsersManagementManager,
+  }))
+);
+const MyAccountManager = lazy(() =>
+  import('./modules/MyAccountManager').then((m) => ({ default: m.MyAccountManager }))
+);
+const SystemConfigManager = lazy(() =>
+  import('./modules/SystemConfigManager').then((m) => ({ default: m.SystemConfigManager }))
+);
+
+interface NavItem {
+  to: string;
+  label: string;
+  icon: typeof LayoutDashboard;
+  end?: boolean;
+  permission?: string;
+  keywords?: string;
+}
+
+interface NavGroup {
+  group: string;
+  items: NavItem[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    group: 'Overview',
+    items: [
+      {
+        to: '/admin',
+        label: 'Dashboard',
+        icon: LayoutDashboard,
+        end: true,
+        keywords: 'kpi revenue overview calendar',
+      },
+    ],
+  },
+  {
+    group: 'Real-Time CMS',
+    items: [
+      {
+        to: '/admin/cms',
+        label: 'Site & Page CMS',
+        icon: Layers,
+        permission: 'cms.view',
+        keywords: 'sections settings socials seo',
+      },
+    ],
+  },
+  {
+    group: 'Services & Academy',
+    items: [
+      {
+        to: '/admin/services',
+        label: 'Advisory Services',
+        icon: Briefcase,
+        permission: 'services.manage',
+        keywords: 'esg ifrs assurance ghg',
+      },
+      {
+        to: '/admin/academy',
+        label: 'TSL Academy',
+        icon: GraduationCap,
+        permission: 'academy.manage',
+        keywords: 'courses training curriculum',
+      },
+    ],
+  },
+  {
+    group: 'Events & Credentials',
+    items: [
+      {
+        to: '/admin/events',
+        label: 'Events, Calendar & Badges',
+        icon: Calendar,
+        permission: 'events.view',
+        keywords: 'registrations payments qr checkin lanyard ics',
+      },
+      {
+        to: '/admin/certificates',
+        label: 'Certificates & Verify',
+        icon: Award,
+        permission: 'certificates.manage',
+        keywords: 'pdf template bulk issue revoke',
+      },
+    ],
+  },
+  {
+    group: 'Growth & Content',
+    items: [
+      {
+        to: '/admin/marketing',
+        label: 'Participant CRM & Campaigns',
+        icon: Mail,
+        permission: 'marketing.view',
+        keywords: 'contacts email sms newsletter',
+      },
+      {
+        to: '/admin/ads',
+        label: 'Interactive Ads',
+        icon: Megaphone,
+        permission: 'ads.manage',
+        keywords: 'banners spotlights announcements',
+      },
+      {
+        to: '/admin/content',
+        label: 'Media, Careers & Inquiries',
+        icon: Newspaper,
+        permission: 'media.manage',
+        keywords: 'news gallery albums jobs rfp',
+      },
+    ],
+  },
+  {
+    group: 'Governance & Access',
+    items: [
+      {
+        to: '/admin/compliance',
+        label: 'Compliance & Accessibility',
+        icon: Shield,
+        permission: 'consent.view',
+        keywords: 'act 843 cookies feedback wcag',
+      },
+      {
+        to: '/admin/users',
+        label: 'Users & RBAC',
+        icon: Users,
+        permission: 'users.view',
+        keywords: 'staff roles permissions invite password',
+      },
+      {
+        to: '/admin/account',
+        label: 'My Account & Security',
+        icon: UserCog,
+        keywords: 'profile password sessions',
+      },
+      {
+        to: '/admin/system',
+        label: 'System Configuration',
+        icon: Settings,
+        permission: 'settings.view',
+        keywords: 'paystack brevo smtp arkesel maintenance audit',
+      },
+    ],
+  },
+];
+
+const ROUTE_TITLES: Record<string, string> = {
+  '/admin': 'Operations Overview',
+  '/admin/cms': 'Real-Time CMS',
+  '/admin/services': 'Advisory Services',
+  '/admin/academy': 'TSL Academy',
+  '/admin/events': 'Events, Calendar & Badges',
+  '/admin/certificates': 'Certificates & Verification',
+  '/admin/marketing': 'Participant CRM & Campaigns',
+  '/admin/ads': 'Interactive Ads',
+  '/admin/content': 'Media, Careers & Inquiries',
+  '/admin/compliance': 'Compliance & Accessibility',
+  '/admin/users': 'Users & RBAC',
+  '/admin/account': 'My Account & Security',
+  '/admin/system': 'System Configuration',
+};
+
+const DENSITY_STORAGE_KEY = 'tsl_admin_density';
+
+export default function AdminRouter() {
+  const location = useLocation();
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [authLoading, setAuthLoading] = useState(true);
+  const [actor, setActor] = useState<AdminActor | null>(null);
+  const [permissions, setPermissions] = useState<string[]>([]);
+  const [unauthorizedUser, setUnauthorizedUser] = useState<{ email: string; role: string } | null>(
+    null
+  );
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [maintenanceMode, setMaintenanceMode] = useState(false);
+  const [pendingAttentionCount, setPendingAttentionCount] = useState(0);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [density, setDensityState] = useState<AdminDensity>(() => {
+    if (typeof window === 'undefined') return 'comfortable';
+    return window.localStorage.getItem(DENSITY_STORAGE_KEY) === 'compact'
+      ? 'compact'
+      : 'comfortable';
+  });
+
+  const setDensity = useCallback((next: AdminDensity) => {
+    setDensityState(next);
+    try {
+      window.localStorage.setItem(DENSITY_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const notify = useCallback((tone: 'success' | 'error' | 'info', text: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5200);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const refreshMaintenance = useCallback(async () => {
+    const [settingsRes, inqRes, a11yRes] = await Promise.all([
+      supabase.from('site_settings').select('maintenance_mode').limit(1).maybeSingle(),
+      supabase.from('inquiries').select('id', { count: 'exact', head: true }).eq('status', 'new'),
+      supabase
+        .from('accessibility_feedback')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'new'),
+    ]);
+    if (settingsRes.data) {
+      setMaintenanceMode(Boolean(settingsRes.data.maintenance_mode));
+    }
+    setPendingAttentionCount((inqRes.count ?? 0) + (a11yRes.count ?? 0));
+  }, []);
+
+  const resolveSession = useCallback(async () => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+
+      if (!session?.user) {
+        setActor(null);
+        setPermissions([]);
+        setUnauthorizedUser(null);
+        return;
+      }
+
+      const { data: profile, error } = await supabase
+        .from('user_profiles')
+        .select('*')
+        .eq('id', session.user.id)
+        .maybeSingle();
+
+      if (error) {
+        setActor(null);
+        setPermissions([]);
+        setAuthError(error.message);
+        return;
+      }
+
+      if (!profile || !profile.is_active || !isAdminRole(profile.role)) {
+        setActor(null);
+        setPermissions([]);
+        setUnauthorizedUser({
+          email: session.user.email || 'Unknown account',
+          role: profile?.role ? ROLE_LABELS[profile.role] : 'Member / Inactive',
+        });
+        return;
+      }
+
+      const { data: permRows } = await supabase
+        .from('role_permissions')
+        .select('permission')
+        .eq('role', profile.role);
+
+      setPermissions((permRows ?? []).map((p) => p.permission));
+      setUnauthorizedUser(null);
+      setActor({
+        id: profile.id,
+        email: profile.email,
+        full_name: profile.full_name,
+        role: profile.role,
+        avatar_url: profile.avatar_url,
+        phone: profile.phone,
+        organization: profile.organization,
+        job_title: profile.job_title,
+        department: profile.department,
+        must_change_password: profile.must_change_password,
+        mfa_enrolled: profile.mfa_enrolled,
+        last_sign_in_at: profile.last_sign_in_at,
+        created_at: profile.created_at,
+      });
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void resolveSession();
+    const { data: sub } = supabase.auth.onAuthStateChange(() => {
+      void resolveSession();
+    });
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [resolveSession]);
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    if (!actor) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [actor]);
+
+  useEffect(() => {
+    if (!actor) return;
+    const currentLabel = ROUTE_TITLES[location.pathname] ?? 'Admin Console';
+    document.title = `${currentLabel} | TSL Sustainability Admin`;
+    void refreshMaintenance();
+    const unsubscribe = subscribeToTableChanges(
+      'admin-maintenance-watch',
+      ['site_settings'],
+      () => {
+        void refreshMaintenance();
+      }
+    );
+    return unsubscribe;
+  }, [actor, location.pathname, refreshMaintenance]);
+
+  useEffect(() => {
+    setMobileMenuOpen(false);
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
+
+  const isSuperAdmin = actor?.role === 'super_admin';
+  const hasPermission = useCallback(
+    (key: string) => {
+      if (!actor) return false;
+      if (actor.role === 'super_admin') return true;
+      return permissions.includes(key);
+    },
+    [actor, permissions]
+  );
+
+  const visibleNavGroups = useMemo(() => {
+    if (!actor) return [];
+    return NAV_GROUPS.map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) =>
+          !item.permission ||
+          isSuperAdmin ||
+          actor.role === 'admin' ||
+          actor.role === 'viewer' ||
+          permissions.includes(item.permission)
+      ),
+    })).filter((g) => g.items.length > 0);
+  }, [actor, isSuperAdmin, permissions]);
+
+  const commandItems: CommandPaletteItem[] = useMemo(() => {
+    const navCommands: CommandPaletteItem[] = visibleNavGroups.flatMap((group) =>
+      group.items.map((item) => {
+        const Icon = item.icon;
+        return {
+          id: `nav-${item.to}`,
+          label: item.label,
+          group: group.group,
+          keywords: item.keywords,
+          to: item.to,
+          icon: <Icon className="w-4 h-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />,
+        };
+      })
+    );
+    navCommands.push(
+      {
+        id: 'action-density',
+        label:
+          density === 'comfortable'
+            ? 'Switch table density to Compact'
+            : 'Switch table density to Comfortable',
+        group: 'Preferences',
+        keywords: 'density rows compact comfortable table',
+        icon: <Rows3 className="w-4 h-4 text-slate-600" strokeWidth={1.75} aria-hidden="true" />,
+        onSelect: () => setDensity(density === 'comfortable' ? 'compact' : 'comfortable'),
+      },
+      {
+        id: 'action-live-site',
+        label: 'Open Live Public Website',
+        group: 'Navigation',
+        keywords: 'public site preview',
+        icon: <ExternalLink className="w-4 h-4 text-slate-600" strokeWidth={1.75} aria-hidden="true" />,
+        onSelect: () => {
+          window.open('/', '_blank', 'noopener,noreferrer');
+        },
+      }
+    );
+    return navCommands;
+  }, [visibleNavGroups, density, setDensity]);
+
+  const handleSignOut = async () => {
+    await supabase.auth.signOut();
+    setActor(null);
+    setPermissions([]);
+    setUnauthorizedUser(null);
+  };
+
+  // Dedicated password-reset & invite-acceptance routes must work regardless of session state
+  const normalizedPath = location.pathname.replace(/\/+$/, '');
+  if (normalizedPath === '/admin/forgot-password') {
+    return <AdminForgotPassword />;
+  }
+  if (normalizedPath === '/admin/reset-password') {
+    return <AdminResetPassword mode="reset" />;
+  }
+  if (normalizedPath === '/admin/accept-invite') {
+    return <AdminResetPassword mode="invite" />;
+  }
+
+  if (authLoading) {
+    return (
+      <div className="min-h-dvh bg-[#FAFBF9] flex items-center justify-center p-6">
+        <div className="bg-white border border-slate-200 rounded-2xl px-8 py-6 shadow-sm text-center space-y-3">
+          <div className="w-8 h-8 border-2 border-[#0C6460] border-t-transparent rounded-full motion-safe:animate-spin mx-auto" />
+          <p className="text-sm font-semibold text-slate-800">Verifying TSL Admin Session…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!actor) {
+    return (
+      <AdminLogin
+        externalError={authError}
+        unauthorizedUser={unauthorizedUser}
+        onSignOutUnauthorized={handleSignOut}
+      />
+    );
+  }
+
+  const currentTitle = ROUTE_TITLES[normalizedPath] ?? 'Operations Overview';
+
+  const sidebarContent = (collapsed: boolean) => (
+    <div className="flex flex-col h-full">
+      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-800 shrink-0">
+        <Link
+          to="/admin"
+          className="flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 rounded"
+        >
+          <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-[#0C6460] text-white shrink-0">
+            <ShieldCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+          </span>
+          {!collapsed && (
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-white truncate leading-tight">TSL Console</p>
+              <p className="text-[11px] text-emerald-300/90 truncate">Enterprise Admin</p>
+            </div>
+          )}
+        </Link>
+        <button
+          type="button"
+          onClick={() => setSidebarCollapsed((c) => !c)}
+          aria-label={collapsed ? 'Expand sidebar navigation' : 'Collapse sidebar navigation'}
+          className="hidden lg:inline-flex items-center justify-center w-9 h-9 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+        >
+          {collapsed ? (
+            <ChevronRight className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          ) : (
+            <ChevronLeft className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          )}
+        </button>
+      </div>
+
+      <nav
+        aria-label="Admin Console Navigation"
+        className="flex-1 overflow-y-auto px-3 py-4 space-y-5"
+      >
+        {visibleNavGroups.map((group) => (
+          <div key={group.group} className="space-y-1">
+            {!collapsed && (
+              <p className="px-2.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                {group.group}
+              </p>
+            )}
+            <ul role="list" className="space-y-0.5">
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <li key={item.to}>
+                    <NavLink
+                      to={item.to}
+                      end={item.end}
+                      title={collapsed ? item.label : undefined}
+                      className={({ isActive }) =>
+                        `flex items-center gap-2.5 min-h-[42px] px-2.5 py-2 rounded-lg text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+                          isActive
+                            ? 'bg-[#0C6460] text-white'
+                            : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                        } ${collapsed ? 'justify-center' : ''}`
+                      }
+                    >
+                      <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      {!collapsed && <span className="truncate">{item.label}</span>}
+                    </NavLink>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </nav>
+
+      <div className="p-3 border-t border-slate-800 shrink-0">
+        {!collapsed ? (
+          <Link
+            to="/admin/account"
+            className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-800/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+          >
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-[#024526] text-emerald-100 text-xs font-bold shrink-0">
+              {actor.full_name.slice(0, 2).toUpperCase()}
+            </span>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-white truncate">{actor.full_name}</p>
+              <p className="text-[11px] text-slate-400 truncate">{actor.email}</p>
+            </div>
+          </Link>
+        ) : (
+          <Link
+            to="/admin/account"
+            aria-label="My Account and Security"
+            className="flex items-center justify-center w-10 h-10 mx-auto rounded-full bg-[#024526] text-emerald-100 text-xs font-bold hover:bg-[#0C6460] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+          >
+            {actor.full_name.slice(0, 2).toUpperCase()}
+          </Link>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <AdminContext.Provider
+      value={{
+        actor,
+        permissions,
+        hasPermission,
+        isSuperAdmin,
+        density,
+        setDensity,
+        notify,
+        refreshMaintenance,
+        refreshProfile: resolveSession,
+      }}
+    >
+      <div className="min-h-dvh bg-[#FAFBF9] text-slate-900 flex overflow-x-clip">
+        <a href="#admin-main-content" className="skip-link visually-hidden focus:not-sr-only">
+          Skip to main content
+        </a>
+
+        {/* Desktop Collapsible Sidebar */}
+        <aside
+          className={`hidden lg:flex flex-col bg-slate-950 text-white shrink-0 border-r border-slate-800 no-print transition-[width] duration-200 ${
+            sidebarCollapsed ? 'w-[76px]' : 'w-64'
+          }`}
+        >
+          {sidebarContent(sidebarCollapsed)}
+        </aside>
+
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Admin navigation menu"
+            className="fixed inset-0 z-50 lg:hidden flex no-print"
+          >
+            <div
+              className="fixed inset-0 bg-slate-950/60"
+              aria-hidden="true"
+              onClick={() => setMobileMenuOpen(false)}
+            />
+            <aside className="relative z-10 w-72 max-w-[85vw] bg-slate-950 text-white flex flex-col shadow-2xl">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation menu"
+                className="absolute top-2.5 right-2.5 inline-flex items-center justify-center w-11 h-11 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+              >
+                <X className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              {sidebarContent(false)}
+            </aside>
+          </div>
+        )}
+
+        {/* Main Workspace Shell */}
+        <div ref={scrollContainerRef} className="flex-1 flex flex-col min-w-0">
+          {/* Top Operational Header */}
+          <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-3 no-print">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open admin navigation menu"
+                className="lg:hidden inline-flex items-center justify-center w-11 h-11 rounded-lg text-slate-700 hover:bg-slate-100 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Menu className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+
+              {/* Compact Route Indicator */}
+              <span className="hidden xl:inline-flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
+                <Link to="/admin" className="hover:text-[#0C6460] font-medium">
+                  Admin
+                </Link>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" strokeWidth={1.75} aria-hidden="true" />
+                <span className="font-semibold text-slate-900 truncate">{currentTitle}</span>
+              </span>
+
+              {/* Command Palette Trigger */}
+              <button
+                type="button"
+                onClick={() => setCommandOpen(true)}
+                aria-label="Open quick command palette (Ctrl K)"
+                className="inline-flex items-center justify-center gap-2 min-h-[44px] min-w-[44px] px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 hover:text-slate-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Search className="w-3.5 h-3.5 text-slate-500" strokeWidth={1.75} aria-hidden="true" />
+                <span className="hidden sm:inline">Quick jump…</span>
+                <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10px] font-mono bg-white border border-slate-200 rounded text-slate-600">
+                  Ctrl&nbsp;K
+                </kbd>
+              </button>
+
+              {/* Live Maintenance Pill */}
+              <Link
+                to="/admin/system?tab=maintenance"
+                aria-label={
+                  maintenanceMode
+                    ? 'System status: Maintenance Mode'
+                    : 'System status: Operational'
+                }
+                className={`inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                  maintenanceMode
+                    ? 'bg-amber-100 text-amber-950 border-amber-300 hover:bg-amber-200'
+                    : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                }`}
+              >
+                {maintenanceMode ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#B45309]" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <span className="w-2 h-2 rounded-full bg-emerald-600" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">
+                  {maintenanceMode ? 'Maintenance Mode' : 'Operational'}
+                </span>
+              </Link>
+            </div>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {/* Pending Inquiries + Accessibility Feedback Indicator */}
+              {pendingAttentionCount > 0 && (
+                <Link
+                  to="/admin/content?tab=inquiries"
+                  aria-label={`${pendingAttentionCount} pending inquiries or accessibility reports`}
+                  title="Pending inquiries and accessibility feedback"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-2.5 py-1.5 text-xs font-semibold text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
+                >
+                  <Inbox className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{pendingAttentionCount}</span>
+                </Link>
+              )}
+
+              {/* Density Toggle */}
+              <button
+                type="button"
+                onClick={() => setDensity(density === 'comfortable' ? 'compact' : 'comfortable')}
+                aria-label={`Switch table density (currently ${density})`}
+                title={`Table density: ${density}`}
+                className="hidden sm:inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Rows3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+
+              {/* Account Link + Role Badge */}
+              <Link
+                to="/admin/account"
+                className="hidden md:inline-flex items-center gap-2 min-h-[44px] px-2.5 py-1.5 rounded-lg hover:bg-slate-50 border border-transparent hover:border-slate-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <span className="text-xs font-semibold text-slate-900 max-w-[130px] truncate">
+                  {actor.full_name}
+                </span>
+                <span
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded-full border ${ROLE_BADGE_CLASSES[actor.role]}`}
+                >
+                  {ROLE_LABELS[actor.role]}
+                </span>
+              </Link>
+
+              <a
+                href="/"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="View live public site in new tab"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span className="hidden lg:inline">Live Site</span>
+              </a>
+
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                aria-label="Sign out of Admin Console"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+              >
+                <LogOut className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Forced Password Change Banner */}
+          {actor.must_change_password && normalizedPath !== '/admin/account' && (
+            <div
+              role="alert"
+              className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-amber-950 no-print"
+            >
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#B45309] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span className="font-medium">
+                  Your account requires a password update before continuing administrative work.
+                </span>
+              </div>
+              <Link
+                to="/admin/account"
+                className="inline-flex items-center min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
+              >
+                Update Password Now
+              </Link>
+            </div>
+          )}
+
+          {/* Module Content Area */}
+          <main
+            id="admin-main-content"
+            tabIndex={-1}
+            className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 max-w-[1600px] w-full mx-auto min-w-0"
+          >
+            <Suspense
+              fallback={
+                <div className="py-16 text-center text-sm font-medium text-slate-500">
+                  Loading module…
+                </div>
+              }
+            >
+              <Routes>
+                <Route index element={<DashboardOverview />} />
+                <Route path="cms" element={<CmsManager />} />
+                <Route path="services" element={<ServicesManager />} />
+                <Route path="academy" element={<AcademyManager />} />
+                <Route path="events" element={<EventsOperationsManager />} />
+                <Route path="certificates" element={<CertificatesManager />} />
+                <Route path="marketing" element={<MarketingCrmManager />} />
+                <Route path="ads" element={<AdCampaignsManager />} />
+                <Route path="content" element={<ContentMediaManager />} />
+                <Route path="compliance" element={<ComplianceManager />} />
+                <Route path="users" element={<UsersManagementManager />} />
+                <Route path="account" element={<MyAccountManager />} />
+                <Route path="system" element={<SystemConfigManager />} />
+                <Route path="*" element={<Navigate to="/admin" replace />} />
+              </Routes>
+            </Suspense>
+          </main>
+        </div>
+
+        <AdminBackToTop />
+        <AdminCommandPalette
+          open={commandOpen}
+          onClose={() => setCommandOpen(false)}
+          items={commandItems}
+        />
+        <AdminToastList toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    </AdminContext.Provider>
+  );
+}

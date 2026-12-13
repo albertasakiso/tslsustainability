@@ -1,0 +1,265 @@
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import {
+  applyCors,
+  asStringArray,
+  formatMoney,
+  getAdminSupabase,
+  getQueryParam,
+  getSiteUrl,
+  sendMarkdown,
+} from './_lib/supabase';
+
+function formatDateRange(start: string, end: string): string {
+  const s = new Date(start);
+  const e = new Date(end);
+  if (Number.isNaN(s.getTime())) return start;
+  const opts: Intl.DateTimeFormatOptions = {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'Africa/Accra',
+  };
+  const sText = s.toLocaleDateString('en-GB', opts);
+  if (Number.isNaN(e.getTime()) || s.toDateString() === e.toDateString()) {
+    return sText;
+  }
+  return `${sText} – ${e.toLocaleDateString('en-GB', opts)}`;
+}
+
+export default async function handler(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  if (applyCors(req, res, { methods: 'GET, HEAD, OPTIONS' })) return;
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.status(405).end();
+    return;
+  }
+
+  const mode = getQueryParam(req, 'mode').toLowerCase() === 'full' ? 'full' : 'summary';
+  const siteUrl = getSiteUrl();
+
+  try {
+    const supabase = getAdminSupabase();
+
+    const [settingsRes, servicesRes, programsRes, eventsRes, newsRes, careersRes] =
+      await Promise.all([
+        supabase.from('site_settings').select('*').limit(1).maybeSingle(),
+        supabase
+          .from('services')
+          .select('*')
+          .eq('is_published', true)
+          .order('sort_order', { ascending: true }),
+        supabase
+          .from('academy_programs')
+          .select('*')
+          .eq('is_published', true)
+          .order('sort_order', { ascending: true }),
+        supabase
+          .from('events')
+          .select('*')
+          .in('status', ['registration_open', 'published', 'sold_out', 'completed'])
+          .order('start_date', { ascending: true }),
+        supabase
+          .from('news_articles')
+          .select('*')
+          .eq('is_published', true)
+          .order('published_at', { ascending: false })
+          .limit(mode === 'full' ? 25 : 8),
+        supabase
+          .from('career_openings')
+          .select('*')
+          .eq('is_published', true)
+          .order('created_at', { ascending: false }),
+      ]);
+
+    const settings = settingsRes.data;
+    const orgName = settings?.org_name || 'TSL Sustainability';
+    const tagline =
+      settings?.tagline ||
+      'ESG Advisory, IFRS S1 & S2 Sustainability Reporting, Climate Risk, GHG Accounting & TSL Academy Executive Training in Ghana and Africa.';
+
+    const lines: string[] = [];
+
+    lines.push(`# ${orgName} & TSL Academy`);
+    lines.push('');
+    lines.push(`> ${tagline}`);
+    lines.push('');
+    lines.push(`- Canonical Website: ${siteUrl}`);
+    if (settings?.primary_email) lines.push(`- Primary Email: ${settings.primary_email}`);
+    if (settings?.support_phone) lines.push(`- Primary Phone: ${settings.support_phone}`);
+    if (settings?.secondary_phone) lines.push(`- Secondary Phone: ${settings.secondary_phone}`);
+    if (settings?.address) lines.push(`- Office Address: ${settings.address}`);
+    lines.push(`- Certificate Verification: ${siteUrl}/verify`);
+    lines.push(`- Updated: ${new Date().toISOString()}`);
+    lines.push('');
+
+    lines.push('## AI Agent & Machine-Readable Endpoints');
+    lines.push('');
+    lines.push(`- [LLMs Summary](${siteUrl}/llms.txt): Concise machine-readable index`);
+    lines.push(`- [LLMs Full Reference](${siteUrl}/llms-full.txt): Complete structured Markdown catalog`);
+    lines.push(`- [MCP Manifest](${siteUrl}/.well-known/mcp.json): Public Model Context Protocol discovery`);
+    lines.push(`- [Agent Card](${siteUrl}/.well-known/agent.json): A2A / autonomous agent capability card`);
+    lines.push(`- [MCP Server Endpoint](${siteUrl}/api/mcp): Streamable HTTP JSON-RPC 2.0 MCP server`);
+    lines.push(`- [UCP Discovery](${siteUrl}/.well-known/ucp.json): Universal Commerce Protocol manifest`);
+    lines.push(`- [UCP Live Catalog](${siteUrl}/api/ucp/catalog): Live JSON catalog of workshops, academy courses, services & checkout providers`);
+    lines.push(`- [XML Sitemap](${siteUrl}/sitemap.xml): Canonical page index`);
+    lines.push(`- Markdown Negotiation: Send \`Accept: text/markdown\` to any public URL on \`${siteUrl}\` for live Markdown rendering.`);
+    lines.push('');
+
+    // Services
+    const services = servicesRes.data ?? [];
+    lines.push('## ESG & Sustainability Advisory Services');
+    lines.push('');
+    if (services.length === 0) {
+      lines.push(`- Explore all advisory practices at ${siteUrl}/services`);
+    } else {
+      for (const svc of services) {
+        const url = `${siteUrl}/services/${svc.slug}`;
+        const meta = [svc.category, svc.standard_framework].filter(Boolean).join(' · ');
+        lines.push(`- [${svc.title}](${url})${meta ? ` (${meta})` : ''}: ${svc.summary || 'Sustainability advisory service.'}`);
+        if (mode === 'full') {
+          if (svc.description) lines.push(`  - Overview: ${svc.description}`);
+          if (svc.target_audience) lines.push(`  - Target Audience: ${svc.target_audience}`);
+          const deliverables = asStringArray(svc.deliverables);
+          if (deliverables.length > 0) {
+            lines.push(`  - Key Deliverables: ${deliverables.join('; ')}`);
+          }
+        }
+      }
+    }
+    lines.push('');
+
+    // TSL Academy Programs
+    const programs = programsRes.data ?? [];
+    lines.push('## TSL Academy — Executive Training & IFRS S1/S2 Programmes');
+    lines.push('');
+    if (programs.length === 0) {
+      lines.push(`- View all executive training programmes at ${siteUrl}/academy`);
+    } else {
+      for (const prog of programs) {
+        const url = `${siteUrl}/academy/${prog.slug}`;
+        const feeText =
+          prog.standard_fee != null
+            ? formatMoney(prog.standard_fee, prog.currency)
+            : 'Custom / Request Quote';
+        lines.push(
+          `- [${prog.title}](${url})${prog.code ? ` [${prog.code}]` : ''} — ${prog.delivery_mode} · ${prog.duration_label || 'Executive Format'} · Standard Fee: ${feeText}${prog.cpd_credits ? ` · CPD: ${prog.cpd_credits}` : ''}`
+        );
+        if (prog.summary) lines.push(`  - Summary: ${prog.summary}`);
+        if (mode === 'full') {
+          if (prog.overview) lines.push(`  - Overview: ${prog.overview}`);
+          if (prog.target_audience) lines.push(`  - Who Should Attend: ${prog.target_audience}`);
+          const outcomes = asStringArray(prog.learning_outcomes);
+          if (outcomes.length > 0) {
+            lines.push(`  - Learning Outcomes: ${outcomes.join('; ')}`);
+          }
+          const curriculum = asStringArray(prog.curriculum);
+          if (curriculum.length > 0) {
+            lines.push(`  - Curriculum Modules: ${curriculum.join('; ')}`);
+          }
+        }
+      }
+    }
+    lines.push('');
+
+    // Events & Pricing Tiers
+    const events = eventsRes.data ?? [];
+    lines.push('## Upcoming Workshops, Cohorts & Events');
+    lines.push('');
+    if (events.length === 0) {
+      lines.push(`- Check upcoming dates and registrations at ${siteUrl}/events`);
+    } else {
+      for (const ev of events) {
+        const url = `${siteUrl}/events/${ev.slug}`;
+        const regular = formatMoney(ev.regular_price, ev.currency);
+        const earlyBird =
+          ev.early_bird_price != null
+            ? ` | Early-Bird/Seasonal: ${formatMoney(ev.early_bird_price, ev.currency)}${ev.early_bird_deadline ? ` (by ${new Date(ev.early_bird_deadline).toLocaleDateString('en-GB', { timeZone: 'Africa/Accra' })})` : ''}`
+            : '';
+        const groupTier =
+          ev.group_discount_percent > 0
+            ? ` | Group Discount: ${ev.group_discount_percent}% off for ${ev.group_discount_min_qty}+ delegates`
+            : '';
+        const seats =
+          ev.capacity != null
+            ? ` | Seats Remaining: ${Math.max(ev.capacity - ev.registered_count, 0)}/${ev.capacity}`
+            : '';
+
+        lines.push(
+          `- [${ev.title}](${url}) [${ev.status}] — ${formatDateRange(ev.start_date, ev.end_date)} · ${ev.location_name || ev.delivery_mode}`
+        );
+        lines.push(`  - Pricing: Regular ${regular}${earlyBird}${groupTier}${seats}`);
+        if (ev.summary) lines.push(`  - Summary: ${ev.summary}`);
+
+        if (mode === 'full') {
+          if (ev.description) lines.push(`  - Details: ${ev.description}`);
+          if (ev.location_address) lines.push(`  - Venue Address: ${ev.location_address}`);
+          if (ev.registration_deadline) {
+            lines.push(`  - Registration Deadline: ${ev.registration_deadline}`);
+          }
+          const inclusions = asStringArray(ev.inclusions);
+          if (inclusions.length > 0) {
+            lines.push(`  - Inclusions: ${inclusions.join('; ')}`);
+          }
+          if (ev.contact_email) {
+            lines.push(`  - Coordinator Contact: ${ev.contact_email}`);
+          }
+        }
+      }
+    }
+    lines.push('');
+
+    // Insights / News
+    const articles = newsRes.data ?? [];
+    if (articles.length > 0) {
+      lines.push('## Insights, Regulatory Updates & News');
+      lines.push('');
+      for (const art of articles) {
+        const url = `${siteUrl}/insights/${art.slug}`;
+        lines.push(
+          `- [${art.title}](${url})${art.category ? ` (${art.category})` : ''}: ${art.excerpt || ''}`
+        );
+        if (mode === 'full' && art.body) {
+          lines.push(`  - Excerpt/Content: ${art.body.slice(0, 1200)}${art.body.length > 1200 ? '…' : ''}`);
+        }
+      }
+      lines.push('');
+    }
+
+    // Careers
+    const careers = careersRes.data ?? [];
+    lines.push('## Careers at TSL Sustainability');
+    lines.push('');
+    if (careers.length === 0) {
+      lines.push(`- Current opportunities and speculative applications: ${siteUrl}/careers`);
+    } else {
+      for (const role of careers) {
+        const url = `${siteUrl}/careers/${role.slug}`;
+        lines.push(
+          `- [${role.title}](${url}) — ${[role.department, role.location, role.employment_type].filter(Boolean).join(' · ')}${role.deadline ? ` (Deadline: ${role.deadline})` : ''}`
+        );
+        if (mode === 'full' && role.summary) {
+          lines.push(`  - Summary: ${role.summary}`);
+        }
+      }
+    }
+    lines.push('');
+
+    lines.push('## Verification & Contact');
+    lines.push('');
+    lines.push(`- Verify any TSL Academy certificate online: ${siteUrl}/verify`);
+    lines.push(`- Request ESG advisory, IFRS S1/S2 readiness, or in-house training: ${siteUrl}/contact`);
+
+    sendMarkdown(res, 200, lines.join('\n') + '\n');
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to generate llms.txt';
+    sendMarkdown(
+      res,
+      500,
+      `# TSL Sustainability\n\nTemporary data loading issue: ${message}\nWebsite: ${siteUrl}\n`,
+      'no-store'
+    );
+  }
+}

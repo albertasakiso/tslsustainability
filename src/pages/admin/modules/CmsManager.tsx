@@ -1,0 +1,3010 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
+import { useSearchParams } from 'react-router-dom';
+import {
+  ArrowDown,
+  ArrowUp,
+  Building2,
+  CheckCircle2,
+  Code2,
+  Compass,
+  Copy,
+  Edit3,
+  ExternalLink,
+  EyeOff,
+  Globe,
+  Layers,
+  ListChecks,
+  MapPin,
+  MessageCircle,
+  PanelBottom,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Share2,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { supabase } from '../../../lib/supabase';
+import type { Json, TableRow } from '../../../lib/database.types';
+import {
+  FALLBACK_SITE_SETTINGS,
+  type FooterColumnConfig,
+  type NavItemConfig,
+} from '../../../context/CmsContext';
+import { useAdmin } from '../../../components/admin/AdminContext';
+import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
+import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
+import { AdminImageUploader } from '../../../components/admin/AdminImageUploader';
+import {
+  AdminKpiCard,
+  AdminKpiGrid,
+  AdminPageHeader,
+  AdminSectionCard,
+  AdminStatusPill,
+} from '../../../components/admin/AdminPrimitives';
+import {
+  asRecord,
+  formatDate,
+  formatNumber,
+  logAudit,
+} from '../../../components/admin/adminUtils';
+
+type SiteSettingsRow = TableRow<'site_settings'>;
+type CmsSectionRow = TableRow<'cms_sections'>;
+type CmsTab = 'sections' | 'navigation' | 'settings';
+
+const STANDARD_PAGES = [
+  'home',
+  'about',
+  'services',
+  'esg',
+  'academy',
+  'events',
+  'insights',
+  'gallery',
+  'careers',
+  'contact',
+  'verify',
+  'privacy',
+  'terms',
+  'cookies',
+  'accessibility',
+] as const;
+
+const PAGE_LABELS: Record<string, string> = {
+  home: 'Home',
+  about: 'About',
+  services: 'Services',
+  esg: 'ESG Hub',
+  academy: 'TSL Academy',
+  events: 'Events',
+  insights: 'Insights',
+  gallery: 'Gallery',
+  careers: 'Careers',
+  contact: 'Contact',
+  verify: 'Verify',
+  privacy: 'Privacy',
+  terms: 'Terms',
+  cookies: 'Cookies',
+  accessibility: 'Accessibility',
+};
+
+const PUBLIC_ROUTE_SUGGESTIONS: readonly string[] = [
+  '/',
+  '/about',
+  '/services',
+  '/esg',
+  '/academy',
+  '/events',
+  '/news',
+  '/gallery',
+  '/careers',
+  '/contact',
+  '/contact?tab=rfp',
+  '/verify',
+  '/privacy',
+  '/terms',
+  '/cookies',
+  '/accessibility',
+];
+
+interface SectionPreset {
+  key: string;
+  label: string;
+  sortOrder: number;
+  eyebrow: string;
+  titlePlaceholder: string;
+  starterItems?: StructuredCardDraft[];
+}
+
+const SECTION_PRESETS: readonly SectionPreset[] = [
+  {
+    key: 'hero',
+    label: 'Hero Banner',
+    sortOrder: 10,
+    eyebrow: 'TSL Sustainability',
+    titlePlaceholder: 'Primary page headline',
+  },
+  {
+    key: 'overview',
+    label: 'Executive Overview',
+    sortOrder: 20,
+    eyebrow: 'Overview',
+    titlePlaceholder: 'Institutional overview heading',
+  },
+  {
+    key: 'highlights',
+    label: 'Key Highlights',
+    sortOrder: 30,
+    eyebrow: 'Highlights',
+    titlePlaceholder: 'Core practice highlights',
+    starterItems: [
+      { title: 'IFRS S1 & S2 Alignment', subtitle: 'ISSB Standards', description: '', url: '', extra: {} },
+      { title: 'Ghana ICAG Roadmap', subtitle: 'Regulatory Readiness', description: '', url: '', extra: {} },
+    ],
+  },
+  {
+    key: 'pillars',
+    label: 'Strategic Pillars',
+    sortOrder: 40,
+    eyebrow: 'Practice Pillars',
+    titlePlaceholder: 'Core advisory & training pillars',
+    starterItems: [
+      { title: 'Governance & Strategy', subtitle: '', description: '', url: '', extra: {} },
+      { title: 'Metrics & Assurance', subtitle: '', description: '', url: '', extra: {} },
+    ],
+  },
+  {
+    key: 'team',
+    label: 'Leadership & Faculty',
+    sortOrder: 50,
+    eyebrow: 'Leadership',
+    titlePlaceholder: 'Practice leaders & ISSB faculty',
+    starterItems: [
+      { title: 'Facilitator Name', subtitle: 'Managing Partner / Lead Facilitator', description: '', url: '', extra: {} },
+    ],
+  },
+  {
+    key: 'partners',
+    label: 'Institutional Partners',
+    sortOrder: 60,
+    eyebrow: 'Partnerships',
+    titlePlaceholder: 'Accreditation & institutional partners',
+    starterItems: [
+      { title: 'Partner Organisation', subtitle: 'Accreditation / Collaboration', description: '', url: '', extra: {} },
+    ],
+  },
+  {
+    key: 'faq',
+    label: 'FAQ Subsection',
+    sortOrder: 70,
+    eyebrow: 'Frequently Asked Questions',
+    titlePlaceholder: 'Common questions from preparers & institutions',
+    starterItems: [
+      { title: 'Question heading', subtitle: '', description: 'Clear institutional answer.', url: '', extra: {} },
+    ],
+  },
+  {
+    key: 'policy_clauses',
+    label: 'Policy Clauses',
+    sortOrder: 25,
+    eyebrow: 'Governance & Statutory Policy',
+    titlePlaceholder: 'Policy provisions & regulatory disclosures',
+    starterItems: [
+      { title: '1. Scope & Purpose', subtitle: 'Effective Clause', description: 'Describe institutional scope and Act 843 compliance.', url: '', extra: {} },
+    ],
+  },
+  {
+    key: 'office_and_verticals',
+    label: 'Office & Verticals',
+    sortOrder: 35,
+    eyebrow: 'Accra Office',
+    titlePlaceholder: 'Advisory desks & direct channels',
+  },
+  {
+    key: 'cta',
+    label: 'Call to Action',
+    sortOrder: 90,
+    eyebrow: 'Engage TSL Sustainability',
+    titlePlaceholder: 'Schedule an advisory consultation or training cohort',
+  },
+];
+
+interface NavItemDraft {
+  label: string;
+  path: string;
+}
+
+interface FooterLinkDraft {
+  label: string;
+  path: string;
+  external: boolean;
+}
+
+interface FooterColumnDraft {
+  title: string;
+  links: FooterLinkDraft[];
+}
+
+type NavFooterConfirmAction =
+  | { kind: 'nav_item'; index: number; label: string }
+  | { kind: 'footer_column'; colIndex: number; label: string }
+  | { kind: 'footer_link'; colIndex: number; linkIndex: number; label: string }
+  | { kind: 'restore_defaults' };
+
+function normalizeNavItemsDraft(raw: unknown): NavItemDraft[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      label: String(item.label ?? ''),
+      path: String(item.path ?? item.href ?? '/'),
+    }));
+}
+
+function normalizeFooterColumnsDraft(raw: unknown): FooterColumnDraft[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((col): col is Record<string, unknown> => Boolean(col && typeof col === 'object'))
+    .map((col) => ({
+      title: String(col.title ?? col.heading ?? ''),
+      links: Array.isArray(col.links)
+        ? (col.links as unknown[])
+            .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
+            .map((l) => ({
+              label: String(l.label ?? ''),
+              path: String(l.path ?? l.href ?? '/'),
+              external: Boolean(l.external),
+            }))
+        : [],
+    }));
+}
+
+function getDefaultNavItemsDraft(): NavItemDraft[] {
+  return ((FALLBACK_SITE_SETTINGS.nav_items as unknown as NavItemConfig[]) ?? []).map((item) => ({
+    label: item.label,
+    path: item.path,
+  }));
+}
+
+function getDefaultFooterColumnsDraft(): FooterColumnDraft[] {
+  return ((FALLBACK_SITE_SETTINGS.footer_columns as unknown as FooterColumnConfig[]) ?? []).map(
+    (col) => ({
+      title: col.title,
+      links: col.links
+        .filter((l) => !l.path.trim().toLowerCase().startsWith('/admin'))
+        .map((l) => ({
+          label: l.label,
+          path: l.path,
+          external: Boolean(l.external),
+        })),
+    })
+  );
+}
+
+function formatPageLabel(slug: string): string {
+  return (
+    PAGE_LABELS[slug.toLowerCase()] ??
+    slug
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ')
+  );
+}
+
+type SocialChannelKey = 'youtube' | 'linkedin' | 'x' | 'facebook' | 'instagram' | 'whatsapp';
+
+interface SocialChannelMeta {
+  key: SocialChannelKey;
+  label: string;
+  placeholder: string;
+  helper: string;
+  inputType: 'url' | 'text';
+}
+
+const SOCIAL_CHANNELS: readonly SocialChannelMeta[] = [
+  {
+    key: 'youtube',
+    label: 'YouTube Channel',
+    placeholder: 'https://www.youtube.com/channel/…',
+    helper: 'Displayed in Navbar, Footer, Contact, and Organization schema.',
+    inputType: 'url',
+  },
+  {
+    key: 'linkedin',
+    label: 'LinkedIn Page',
+    placeholder: 'https://www.linkedin.com/company/tsl-sustainability',
+    helper: 'Corporate LinkedIn company page URL.',
+    inputType: 'url',
+  },
+  {
+    key: 'x',
+    label: 'X (Twitter)',
+    placeholder: 'https://x.com/tslsustainability',
+    helper: 'Stored under the canonical x key across site channels.',
+    inputType: 'url',
+  },
+  {
+    key: 'facebook',
+    label: 'Facebook Page',
+    placeholder: 'https://www.facebook.com/tslsustainability',
+    helper: 'Official organisation Facebook page URL.',
+    inputType: 'url',
+  },
+  {
+    key: 'instagram',
+    label: 'Instagram Profile',
+    placeholder: 'https://www.instagram.com/tslsustainability',
+    helper: 'Official Instagram profile URL.',
+    inputType: 'url',
+  },
+  {
+    key: 'whatsapp',
+    label: 'WhatsApp Business',
+    placeholder: 'https://wa.me/233535065476 or +233 535 065 476',
+    helper: 'Accepts a wa.me URL or international phone number.',
+    inputType: 'text',
+  },
+] as const;
+
+function resolveSocialPreviewHref(key: SocialChannelKey, rawValue: string): string | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return null;
+  if (key === 'whatsapp') {
+    if (/^https?:\/\/(wa\.me|api\.whatsapp\.com)\//i.test(trimmed)) return trimmed;
+    const digits = trimmed.replace(/[^\d]/g, '');
+    return digits.length >= 9 ? `https://wa.me/${digits}` : null;
+  }
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+interface SectionFormState {
+  id?: string;
+  duplicatedFrom?: string;
+  page_slug: string;
+  section_key: string;
+  eyebrow: string;
+  title: string;
+  subtitle: string;
+  body: string;
+  cta_primary_label: string;
+  cta_primary_url: string;
+  cta_secondary_label: string;
+  cta_secondary_url: string;
+  media_url: string;
+  media_alt: string;
+  items_json: string;
+  sort_order: number;
+  is_published: boolean;
+}
+
+const EMPTY_SECTION: SectionFormState = {
+  page_slug: 'home',
+  section_key: '',
+  eyebrow: '',
+  title: '',
+  subtitle: '',
+  body: '',
+  cta_primary_label: '',
+  cta_primary_url: '',
+  cta_secondary_label: '',
+  cta_secondary_url: '',
+  media_url: '',
+  media_alt: '',
+  items_json: '[]',
+  sort_order: 10,
+  is_published: true,
+};
+
+interface StructuredCardDraft {
+  title: string;
+  subtitle: string;
+  description: string;
+  url: string;
+  extra: Record<string, unknown>;
+}
+
+function tryParseStructuredItems(rawJson: string): StructuredCardDraft[] | null {
+  try {
+    const parsed: unknown = JSON.parse(rawJson || '[]');
+    if (!Array.isArray(parsed)) return null;
+    const out: StructuredCardDraft[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return null;
+      }
+      const rec = entry as Record<string, unknown>;
+      const { title, name, label, subtitle, role, value, description, body, url, href, ...rest } = rec;
+      const primaryTitle = String(title ?? name ?? label ?? '');
+      const secondary = String(subtitle ?? role ?? value ?? '');
+      const desc = String(description ?? body ?? '');
+      const link = String(url ?? href ?? '');
+      out.push({
+        title: primaryTitle,
+        subtitle: secondary,
+        description: desc,
+        url: link,
+        extra: {
+          ...rest,
+          __titleKey: title !== undefined ? 'title' : name !== undefined ? 'name' : label !== undefined ? 'label' : 'title',
+          __subKey: subtitle !== undefined ? 'subtitle' : role !== undefined ? 'role' : value !== undefined ? 'value' : 'subtitle',
+          __descKey: description !== undefined ? 'description' : body !== undefined ? 'body' : 'description',
+          __urlKey: url !== undefined ? 'url' : href !== undefined ? 'href' : 'url',
+        },
+      });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function serializeStructuredItems(drafts: StructuredCardDraft[]): string {
+  const objects = drafts.map((item) => {
+    const { __titleKey, __subKey, __descKey, __urlKey, ...rest } = item.extra;
+    const tKey = String(__titleKey || 'title');
+    const sKey = String(__subKey || 'subtitle');
+    const dKey = String(__descKey || 'description');
+    const uKey = String(__urlKey || 'url');
+    const obj: Record<string, unknown> = { ...rest };
+    if (item.title.trim()) obj[tKey] = item.title.trim();
+    if (item.subtitle.trim()) obj[sKey] = item.subtitle.trim();
+    if (item.description.trim()) obj[dKey] = item.description.trim();
+    if (item.url.trim()) obj[uKey] = item.url.trim();
+    return obj;
+  });
+  return JSON.stringify(objects, null, 2);
+}
+
+export function CmsManager() {
+  const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab');
+  const activeTab: CmsTab =
+    rawTab === 'settings' ? 'settings' : rawTab === 'navigation' ? 'navigation' : 'sections';
+  const activePageFilter = searchParams.get('page') || 'all';
+  const canEdit = isSuperAdmin || hasPermission('cms.edit');
+
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const formIdPrefix = useId();
+
+  const [loading, setLoading] = useState(true);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [savingNavigation, setSavingNavigation] = useState(false);
+  const [settingsRow, setSettingsRow] = useState<SiteSettingsRow | null>(null);
+  const [sections, setSections] = useState<CmsSectionRow[]>([]);
+
+  // Site settings controlled state
+  const [orgName, setOrgName] = useState('');
+  const [tagline, setTagline] = useState('');
+  const [logoUrl, setLogoUrl] = useState('');
+  const [darkLogoUrl, setDarkLogoUrl] = useState('');
+  const [primaryEmail, setPrimaryEmail] = useState('');
+  const [academyEmail, setAcademyEmail] = useState('');
+  const [supportPhone, setSupportPhone] = useState('');
+  const [secondaryPhone, setSecondaryPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [officeHours, setOfficeHours] = useState('');
+  const [socialDrafts, setSocialDrafts] = useState<Record<SocialChannelKey, string>>({
+    youtube: '',
+    linkedin: '',
+    x: '',
+    facebook: '',
+    instagram: '',
+    whatsapp: '',
+  });
+  const [seoTitle, setSeoTitle] = useState('');
+  const [seoDescription, setSeoDescription] = useState('');
+  const [seoOgImage, setSeoOgImage] = useState('');
+
+  // Navigation & Footer structured editor state
+  const [navItemsDraft, setNavItemsDraft] = useState<NavItemDraft[]>([]);
+  const [footerColumnsDraft, setFooterColumnsDraft] = useState<FooterColumnDraft[]>([]);
+  const [navDirty, setNavDirty] = useState(false);
+  const [navDeleteConfirm, setNavDeleteConfirm] = useState<NavFooterConfirmAction | null>(null);
+
+  // Section editor modal
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [formState, setFormState] = useState<SectionFormState>(EMPTY_SECTION);
+  const [itemsEditorMode, setItemsEditorMode] = useState<'structured' | 'json'>('json');
+  const [structuredItems, setStructuredItems] = useState<StructuredCardDraft[]>([]);
+  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [savingSection, setSavingSection] = useState(false);
+
+  // Single & bulk delete confirmation
+  const [deleteTarget, setDeleteTarget] = useState<CmsSectionRow | null>(null);
+  const [bulkDeleteState, setBulkDeleteState] = useState<{
+    rows: CmsSectionRow[];
+    clear: () => void;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [settingsRes, sectionsRes] = await Promise.all([
+        supabase.from('site_settings').select('*').limit(1).maybeSingle(),
+        supabase
+          .from('cms_sections')
+          .select('*')
+          .order('page_slug', { ascending: true })
+          .order('sort_order', { ascending: true }),
+      ]);
+
+      if (settingsRes.data) {
+        const s = settingsRes.data;
+        setSettingsRow(s);
+        setOrgName(s.org_name || '');
+        setTagline(s.tagline || '');
+        setLogoUrl(s.logo_url || '');
+        setDarkLogoUrl(s.dark_logo_url || '');
+        setPrimaryEmail(s.primary_email || '');
+        setSupportPhone(s.support_phone || '');
+        setSecondaryPhone(s.secondary_phone || '');
+        setAddress(s.address || '');
+
+        const social = asRecord(s.social_links);
+        setAcademyEmail(String(social.academy_contact_email ?? ''));
+        setOfficeHours(String(social.office_hours ?? ''));
+        setSocialDrafts({
+          youtube: String(social.youtube ?? ''),
+          linkedin: String(social.linkedin ?? ''),
+          x: String(social.x ?? social.twitter ?? ''),
+          facebook: String(social.facebook ?? ''),
+          instagram: String(social.instagram ?? ''),
+          whatsapp: String(social.whatsapp ?? ''),
+        });
+
+        const seo = asRecord(s.seo_defaults);
+        setSeoTitle(String(seo.title ?? ''));
+        setSeoDescription(String(seo.description ?? ''));
+        setSeoOgImage(String(seo.og_image ?? ''));
+
+        const parsedNav = normalizeNavItemsDraft(s.nav_items);
+        setNavItemsDraft(parsedNav.length > 0 ? parsedNav : getDefaultNavItemsDraft());
+        const parsedFooter = normalizeFooterColumnsDraft(s.footer_columns);
+        setFooterColumnsDraft(
+          parsedFooter.length > 0 ? parsedFooter : getDefaultFooterColumnsDraft()
+        );
+        setNavDirty(false);
+      } else {
+        setNavItemsDraft(getDefaultNavItemsDraft());
+        setFooterColumnsDraft(getDefaultFooterColumnsDraft());
+        setNavDirty(false);
+      }
+
+      setSections(sectionsRes.data ?? []);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to load CMS content.');
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const setTab = (tab: CmsTab) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', tab);
+    setSearchParams(next, { replace: true });
+  };
+
+  const setPageFilter = (pageSlug: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'sections');
+    if (pageSlug === 'all') next.delete('page');
+    else next.set('page', pageSlug);
+    setSearchParams(next, { replace: true });
+  };
+
+  const tabOrder: CmsTab[] = ['sections', 'navigation', 'settings'];
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabOrder.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabOrder.length - 1;
+    else return;
+    e.preventDefault();
+    tabRefs.current[nextIdx]?.focus();
+    setTab(tabOrder[nextIdx]);
+  };
+
+  const configuredSocialCount = useMemo(
+    () =>
+      SOCIAL_CHANNELS.filter((ch) => Boolean(resolveSocialPreviewHref(ch.key, socialDrafts[ch.key])))
+        .length,
+    [socialDrafts]
+  );
+
+  const totalFooterLinkCount = useMemo(
+    () => footerColumnsDraft.reduce((acc, col) => acc + col.links.length, 0),
+    [footerColumnsDraft]
+  );
+
+  // Navigation & Footer manipulation helpers
+  const moveNavItem = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= navItemsDraft.length) return;
+    setNavItemsDraft((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+    setNavDirty(true);
+  };
+
+  const moveFooterColumn = (colIndex: number, delta: -1 | 1) => {
+    const target = colIndex + delta;
+    if (target < 0 || target >= footerColumnsDraft.length) return;
+    setFooterColumnsDraft((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(colIndex, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+    setNavDirty(true);
+  };
+
+  const moveFooterLink = (colIndex: number, linkIndex: number, delta: -1 | 1) => {
+    setFooterColumnsDraft((prev) =>
+      prev.map((col, idx) => {
+        if (idx !== colIndex) return col;
+        const target = linkIndex + delta;
+        if (target < 0 || target >= col.links.length) return col;
+        const links = [...col.links];
+        const [moved] = links.splice(linkIndex, 1);
+        links.splice(target, 0, moved);
+        return { ...col, links };
+      })
+    );
+    setNavDirty(true);
+  };
+
+  const handleConfirmNavFooterAction = () => {
+    if (!navDeleteConfirm) return;
+    if (navDeleteConfirm.kind === 'nav_item') {
+      setNavItemsDraft((prev) => prev.filter((_, i) => i !== navDeleteConfirm.index));
+      setNavDirty(true);
+    } else if (navDeleteConfirm.kind === 'footer_column') {
+      setFooterColumnsDraft((prev) => prev.filter((_, i) => i !== navDeleteConfirm.colIndex));
+      setNavDirty(true);
+    } else if (navDeleteConfirm.kind === 'footer_link') {
+      setFooterColumnsDraft((prev) =>
+        prev.map((col, ci) =>
+          ci === navDeleteConfirm.colIndex
+            ? { ...col, links: col.links.filter((_, li) => li !== navDeleteConfirm.linkIndex) }
+            : col
+        )
+      );
+      setNavDirty(true);
+    } else if (navDeleteConfirm.kind === 'restore_defaults') {
+      setNavItemsDraft(getDefaultNavItemsDraft());
+      setFooterColumnsDraft(getDefaultFooterColumnsDraft());
+      setNavDirty(true);
+      notify('success', 'Loaded default TSL navigation and footer structure. Save to publish live.');
+    }
+    setNavDeleteConfirm(null);
+  };
+
+  const handleSaveNavigation = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      return;
+    }
+
+    const cleanNav: NavItemDraft[] = [];
+    for (let i = 0; i < navItemsDraft.length; i += 1) {
+      const label = navItemsDraft[i].label.trim();
+      const path = navItemsDraft[i].path.trim();
+      if (!label || !path) {
+        notify('error', `Header link #${i + 1} requires both a label and a URL or route path.`);
+        return;
+      }
+      cleanNav.push({ label, path });
+    }
+
+    const cleanFooter: FooterColumnDraft[] = [];
+    for (let ci = 0; ci < footerColumnsDraft.length; ci += 1) {
+      const title = footerColumnsDraft[ci].title.trim();
+      if (!title) {
+        notify('error', `Footer column #${ci + 1} requires a heading.`);
+        return;
+      }
+      const cleanLinks: FooterLinkDraft[] = [];
+      for (let li = 0; li < footerColumnsDraft[ci].links.length; li += 1) {
+        const l = footerColumnsDraft[ci].links[li];
+        const label = l.label.trim();
+        const path = l.path.trim();
+        if (!label || !path) {
+          notify(
+            'error',
+            `Footer column “${title}”, link #${li + 1} requires both a label and a URL or route path.`
+          );
+          return;
+        }
+        cleanLinks.push({ label, path, external: Boolean(l.external) });
+      }
+      cleanFooter.push({ title, links: cleanLinks });
+    }
+
+    setSavingNavigation(true);
+    try {
+      const payload = {
+        nav_items: cleanNav as unknown as Json,
+        footer_columns: cleanFooter as unknown as Json,
+      };
+      const linkTotal = cleanFooter.reduce((sum, col) => sum + col.links.length, 0);
+
+      if (settingsRow) {
+        const { error } = await supabase
+          .from('site_settings')
+          .update(payload)
+          .eq('id', settingsRow.id);
+        if (error) throw error;
+        await logAudit(actor, {
+          action: 'site_settings.navigation_update',
+          entityType: 'site_settings',
+          entityId: settingsRow.id,
+          summary: `Updated Header navigation (${cleanNav.length} links) & Footer (${cleanFooter.length} columns, ${linkTotal} links)`,
+          metadata: {
+            nav_item_count: cleanNav.length,
+            footer_column_count: cleanFooter.length,
+            footer_link_count: linkTotal,
+          },
+        });
+      } else {
+        const { data, error } = await supabase
+          .from('site_settings')
+          .insert({
+            singleton_key: 'default',
+            org_name: orgName.trim() || FALLBACK_SITE_SETTINGS.org_name,
+            ...payload,
+          })
+          .select('*')
+          .single();
+        if (error) throw error;
+        setSettingsRow(data);
+        await logAudit(actor, {
+          action: 'site_settings.navigation_create',
+          entityType: 'site_settings',
+          entityId: data.id,
+          summary: `Initialised Header navigation (${cleanNav.length} links) & Footer (${cleanFooter.length} columns)`,
+        });
+      }
+
+      setNavDirty(false);
+      notify('success', 'Navigation and footer menus saved and published live via Supabase Realtime.');
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save navigation settings.');
+    } finally {
+      setSavingNavigation(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      return;
+    }
+    if (!orgName.trim()) {
+      notify('error', 'Enter the organisation name before saving.');
+      return;
+    }
+
+    // Validate non-empty social URLs (except whatsapp which also accepts phone numbers)
+    for (const ch of SOCIAL_CHANNELS) {
+      const val = socialDrafts[ch.key].trim();
+      if (!val) continue;
+      if (!resolveSocialPreviewHref(ch.key, val)) {
+        notify(
+          'error',
+          ch.key === 'whatsapp'
+            ? 'WhatsApp must be a valid https://wa.me/… link or an international phone number.'
+            : `${ch.label} must start with https:// or http://.`
+        );
+        return;
+      }
+    }
+
+    setSavingSettings(true);
+    try {
+      const existingSocial = { ...(asRecord(settingsRow?.social_links) as Record<string, Json>) };
+      // Clear legacy `twitter` key so public navigation renders canonical `x` once without duplication
+      delete existingSocial.twitter;
+
+      const social_links: Json = {
+        ...existingSocial,
+        youtube: socialDrafts.youtube.trim() || null,
+        linkedin: socialDrafts.linkedin.trim() || null,
+        x: socialDrafts.x.trim() || null,
+        facebook: socialDrafts.facebook.trim() || null,
+        instagram: socialDrafts.instagram.trim() || null,
+        whatsapp: socialDrafts.whatsapp.trim() || null,
+        academy_contact_email: academyEmail.trim() || null,
+        office_hours: officeHours.trim() || null,
+      };
+
+      const seo_defaults: Json = {
+        ...(asRecord(settingsRow?.seo_defaults) as Record<string, Json>),
+        title: seoTitle.trim() || null,
+        description: seoDescription.trim() || null,
+        og_image: seoOgImage.trim() || null,
+      };
+
+      const payload = {
+        org_name: orgName.trim(),
+        tagline: tagline.trim() || null,
+        logo_url: logoUrl.trim() || null,
+        dark_logo_url: darkLogoUrl.trim() || null,
+        primary_email: primaryEmail.trim() || null,
+        support_phone: supportPhone.trim() || null,
+        secondary_phone: secondaryPhone.trim() || null,
+        address: address.trim() || null,
+        social_links,
+        seo_defaults,
+      };
+
+      if (settingsRow) {
+        const { error } = await supabase
+          .from('site_settings')
+          .update(payload)
+          .eq('id', settingsRow.id);
+        if (error) throw error;
+        await logAudit(actor, {
+          action: 'site_settings.update',
+          entityType: 'site_settings',
+          entityId: settingsRow.id,
+          summary: `Updated global site settings & social channels for ${payload.org_name}`,
+          metadata: { active_social_channels: configuredSocialCount },
+        });
+      } else {
+        const { data, error } = await supabase
+          .from('site_settings')
+          .insert({ singleton_key: 'default', ...payload })
+          .select('*')
+          .single();
+        if (error) throw error;
+        setSettingsRow(data);
+        await logAudit(actor, {
+          action: 'site_settings.create',
+          entityType: 'site_settings',
+          entityId: data.id,
+          summary: `Created global site settings for ${payload.org_name}`,
+        });
+      }
+
+      notify('success', 'Site settings saved and broadcast live via Supabase Realtime.');
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save site settings.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const getUniqueSectionKey = useCallback(
+    (pageSlug: string, baseKey: string): string => {
+      const normalizedPage = pageSlug.trim().toLowerCase();
+      const normalizedBase = baseKey.trim().toLowerCase();
+      const existing = new Set(
+        sections
+          .filter((s) => s.page_slug === normalizedPage)
+          .map((s) => s.section_key.toLowerCase())
+      );
+      if (!existing.has(normalizedBase)) return normalizedBase;
+      let suffix = 2;
+      while (existing.has(`${normalizedBase}-${suffix}`)) {
+        suffix += 1;
+      }
+      return `${normalizedBase}-${suffix}`;
+    },
+    [sections]
+  );
+
+  const openCreateSection = () => {
+    const initial: SectionFormState = {
+      ...EMPTY_SECTION,
+      page_slug: activePageFilter !== 'all' ? activePageFilter : 'home',
+    };
+    setFormState(initial);
+    setStructuredItems([]);
+    setItemsEditorMode('structured');
+    setJsonError(null);
+    setEditorOpen(true);
+  };
+
+  const applySectionPreset = (preset: SectionPreset) => {
+    const uniqueKey = getUniqueSectionKey(formState.page_slug || 'home', preset.key);
+    const starter = (preset.starterItems ?? []).map((item) => ({ ...item, extra: { ...item.extra } }));
+    const serialized = serializeStructuredItems(starter);
+    setFormState((prev) => ({
+      ...prev,
+      section_key: uniqueKey,
+      sort_order: preset.sortOrder,
+      eyebrow: prev.eyebrow || preset.eyebrow,
+      items_json: serialized,
+    }));
+    setStructuredItems(starter);
+    setItemsEditorMode('structured');
+    setJsonError(null);
+  };
+
+  const openDuplicateSection = (row: CmsSectionRow) => {
+    const prettyJson = JSON.stringify(row.items ?? [], null, 2);
+    const parsedStructured = tryParseStructuredItems(prettyJson);
+    const uniqueKey = getUniqueSectionKey(row.page_slug, `${row.section_key}-copy`);
+    setFormState({
+      id: undefined,
+      duplicatedFrom: `${row.page_slug}/${row.section_key}`,
+      page_slug: row.page_slug,
+      section_key: uniqueKey,
+      eyebrow: row.eyebrow ?? '',
+      title: row.title ? `${row.title} (Copy)` : '',
+      subtitle: row.subtitle ?? '',
+      body: row.body ?? '',
+      cta_primary_label: row.cta_primary_label ?? '',
+      cta_primary_url: row.cta_primary_url ?? '',
+      cta_secondary_label: row.cta_secondary_label ?? '',
+      cta_secondary_url: row.cta_secondary_url ?? '',
+      media_url: row.media_url ?? '',
+      media_alt: row.media_alt ?? '',
+      items_json: prettyJson,
+      sort_order: (row.sort_order ?? 0) + 5,
+      is_published: false,
+    });
+    setStructuredItems(parsedStructured ?? []);
+    setItemsEditorMode(parsedStructured !== null ? 'structured' : 'json');
+    setJsonError(null);
+    setEditorOpen(true);
+  };
+
+  const openEditSection = (row: CmsSectionRow) => {
+    const prettyJson = JSON.stringify(row.items ?? [], null, 2);
+    const parsedStructured = tryParseStructuredItems(prettyJson);
+    setFormState({
+      id: row.id,
+      page_slug: row.page_slug,
+      section_key: row.section_key,
+      eyebrow: row.eyebrow ?? '',
+      title: row.title ?? '',
+      subtitle: row.subtitle ?? '',
+      body: row.body ?? '',
+      cta_primary_label: row.cta_primary_label ?? '',
+      cta_primary_url: row.cta_primary_url ?? '',
+      cta_secondary_label: row.cta_secondary_label ?? '',
+      cta_secondary_url: row.cta_secondary_url ?? '',
+      media_url: row.media_url ?? '',
+      media_alt: row.media_alt ?? '',
+      items_json: prettyJson,
+      sort_order: row.sort_order ?? 0,
+      is_published: row.is_published,
+    });
+    setStructuredItems(parsedStructured ?? []);
+    setItemsEditorMode(parsedStructured !== null ? 'structured' : 'json');
+    setJsonError(null);
+    setEditorOpen(true);
+  };
+
+  const switchItemsMode = (nextMode: 'structured' | 'json') => {
+    if (nextMode === itemsEditorMode) return;
+    if (nextMode === 'json') {
+      setFormState((prev) => ({
+        ...prev,
+        items_json: serializeStructuredItems(structuredItems),
+      }));
+      setJsonError(null);
+      setItemsEditorMode('json');
+    } else {
+      const parsed = tryParseStructuredItems(formState.items_json);
+      if (parsed === null) {
+        setJsonError('Structured editor requires a JSON array of objects. Fix JSON syntax first.');
+        return;
+      }
+      setStructuredItems(parsed);
+      setJsonError(null);
+      setItemsEditorMode('structured');
+    }
+  };
+
+  const handleFormatJson = () => {
+    try {
+      const parsed = JSON.parse(formState.items_json || '[]');
+      setFormState((prev) => ({ ...prev, items_json: JSON.stringify(parsed, null, 2) }));
+      setJsonError(null);
+    } catch (err) {
+      setJsonError(err instanceof Error ? err.message : 'Invalid JSON syntax.');
+    }
+  };
+
+  const handleSaveSection = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      return;
+    }
+    setJsonError(null);
+
+    if (!formState.page_slug.trim() || !formState.section_key.trim()) {
+      notify('error', 'Page slug and section key are required.');
+      return;
+    }
+
+    let parsedItems: Json = [];
+    const rawJsonToParse =
+      itemsEditorMode === 'structured'
+        ? serializeStructuredItems(structuredItems)
+        : formState.items_json.trim() || '[]';
+
+    try {
+      parsedItems = JSON.parse(rawJsonToParse) as Json;
+    } catch (err) {
+      setJsonError(err instanceof Error ? err.message : 'Structured items must be valid JSON.');
+      return;
+    }
+
+    setSavingSection(true);
+    try {
+      const payload = {
+        page_slug: formState.page_slug.trim().toLowerCase(),
+        section_key: formState.section_key.trim().toLowerCase(),
+        eyebrow: formState.eyebrow.trim() || null,
+        title: formState.title.trim() || null,
+        subtitle: formState.subtitle.trim() || null,
+        body: formState.body.trim() || null,
+        cta_primary_label: formState.cta_primary_label.trim() || null,
+        cta_primary_url: formState.cta_primary_url.trim() || null,
+        cta_secondary_label: formState.cta_secondary_label.trim() || null,
+        cta_secondary_url: formState.cta_secondary_url.trim() || null,
+        media_url: formState.media_url.trim() || null,
+        media_alt: formState.media_alt.trim() || null,
+        items: parsedItems,
+        sort_order: Number(formState.sort_order) || 0,
+        is_published: formState.is_published,
+      };
+
+      if (formState.id) {
+        const { error } = await supabase
+          .from('cms_sections')
+          .update(payload)
+          .eq('id', formState.id);
+        if (error) throw error;
+        await logAudit(actor, {
+          action: 'cms_section.update',
+          entityType: 'cms_sections',
+          entityId: formState.id,
+          summary: `Updated CMS section ${payload.page_slug}/${payload.section_key}`,
+        });
+        notify('success', `Saved “${payload.page_slug}/${payload.section_key}” live.`);
+      } else {
+        const { data, error } = await supabase
+          .from('cms_sections')
+          .insert(payload)
+          .select('id')
+          .single();
+        if (error) throw error;
+        const isDuplicate = Boolean(formState.duplicatedFrom);
+        await logAudit(actor, {
+          action: isDuplicate ? 'cms_section.duplicate' : 'cms_section.create',
+          entityType: 'cms_sections',
+          entityId: data.id,
+          summary: isDuplicate
+            ? `Duplicated CMS section ${formState.duplicatedFrom} → ${payload.page_slug}/${payload.section_key}`
+            : `Created CMS section ${payload.page_slug}/${payload.section_key}`,
+          metadata: isDuplicate ? { source_section: formState.duplicatedFrom } : undefined,
+        });
+        notify(
+          'success',
+          isDuplicate
+            ? `Duplicated section into “${payload.page_slug}/${payload.section_key}”.`
+            : `Created CMS section “${payload.page_slug}/${payload.section_key}”.`
+        );
+      }
+
+      setEditorOpen(false);
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save CMS section.');
+    } finally {
+      setSavingSection(false);
+    }
+  };
+
+  const togglePublishSection = async (row: CmsSectionRow) => {
+    if (!canEdit) return;
+    const nextVal = !row.is_published;
+    const { error } = await supabase
+      .from('cms_sections')
+      .update({ is_published: nextVal })
+      .eq('id', row.id);
+    if (error) {
+      notify('error', error.message);
+      return;
+    }
+    await logAudit(actor, {
+      action: 'cms_section.toggle_publish',
+      entityType: 'cms_sections',
+      entityId: row.id,
+      summary: `${nextVal ? 'Published' : 'Unpublished'} CMS section ${row.page_slug}/${row.section_key}`,
+    });
+    notify('success', `Section ${row.section_key} ${nextVal ? 'published' : 'unpublished'} live.`);
+    await loadData();
+  };
+
+  const handleDeleteSection = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      const { error } = await supabase.from('cms_sections').delete().eq('id', deleteTarget.id);
+      if (error) throw error;
+      await logAudit(actor, {
+        action: 'cms_section.delete',
+        entityType: 'cms_sections',
+        entityId: deleteTarget.id,
+        summary: `Deleted CMS section ${deleteTarget.page_slug}/${deleteTarget.section_key}`,
+      });
+      notify('success', `Deleted section “${deleteTarget.section_key}”.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to delete section.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleBulkDeleteSections = async () => {
+    if (!bulkDeleteState) return;
+    setDeleting(true);
+    try {
+      const ids = bulkDeleteState.rows.map((r) => r.id);
+      const { error } = await supabase.from('cms_sections').delete().in('id', ids);
+      if (error) throw error;
+      await logAudit(actor, {
+        action: 'cms_section.bulk_delete',
+        entityType: 'cms_sections',
+        summary: `Deleted ${ids.length} CMS section(s)`,
+        metadata: { count: ids.length, ids },
+      });
+      notify('success', `Deleted ${ids.length} CMS section${ids.length === 1 ? '' : 's'}.`);
+      bulkDeleteState.clear();
+      setBulkDeleteState(null);
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Bulk delete failed.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const pageSlugs = useMemo(() => {
+    const set = new Set<string>(STANDARD_PAGES);
+    sections.forEach((s) => set.add(s.page_slug));
+    return Array.from(set);
+  }, [sections]);
+
+  const displayedSections = useMemo(() => {
+    if (activePageFilter === 'all') return sections;
+    return sections.filter((s) => s.page_slug === activePageFilter);
+  }, [sections, activePageFilter]);
+
+  const publishedCount = useMemo(
+    () => sections.filter((s) => s.is_published).length,
+    [sections]
+  );
+
+  const columns: TableColumn<CmsSectionRow>[] = [
+    {
+      key: 'section_key',
+      label: 'Page & Section',
+      sortable: true,
+      isRowHeader: true,
+      sortValue: (row) => `${row.page_slug}/${row.section_key}`,
+      exportValue: (row) => `${row.page_slug}/${row.section_key}`,
+      render: (row) => (
+        <div className="max-w-[155px] min-w-0">
+          <AdminStatusPill label={formatPageLabel(row.page_slug)} tone="teal" />
+          <p
+            className="font-mono text-xs font-semibold text-slate-800 truncate mt-1"
+            title={row.section_key}
+            translate="no"
+          >
+            {row.section_key}
+          </p>
+        </div>
+      ),
+    },
+    {
+      key: 'title',
+      label: 'Headline & Summary',
+      sortable: true,
+      render: (row) => {
+        const itemCount = Array.isArray(row.items) ? row.items.length : 0;
+        return (
+          <div className="max-w-[195px] min-w-0">
+            <p className="font-semibold text-slate-900 truncate" title={row.title ?? ''}>
+              {row.title || '—'}
+            </p>
+            <p className="text-xs text-slate-600 truncate">
+              {row.subtitle || row.body || 'No body copy'}
+            </p>
+            {itemCount > 0 && (
+              <span className="inline-block mt-0.5 text-[11px] font-medium text-slate-600 tabular-nums">
+                {formatNumber(itemCount)} structured item{itemCount === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'sort_order',
+      label: 'Order',
+      sortable: true,
+      numeric: true,
+      align: 'right',
+      className: 'w-12 px-2.5',
+      render: (row) => <span className="tabular-nums text-xs text-slate-700">{row.sort_order}</span>,
+    },
+    {
+      key: 'is_published',
+      label: 'Status',
+      sortable: true,
+      className: 'px-2.5',
+      exportValue: (row) => (row.is_published ? 'Published' : 'Draft'),
+      render: (row) => (
+        <button
+          type="button"
+          disabled={!canEdit}
+          onClick={() => void togglePublishSection(row)}
+          className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+            row.is_published
+              ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+              : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
+          }`}
+        >
+          {row.is_published ? (
+            <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+          )}
+          {row.is_published ? 'Published' : 'Draft'}
+        </button>
+      ),
+    },
+    {
+      key: 'updated_at',
+      label: 'Updated',
+      sortable: true,
+      numeric: true,
+      className: 'px-2.5',
+      exportValue: (row) => formatDate(row.updated_at, true),
+      render: (row) => (
+        <span
+          className="text-xs text-slate-600 whitespace-nowrap"
+          title={formatDate(row.updated_at, true)}
+        >
+          {formatDate(row.updated_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      align: 'right',
+      className: 'px-2.5',
+      render: (row) => (
+        <div className="inline-flex items-center gap-1 whitespace-nowrap">
+          <button
+            type="button"
+            onClick={() => openEditSection(row)}
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            Edit
+          </button>
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                onClick={() => openDuplicateSection(row)}
+                aria-label={`Duplicate section ${row.page_slug}/${row.section_key}`}
+                title="Duplicate Section"
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Copy className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(row)}
+                aria-label={`Delete section ${row.page_slug}/${row.section_key}`}
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+              >
+                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
+      ),
+    },
+  ];
+
+  const sectionBulkActions: BulkAction<CmsSectionRow>[] = canEdit
+    ? [
+        {
+          label: 'Publish Selected',
+          variant: 'primary',
+          icon: <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />,
+          onClick: async (rows, clear) => {
+            const ids = rows.map((r) => r.id);
+            const { error } = await supabase
+              .from('cms_sections')
+              .update({ is_published: true })
+              .in('id', ids);
+            if (error) {
+              notify('error', error.message);
+              return;
+            }
+            await logAudit(actor, {
+              action: 'cms_section.bulk_publish',
+              entityType: 'cms_sections',
+              summary: `Published ${ids.length} CMS section(s)`,
+              metadata: { count: ids.length, ids },
+            });
+            notify('success', `Published ${ids.length} section${ids.length === 1 ? '' : 's'}.`);
+            clear();
+            await loadData();
+          },
+        },
+        {
+          label: 'Unpublish Selected',
+          variant: 'default',
+          icon: <EyeOff className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />,
+          onClick: async (rows, clear) => {
+            const ids = rows.map((r) => r.id);
+            const { error } = await supabase
+              .from('cms_sections')
+              .update({ is_published: false })
+              .in('id', ids);
+            if (error) {
+              notify('error', error.message);
+              return;
+            }
+            await logAudit(actor, {
+              action: 'cms_section.bulk_unpublish',
+              entityType: 'cms_sections',
+              summary: `Unpublished ${ids.length} CMS section(s)`,
+              metadata: { count: ids.length, ids },
+            });
+            notify('success', `Unpublished ${ids.length} section${ids.length === 1 ? '' : 's'}.`);
+            clear();
+            await loadData();
+          },
+        },
+        {
+          label: 'Delete Selected',
+          variant: 'danger',
+          icon: <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />,
+          onClick: (rows, clear) => {
+            setBulkDeleteState({ rows, clear });
+          },
+        },
+      ]
+    : [];
+
+  return (
+    <div className="space-y-6">
+      <AdminPageHeader
+        eyebrow="Real-Time Content Management"
+        title="Site Settings & Page Sections"
+        description="Edit global organisation details, social media channels, SEO defaults, and structured page sections published directly to the public website."
+        breadcrumbs={[{ label: 'Overview', to: '/admin' }, { label: 'Site & Page CMS' }]}
+        badge={
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold">
+            <Radio className="w-3.5 h-3.5 text-emerald-700" strokeWidth={1.75} aria-hidden="true" />
+            Supabase Realtime Live
+          </span>
+        }
+        actions={
+          <>
+            <button
+              type="button"
+              onClick={() => void loadData()}
+              disabled={loading}
+              className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${loading ? 'motion-safe:animate-spin' : ''}`}
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              Refresh
+            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={openCreateSection}
+                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                Add CMS Section
+              </button>
+            )}
+          </>
+        }
+      />
+
+      <AdminKpiGrid columns={4} ariaLabel="CMS overview metrics">
+        <AdminKpiCard
+          label="Total Page Sections"
+          value={formatNumber(sections.length)}
+          hint={`Across ${formatNumber(pageSlugs.length)} page groups`}
+          icon={<Layers className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="teal"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Published Live"
+          value={formatNumber(publishedCount)}
+          hint={`${formatNumber(sections.length - publishedCount)} in draft`}
+          icon={<CheckCircle2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="emerald"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Social Media Channels"
+          value={`${formatNumber(configuredSocialCount)} / ${SOCIAL_CHANNELS.length}`}
+          hint="Synced to Navbar, Footer & Contact"
+          icon={<Share2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="sky"
+          loading={loading}
+        />
+        <AdminKpiCard
+          label="Site Settings Status"
+          value={settingsRow ? 'Configured' : 'Uninitialised'}
+          hint={settingsRow ? `Updated ${formatDate(settingsRow.updated_at)}` : 'Save Global Settings'}
+          icon={<Globe className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          tone="forest"
+          loading={loading}
+        />
+      </AdminKpiGrid>
+
+      {/* Primary Domain Tabs */}
+      <div
+        role="tablist"
+        aria-label="CMS views"
+        className="tsl-tablist gap-2 border-b border-slate-200"
+      >
+        <button
+          ref={(el) => {
+            tabRefs.current[0] = el;
+          }}
+          id={`${formIdPrefix}-tab-sections`}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'sections'}
+          tabIndex={activeTab === 'sections' ? 0 : -1}
+          onClick={() => setTab('sections')}
+          onKeyDown={(e) => handleTabKeyDown(e, 0)}
+          className={`tsl-tab inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-t-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+            activeTab === 'sections'
+              ? 'text-[#0C6460] bg-[#EFFDFC]/60'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70'
+          }`}
+        >
+          <Layers className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          <span>Page Sections</span>
+          <span className="px-2 py-0.5 text-xs rounded-full bg-white border border-slate-200 text-slate-700 tabular-nums">
+            {formatNumber(sections.length)}
+          </span>
+        </button>
+
+        <button
+          ref={(el) => {
+            tabRefs.current[1] = el;
+          }}
+          id={`${formIdPrefix}-tab-navigation`}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'navigation'}
+          tabIndex={activeTab === 'navigation' ? 0 : -1}
+          onClick={() => setTab('navigation')}
+          onKeyDown={(e) => handleTabKeyDown(e, 1)}
+          className={`tsl-tab inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-t-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+            activeTab === 'navigation'
+              ? 'text-[#0C6460] bg-[#EFFDFC]/60'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70'
+          }`}
+        >
+          <Compass className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          <span>Navigation &amp; Footer</span>
+          <span className="px-2 py-0.5 text-xs rounded-full bg-white border border-slate-200 text-slate-700 tabular-nums">
+            {formatNumber(navItemsDraft.length + totalFooterLinkCount)}
+          </span>
+        </button>
+
+        <button
+          ref={(el) => {
+            tabRefs.current[2] = el;
+          }}
+          id={`${formIdPrefix}-tab-settings`}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'settings'}
+          tabIndex={activeTab === 'settings' ? 0 : -1}
+          onClick={() => setTab('settings')}
+          onKeyDown={(e) => handleTabKeyDown(e, 2)}
+          className={`tsl-tab inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-t-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+            activeTab === 'settings'
+              ? 'text-[#0C6460] bg-[#EFFDFC]/60'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70'
+          }`}
+        >
+          <Globe className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          <span>Global Site Settings &amp; Socials</span>
+        </button>
+      </div>
+
+      {activeTab === 'sections' && (
+        <div
+          role="tabpanel"
+          aria-labelledby={`${formIdPrefix}-tab-sections`}
+          className="space-y-4"
+        >
+          <AdminSectionCard
+            title="Page-Grouped CMS Sections"
+            description="Manage sections across all 15 public pages and legal documents, duplicate existing blocks, or run bulk actions."
+            icon={<Layers className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            <div className="space-y-4">
+              {/* Page Filter Pills covering all 15 public pages */}
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Filter sections by page"
+              >
+                <button
+                  type="button"
+                  onClick={() => setPageFilter('all')}
+                  className={`min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    activePageFilter === 'all'
+                      ? 'bg-[#024526] text-white border-[#024526]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  All Pages ({formatNumber(sections.length)})
+                </button>
+                {pageSlugs.map((slug) => {
+                  const count = sections.filter((s) => s.page_slug === slug).length;
+                  const active = activePageFilter === slug;
+                  return (
+                    <button
+                      key={slug}
+                      type="button"
+                      onClick={() => setPageFilter(slug)}
+                      className={`min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                        active
+                          ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                          : count > 0
+                            ? 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-white'
+                      }`}
+                    >
+                      {formatPageLabel(slug)} ({formatNumber(count)})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <AdminDataTable
+                caption="CMS Page Sections"
+                data={displayedSections}
+                columns={columns}
+                getRowId={(r) => r.id}
+                loading={loading}
+                searchPlaceholder="Search page, section key, headline, subtitle, body…"
+                searchAccessor={(r) =>
+                  `${r.page_slug} ${formatPageLabel(r.page_slug)} ${r.section_key} ${r.eyebrow ?? ''} ${r.title ?? ''} ${r.subtitle ?? ''} ${r.body ?? ''}`
+                }
+                filters={[
+                  {
+                    key: 'published',
+                    label: 'Status',
+                    options: [
+                      { value: 'published', label: 'Published' },
+                      { value: 'draft', label: 'Draft' },
+                    ],
+                    predicate: (r, v) => (v === 'published' ? r.is_published : !r.is_published),
+                  },
+                ]}
+                dateAccessor={(r) => r.updated_at}
+                dateFilterLabel="Updated"
+                defaultSortKey="sort_order"
+                defaultSortDir="asc"
+                csvFilename="tsl-cms-sections.csv"
+                bulkActions={sectionBulkActions}
+                emptyTitle={
+                  activePageFilter !== 'all'
+                    ? `No sections published yet for ${formatPageLabel(activePageFilter)}`
+                    : 'No CMS sections found'
+                }
+                emptyDescription={
+                  activePageFilter !== 'all'
+                    ? `Use “Add CMS Section” with a subsection preset to manage copy on the ${formatPageLabel(activePageFilter)} page.`
+                    : 'Create your first CMS section using the button above.'
+                }
+              />
+            </div>
+          </AdminSectionCard>
+        </div>
+      )}
+
+      {activeTab === 'navigation' && (
+        <form
+          role="tabpanel"
+          aria-labelledby={`${formIdPrefix}-tab-navigation`}
+          onSubmit={(e) => void handleSaveNavigation(e)}
+          className="space-y-6"
+        >
+          <datalist id={`${formIdPrefix}-route-suggestions`}>
+            {PUBLIC_ROUTE_SUGGESTIONS.map((route) => (
+              <option key={route} value={route} />
+            ))}
+          </datalist>
+
+          {navDirty && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs font-medium"
+            >
+              <span>
+                You have unsaved Navigation or Footer edits. Save below to broadcast updates to the live site.
+              </span>
+              {canEdit && (
+                <button
+                  type="submit"
+                  disabled={savingNavigation}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  {savingNavigation ? 'Publishing…' : 'Save Navigation & Footer'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Header Navigation Structured Editor */}
+          <AdminSectionCard
+            title="Header Navigation Links"
+            description="Manage the primary navigation bar links stored in site_settings.nav_items. Reorder, rename, add, or remove routes without editing JSON."
+            icon={<Compass className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                {canEdit && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setNavDeleteConfirm({ kind: 'restore_defaults' })}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      Restore Defaults
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNavItemsDraft((prev) => [...prev, { label: '', path: '/' }]);
+                        setNavDirty(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      Add Header Link
+                    </button>
+                  </>
+                )}
+              </div>
+            }
+          >
+            {navItemsDraft.length === 0 ? (
+              <p className="text-xs text-slate-600 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+                No header navigation links configured. Add a link above or restore TSL defaults.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {navItemsDraft.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="grid grid-cols-1 md:grid-cols-[auto_1fr_1fr_auto] items-center gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70"
+                  >
+                    <span className="text-xs font-semibold text-slate-600 tabular-nums px-1.5">
+                      #{idx + 1}
+                    </span>
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-nav-label-${idx}`}
+                        className="sr-only"
+                      >
+                        Header link {idx + 1} label
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-nav-label-${idx}`}
+                        type="text"
+                        required
+                        disabled={!canEdit}
+                        value={item.label}
+                        onChange={(e) => {
+                          setNavItemsDraft((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, label: e.target.value } : row
+                            )
+                          );
+                          setNavDirty(true);
+                        }}
+                        placeholder="Link Label (e.g. TSL Academy)"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-nav-path-${idx}`}
+                        className="sr-only"
+                      >
+                        Header link {idx + 1} URL or route path
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-nav-path-${idx}`}
+                        type="text"
+                        required
+                        spellCheck={false}
+                        disabled={!canEdit}
+                        list={`${formIdPrefix}-route-suggestions`}
+                        value={item.path}
+                        onChange={(e) => {
+                          setNavItemsDraft((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, path: e.target.value } : row
+                            )
+                          );
+                          setNavDirty(true);
+                        }}
+                        placeholder="/academy or https://…"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                    {canEdit && (
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveNavItem(idx, -1)}
+                          aria-label={`Move header link “${item.label || idx + 1}” up`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === navItemsDraft.length - 1}
+                          onClick={() => moveNavItem(idx, 1)}
+                          aria-label={`Move header link “${item.label || idx + 1}” down`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNavDeleteConfirm({
+                              kind: 'nav_item',
+                              index: idx,
+                              label: item.label.trim() || `Header link #${idx + 1}`,
+                            })
+                          }
+                          aria-label={`Delete header link “${item.label || idx + 1}”`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                        >
+                          <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </AdminSectionCard>
+
+          {/* Footer Columns & Links Structured Editor */}
+          <AdminSectionCard
+            title="Footer Column Groups & Links"
+            description="Organise footer link columns stored in site_settings.footer_columns. Mark external URLs so they open cleanly in a new tab."
+            icon={<PanelBottom className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              canEdit ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFooterColumnsDraft((prev) => [
+                      ...prev,
+                      { title: '', links: [{ label: '', path: '/', external: false }] },
+                    ]);
+                    setNavDirty(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Add Footer Column
+                </button>
+              ) : undefined
+            }
+            footer={
+              <>
+                <span className="text-xs text-slate-600 tabular-nums">
+                  {formatNumber(navItemsDraft.length)} header links ·{' '}
+                  {formatNumber(footerColumnsDraft.length)} footer columns (
+                  {formatNumber(totalFooterLinkCount)} links)
+                </span>
+                {canEdit && (
+                  <button
+                    type="submit"
+                    disabled={savingNavigation}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {savingNavigation ? 'Saving Navigation…' : 'Save Navigation & Footer'}
+                  </button>
+                )}
+              </>
+            }
+          >
+            {footerColumnsDraft.length === 0 ? (
+              <p className="text-xs text-slate-600 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+                No footer columns configured. Add a column above or restore TSL defaults.
+              </p>
+            ) : (
+              <div className="space-y-5">
+                {footerColumnsDraft.map((col, colIdx) => (
+                  <div
+                    key={colIdx}
+                    className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-2.5 pb-3 border-b border-slate-200">
+                      <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                        Column {colIdx + 1}
+                      </span>
+                      <div className="flex-1 min-w-[200px]">
+                        <label
+                          htmlFor={`${formIdPrefix}-fcol-title-${colIdx}`}
+                          className="sr-only"
+                        >
+                          Footer column {colIdx + 1} heading
+                        </label>
+                        <input
+                          id={`${formIdPrefix}-fcol-title-${colIdx}`}
+                          type="text"
+                          required
+                          disabled={!canEdit}
+                          value={col.title}
+                          onChange={(e) => {
+                            setFooterColumnsDraft((prev) =>
+                              prev.map((c, i) =>
+                                i === colIdx ? { ...c, title: e.target.value } : c
+                              )
+                            );
+                            setNavDirty(true);
+                          }}
+                          placeholder="Column Heading (e.g. Verification & Governance)"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm font-semibold bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                      </div>
+                      {canEdit && (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={colIdx === 0}
+                            onClick={() => moveFooterColumn(colIdx, -1)}
+                            aria-label={`Move footer column “${col.title || colIdx + 1}” up`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={colIdx === footerColumnsDraft.length - 1}
+                            onClick={() => moveFooterColumn(colIdx, 1)}
+                            aria-label={`Move footer column “${col.title || colIdx + 1}” down`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNavDeleteConfirm({
+                                kind: 'footer_column',
+                                colIndex: colIdx,
+                                label: col.title.trim() || `Footer column #${colIdx + 1}`,
+                              })
+                            }
+                            aria-label={`Delete footer column “${col.title || colIdx + 1}”`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                          >
+                            <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      {col.links.map((link, linkIdx) => (
+                        <div
+                          key={linkIdx}
+                          className="grid grid-cols-1 lg:grid-cols-[1fr_1fr_auto_auto] items-center gap-2 p-2.5 bg-white border border-slate-200 rounded-lg"
+                        >
+                          <div>
+                            <label
+                              htmlFor={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-label`}
+                              className="sr-only"
+                            >
+                              Column {colIdx + 1}, link {linkIdx + 1} label
+                            </label>
+                            <input
+                              id={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-label`}
+                              type="text"
+                              required
+                              disabled={!canEdit}
+                              value={link.label}
+                              onChange={(e) => {
+                                setFooterColumnsDraft((prev) =>
+                                  prev.map((c, ci) =>
+                                    ci === colIdx
+                                      ? {
+                                          ...c,
+                                          links: c.links.map((l, li) =>
+                                            li === linkIdx ? { ...l, label: e.target.value } : l
+                                          ),
+                                        }
+                                      : c
+                                  )
+                                );
+                                setNavDirty(true);
+                              }}
+                              placeholder="Link Label"
+                              className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-path`}
+                              className="sr-only"
+                            >
+                              Column {colIdx + 1}, link {linkIdx + 1} path or URL
+                            </label>
+                            <input
+                              id={`${formIdPrefix}-fl-${colIdx}-${linkIdx}-path`}
+                              type="text"
+                              required
+                              spellCheck={false}
+                              disabled={!canEdit}
+                              list={`${formIdPrefix}-route-suggestions`}
+                              value={link.path}
+                              onChange={(e) => {
+                                setFooterColumnsDraft((prev) =>
+                                  prev.map((c, ci) =>
+                                    ci === colIdx
+                                      ? {
+                                          ...c,
+                                          links: c.links.map((l, li) =>
+                                            li === linkIdx ? { ...l, path: e.target.value } : l
+                                          ),
+                                        }
+                                      : c
+                                  )
+                                );
+                                setNavDirty(true);
+                              }}
+                              placeholder="/privacy or https://…"
+                              className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                          <label className="inline-flex items-center gap-2 min-h-[44px] px-2 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                            <input
+                              type="checkbox"
+                              disabled={!canEdit}
+                              checked={link.external}
+                              onChange={(e) => {
+                                setFooterColumnsDraft((prev) =>
+                                  prev.map((c, ci) =>
+                                    ci === colIdx
+                                      ? {
+                                          ...c,
+                                          links: c.links.map((l, li) =>
+                                            li === linkIdx
+                                              ? { ...l, external: e.target.checked }
+                                              : l
+                                          ),
+                                        }
+                                      : c
+                                  )
+                                );
+                                setNavDirty(true);
+                              }}
+                              className="w-4 h-4 accent-[#0C6460] rounded"
+                            />
+                            External
+                          </label>
+                          {canEdit && (
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                disabled={linkIdx === 0}
+                                onClick={() => moveFooterLink(colIdx, linkIdx, -1)}
+                                aria-label={`Move footer link “${link.label || linkIdx + 1}” up`}
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={linkIdx === col.links.length - 1}
+                                onClick={() => moveFooterLink(colIdx, linkIdx, 1)}
+                                aria-label={`Move footer link “${link.label || linkIdx + 1}” down`}
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setNavDeleteConfirm({
+                                    kind: 'footer_link',
+                                    colIndex: colIdx,
+                                    linkIndex: linkIdx,
+                                    label: link.label.trim() || `Link #${linkIdx + 1}`,
+                                  })
+                                }
+                                aria-label={`Delete footer link “${link.label || linkIdx + 1}”`}
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                              >
+                                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFooterColumnsDraft((prev) =>
+                            prev.map((c, ci) =>
+                              ci === colIdx
+                                ? { ...c, links: [...c.links, { label: '', path: '/', external: false }] }
+                                : c
+                            )
+                          );
+                          setNavDirty(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-[#0C6460] bg-white border border-[#0C6460]/30 rounded-lg hover:bg-[#EFFDFC] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        Add Link to Column
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </AdminSectionCard>
+        </form>
+      )}
+
+      {activeTab === 'settings' && (
+        <form
+          role="tabpanel"
+          aria-labelledby={`${formIdPrefix}-tab-settings`}
+          onSubmit={(e) => void handleSaveSettings(e)}
+          className="space-y-6"
+        >
+          {/* 1. Organisation Profile */}
+          <AdminSectionCard
+            title="Organisation Profile & Brand Assets"
+            description="Primary identity details displayed across headers, footers, certificates, and structured metadata."
+            icon={<Building2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-org`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Organisation Name
+                </label>
+                <input
+                  id={`${formIdPrefix}-org`}
+                  type="text"
+                  required
+                  value={orgName}
+                  onChange={(e) => setOrgName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-tagline`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Institutional Tagline
+                </label>
+                <input
+                  id={`${formIdPrefix}-tagline`}
+                  type="text"
+                  value={tagline}
+                  onChange={(e) => setTagline(e.target.value)}
+                  placeholder="Sustainability Advisory & ISSB Training Partner"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <AdminImageUploader
+                  label="Primary Organisation Logo"
+                  value={logoUrl}
+                  onChange={(url) => setLogoUrl(url)}
+                  folder="brand"
+                  aspectHint="logo"
+                  disabled={!canEdit}
+                  hint="Converted to WebP and stored in Supabase Storage (tsl-media/brand). Used in the navigation bar, certificates, and structured metadata."
+                />
+              </div>
+
+              <div>
+                <AdminImageUploader
+                  label="Dark / Inverse Logo"
+                  value={darkLogoUrl}
+                  onChange={(url) => setDarkLogoUrl(url)}
+                  folder="brand"
+                  aspectHint="logo"
+                  disabled={!canEdit}
+                  hint="Optional light or inverse logo mark displayed on dark green banners and footers (tsl-media/brand)."
+                />
+              </div>
+            </div>
+          </AdminSectionCard>
+
+          {/* 2. Accra Office & Contact Channels */}
+          <AdminSectionCard
+            title="Accra Office & Contact Details"
+            description="Public office address, telephone numbers, academy enquiry address, and operating hours."
+            icon={<MapPin className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-email`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Primary Contact Email
+                </label>
+                <input
+                  id={`${formIdPrefix}-email`}
+                  type="email"
+                  spellCheck={false}
+                  value={primaryEmail}
+                  onChange={(e) => setPrimaryEmail(e.target.value)}
+                  placeholder="info@tslsustainability.com"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-academy-email`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  TSL Academy Coordinator Email
+                </label>
+                <input
+                  id={`${formIdPrefix}-academy-email`}
+                  type="email"
+                  spellCheck={false}
+                  value={academyEmail}
+                  onChange={(e) => setAcademyEmail(e.target.value)}
+                  placeholder="u.abiba@tslsustainability.com"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-phone1`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Primary Support Phone
+                </label>
+                <input
+                  id={`${formIdPrefix}-phone1`}
+                  type="tel"
+                  value={supportPhone}
+                  onChange={(e) => setSupportPhone(e.target.value)}
+                  placeholder="+233 (0) 535 065 476"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-phone2`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Secondary Phone
+                </label>
+                <input
+                  id={`${formIdPrefix}-phone2`}
+                  type="tel"
+                  value={secondaryPhone}
+                  onChange={(e) => setSecondaryPhone(e.target.value)}
+                  placeholder="+233 (0) 555 551 917"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-addr`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Accra Office Address
+                </label>
+                <input
+                  id={`${formIdPrefix}-addr`}
+                  type="text"
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  placeholder="HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-hours`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Office Hours
+                </label>
+                <input
+                  id={`${formIdPrefix}-hours`}
+                  type="text"
+                  value={officeHours}
+                  onChange={(e) => setOfficeHours(e.target.value)}
+                  placeholder="Monday – Friday, 08:30 – 17:00 GMT"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+            </div>
+          </AdminSectionCard>
+
+          {/* 3. Dedicated Social Media Channels Structured Editor */}
+          <AdminSectionCard
+            title="Social Media Channels"
+            description="Structured social links stored in site_settings.social_links. Configured URLs render automatically in the Navbar, Footer, Contact page, and JSON-LD schema without code edits."
+            icon={<Share2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              <AdminStatusPill
+                label={`${configuredSocialCount} of ${SOCIAL_CHANNELS.length} configured`}
+                tone={configuredSocialCount > 0 ? 'emerald' : 'slate'}
+                dot
+              />
+            }
+          >
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {SOCIAL_CHANNELS.map((ch) => {
+                const rawValue = socialDrafts[ch.key];
+                const resolvedHref = resolveSocialPreviewHref(ch.key, rawValue);
+                const hasInvalidInput = rawValue.trim().length > 0 && !resolvedHref;
+
+                return (
+                  <div
+                    key={ch.key}
+                    className={`p-4 rounded-xl border transition-colors ${
+                      resolvedHref
+                        ? 'border-emerald-200 bg-emerald-50/25'
+                        : 'border-slate-200 bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <label
+                        htmlFor={`${formIdPrefix}-social-${ch.key}`}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800"
+                      >
+                        {ch.key === 'whatsapp' ? (
+                          <MessageCircle
+                            className="w-3.5 h-3.5 text-[#0C6460]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Globe
+                            className="w-3.5 h-3.5 text-[#0C6460]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>{ch.label}</span>
+                        <span className="font-mono text-[11px] font-normal text-slate-600" translate="no">
+                          ({ch.key})
+                        </span>
+                      </label>
+                      <AdminStatusPill
+                        label={resolvedHref ? 'Active' : hasInvalidInput ? 'Invalid URL' : 'Not set'}
+                        tone={resolvedHref ? 'emerald' : hasInvalidInput ? 'rose' : 'slate'}
+                        dot
+                      />
+                    </div>
+
+                    <p className="text-[11px] text-slate-600 mb-2">{ch.helper}</p>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        id={`${formIdPrefix}-social-${ch.key}`}
+                        type={ch.inputType}
+                        spellCheck={false}
+                        value={rawValue}
+                        onChange={(e) =>
+                          setSocialDrafts((prev) => ({ ...prev, [ch.key]: e.target.value }))
+                        }
+                        placeholder={ch.placeholder}
+                        className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                      {rawValue.trim() && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSocialDrafts((prev) => ({ ...prev, [ch.key]: '' }))
+                          }
+                          aria-label={`Clear ${ch.label}`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-600 bg-white border border-slate-300 rounded-lg hover:text-red-700 hover:border-red-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                      )}
+                      {resolvedHref && (
+                        <a
+                          href={resolvedHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Open ${ch.label} in new tab`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <ExternalLink className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </a>
+                      )}
+                    </div>
+
+                    {ch.key === 'whatsapp' && resolvedHref && (
+                      <p className="mt-1.5 text-[11px] font-mono text-slate-600 truncate">
+                        Resolved link: {resolvedHref}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </AdminSectionCard>
+
+          {/* 4. SEO & Open Graph Defaults */}
+          <AdminSectionCard
+            title="SEO & Open Graph Defaults"
+            description="Fallback metadata titles, descriptions, and social sharing imagery for public routes."
+            icon={<Search className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            footer={
+              <>
+                <span className="text-xs text-slate-600">
+                  {settingsRow
+                    ? `Last published: ${formatDate(settingsRow.updated_at, true)}`
+                    : 'Not saved yet'}
+                </span>
+                {canEdit && (
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {savingSettings ? 'Saving Settings…' : 'Save Site Settings'}
+                  </button>
+                )}
+              </>
+            }
+          >
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="md:col-span-2">
+                <label
+                  htmlFor={`${formIdPrefix}-seot`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Default Meta Title
+                </label>
+                <input
+                  id={`${formIdPrefix}-seot`}
+                  type="text"
+                  value={seoTitle}
+                  onChange={(e) => setSeoTitle(e.target.value)}
+                  placeholder="TSL Sustainability & TSL Academy | ESG Advisory & ISSB Training"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <AdminImageUploader
+                  label="Default Social Share / Open Graph Image"
+                  value={seoOgImage}
+                  onChange={(url) => setSeoOgImage(url)}
+                  folder="brand"
+                  aspectHint="banner"
+                  maxWidth={1200}
+                  disabled={!canEdit}
+                  hint="Recommended 1200×630 WebP card used by WhatsApp, LinkedIn, X, and Facebook when a page has no dedicated cover image (tsl-media/brand)."
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label
+                  htmlFor={`${formIdPrefix}-seod`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Default Meta Description
+                </label>
+                <textarea
+                  id={`${formIdPrefix}-seod`}
+                  rows={2}
+                  value={seoDescription}
+                  onChange={(e) => setSeoDescription(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+            </div>
+          </AdminSectionCard>
+        </form>
+      )}
+
+      {/* Section Create/Edit Native Dialog */}
+      <AdminDialog
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        title={
+          formState.id
+            ? `Edit Section: ${formState.page_slug}/${formState.section_key}`
+            : formState.duplicatedFrom
+              ? `Duplicate Section from ${formState.duplicatedFrom}`
+              : 'Add CMS Section'
+        }
+        description={
+          formState.duplicatedFrom
+            ? 'Review the target page slug and section key before saving this draft duplicate.'
+            : 'Updates broadcast immediately to the public website via Supabase Realtime.'
+        }
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setEditorOpen(false)}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Cancel
+            </button>
+            {canEdit && (
+              <button
+                type="submit"
+                form="cms-section-form"
+                disabled={savingSection}
+                className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                {savingSection ? 'Saving…' : 'Save Section'}
+              </button>
+            )}
+          </>
+        }
+      >
+        <form id="cms-section-form" onSubmit={(e) => void handleSaveSection(e)} className="space-y-4">
+          {/* Quick Subsection Presets when creating a new section */}
+          {!formState.id && !formState.duplicatedFrom && (
+            <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/80 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <Sparkles className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <span>Subsection Presets</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {SECTION_PRESETS.map((preset) => (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    onClick={() => applySectionPreset(preset)}
+                    className="inline-flex items-center min-h-[44px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:border-[#0C6460] hover:text-[#0C6460] hover:bg-[#EFFDFC]/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-spage`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Page Slug
+              </label>
+              <input
+                id={`${formIdPrefix}-spage`}
+                list={`${formIdPrefix}-page-list`}
+                required
+                spellCheck={false}
+                value={formState.page_slug}
+                onChange={(e) => setFormState((p) => ({ ...p, page_slug: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+              <datalist id={`${formIdPrefix}-page-list`}>
+                {pageSlugs.map((slug) => (
+                  <option key={slug} value={slug}>
+                    {formatPageLabel(slug)}
+                  </option>
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-skey`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Section Key
+              </label>
+              <input
+                id={`${formIdPrefix}-skey`}
+                type="text"
+                required
+                spellCheck={false}
+                value={formState.section_key}
+                onChange={(e) => setFormState((p) => ({ ...p, section_key: e.target.value }))}
+                placeholder="hero, team, overview…"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-sorder`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Sort Order
+              </label>
+              <input
+                id={`${formIdPrefix}-sorder`}
+                type="number"
+                value={formState.sort_order}
+                onChange={(e) => setFormState((p) => ({ ...p, sort_order: Number(e.target.value) }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-seyebrow`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Eyebrow Label
+              </label>
+              <input
+                id={`${formIdPrefix}-seyebrow`}
+                type="text"
+                value={formState.eyebrow}
+                onChange={(e) => setFormState((p) => ({ ...p, eyebrow: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-stitle`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Headline Title
+              </label>
+              <input
+                id={`${formIdPrefix}-stitle`}
+                type="text"
+                value={formState.title}
+                onChange={(e) => setFormState((p) => ({ ...p, title: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor={`${formIdPrefix}-ssub`}
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Subtitle
+            </label>
+            <input
+              id={`${formIdPrefix}-ssub`}
+              type="text"
+              value={formState.subtitle}
+              onChange={(e) => setFormState((p) => ({ ...p, subtitle: e.target.value }))}
+              className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor={`${formIdPrefix}-sbody`}
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Body Copy
+            </label>
+            <textarea
+              id={`${formIdPrefix}-sbody`}
+              rows={4}
+              value={formState.body}
+              onChange={(e) => setFormState((p) => ({ ...p, body: e.target.value }))}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-c1l`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Primary CTA Label
+              </label>
+              <input
+                id={`${formIdPrefix}-c1l`}
+                type="text"
+                value={formState.cta_primary_label}
+                onChange={(e) => setFormState((p) => ({ ...p, cta_primary_label: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-c1u`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Primary CTA URL
+              </label>
+              <input
+                id={`${formIdPrefix}-c1u`}
+                type="text"
+                spellCheck={false}
+                value={formState.cta_primary_url}
+                onChange={(e) => setFormState((p) => ({ ...p, cta_primary_url: e.target.value }))}
+                placeholder="/academy or https://…"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-c2l`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Secondary CTA Label
+              </label>
+              <input
+                id={`${formIdPrefix}-c2l`}
+                type="text"
+                value={formState.cta_secondary_label}
+                onChange={(e) =>
+                  setFormState((p) => ({ ...p, cta_secondary_label: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${formIdPrefix}-c2u`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Secondary CTA URL
+              </label>
+              <input
+                id={`${formIdPrefix}-c2u`}
+                type="text"
+                spellCheck={false}
+                value={formState.cta_secondary_url}
+                onChange={(e) => setFormState((p) => ({ ...p, cta_secondary_url: e.target.value }))}
+                placeholder="/contact…"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <AdminImageUploader
+                label="Section Media Image"
+                value={formState.media_url}
+                onChange={(url) => setFormState((p) => ({ ...p, media_url: url }))}
+                folder="cms"
+                aspectHint="photo"
+                disabled={!canEdit}
+                hint="Converted automatically to WebP and stored in Supabase Storage (tsl-media/cms)."
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label
+                htmlFor={`${formIdPrefix}-malt`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Media Alt Text
+              </label>
+              <input
+                id={`${formIdPrefix}-malt`}
+                type="text"
+                value={formState.media_alt}
+                onChange={(e) => setFormState((p) => ({ ...p, media_alt: e.target.value }))}
+                placeholder="Describe the image for screen readers and accessibility compliance…"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          {/* Structured Items Editor (Visual Cards + Raw JSON Toggle) */}
+          <div className="border-t border-slate-200 pt-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                Structured Items (Cards, Team Members, Pillars, Partners)
+              </span>
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => switchItemsMode('structured')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    itemsEditorMode === 'structured'
+                      ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  <ListChecks className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Structured Cards ({formatNumber(structuredItems.length)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchItemsMode('json')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    itemsEditorMode === 'json'
+                      ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Raw JSON
+                </button>
+              </div>
+            </div>
+
+            {itemsEditorMode === 'structured' ? (
+              <div className="space-y-3">
+                {structuredItems.length === 0 ? (
+                  <p className="text-xs text-slate-600 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    No structured items added yet. Use “Add Item” below or switch to Raw JSON for custom schemas.
+                  </p>
+                ) : (
+                  structuredItems.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                          Item {idx + 1}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Remove structured item ${idx + 1}`}
+                          onClick={() =>
+                            setStructuredItems((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                        >
+                          <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <input
+                          type="text"
+                          aria-label={`Item ${idx + 1} title`}
+                          placeholder="Title / Name / Label…"
+                          value={item.title}
+                          onChange={(e) =>
+                            setStructuredItems((prev) =>
+                              prev.map((it, i) =>
+                                i === idx ? { ...it, title: e.target.value } : it
+                              )
+                            )
+                          }
+                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                        <input
+                          type="text"
+                          aria-label={`Item ${idx + 1} subtitle or value`}
+                          placeholder="Subtitle / Role / Value…"
+                          value={item.subtitle}
+                          onChange={(e) =>
+                            setStructuredItems((prev) =>
+                              prev.map((it, i) =>
+                                i === idx ? { ...it, subtitle: e.target.value } : it
+                              )
+                            )
+                          }
+                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                        <input
+                          type="text"
+                          aria-label={`Item ${idx + 1} description`}
+                          placeholder="Description / Details…"
+                          value={item.description}
+                          onChange={(e) =>
+                            setStructuredItems((prev) =>
+                              prev.map((it, i) =>
+                                i === idx ? { ...it, description: e.target.value } : it
+                              )
+                            )
+                          }
+                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                        <input
+                          type="text"
+                          spellCheck={false}
+                          aria-label={`Item ${idx + 1} URL`}
+                          placeholder="Link URL (optional)…"
+                          value={item.url}
+                          onChange={(e) =>
+                            setStructuredItems((prev) =>
+                              prev.map((it, i) => (i === idx ? { ...it, url: e.target.value } : it))
+                            )
+                          }
+                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  ))
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setStructuredItems((prev) => [
+                      ...prev,
+                      { title: '', subtitle: '', description: '', url: '', extra: {} },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Add Structured Item
+                </button>
+              </div>
+            ) : (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor={`${formIdPrefix}-items`}
+                    className="text-xs font-medium text-slate-600"
+                  >
+                    JSON Payload
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleFormatJson}
+                    className="inline-flex items-center min-h-[44px] text-xs font-semibold text-[#0C6460] hover:underline px-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    Format &amp; Validate JSON
+                  </button>
+                </div>
+                <textarea
+                  id={`${formIdPrefix}-items`}
+                  rows={8}
+                  spellCheck={false}
+                  value={formState.items_json}
+                  onChange={(e) => {
+                    setFormState((p) => ({ ...p, items_json: e.target.value }));
+                    setJsonError(null);
+                  }}
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+            )}
+            {jsonError && <p className="text-xs font-medium text-red-700">{jsonError}</p>}
+          </div>
+
+          <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={formState.is_published}
+              onChange={(e) => setFormState((p) => ({ ...p, is_published: e.target.checked }))}
+              className="w-4 h-4 accent-[#0C6460] rounded"
+            />
+            Publish section on live public website
+          </label>
+        </form>
+      </AdminDialog>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={handleDeleteSection}
+        busy={deleting}
+        title="Delete CMS Section"
+        message={`Permanently delete “${deleteTarget?.page_slug}/${deleteTarget?.section_key}”? This immediately removes the section from the live site.`}
+        confirmLabel="Delete Section"
+      />
+
+      <ConfirmDialog
+        open={Boolean(bulkDeleteState)}
+        onClose={() => setBulkDeleteState(null)}
+        onConfirm={handleBulkDeleteSections}
+        busy={deleting}
+        title="Delete Selected CMS Sections"
+        message={`Permanently delete ${bulkDeleteState?.rows.length ?? 0} selected CMS section(s)? This removes them immediately from the public website.`}
+        confirmLabel="Delete Selected"
+      />
+
+      <ConfirmDialog
+        open={Boolean(navDeleteConfirm)}
+        onClose={() => setNavDeleteConfirm(null)}
+        onConfirm={handleConfirmNavFooterAction}
+        variant={navDeleteConfirm?.kind === 'restore_defaults' ? 'warning' : 'danger'}
+        title={
+          navDeleteConfirm?.kind === 'restore_defaults'
+            ? 'Restore Default TSL Navigation & Footer'
+            : navDeleteConfirm?.kind === 'footer_column'
+              ? 'Remove Footer Column'
+              : navDeleteConfirm?.kind === 'footer_link'
+                ? 'Remove Footer Link'
+                : 'Remove Header Navigation Link'
+        }
+        message={
+          navDeleteConfirm?.kind === 'restore_defaults'
+            ? 'Replace the current Header and Footer draft menus with TSL Sustainability’s default structure? You must still click “Save Navigation & Footer” to publish.'
+            : navDeleteConfirm?.kind === 'footer_column'
+              ? `Remove the footer column “${navDeleteConfirm.label}” and all links inside it from the draft menu?`
+              : navDeleteConfirm?.kind === 'footer_link'
+                ? `Remove the footer link “${navDeleteConfirm.label}” from this column?`
+                : navDeleteConfirm?.kind === 'nav_item'
+                  ? `Remove the header navigation link “${navDeleteConfirm.label}” from the draft menu?`
+                  : ''
+        }
+        confirmLabel={
+          navDeleteConfirm?.kind === 'restore_defaults' ? 'Restore Defaults' : 'Remove Item'
+        }
+      />
+    </div>
+  );
+}
