@@ -63,6 +63,7 @@ function resolveDevApiRoute(
   userAgent: string
 ): { file: string; extraQuery?: Record<string, string> } | null {
   const staticRewrites: Record<string, { file: string; extraQuery?: Record<string, string> }> = {
+    '/robots.txt': { file: 'api/robots.ts' },
     '/llms.txt': { file: 'api/llms.ts', extraQuery: { mode: 'summary' } },
     '/llms-full.txt': { file: 'api/llms.ts', extraQuery: { mode: 'full' } },
     '/sitemap.xml': { file: 'api/sitemap.ts' },

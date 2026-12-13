@@ -17,6 +17,11 @@ import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { formatNumber } from '../../lib/format';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { AdPlacement, AdThemeVariant } from '../../lib/database.types';
+import {
+  PublicFormGuard,
+  submitPublicForm,
+  usePublicFormGuard,
+} from '../ui';
 
 function matchesRoute(targetPages: string[] | null | undefined, pathname: string): boolean {
   if (!targetPages || targetPages.length === 0) return true;
@@ -176,7 +181,10 @@ function CallbackRequestDialog({
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [guardError, setGuardError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
+
+  const formGuard = usePublicFormGuard({ active: open && !submitted });
 
   useModalDialog(dialogRef, open, onClose, { lightDismiss: true });
 
@@ -184,21 +192,28 @@ function CallbackRequestDialog({
     if (open) {
       setSubmitted(false);
       setError(null);
+      setGuardError(null);
     }
   }, [open, ad?.id]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setGuardError(null);
     if (!fullName.trim() || !phone.trim() || !email.trim()) {
       setError('Enter your full name, telephone number, and work email address.');
       return;
     }
+    const captchaErr = formGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      return;
+    }
     setSubmitting(true);
     try {
-      if (isSupabaseConfigured) {
-        const { error: insertErr } = await supabase.from('inquiries').insert({
-          inquiry_type: 'callback',
+      const result = await submitPublicForm(
+        'callback_request',
+        {
           full_name: fullName.trim(),
           email: email.trim().toLowerCase(),
           phone: phone.trim(),
@@ -209,11 +224,23 @@ function CallbackRequestDialog({
             `Requested a callback regarding ${ad?.headline ?? 'TSL Sustainability programmes'}.`,
           source_page: location.pathname,
           ad_campaign_id: ad?.id ?? null,
-        });
-        if (insertErr) {
-          setError('Unable to record your callback request. Call +233 (0) 535 065 476 directly.');
-          return;
+        },
+        formGuard.getGuardPayload()
+      );
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void formGuard.resetChallenge(true);
+        } else {
+          setError(
+            result.error ||
+              'Unable to record your callback request. Call +233 (0) 535 065 476 directly.'
+          );
+          if (result.code !== 'rate_limited') {
+            void formGuard.resetChallenge(true);
+          }
         }
+        return;
       }
       setSubmitted(true);
       setFullName('');
@@ -221,6 +248,8 @@ function CallbackRequestDialog({
       setEmail('');
       setOrganization('');
       setNotes('');
+      setGuardError(null);
+      void formGuard.resetChallenge(false);
     } finally {
       setSubmitting(false);
     }
@@ -376,6 +405,8 @@ function CallbackRequestDialog({
                   className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-slate-900 focus:border-[#0C6460]"
                 />
               </div>
+
+              <PublicFormGuard guard={formGuard} compact error={guardError} />
 
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button

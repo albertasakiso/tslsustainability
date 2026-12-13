@@ -380,6 +380,14 @@ export function EventDetailPage() {
 
   const statusMeta = formatEventStatus(event.status);
   const canRegister = event.status === 'registration_open' || event.status === 'published';
+  const requirePayment = event.require_payment !== false;
+  const onlinePaymentEnabled = requirePayment && event.online_payment_enabled !== false;
+  const customPaymentInstructions = event.payment_instructions?.trim() || null;
+  const paymentModeBadge = !requirePayment
+    ? { label: 'Complimentary Registration', tone: 'emerald' as const }
+    : !onlinePaymentEnabled
+      ? { label: 'Invoice / Bank Transfer Only', tone: 'amber' as const }
+      : { label: 'Online Payment & Invoice', tone: 'teal' as const };
   const remainingSeats =
     event.capacity !== null ? Math.max(0, event.capacity - (event.registered_count ?? 0)) : null;
   const coverIsFlyer = isPosterOrFlyerImage(event.cover_image_url);
@@ -464,6 +472,7 @@ export function EventDetailPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge label={statusMeta.label} tone={statusMeta.tone} />
                   <Badge label={formatDeliveryMode(event.delivery_mode)} tone="teal" />
+                  <Badge label={paymentModeBadge.label} tone={paymentModeBadge.tone} />
                   {event.category ? <Badge label={event.category} tone="slate" /> : null}
                 </div>
 
@@ -714,9 +723,14 @@ export function EventDetailPage() {
             <aside className="min-w-0 lg:col-span-4">
               <div className="sticky top-28 space-y-5">
                 <Card tone="plain" padding="md" className="border-[#0C6460]/30 shadow-[var(--shadow-sm)]">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-base font-bold text-slate-900">Registration &amp; Fees</h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-base font-bold text-slate-900">
+                      {requirePayment ? 'Registration & Fees' : 'Registration Details'}
+                    </h2>
                     <Badge label={statusMeta.label} tone={statusMeta.tone} />
+                  </div>
+                  <div className="mt-2">
+                    <Badge label={paymentModeBadge.label} tone={paymentModeBadge.tone} />
                   </div>
 
                   <dl className="mt-4 space-y-3 border-t border-slate-200 pt-4 text-sm text-slate-700">
@@ -805,8 +819,18 @@ export function EventDetailPage() {
                     ) : null}
                   </dl>
 
-                  {/* Transparent Pricing Tiers */}
-                  {event.regular_price !== null && canRegister ? (
+                  {/* Transparent Pricing Tiers or Complimentary Notice */}
+                  {!requirePayment && canRegister ? (
+                    <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4">
+                      <h3 className="text-xs font-bold tracking-wider text-[#024526] uppercase">
+                        Complimentary Attendance
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-relaxed text-emerald-950/90">
+                        Registration is complimentary for this session. Complete the participant
+                        form to receive an instant QR Check-In Pass and calendar sync link.
+                      </p>
+                    </div>
+                  ) : event.regular_price !== null && canRegister ? (
                     <div className="mt-5 rounded-xl border border-[#0C6460]/20 bg-[#EFFDFC]/85 p-4">
                       <h3 className="text-xs font-bold tracking-wider text-[#024526] uppercase">
                         Pricing Tiers
@@ -854,6 +878,13 @@ export function EventDetailPage() {
                     </div>
                   ) : null}
 
+                  {customPaymentInstructions ? (
+                    <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs leading-relaxed text-slate-700">
+                      <p className="font-bold text-slate-900">Payment &amp; Settlement Instructions</p>
+                      <p className="mt-1 whitespace-pre-line">{customPaymentInstructions}</p>
+                    </div>
+                  ) : null}
+
                   <div className="mt-5 space-y-2.5">
                     {canRegister ? (
                       <Button
@@ -865,7 +896,9 @@ export function EventDetailPage() {
                           <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                         }
                       >
-                        Register &amp; Get QR Pass
+                        {requirePayment
+                          ? 'Register & Get QR Pass'
+                          : 'Register Complimentary Seat'}
                       </Button>
                     ) : null}
 

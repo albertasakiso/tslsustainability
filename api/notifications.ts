@@ -1,9 +1,17 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import net from 'node:net';
 import tls from 'node:tls';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
-import type { Json } from '../src/lib/database.types';
+import type { Database, Json } from '../src/lib/database.types';
+import {
+  assertOutboundEmailAllowed,
+  getTodayOutboundEmailCount,
+  loadAntiAbuseSettings,
+  logAntiAbuseEvent,
+  resolveCaptchaRuntime,
+} from './_lib/antiAbuse';
 import { buildIcsCalendar } from './_lib/ics';
 import {
   applyCors,
@@ -76,13 +84,34 @@ const saveProviderSchema = z.object({
   secret_config: z.record(z.string(), z.string()).optional(),
 });
 
+const getAntiAbuseStatusSchema = z.object({
+  action: z.literal('get_anti_abuse_status'),
+});
+
+const saveAntiAbuseSettingsSchema = z.object({
+  action: z.literal('save_anti_abuse_settings'),
+  outbound_email_enabled: z.boolean().optional(),
+  disable_unverified_external_replies: z.boolean().optional(),
+  require_captcha_public_forms: z.boolean().optional(),
+  turnstile_site_key: z.string().trim().max(256).nullable().optional(),
+  rate_limit_max_submissions: z.number().int().min(1).max(1000).optional(),
+  rate_limit_window_minutes: z.number().int().min(1).max(1440).optional(),
+  min_form_fill_ms: z.number().int().min(0).max(60000).optional(),
+  daily_outbound_email_cap: z.number().int().min(1).max(100000).optional(),
+  internal_alert_recipients: z.array(z.string().trim().email()).max(50).optional(),
+});
+
 const notificationRequestSchema = z.discriminatedUnion('action', [
   sendConfirmationSchema,
   sendCalendarInviteSchema,
   testProviderSchema,
   sendCampaignSchema,
   saveProviderSchema,
+  getAntiAbuseStatusSchema,
+  saveAntiAbuseSettingsSchema,
 ]);
+
+const ANTI_ABUSE_ADMIN_ROLES = ['super_admin', 'admin'] as const;
 
 interface ProviderRecord {
   id: string;
@@ -286,6 +315,7 @@ async function executeSmtpOnce(options: {
   html?: string;
   calendar?: CalendarAttachment;
   verifyOnly?: boolean;
+  connectHost?: string;
 }): Promise<{ ok: boolean; message: string; messageId?: string; retryable?: boolean }> {
   return new Promise((resolve) => {
     let settled = false;
@@ -307,12 +337,13 @@ async function executeSmtpOnce(options: {
     };
 
     let step = 'connect';
+    const dialHost = options.connectHost || options.host;
     let socket: net.Socket | tls.TLSSocket = options.secure
       ? tls.connect({
-          socket: net.connect({ host: options.host, port: options.port, family: 4 }),
+          socket: net.connect({ host: dialHost, port: options.port, family: 4 }),
           servername: options.host,
         })
-      : net.connect({ host: options.host, port: options.port, family: 4 });
+      : net.connect({ host: dialHost, port: options.port, family: 4 });
 
     const timeout = setTimeout(() => {
       finish({
@@ -320,7 +351,7 @@ async function executeSmtpOnce(options: {
         retryable: step === 'connect' || step === 'greeting',
         message: `SMTP timed out at step "${step}" (${options.host}:${options.port}).`,
       });
-    }, 8000);
+    }, 7500);
 
     const readResponse = (): Promise<{ code: number; text: string }> =>
       new Promise((resResp, rejResp) => {
@@ -501,14 +532,35 @@ async function executeSmtpOnce(options: {
 }
 
 async function executeSmtp(
-  options: Parameters<typeof executeSmtpOnce>[0]
+  options: Omit<Parameters<typeof executeSmtpOnce>[0], 'connectHost'>
 ): Promise<{ ok: boolean; message: string; messageId?: string }> {
-  const first = await executeSmtpOnce(options);
-  if (first.ok || !first.retryable) {
-    return { ok: first.ok, message: first.message, messageId: first.messageId };
+  let targetHosts: string[] = [options.host];
+  if (!net.isIP(options.host)) {
+    try {
+      const addrs = await dns.promises.resolve4(options.host);
+      if (addrs.length > 0) {
+        targetHosts = addrs.slice(0, 3);
+      }
+    } catch {
+      // Fall back to direct hostname resolution
+    }
   }
-  const second = await executeSmtpOnce(options);
-  return { ok: second.ok, message: second.message, messageId: second.messageId };
+
+  let last: { ok: boolean; message: string; messageId?: string; retryable?: boolean } = {
+    ok: false,
+    message: 'SMTP execution failed.',
+  };
+
+  const maxAttempts = Math.max(2, Math.min(3, targetHosts.length));
+  for (let i = 0; i < maxAttempts; i += 1) {
+    const connectHost = targetHosts[i % targetHosts.length];
+    last = await executeSmtpOnce({ ...options, connectHost });
+    if (last.ok || !last.retryable) {
+      return { ok: last.ok, message: last.message, messageId: last.messageId };
+    }
+  }
+
+  return { ok: last.ok, message: last.message, messageId: last.messageId };
 }
 
 async function dispatchEmail(
@@ -1067,11 +1119,19 @@ function buildRegistrationCalendarInvite(params: {
 }
 
 async function handleSendConfirmation(
+  req: VercelRequest,
   payload: z.infer<typeof sendConfirmationSchema>,
-  res: VercelResponse
+  res: VercelResponse,
+  callerIsAdmin?: boolean
 ): Promise<void> {
   const supabase = getAdminSupabase();
   const siteUrl = getSiteUrl();
+
+  let isAdminAction = Boolean(callerIsAdmin);
+  if (!isAdminAction && req.headers.authorization) {
+    const authCheck = await verifyAdminRequest(req, MARKETING_ROLES);
+    isAdminAction = authCheck.ok;
+  }
 
   let query = supabase
     .from('event_registrations')
@@ -1099,92 +1159,114 @@ async function handleSendConfirmation(
   const eventTitle = eventInfo?.title || 'TSL Academy Event';
   const amountText = formatMoney(reg.total_amount, reg.currency);
   const channels = payload.channels ?? ['email', 'sms'];
+  const isVerifiedPaidTransaction = reg.payment_status === 'paid';
 
-  const results: Record<string, DispatchOutcome | { skipped: true; reason: string }> = {};
+  const results: Record<
+    string,
+    DispatchOutcome | { skipped: true; blocked?: boolean; code?: string; reason: string }
+  > = {};
 
   if (channels.includes('email') && reg.primary_contact_email) {
     const emailProvider = await getDefaultProvider('email');
     if (!emailProvider) {
       results.email = { skipped: true, reason: 'No active email provider configured.' };
     } else {
-      const attendeeListText = (attendees ?? [])
-        .map((a) => `- ${a.full_name} (QR Ticket: ${a.ticket_qr_code})`)
-        .join('\n');
-      const attendeeListHtml = (attendees ?? [])
-        .map(
-          (a) =>
-            `<li><strong>${escapeHtml(a.full_name)}</strong> — QR Ticket Code: <code>${escapeHtml(a.ticket_qr_code)}</code></li>`
-        )
-        .join('');
-
-      const calendar =
-        eventInfo?.start_date && eventInfo?.end_date && eventInfo?.slug
-          ? buildRegistrationCalendarInvite({
-              siteUrl,
-              event: eventInfo,
-              registrationCode: reg.registration_code,
-              invoiceNumber: reg.invoice_number,
-              recipientEmail: reg.primary_contact_email,
-              recipientName: reg.primary_contact_name,
-            })
-          : undefined;
-
-      const calendarDownloadUrl = `${siteUrl}/api/calendar?registration=${encodeURIComponent(reg.registration_code)}`;
-      const subject = `Registration Confirmation & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
-      const text = [
-        `Hello ${reg.primary_contact_name},`,
-        '',
-        `Thank you for registering for ${eventTitle} with TSL Academy.`,
-        `Registration Code: ${reg.registration_code}`,
-        `Invoice Number: ${reg.invoice_number || 'Pending'}`,
-        `Delegates: ${reg.participant_count}`,
-        `Total Amount: ${amountText} (${reg.payment_status})`,
-        eventInfo?.location_name ? `Venue: ${eventInfo.location_name}` : '',
-        '',
-        'A calendar invite (.ics) is attached to this email so you can add this session directly to Google Calendar, Outlook, or Apple Calendar.',
-        `Direct calendar download: ${calendarDownloadUrl}`,
-        '',
-        'Delegate Ticket Codes:',
-        attendeeListText,
-        '',
-        `View event details: ${siteUrl}/events/${eventInfo?.slug || ''}`,
-        'Warm regards,',
-        'TSL Sustainability & TSL Academy',
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const html = `
-        <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
-          <div style="background:#0C6460;color:#ffffff;padding:24px;border-radius:8px 8px 0 0">
-            <h1 style="margin:0;font-size:20px">TSL Sustainability &amp; TSL Academy</h1>
-            <p style="margin:6px 0 0;color:#d1fae5">Registration Confirmation &amp; Calendar Invite</p>
-          </div>
-          <div style="border:1px solid #dde5e1;border-top:0;padding:24px;border-radius:0 0 8px 8px">
-            <p>Hello <strong>${escapeHtml(reg.primary_contact_name)}</strong>,</p>
-            <p>Your registration for <strong>${escapeHtml(eventTitle)}</strong> has been recorded. An RFC 5545 calendar invite (<code>tsl-event-invite.ics</code>) is attached to sync directly with your calendar.</p>
-            <table style="width:100%;border-collapse:collapse;margin:16px 0">
-              <tr><td style="padding:6px 0;color:#475569">Registration Code</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.registration_code)}</td></tr>
-              <tr><td style="padding:6px 0;color:#475569">Invoice Number</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.invoice_number || 'N/A')}</td></tr>
-              <tr><td style="padding:6px 0;color:#475569">Delegates</td><td style="padding:6px 0">${reg.participant_count}</td></tr>
-              <tr><td style="padding:6px 0;color:#475569">Amount &amp; Status</td><td style="padding:6px 0">${escapeHtml(amountText)} (${escapeHtml(reg.payment_status)})</td></tr>
-            </table>
-            ${attendeeListHtml ? `<h2 style="font-size:15px;margin-top:20px">Delegate QR Ticket Codes</h2><ul>${attendeeListHtml}</ul>` : ''}
-            <p style="margin-top:20px">
-              <a href="${escapeHtml(siteUrl)}/events/${escapeHtml(eventInfo?.slug || '')}" style="background:#0C6460;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;margin-right:8px">View Event &amp; Tickets</a>
-              <a href="${escapeHtml(calendarDownloadUrl)}" style="background:#f3f6f4;color:#0f172a;border:1px solid #cbd5e1;padding:10px 16px;border-radius:6px;text-decoration:none;display:inline-block">Download .ics Invite</a>
-            </p>
-          </div>
-        </div>`;
-
-      results.email = await dispatchEmail(emailProvider, {
-        to: reg.primary_contact_email,
-        toName: reg.primary_contact_name,
-        subject,
-        html,
-        text,
-        calendar,
+      const emailGate = await assertOutboundEmailAllowed({
+        isAdminAction,
+        isVerifiedPaidTransaction,
+        recipientEmail: reg.primary_contact_email,
+        providerKey: emailProvider.provider_key,
+        formType: 'event_registration',
+        context: `send_confirmation:${reg.registration_code}`,
       });
+
+      if (!emailGate.allowed) {
+        results.email = {
+          skipped: true,
+          blocked: true,
+          code: emailGate.code,
+          reason: emailGate.reason,
+        };
+      } else {
+        const attendeeListText = (attendees ?? [])
+          .map((a) => `- ${a.full_name} (QR Ticket: ${a.ticket_qr_code})`)
+          .join('\n');
+        const attendeeListHtml = (attendees ?? [])
+          .map(
+            (a) =>
+              `<li><strong>${escapeHtml(a.full_name)}</strong> — QR Ticket Code: <code>${escapeHtml(a.ticket_qr_code)}</code></li>`
+          )
+          .join('');
+
+        const calendar =
+          eventInfo?.start_date && eventInfo?.end_date && eventInfo?.slug
+            ? buildRegistrationCalendarInvite({
+                siteUrl,
+                event: eventInfo,
+                registrationCode: reg.registration_code,
+                invoiceNumber: reg.invoice_number,
+                recipientEmail: reg.primary_contact_email,
+                recipientName: reg.primary_contact_name,
+              })
+            : undefined;
+
+        const calendarDownloadUrl = `${siteUrl}/api/calendar?registration=${encodeURIComponent(reg.registration_code)}`;
+        const subject = `Registration Confirmation & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
+        const text = [
+          `Hello ${reg.primary_contact_name},`,
+          '',
+          `Thank you for registering for ${eventTitle} with TSL Academy.`,
+          `Registration Code: ${reg.registration_code}`,
+          `Invoice Number: ${reg.invoice_number || 'Pending'}`,
+          `Delegates: ${reg.participant_count}`,
+          `Total Amount: ${amountText} (${reg.payment_status})`,
+          eventInfo?.location_name ? `Venue: ${eventInfo.location_name}` : '',
+          '',
+          'A calendar invite (.ics) is attached to this email so you can add this session directly to Google Calendar, Outlook, or Apple Calendar.',
+          `Direct calendar download: ${calendarDownloadUrl}`,
+          '',
+          'Delegate Ticket Codes:',
+          attendeeListText,
+          '',
+          `View event details: ${siteUrl}/events/${eventInfo?.slug || ''}`,
+          'Warm regards,',
+          'TSL Sustainability & TSL Academy',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const html = `
+          <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
+            <div style="background:#0C6460;color:#ffffff;padding:24px;border-radius:8px 8px 0 0">
+              <h1 style="margin:0;font-size:20px">TSL Sustainability &amp; TSL Academy</h1>
+              <p style="margin:6px 0 0;color:#d1fae5">Registration Confirmation &amp; Calendar Invite</p>
+            </div>
+            <div style="border:1px solid #dde5e1;border-top:0;padding:24px;border-radius:0 0 8px 8px">
+              <p>Hello <strong>${escapeHtml(reg.primary_contact_name)}</strong>,</p>
+              <p>Your registration for <strong>${escapeHtml(eventTitle)}</strong> has been recorded. An RFC 5545 calendar invite (<code>tsl-event-invite.ics</code>) is attached to sync directly with your calendar.</p>
+              <table style="width:100%;border-collapse:collapse;margin:16px 0">
+                <tr><td style="padding:6px 0;color:#475569">Registration Code</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.registration_code)}</td></tr>
+                <tr><td style="padding:6px 0;color:#475569">Invoice Number</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.invoice_number || 'N/A')}</td></tr>
+                <tr><td style="padding:6px 0;color:#475569">Delegates</td><td style="padding:6px 0">${reg.participant_count}</td></tr>
+                <tr><td style="padding:6px 0;color:#475569">Amount &amp; Status</td><td style="padding:6px 0">${escapeHtml(amountText)} (${escapeHtml(reg.payment_status)})</td></tr>
+              </table>
+              ${attendeeListHtml ? `<h2 style="font-size:15px;margin-top:20px">Delegate QR Ticket Codes</h2><ul>${attendeeListHtml}</ul>` : ''}
+              <p style="margin-top:20px">
+                <a href="${escapeHtml(siteUrl)}/events/${escapeHtml(eventInfo?.slug || '')}" style="background:#0C6460;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;margin-right:8px">View Event &amp; Tickets</a>
+                <a href="${escapeHtml(calendarDownloadUrl)}" style="background:#f3f6f4;color:#0f172a;border:1px solid #cbd5e1;padding:10px 16px;border-radius:6px;text-decoration:none;display:inline-block">Download .ics Invite</a>
+              </p>
+            </div>
+          </div>`;
+
+        results.email = await dispatchEmail(emailProvider, {
+          to: reg.primary_contact_email,
+          toName: reg.primary_contact_name,
+          subject,
+          html,
+          text,
+          calendar,
+        });
+      }
     }
   }
 
@@ -1227,13 +1309,15 @@ async function handleSendCalendarInvite(
   // Delegate to confirmation flow when registration_id/code is specified
   if (payload.registration_id || payload.registration_code) {
     await handleSendConfirmation(
+      req,
       {
         action: 'send_confirmation',
         registration_id: payload.registration_id,
         registration_code: payload.registration_code,
         channels: ['email'],
       },
-      res
+      res,
+      true
     );
     await logAuditEvent({
       actorId: auth.user.id,
@@ -1268,6 +1352,19 @@ async function handleSendCalendarInvite(
 
   const recipientEmail = payload.recipient_email!;
   const recipientName = payload.recipient_name || recipientEmail.split('@')[0];
+
+  const emailGate = await assertOutboundEmailAllowed({
+    isAdminAction: true,
+    isVerifiedPaidTransaction: false,
+    recipientEmail,
+    providerKey: emailProvider.provider_key,
+    context: `send_calendar_invite:${ev.slug}`,
+  });
+  if (!emailGate.allowed) {
+    sendJson(res, 403, { ok: false, code: emailGate.code, error: emailGate.reason });
+    return;
+  }
+
   const calendar = buildRegistrationCalendarInvite({
     siteUrl,
     event: ev,
@@ -1334,16 +1431,28 @@ async function handleTestProvider(
   try {
     if (provider.channel === 'email') {
       if (payload.test_recipient) {
-        const sent = await dispatchEmail(provider, {
-          to: payload.test_recipient,
-          subject: `TSL Sustainability Test Notification (${provider.display_name})`,
-          html: `<p>This is a live configuration test from <strong>TSL Sustainability Admin Portal</strong> using <strong>${escapeHtml(provider.display_name)}</strong> at ${escapeHtml(new Date().toISOString())}.</p>`,
-          text: `Live configuration test from TSL Sustainability Admin Portal via ${provider.display_name}.`,
+        const emailGate = await assertOutboundEmailAllowed({
+          isAdminAction: true,
+          isVerifiedPaidTransaction: false,
+          recipientEmail: payload.test_recipient,
+          providerKey: provider.provider_key,
+          context: 'test_provider_email',
         });
-        testStatus = sent.ok ? 'passed' : sent.notConfigured ? 'not_configured' : 'failed';
-        testMessage = sent.ok
-          ? `Test email dispatched to ${payload.test_recipient} via ${sent.transport || provider.provider_key}${sent.messageId ? ` (ID: ${sent.messageId})` : ''}.`
-          : sent.error || 'Email test dispatch failed.';
+        if (!emailGate.allowed) {
+          testStatus = 'failed';
+          testMessage = emailGate.reason;
+        } else {
+          const sent = await dispatchEmail(provider, {
+            to: payload.test_recipient,
+            subject: `TSL Sustainability Test Notification (${provider.display_name})`,
+            html: `<p>This is a live configuration test from <strong>TSL Sustainability Admin Portal</strong> using <strong>${escapeHtml(provider.display_name)}</strong> at ${escapeHtml(new Date().toISOString())}.</p>`,
+            text: `Live configuration test from TSL Sustainability Admin Portal via ${provider.display_name}.`,
+          });
+          testStatus = sent.ok ? 'passed' : sent.notConfigured ? 'not_configured' : 'failed';
+          testMessage = sent.ok
+            ? `Test email dispatched to ${payload.test_recipient} via ${sent.transport || provider.provider_key}${sent.messageId ? ` (ID: ${sent.messageId})` : ''}.`
+            : sent.error || 'Email test dispatch failed.';
+        }
       } else if (provider.provider_key === 'brevo') {
         const apiKey = resolveNotifSecret('brevo', sec, 'api_key');
         const smtpHost = (pub.smtp_host || process.env.BREVO_SMTP_HOST || 'smtp-relay.brevo.com').trim();
@@ -1611,20 +1720,39 @@ async function handleSendCampaign(
     const renderedText = renderTemplate(campaign.body_template, vars);
     const renderedHtml = `<div style="font-family:Inter,Arial,sans-serif;line-height:1.6;color:#0f172a">${escapeHtml(renderedText).replace(/\n/g, '<br/>')}</div>`;
 
-    const outcome: DispatchOutcome = emailProvider
-      ? await dispatchEmail(emailProvider, {
+    let outcome: DispatchOutcome;
+    if (!emailProvider) {
+      outcome = {
+        ok: false,
+        status: 'failed',
+        providerKey: 'none',
+        error: 'No active email provider configured.',
+      };
+    } else {
+      const gate = await assertOutboundEmailAllowed({
+        isAdminAction: true,
+        isVerifiedPaidTransaction: false,
+        recipientEmail: contact.email!,
+        providerKey: emailProvider.provider_key,
+        context: `marketing_campaign:${campaign.id}`,
+      });
+      if (!gate.allowed) {
+        outcome = {
+          ok: false,
+          status: 'failed',
+          providerKey: emailProvider.provider_key,
+          error: gate.reason,
+        };
+      } else {
+        outcome = await dispatchEmail(emailProvider, {
           to: contact.email!,
           toName: contact.full_name,
           subject: campaign.subject || campaign.title,
           html: renderedHtml,
           text: renderedText,
-        })
-      : {
-          ok: false,
-          status: 'failed',
-          providerKey: 'none',
-          error: 'No active email provider configured.',
-        };
+        });
+      }
+    }
 
     if (outcome.ok) deliveredCount += 1;
     else failedCount += 1;
@@ -1809,6 +1937,128 @@ async function handleSaveProviderConfig(
   sendJson(res, 200, { ok: true, provider: updated });
 }
 
+async function handleGetAntiAbuseStatus(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, [...ANTI_ABUSE_ADMIN_ROLES]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const [{ settings, failedClosed }, { count: todayCount }] = await Promise.all([
+    loadAntiAbuseSettings(),
+    getTodayOutboundEmailCount(),
+  ]);
+  const runtime = resolveCaptchaRuntime(settings);
+
+  sendJson(res, 200, {
+    ok: true,
+    settings,
+    failed_closed: failedClosed,
+    turnstile_secret_configured: runtime.turnstileSecretConfigured,
+    turnstile_site_key_effective: runtime.turnstileSiteKey,
+    captcha_mode: runtime.mode,
+    today_outbound_email_count: todayCount,
+    daily_outbound_email_cap: settings.daily_outbound_email_cap,
+  });
+}
+
+async function handleSaveAntiAbuseSettings(
+  req: VercelRequest,
+  payload: z.infer<typeof saveAntiAbuseSettingsSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, [...ANTI_ABUSE_ADMIN_ROLES]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const patch: Database['public']['Tables']['email_anti_abuse_settings']['Update'] = {};
+  if (payload.outbound_email_enabled !== undefined) {
+    patch.outbound_email_enabled = payload.outbound_email_enabled;
+  }
+  if (payload.disable_unverified_external_replies !== undefined) {
+    patch.disable_unverified_external_replies = payload.disable_unverified_external_replies;
+  }
+  if (payload.require_captcha_public_forms !== undefined) {
+    patch.require_captcha_public_forms = payload.require_captcha_public_forms;
+  }
+  if (payload.turnstile_site_key !== undefined) {
+    patch.turnstile_site_key = payload.turnstile_site_key?.trim() || null;
+  }
+  if (payload.rate_limit_max_submissions !== undefined) {
+    patch.rate_limit_max_submissions = payload.rate_limit_max_submissions;
+  }
+  if (payload.rate_limit_window_minutes !== undefined) {
+    patch.rate_limit_window_minutes = payload.rate_limit_window_minutes;
+  }
+  if (payload.min_form_fill_ms !== undefined) {
+    patch.min_form_fill_ms = payload.min_form_fill_ms;
+  }
+  if (payload.daily_outbound_email_cap !== undefined) {
+    patch.daily_outbound_email_cap = payload.daily_outbound_email_cap;
+  }
+  if (payload.internal_alert_recipients !== undefined) {
+    patch.internal_alert_recipients = payload.internal_alert_recipients;
+  }
+
+  const { data: updated, error } = await supabase
+    .from('email_anti_abuse_settings')
+    .update(patch)
+    .eq('id', 1)
+    .select('*')
+    .single();
+
+  if (error || !updated) {
+    sendJson(res, 500, { ok: false, error: error?.message || 'Unable to update anti-abuse settings.' });
+    return;
+  }
+
+  const runtime = resolveCaptchaRuntime(updated);
+  const { count: todayCount } = await getTodayOutboundEmailCount();
+
+  await Promise.all([
+    logAntiAbuseEvent({
+      eventType: 'settings_updated',
+      details: {
+        actor_email: auth.user.email,
+        changed_fields: Object.keys(patch),
+        outbound_email_enabled: updated.outbound_email_enabled,
+        disable_unverified_external_replies: updated.disable_unverified_external_replies,
+        require_captcha_public_forms: updated.require_captcha_public_forms,
+      },
+    }),
+    logAuditEvent({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: 'email_anti_abuse_settings.update',
+      entityType: 'email_anti_abuse_settings',
+      entityId: '1',
+      summary: `Updated email security & anti-abuse settings (outbound_email_enabled=${updated.outbound_email_enabled}, captcha=${runtime.mode})`,
+      metadata: {
+        changed_fields: Object.keys(patch),
+        outbound_email_enabled: updated.outbound_email_enabled,
+        disable_unverified_external_replies: updated.disable_unverified_external_replies,
+      },
+    }),
+  ]);
+
+  sendJson(res, 200, {
+    ok: true,
+    settings: updated,
+    failed_closed: false,
+    turnstile_secret_configured: runtime.turnstileSecretConfigured,
+    turnstile_site_key_effective: runtime.turnstileSiteKey,
+    captcha_mode: runtime.mode,
+    today_outbound_email_count: todayCount,
+    daily_outbound_email_cap: updated.daily_outbound_email_cap,
+  });
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -1829,7 +2079,7 @@ export default async function handler(
 
     switch (parsed.data.action) {
       case 'send_confirmation':
-        await handleSendConfirmation(parsed.data, res);
+        await handleSendConfirmation(req, parsed.data, res);
         return;
       case 'send_calendar_invite':
         await handleSendCalendarInvite(req, parsed.data, res);
@@ -1842,6 +2092,12 @@ export default async function handler(
         return;
       case 'save_provider_config':
         await handleSaveProviderConfig(req, parsed.data, res);
+        return;
+      case 'get_anti_abuse_status':
+        await handleGetAntiAbuseStatus(req, res);
+        return;
+      case 'save_anti_abuse_settings':
+        await handleSaveAntiAbuseSettings(req, parsed.data, res);
         return;
     }
   } catch (err) {

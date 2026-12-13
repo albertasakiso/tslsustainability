@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import { loadPublicStaffDirectory } from './_lib/staffDirectory';
 import {
   applyCors,
   getAdminSupabase,
@@ -33,6 +34,17 @@ const MCP_TOOLS: McpToolSpec[] = [
     name: 'get_organization_profile',
     description:
       'Return TSL Sustainability and TSL Academy official organization profile, Accra office contact details, tagline, navigation, and discovery URLs.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'list_leadership_and_staff',
+    description:
+      'Return the live public TSL Sustainability leadership team and staff directory (names, roles, departments, institutional bios, and WebP portraits, without private PII).',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -188,6 +200,12 @@ const MCP_RESOURCES = [
     uri: 'tsl://organization/profile',
     name: 'TSL Sustainability Organization Profile',
     description: 'Live site settings, contact info, office address, and brand metadata.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'tsl://organization/leadership-and-staff',
+    name: 'TSL Sustainability Leadership & Staff Directory',
+    description: 'Live public executive leadership and team directory from About CMS and staff profiles.',
     mimeType: 'application/json',
   },
   {
@@ -364,6 +382,17 @@ async function executeTool(
       };
     }
 
+    case 'list_leadership_and_staff': {
+      const staff = await loadPublicStaffDirectory(supabase);
+      return {
+        data: {
+          count: staff.length,
+          about_url: `${siteUrl}/about`,
+          directory: staff,
+        },
+      };
+    }
+
     case 'list_services': {
       let query = supabase
         .from('services')
@@ -433,7 +462,7 @@ async function executeTool(
       let query = supabase
         .from('events')
         .select(
-          'id, slug, title, subtitle, category, delivery_mode, start_date, end_date, registration_deadline, timezone, location_name, summary, capacity, registered_count, regular_price, early_bird_price, early_bird_deadline, group_discount_min_qty, group_discount_percent, currency, status, is_featured'
+          'id, slug, title, subtitle, category, delivery_mode, start_date, end_date, registration_deadline, timezone, location_name, summary, capacity, registered_count, regular_price, early_bird_price, early_bird_deadline, group_discount_min_qty, group_discount_percent, currency, require_payment, online_payment_enabled, allowed_payment_providers, payment_instructions, status, is_featured'
         )
         .in('status', ['published', 'registration_open', 'sold_out', 'completed'])
         .order('start_date', { ascending: true })
@@ -481,7 +510,7 @@ async function executeTool(
       let query = supabase
         .from('events')
         .select(
-          'id, slug, program_id, title, subtitle, category, delivery_mode, start_date, end_date, registration_deadline, timezone, location_name, location_address, summary, description, agenda, speakers, inclusions, capacity, registered_count, regular_price, early_bird_price, early_bird_deadline, group_discount_min_qty, group_discount_percent, currency, cover_image_url, contact_email, contact_phones, status, is_featured'
+          'id, slug, program_id, title, subtitle, category, delivery_mode, start_date, end_date, registration_deadline, timezone, location_name, location_address, summary, description, agenda, speakers, inclusions, capacity, registered_count, regular_price, early_bird_price, early_bird_deadline, group_discount_min_qty, group_discount_percent, currency, require_payment, online_payment_enabled, allowed_payment_providers, payment_instructions, cover_image_url, contact_email, contact_phones, status, is_featured'
         )
         .in('status', ['published', 'registration_open', 'sold_out', 'completed']);
 
@@ -652,6 +681,15 @@ async function readResource(uri: string): Promise<{
         ok: true,
         mimeType: 'application/json',
         text: JSON.stringify(data ?? { org_name: 'TSL Sustainability' }, null, 2),
+      };
+    }
+
+    case 'tsl://organization/leadership-and-staff': {
+      const staff = await loadPublicStaffDirectory(supabase);
+      return {
+        ok: true,
+        mimeType: 'application/json',
+        text: JSON.stringify(staff, null, 2),
       };
     }
 

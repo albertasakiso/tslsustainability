@@ -59,3 +59,15 @@ export {
   type ToastMessage,
   type ToastTone,
 } from './InteractivePrimitives';
+
+export {
+  PublicFormGuard,
+  usePublicFormGuard,
+  submitPublicForm,
+  type CaptchaMode,
+  type PublicFormGuardController,
+  type PublicFormGuardProps,
+  type PublicFormType,
+  type PublicGuardPayload,
+  type PublicSubmitResult,
+} from './PublicFormGuard';

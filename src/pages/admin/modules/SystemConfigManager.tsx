@@ -18,6 +18,9 @@ import {
   Save,
   Send,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Power,
   Users,
   Wrench,
 } from 'lucide-react';
@@ -50,7 +53,54 @@ import {
 
 type SiteSettingsRow = TableRow<'site_settings'>;
 type AuditLogRow = TableRow<'audit_logs'>;
-type SystemTab = 'payments' | 'email' | 'sms' | 'maintenance' | 'audit';
+type AntiAbuseSettingsRow = TableRow<'email_anti_abuse_settings'>;
+type AntiAbuseLogRow = TableRow<'email_anti_abuse_logs'>;
+type SystemTab = 'payments' | 'email' | 'anti-abuse' | 'sms' | 'maintenance' | 'audit';
+
+type AntiAbuseStatusPayload = {
+  ok: boolean;
+  settings: AntiAbuseSettingsRow;
+  failed_closed: boolean;
+  turnstile_secret_configured: boolean;
+  turnstile_site_key_effective: string | null;
+  captcha_mode: 'turnstile' | 'svg_math';
+  today_outbound_email_count: number;
+  daily_outbound_email_cap: number;
+};
+
+const ANTI_ABUSE_EVENT_META: Record<string, { label: string; tone: AdminTone }> = {
+  master_switch_blocked: { label: 'Master Switch Blocked', tone: 'rose' },
+  unverified_reply_blocked: { label: 'Unverified Reply Blocked', tone: 'amber' },
+  daily_cap_blocked: { label: 'Daily Cap Blocked', tone: 'rose' },
+  fail_closed_blocked: { label: 'Fail-Closed Blocked', tone: 'rose' },
+  captcha_failed: { label: 'CAPTCHA Failed', tone: 'rose' },
+  rate_limited: { label: 'Rate Limited (429)', tone: 'amber' },
+  honeypot_triggered: { label: 'Honeypot Triggered', tone: 'rose' },
+  timing_too_fast: { label: 'Timing Too Fast', tone: 'amber' },
+  outbound_allowed: { label: 'Outbound Allowed', tone: 'emerald' },
+  submission_accepted: { label: 'Submission Accepted', tone: 'teal' },
+  settings_updated: { label: 'Policy Updated', tone: 'sky' },
+};
+
+function getAntiAbuseEventMeta(eventType: string): { label: string; tone: AdminTone } {
+  const key = (eventType || '').toLowerCase();
+  if (ANTI_ABUSE_EVENT_META[key]) return ANTI_ABUSE_EVENT_META[key];
+  const label = key
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+  if (key.includes('block') || key.includes('fail') || key.includes('honeypot')) {
+    return { label: label || eventType, tone: 'rose' };
+  }
+  if (key.includes('rate') || key.includes('timing')) {
+    return { label: label || eventType, tone: 'amber' };
+  }
+  if (key.includes('allow') || key.includes('accept')) {
+    return { label: label || eventType, tone: 'emerald' };
+  }
+  return { label: label || eventType, tone: 'slate' };
+}
 
 const PAYMENT_SECRET_FIELDS: Record<string, { key: string; label: string }[]> = {
   paystack: [
@@ -214,6 +264,7 @@ export function SystemConfigManager() {
   const rawTab = searchParams.get('tab');
   const activeTab: SystemTab =
     rawTab === 'email' ||
+    rawTab === 'anti-abuse' ||
     rawTab === 'sms' ||
     rawTab === 'maintenance' ||
     rawTab === 'audit'
@@ -225,6 +276,7 @@ export function SystemConfigManager() {
   const canManageSettings = isSuperAdmin || hasPermission('settings.manage');
   const canManageFinance = isSuperAdmin || hasPermission('finance.manage');
   const canManageMarketing = isSuperAdmin || hasPermission('marketing.manage');
+  const canManageAntiAbuse = isSuperAdmin || actor.role === 'admin';
 
   const fid = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -276,9 +328,39 @@ export function SystemConfigManager() {
   const [confirmMaintOpen, setConfirmMaintOpen] = useState(false);
   const [savingMaint, setSavingMaint] = useState(false);
 
+  // Email Security & Anti-Abuse state
+  const [antiAbuseStatus, setAntiAbuseStatus] = useState<AntiAbuseStatusPayload | null>(null);
+  const [antiAbuseLogs, setAntiAbuseLogs] = useState<AntiAbuseLogRow[]>([]);
+  const [inspectAntiAbuseLog, setInspectAntiAbuseLog] = useState<AntiAbuseLogRow | null>(null);
+  const [aaOutboundEnabled, setAaOutboundEnabled] = useState(true);
+  const [aaDisableUnverifiedReplies, setAaDisableUnverifiedReplies] = useState(true);
+  const [aaRequireCaptcha, setAaRequireCaptcha] = useState(true);
+  const [aaTurnstileSiteKey, setAaTurnstileSiteKey] = useState('');
+  const [aaRateLimitMax, setAaRateLimitMax] = useState(5);
+  const [aaRateLimitWindowMin, setAaRateLimitWindowMin] = useState(15);
+  const [aaMinFillMs, setAaMinFillMs] = useState(2500);
+  const [aaDailyCap, setAaDailyCap] = useState(250);
+  const [aaAlertRecipientsText, setAaAlertRecipientsText] = useState('');
+  const [savingAntiAbuse, setSavingAntiAbuse] = useState(false);
+  const [confirmKillSwitchTarget, setConfirmKillSwitchTarget] = useState<boolean | null>(null);
+
+  const hydrateAntiAbuseState = useCallback((status: AntiAbuseStatusPayload) => {
+    setAntiAbuseStatus(status);
+    const s = status.settings;
+    setAaOutboundEnabled(s.outbound_email_enabled);
+    setAaDisableUnverifiedReplies(s.disable_unverified_external_replies);
+    setAaRequireCaptcha(s.require_captcha_public_forms);
+    setAaTurnstileSiteKey(s.turnstile_site_key ?? '');
+    setAaRateLimitMax(s.rate_limit_max_submissions);
+    setAaRateLimitWindowMin(s.rate_limit_window_minutes);
+    setAaMinFillMs(s.min_form_fill_ms);
+    setAaDailyCap(s.daily_outbound_email_cap);
+    setAaAlertRecipientsText((s.internal_alert_recipients ?? []).join('\n'));
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [payRes, notifRes, secRes, setRes, audRes] = await Promise.all([
+    const [payRes, notifRes, secRes, setRes, audRes, aaApiRes, aaLogsRes] = await Promise.all([
       fetchAdminPaymentProviders(),
       fetchAdminNotificationProviders(),
       supabase.rpc('admin_get_provider_secret_status'),
@@ -288,6 +370,18 @@ export function SystemConfigManager() {
         .select('*')
         .order('created_at', { ascending: false })
         .limit(500),
+      canManageAntiAbuse
+        ? callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
+            action: 'get_anti_abuse_status',
+          })
+        : Promise.resolve({ ok: false as const, error: 'restricted', status: 403, data: undefined }),
+      canManageAntiAbuse
+        ? supabase
+            .from('email_anti_abuse_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(500)
+        : Promise.resolve({ data: [] as AntiAbuseLogRow[], error: null }),
     ]);
 
     setPaymentProviders(payRes.data);
@@ -353,9 +447,34 @@ export function SystemConfigManager() {
       setBannerText(s.downtime_banner_text ?? '');
     }
 
+    if (canManageAntiAbuse) {
+      if (aaApiRes.ok && aaApiRes.data?.settings) {
+        hydrateAntiAbuseState(aaApiRes.data);
+      } else {
+        const { data: fallbackRow } = await supabase
+          .from('email_anti_abuse_settings')
+          .select('*')
+          .eq('id', 1)
+          .maybeSingle();
+        if (fallbackRow) {
+          hydrateAntiAbuseState({
+            ok: true,
+            settings: fallbackRow,
+            failed_closed: false,
+            turnstile_secret_configured: false,
+            turnstile_site_key_effective: fallbackRow.turnstile_site_key,
+            captcha_mode: 'svg_math',
+            today_outbound_email_count: 0,
+            daily_outbound_email_cap: fallbackRow.daily_outbound_email_cap,
+          });
+        }
+      }
+      setAntiAbuseLogs(aaLogsRes.data ?? []);
+    }
+
     setAudits(audRes.data ?? []);
     setLoading(false);
-  }, []);
+  }, [canManageAntiAbuse, hydrateAntiAbuseState]);
 
   useEffect(() => {
     void loadAll();
@@ -368,11 +487,12 @@ export function SystemConfigManager() {
   };
 
   const tabs: { key: SystemTab; label: string; icon: typeof CreditCard }[] = [
-    { key: 'payments', label: 'Payment Providers', icon: CreditCard },
-    { key: 'email', label: 'Email & Calendar Sync', icon: Mail },
-    { key: 'sms', label: 'SMS Providers', icon: MessageSquare },
-    { key: 'maintenance', label: 'Maintenance & Downtime', icon: Wrench },
-    { key: 'audit', label: 'Audit Logs & Governance', icon: Shield },
+    { key: 'payments', label: 'Payments', icon: CreditCard },
+    { key: 'email', label: 'Email & Calendar', icon: Mail },
+    { key: 'anti-abuse', label: 'Email Anti-Abuse', icon: ShieldAlert },
+    { key: 'sms', label: 'SMS', icon: MessageSquare },
+    { key: 'maintenance', label: 'Maintenance', icon: Wrench },
+    { key: 'audit', label: 'Audit Logs', icon: Shield },
   ];
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -602,6 +722,90 @@ export function SystemConfigManager() {
     await loadAll();
   };
 
+  // --- Save Anti-Abuse Policy & Master Kill Switch ---
+  const commitKillSwitchToggle = async () => {
+    if (confirmKillSwitchTarget === null || !canManageAntiAbuse) return;
+    setSavingAntiAbuse(true);
+    try {
+      const apiRes = await callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
+        action: 'save_anti_abuse_settings',
+        outbound_email_enabled: confirmKillSwitchTarget,
+      });
+      if (!apiRes.ok) {
+        throw new Error(apiRes.error || 'Unable to update master outbound email switch.');
+      }
+      if (apiRes.data?.settings) {
+        hydrateAntiAbuseState(apiRes.data);
+      } else {
+        setAaOutboundEnabled(confirmKillSwitchTarget);
+      }
+      notify(
+        'success',
+        confirmKillSwitchTarget
+          ? 'Master outbound email switch RESUMED. Verified transactional email dispatches are active.'
+          : 'Master outbound email switch PAUSED (FAIL-CLOSED). All outbound emails are now blocked.'
+      );
+      setConfirmKillSwitchTarget(null);
+      await loadAll();
+    } catch (err) {
+      notify(
+        'error',
+        err instanceof Error ? err.message : 'Unable to toggle master outbound email switch.'
+      );
+    } finally {
+      setSavingAntiAbuse(false);
+    }
+  };
+
+  const handleSaveAntiAbusePolicy = async () => {
+    if (!canManageAntiAbuse) {
+      notify('error', 'Only Super Administrators and Administrators can change email security policies.');
+      return;
+    }
+
+    const recipients = aaAlertRecipientsText
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const invalidRecipient = recipients.find((email) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email));
+    if (invalidRecipient) {
+      notify('error', `Invalid alert recipient email address: “${invalidRecipient}”.`);
+      return;
+    }
+
+    const maxSub = Math.max(1, Math.min(1000, Math.round(Number(aaRateLimitMax) || 5)));
+    const winMin = Math.max(1, Math.min(1440, Math.round(Number(aaRateLimitWindowMin) || 15)));
+    const minFill = Math.max(0, Math.min(60000, Math.round(Number(aaMinFillMs) || 2500)));
+    const dailyCap = Math.max(1, Math.min(100000, Math.round(Number(aaDailyCap) || 250)));
+
+    setSavingAntiAbuse(true);
+    try {
+      const apiRes = await callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
+        action: 'save_anti_abuse_settings',
+        disable_unverified_external_replies: aaDisableUnverifiedReplies,
+        require_captcha_public_forms: aaRequireCaptcha,
+        turnstile_site_key: aaTurnstileSiteKey.trim() || null,
+        rate_limit_max_submissions: maxSub,
+        rate_limit_window_minutes: winMin,
+        min_form_fill_ms: minFill,
+        daily_outbound_email_cap: dailyCap,
+        internal_alert_recipients: recipients,
+      });
+      if (!apiRes.ok) {
+        throw new Error(apiRes.error || 'Unable to save anti-abuse policy.');
+      }
+      if (apiRes.data?.settings) {
+        hydrateAntiAbuseState(apiRes.data);
+      }
+      notify('success', 'Email security and anti-abuse policy saved live.');
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save anti-abuse policy.');
+    } finally {
+      setSavingAntiAbuse(false);
+    }
+  };
+
   // --- Save Maintenance Mode & Downtime Banner ---
   const commitMaintenanceSettings = async () => {
     if (!canManageSettings) {
@@ -685,6 +889,124 @@ export function SystemConfigManager() {
       activePayCount,
     };
   }, [paymentProviders, notifProviders]);
+
+  const antiAbuseLogColumns: TableColumn<AntiAbuseLogRow>[] = [
+    {
+      key: 'event_type',
+      label: 'Security Event',
+      sortable: true,
+      isRowHeader: true,
+      exportValue: (l) => getAntiAbuseEventMeta(l.event_type).label,
+      render: (l) => {
+        const meta = getAntiAbuseEventMeta(l.event_type);
+        return <AdminStatusPill label={meta.label} tone={meta.tone} dot />;
+      },
+    },
+    {
+      key: 'form_type',
+      label: 'Form / Source',
+      sortable: true,
+      render: (l) => (
+        <span
+          className="font-mono text-xs text-slate-800 block max-w-[140px] truncate"
+          title={l.form_type ?? '—'}
+          translate="no"
+        >
+          {l.form_type ? l.form_type.replace(/_/g, ' ') : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'recipient_domain',
+      label: 'Target & Provider',
+      sortable: true,
+      exportValue: (l) =>
+        [l.recipient_domain, l.provider_key].filter(Boolean).join(' · ') || '—',
+      render: (l) => (
+        <div className="max-w-[165px] min-w-0">
+          <p
+            className="text-xs font-medium text-slate-900 truncate"
+            title={l.recipient_domain ?? ''}
+            translate="no"
+          >
+            {l.recipient_domain || '—'}
+          </p>
+          {l.provider_key && (
+            <p className="font-mono text-[11px] text-slate-600 truncate" translate="no">
+              {l.provider_key}
+            </p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'ip_hash',
+      label: 'Client IP Hash',
+      className: 'px-2.5',
+      render: (l) => (
+        <span
+          className="font-mono text-xs text-slate-600"
+          title={l.ip_hash ?? 'Unavailable'}
+          translate="no"
+        >
+          {l.ip_hash ? `${l.ip_hash.slice(0, 12)}…` : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'created_at',
+      label: 'Recorded',
+      sortable: true,
+      numeric: true,
+      className: 'px-2.5',
+      exportValue: (l) => formatDate(l.created_at, true),
+      render: (l) => (
+        <span
+          className="text-xs text-slate-600 whitespace-nowrap"
+          title={formatDate(l.created_at, true)}
+        >
+          {formatDate(l.created_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Details',
+      align: 'right',
+      className: 'px-2.5',
+      render: (l) => (
+        <button
+          type="button"
+          onClick={() => setInspectAntiAbuseLog(l)}
+          aria-label={`Inspect security log ${l.event_type}`}
+          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      ),
+    },
+  ];
+
+  const antiAbuseEventOptions = useMemo(() => {
+    const keys = new Set<string>([
+      'master_switch_blocked',
+      'unverified_reply_blocked',
+      'daily_cap_blocked',
+      'captcha_failed',
+      'rate_limited',
+      'honeypot_triggered',
+      'timing_too_fast',
+      'outbound_allowed',
+      'settings_updated',
+    ]);
+    antiAbuseLogs.forEach((l) => {
+      if (l.event_type) keys.add(l.event_type);
+    });
+    return Array.from(keys).map((k) => ({
+      value: k,
+      label: getAntiAbuseEventMeta(k).label,
+    }));
+  }, [antiAbuseLogs]);
 
   const auditColumns: TableColumn<AuditLogRow>[] = [
     {
@@ -1384,10 +1706,18 @@ export function SystemConfigManager() {
         />
         <AdminKpiCard
           label="Default Email Relay"
-          value={summaryKpis.defEmail?.display_name ?? 'None'}
-          hint={`${formatNumber(summaryKpis.activeEmailCount)} active · .ics invites ready`}
+          value={
+            canManageAntiAbuse && !aaOutboundEnabled
+              ? 'Paused'
+              : (summaryKpis.defEmail?.display_name ?? 'None')
+          }
+          hint={
+            canManageAntiAbuse && !aaOutboundEnabled
+              ? 'Fail-closed kill switch engaged'
+              : `${formatNumber(summaryKpis.activeEmailCount)} active · .ics invites ready`
+          }
           icon={<Mail className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-          tone="emerald"
+          tone={canManageAntiAbuse && !aaOutboundEnabled ? 'amber' : 'emerald'}
           loading={loading}
         />
         <AdminKpiCard
@@ -1438,6 +1768,11 @@ export function SystemConfigManager() {
             >
               <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
               <span>{t.label}</span>
+              {t.key === 'anti-abuse' && canManageAntiAbuse && !aaOutboundEnabled && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-red-100 text-red-800 border border-red-200">
+                  Paused
+                </span>
+              )}
             </button>
           );
         })}
@@ -1751,6 +2086,420 @@ export function SystemConfigManager() {
           </AdminSectionCard>
 
           {renderNotifCards('email')}
+        </div>
+      )}
+
+      {/* TAB 2B: EMAIL SECURITY & ANTI-ABUSE */}
+      {activeTab === 'anti-abuse' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-anti-abuse`} className="space-y-6">
+          {!canManageAntiAbuse ? (
+            <AdminSectionCard
+              title="Administrator Access Required"
+              description="Email anti-abuse controls, the Master Outbound Email Kill Switch, and security event logs are restricted to Administrators and Super Administrators."
+              icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              <p className="text-sm text-slate-700">
+                Contact a Super Administrator if you require visibility into outbound email protection policies or anti-abuse event logs.
+              </p>
+            </AdminSectionCard>
+          ) : (
+            <>
+              {/* Master Outbound Email Kill Switch & Fail-Closed Banner */}
+              {(() => {
+                const isActive = aaOutboundEnabled && !antiAbuseStatus?.failed_closed;
+                const todaySent = antiAbuseStatus?.today_outbound_email_count ?? 0;
+                const effectiveCap = Math.max(
+                  1,
+                  antiAbuseStatus?.daily_outbound_email_cap ?? aaDailyCap
+                );
+                const capPct = Math.min(100, Math.round((todaySent / effectiveCap) * 100));
+
+                return (
+                  <div
+                    role="region"
+                    aria-label="Master Outbound Email Kill Switch"
+                    className={`rounded-2xl border-2 p-5 sm:p-6 space-y-4 ${
+                      isActive
+                        ? 'border-emerald-300 bg-emerald-50/70'
+                        : 'border-red-400 bg-red-50'
+                    }`}
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                      <div className="flex items-start gap-3.5 min-w-0">
+                        <span
+                          className={`inline-flex items-center justify-center w-11 h-11 rounded-xl shrink-0 ${
+                            isActive
+                              ? 'bg-emerald-700 text-white'
+                              : 'bg-red-700 text-white'
+                          }`}
+                        >
+                          {isActive ? (
+                            <ShieldCheck className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <ShieldAlert className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h2
+                              className={`text-base font-bold tracking-tight ${
+                                isActive ? 'text-emerald-950' : 'text-red-950'
+                              }`}
+                            >
+                              {isActive
+                                ? 'OUTBOUND EMAIL ACTIVE'
+                                : 'PAUSED — FAIL-CLOSED (ALL OUTBOUND EMAILS BLOCKED)'}
+                            </h2>
+                            <AdminStatusPill
+                              label={isActive ? 'Fail-Closed Guard Armed' : 'Kill Switch Engaged'}
+                              tone={isActive ? 'emerald' : 'rose'}
+                              dot
+                            />
+                          </div>
+                          <p
+                            className={`text-xs mt-1 leading-relaxed ${
+                              isActive ? 'text-emerald-900' : 'text-red-900'
+                            }`}
+                          >
+                            {isActive
+                              ? 'Verified paid confirmations and authenticated staff email actions are allowed up to the daily cap. If the anti-abuse settings table becomes unreachable, the server automatically fails closed and blocks outbound dispatches.'
+                              : 'Every automated and manual outbound email dispatch through Brevo, Resend, or Custom SMTP is currently blocked at the server boundary to protect domain and SMTP provider reputation.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={savingAntiAbuse}
+                        onClick={() => setConfirmKillSwitchTarget(!aaOutboundEnabled)}
+                        className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-lg shrink-0 transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
+                          isActive
+                            ? 'bg-red-700 hover:bg-red-800 text-white focus-visible:ring-red-700'
+                            : 'bg-[#0C6460] hover:bg-[#094F4C] text-white focus-visible:ring-[#0C6460]'
+                        }`}
+                      >
+                        <Power className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        {isActive ? 'Pause All Outbound Email' : 'Resume Outbound Email'}
+                      </button>
+                    </div>
+
+                    {/* Today's Outbound Email Cap Meter */}
+                    <div className="pt-3 border-t border-slate-900/10 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-semibold text-slate-800 tabular-nums">
+                        <span>Today’s Outbound Email Volume vs Daily Cap</span>
+                        <span>
+                          {formatNumber(todaySent)} / {formatNumber(effectiveCap)} ({capPct}%)
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label="Daily outbound email usage"
+                        aria-valuenow={todaySent}
+                        aria-valuemin={0}
+                        aria-valuemax={effectiveCap}
+                        className="w-full h-2.5 rounded-full bg-white/90 border border-slate-200 overflow-hidden"
+                      >
+                        <div
+                          className={`h-full rounded-full transition-[width] ${
+                            capPct >= 90
+                              ? 'bg-red-600'
+                              : capPct >= 70
+                                ? 'bg-amber-600'
+                                : 'bg-[#0C6460]'
+                          }`}
+                          style={{ width: `${capPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Anti-Abuse Policy, CAPTCHA Runtime & Rate-Limit Configuration */}
+              <AdminSectionCard
+                title="Public Form Anti-Abuse & CAPTCHA Policy"
+                description="Protect SMTP and email providers from suspension caused by unverified form-bombing bots. Changes take effect immediately on all public submission endpoints."
+                icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                actions={
+                  <AdminStatusPill
+                    label={
+                      antiAbuseStatus?.captcha_mode === 'turnstile'
+                        ? 'Cloudflare Turnstile Active'
+                        : 'Server SVG Arithmetic Fallback Active'
+                    }
+                    tone={antiAbuseStatus?.captcha_mode === 'turnstile' ? 'emerald' : 'teal'}
+                    dot
+                  />
+                }
+                footer={
+                  <>
+                    <span className="text-xs text-slate-600 tabular-nums">
+                      {antiAbuseStatus?.settings.updated_at
+                        ? `Last updated: ${formatDate(antiAbuseStatus.settings.updated_at, true)}`
+                        : 'Live policy'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingAntiAbuse}
+                      onClick={() => void handleSaveAntiAbusePolicy()}
+                      className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                    >
+                      <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {savingAntiAbuse ? 'Saving Policy…' : 'Save Anti-Abuse Policy'}
+                    </button>
+                  </>
+                }
+              >
+                <div className="space-y-5">
+                  {/* Protection Toggles */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-semibold text-slate-900">
+                            Disable Automated Replies to Unverified Submitters
+                          </h3>
+                          <AdminStatusPill label="Recommended ON" tone="emerald" />
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                          Blocks automated outbound acknowledgement emails to arbitrary addresses submitted on public forms. External confirmations send only after cryptographically verified online payment or authenticated staff confirmation.
+                        </p>
+                      </div>
+                      <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={aaDisableUnverifiedReplies}
+                          onChange={(e) => setAaDisableUnverifiedReplies(e.target.checked)}
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        {aaDisableUnverifiedReplies
+                          ? 'Protected — unverified external replies blocked'
+                          : 'Disabled — external form replies permitted (not recommended)'}
+                      </label>
+                    </div>
+
+                    <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-semibold text-slate-900">
+                            Mandatory CAPTCHA on All Public Forms
+                          </h3>
+                          <AdminStatusPill
+                            label={aaRequireCaptcha ? 'Enforced' : 'Optional'}
+                            tone={aaRequireCaptcha ? 'teal' : 'amber'}
+                          />
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                          Requires human verification on Contact, Academy Enquiry, Callback, Careers, Newsletter, Accessibility, and Event Registration forms alongside honeypot and minimum fill-time checks.
+                        </p>
+                      </div>
+                      <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={aaRequireCaptcha}
+                          onChange={(e) => setAaRequireCaptcha(e.target.checked)}
+                          className="w-4 h-4 accent-[#0C6460]"
+                        />
+                        {aaRequireCaptcha
+                          ? 'CAPTCHA required on every public submission'
+                          : 'CAPTCHA bypassed (honeypot & rate limits remain active)'}
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Cloudflare Turnstile & Runtime Mode Status */}
+                  <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800">
+                        CAPTCHA Provider &amp; Runtime Mode
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <AdminStatusPill
+                          label={
+                            antiAbuseStatus?.turnstile_secret_configured
+                              ? 'TURNSTILE_SECRET_KEY: Configured'
+                              : 'TURNSTILE_SECRET_KEY: Not set'
+                          }
+                          tone={antiAbuseStatus?.turnstile_secret_configured ? 'emerald' : 'slate'}
+                          dot
+                        />
+                        <AdminStatusPill
+                          label={
+                            antiAbuseStatus?.captcha_mode === 'turnstile'
+                              ? 'Runtime: Cloudflare Turnstile'
+                              : 'Runtime: Server SVG Arithmetic Challenge'
+                          }
+                          tone={antiAbuseStatus?.captcha_mode === 'turnstile' ? 'emerald' : 'teal'}
+                          dot
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor={`${fid}-turnstile-key`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Cloudflare Turnstile Site Key (optional public key)
+                      </label>
+                      <input
+                        id={`${fid}-turnstile-key`}
+                        type="text"
+                        spellCheck={false}
+                        value={aaTurnstileSiteKey}
+                        onChange={(e) => setAaTurnstileSiteKey(e.target.value)}
+                        placeholder="0x4AAAAAAA… (leave blank to use server SVG arithmetic fallback)"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                      <p className="text-[11px] text-slate-600 mt-1">
+                        Cloudflare Turnstile activates automatically once both this Site Key and server environment variable <code className="font-mono text-slate-800">TURNSTILE_SECRET_KEY</code> are set. Otherwise, single-use server-issued cryptographic SVG arithmetic challenges protect every form automatically.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Rate-Limit, Timing & Daily Cap Numeric Controls */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div>
+                      <label
+                        htmlFor={`${fid}-aa-max`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Max Submissions / Window
+                      </label>
+                      <input
+                        id={`${fid}-aa-max`}
+                        type="number"
+                        min={1}
+                        max={1000}
+                        value={aaRateLimitMax}
+                        onChange={(e) => setAaRateLimitMax(Number(e.target.value))}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`${fid}-aa-win`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Rate Limit Window (min)
+                      </label>
+                      <input
+                        id={`${fid}-aa-win`}
+                        type="number"
+                        min={1}
+                        max={1440}
+                        value={aaRateLimitWindowMin}
+                        onChange={(e) => setAaRateLimitWindowMin(Number(e.target.value))}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`${fid}-aa-fill`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Min Form Fill Timing (ms)
+                      </label>
+                      <input
+                        id={`${fid}-aa-fill`}
+                        type="number"
+                        min={0}
+                        max={60000}
+                        step={100}
+                        value={aaMinFillMs}
+                        onChange={(e) => setAaMinFillMs(Number(e.target.value))}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`${fid}-aa-cap`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Daily Outbound Email Cap
+                      </label>
+                      <input
+                        id={`${fid}-aa-cap`}
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={aaDailyCap}
+                        onChange={(e) => setAaDailyCap(Number(e.target.value))}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor={`${fid}-aa-alerts`}
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Internal Security Alert Recipients (optional, one email per line)
+                    </label>
+                    <textarea
+                      id={`${fid}-aa-alerts`}
+                      rows={2}
+                      spellCheck={false}
+                      value={aaAlertRecipientsText}
+                      onChange={(e) => setAaAlertRecipientsText(e.target.value)}
+                      placeholder="security@tslsustainability.com"
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    />
+                  </div>
+                </div>
+              </AdminSectionCard>
+
+              {/* Anti-Abuse & Outbound Email Security Audit Log */}
+              <AdminSectionCard
+                title={`Anti-Abuse & Outbound Email Security Log (${formatNumber(antiAbuseLogs.length)})`}
+                description="Read-only server security log recording blocked unverified replies, CAPTCHA failures, rate limits, honeypot hits, kill-switch blocks, and allowed dispatches."
+                icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                <AdminDataTable
+                  caption="Anti-Abuse and Outbound Email Security Logs"
+                  data={antiAbuseLogs}
+                  columns={antiAbuseLogColumns}
+                  getRowId={(l) => l.id}
+                  loading={loading}
+                  enableSelection={false}
+                  searchPlaceholder="Search event type, form type, domain, provider, IP hash…"
+                  searchAccessor={(l) =>
+                    `${l.event_type} ${l.form_type ?? ''} ${l.recipient_domain ?? ''} ${l.provider_key ?? ''} ${l.ip_hash ?? ''}`
+                  }
+                  filters={[
+                    {
+                      key: 'event_type',
+                      label: 'Event Type',
+                      options: antiAbuseEventOptions,
+                      predicate: (l, v) => l.event_type === v,
+                    },
+                    {
+                      key: 'form_type',
+                      label: 'Form Type',
+                      options: [
+                        { value: 'contact_inquiry', label: 'Contact Inquiry' },
+                        { value: 'academy_inquiry', label: 'Academy Inquiry' },
+                        { value: 'callback_request', label: 'Callback Request' },
+                        { value: 'career_application', label: 'Career Application' },
+                        { value: 'newsletter_subscribe', label: 'Newsletter Subscribe' },
+                        { value: 'accessibility_feedback', label: 'Accessibility Feedback' },
+                        { value: 'event_registration', label: 'Event Registration' },
+                      ],
+                      predicate: (l, v) => l.form_type === v,
+                    },
+                  ]}
+                  dateAccessor={(l) => l.created_at}
+                  dateFilterLabel="Recorded"
+                  defaultSortKey="created_at"
+                  defaultSortDir="desc"
+                  csvFilename="tsl-email-anti-abuse-logs.csv"
+                  emptyTitle="No anti-abuse security events recorded yet"
+                  emptyDescription="Blocked bot attempts, CAPTCHA rejections, rate-limit triggers, and outbound email gate decisions appear here in real time."
+                />
+              </AdminSectionCard>
+            </>
+          )}
         </div>
       )}
 
@@ -2127,6 +2876,102 @@ export function SystemConfigManager() {
           </div>
         )}
       </AdminDialog>
+
+      {/* ANTI-ABUSE LOG DETAIL DIALOG */}
+      <AdminDialog
+        open={Boolean(inspectAntiAbuseLog)}
+        onClose={() => setInspectAntiAbuseLog(null)}
+        title={`Security Event: ${inspectAntiAbuseLog ? getAntiAbuseEventMeta(inspectAntiAbuseLog.event_type).label : ''}`}
+        description={
+          inspectAntiAbuseLog ? formatDate(inspectAntiAbuseLog.created_at, true) : undefined
+        }
+        size="md"
+        footer={
+          <button
+            type="button"
+            onClick={() => setInspectAntiAbuseLog(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            Close
+          </button>
+        }
+      >
+        {inspectAntiAbuseLog && (
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Event Key
+                </p>
+                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
+                  {inspectAntiAbuseLog.event_type}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Form / Channel
+                </p>
+                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
+                  {inspectAntiAbuseLog.form_type || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Recipient Domain
+                </p>
+                <p className="font-mono text-xs text-slate-800 mt-0.5">
+                  {inspectAntiAbuseLog.recipient_domain || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Provider Key
+                </p>
+                <p className="font-mono text-xs text-slate-800 mt-0.5">
+                  {inspectAntiAbuseLog.provider_key || '—'}
+                </p>
+              </div>
+              <div className="sm:col-span-2">
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Client IP Hash (SHA-256)
+                </p>
+                <p className="font-mono text-xs text-slate-800 break-all mt-0.5">
+                  {inspectAntiAbuseLog.ip_hash || '—'}
+                </p>
+              </div>
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
+                Recorded Details
+              </p>
+              <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
+                {JSON.stringify(inspectAntiAbuseLog.details ?? {}, null, 2)}
+              </pre>
+            </div>
+          </div>
+        )}
+      </AdminDialog>
+
+      <ConfirmDialog
+        open={confirmKillSwitchTarget !== null}
+        onClose={() => setConfirmKillSwitchTarget(null)}
+        onConfirm={commitKillSwitchToggle}
+        busy={savingAntiAbuse}
+        variant={confirmKillSwitchTarget === false ? 'danger' : 'warning'}
+        title={
+          confirmKillSwitchTarget === false
+            ? 'Pause All Outbound Emails (Fail-Closed)'
+            : 'Resume Outbound Email Dispatch'
+        }
+        message={
+          confirmKillSwitchTarget === false
+            ? 'Immediately halt every automated and staff-initiated outbound email through Brevo, Resend, and Custom SMTP? Inbound form submissions will still be recorded safely in Supabase.'
+            : 'Re-enable outbound email delivery for verified paid transactions and authenticated staff actions up to the configured daily cap?'
+        }
+        confirmLabel={
+          confirmKillSwitchTarget === false ? 'Pause All Outbound Email' : 'Resume Outbound Email'
+        }
+      />
 
       <ConfirmDialog
         open={confirmMaintOpen}

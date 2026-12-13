@@ -1,42 +1,71 @@
-# TSL Sustainability & TSL Academy Platform
+# TSL Sustainability and TSL Academy Platform
 
-Enterprise web platform, real-time content management system, executive training and event lifecycle suite, certificate verification portal, and AI-discoverable service layer for **TSL Sustainability** and **TSL Academy** (Accra, Ghana), engineered by **SectorFusion Enterprise**.
+Enterprise web platform, real-time content management system, executive training and event lifecycle suite, outbound email anti-abuse architecture, certificate verification portal, and dynamic AI-discoverable service layer for **TSL Sustainability Ltd** and **TSL Academy** (Accra, Ghana), engineered by **SectorFusion Enterprise** (`BN555610525`, GRA TIN `P0062456873`).
 
 ---
 
 ## 1. System Overview
 
-This platform replaces the static site previously hosted at `tslsustainability.com` and disconnected third-party registration links with a unified, database-backed web application covering:
+This platform replaces the legacy static PHP template previously hosted at `tslsustainability.com` and disconnected external registration pages with a unified, database-backed TypeScript web application hosted on Supabase PostgreSQL 17 and edge serverless APIs. Every public content block, event payment rule, navigation structure, crawler policy, and media asset is administered in real time without code changes.
 
-- **Real-Time CMS Public Website**: Home, About & Leadership, ESG & Sustainability Advisory Services, ESG & IFRS S1/S2 Knowledge Hub, TSL Academy Executive Programmes, Upcoming & Past Events, Insights & Technical Memos, Media Galleries, Careers, Public Certificate Verification (`/verify`), Privacy Notice (`/privacy`), and Consultation/RFP Intake (`/contact`). All published content updates propagate live to active browser sessions via Supabase Realtime without page refresh.
-- **Event & Academy Lifecycle Operations**: Individual and corporate group bookings with authoritative server-side fee calculation (regular, early-bird/seasonal, and 3+ delegate 10% group discounts), modular online payment and corporate invoice checkout, automated email and SMS confirmations, scannable QR tickets, printable physical lanyard name badges, camera/manual QR check-in attendance logs, configurable completion certificates with PDF export, and public credential verification.
-- **Interactive Campaign & CRM Suite**: Placement-based promotional campaigns (`announcement_bar`, `hero_spotlight`, `slide_in_card`, `modal_offer`, `inline_banner`) with impression/click analytics, participant CRM segmentation, and opt-in-enforced Email/SMS campaign dispatch.
-- **Role-Based Admin Console (`/admin`)**: Authenticated management portal with strict role separation (`super_admin`, `content_manager`, `event_coordinator`, `finance_officer`, `marketing_officer`), paginated/sortable/filterable data tables with CSV export, live Maintenance Mode and downtime banner controls, provider configuration and live connection tests, and audit logging.
-- **2026 AI-Discoverable & MCP Architecture**: Dynamic XML sitemap, `llms.txt` and `llms-full.txt`, Streamable HTTP public MCP server, A2A Agent Card, UCP discovery and live catalog, Edge Bot/Markdown content negotiation (`Accept: text/markdown`), browser-side WebMCP (`navigator.modelContext`), and PostgreSQL hybrid full-text + trigram search.
+| Architectural Pillar | Production Scope and Operational Capabilities |
+| :--- | :--- |
+| Real-Time CMS Public Website and Security Hygiene | Dynamic public platform covering Home, About and Leadership, 9 ESG and Sustainability Advisory Services, ESG and ICAG IFRS S1/S2 Knowledge Hub, TSL Academy Executive Programmes, Events, Insights and Technical Memos, Media Galleries, 24 crawlable Career Openings, Public Certificate Verification (`/verify`), Legal and Accessibility routes (`/privacy`, `/cookies`, `/terms`, `/accessibility`), and Consultation/RFP Intake (`/contact`). Ten core CMS tables publish to Supabase Realtime for live updates without page reload. Public navigation chrome contains zero visible Admin Portal links; staff access `/admin` directly by URL. |
+| Event and TSL Academy Lifecycle Operations | Individual and multi-delegate corporate group bookings with authoritative server-side fee calculation (regular, early-bird/seasonal, and 3+ delegate 10% group discounts), per-event configurable payment modes (Online + Invoice, Invoice-Only, and Complimentary/Free), Paystack/Hubtel/Flutterwave/Stripe and Bank Transfer proforma settlement, RFC 5545 `/calendar.ics` subscription feed and email `.ics` attachments, scannable QR tickets, printable physical lanyard name badges, camera/manual QR check-in attendance logs with undo history, configurable completion certificates with PDF export, and public credential verification. |
+| Outbound Email Anti-Abuse and Provider Protection | Hardened public form gateway (`POST /api/public-submit`) enforcing mandatory dual-mode CAPTCHA (automatic Cloudflare Turnstile with server-issued single-use cryptographic SVG arithmetic fallback), off-screen honeypots, minimum form-fill timing, persistent PostgreSQL rate limiting, disabled automated replies to unverified external form submitters, a fail-closed Admin Master Outbound Email Kill Switch, daily send caps, and a queryable security audit log. |
+| Supabase Storage WebP Media Pipeline | Dedicated public `tsl-media` Storage bucket protected by Staff-only write RLS policies hosting all migrated brand, team, event, academy, service, news, and gallery assets as optimized WebP (zero legacy external image hotlinks), bespoke realistic editorial imagery, and live browser-side WebP conversion across all Admin single-image and batch Gallery uploaders. |
+| Enterprise Admin Console and Interactive RBAC | Direct-URL administrative console (`/admin`) across 13 operational modules enforcing 8 database-backed RBAC roles (`super_admin`, `admin`, `content_manager`, `event_coordinator`, `finance_officer`, `marketing_officer`, `viewer`, `member`) and 25 granular permissions. Includes an Interactive Role Editor, Batch User Assignment, live toggleable Permission Matrix with permanent `super_admin` and last-super-admin triggers, self-service password and invite onboarding flows, standardized paginated data tables with bulk actions, universal accessible `<ConfirmDialog>` confirmations, Maintenance Mode, and Act 843 / WCAG 2.2 AA compliance tooling. |
+| Dynamic Admin-Driven SEO, AI Discovery and Social OG | Live database-backed `/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt`, Streamable-HTTP MCP server (`/api/mcp` with 9 live tools including `list_leadership_and_staff`), A2A Agent Card, UCP commerce catalog, Edge Bot/Social/Markdown renderer (`/api/render`) with `Person` JSON-LD and item-specific `og:image` tags falling back to `brand/tsl-og-default.webp`, browser WebMCP (`navigator.modelContext`), and PostgreSQL hybrid full-text plus trigram search. |
 
 ---
 
-## 2. Technology Stack & Repository Layout
+## 2. Technology Stack and Repository Layout
 
-- **Frontend**: Vite 6, React 19, TypeScript 5, Tailwind CSS v4 (`@tailwindcss/vite`), React Router v7, `lucide-react`, `qrcode`, `html5-qrcode`, `jsPDF`.
-- **Backend & Serverless API**: Vercel Node Functions (`api/**/*.ts`) with `zod` schema validation and server-side Supabase admin client (`SUPABASE_SECRET_KEY` isolated strictly to server runtimes).
-- **Database & Realtime**: PostgreSQL 17 on Supabase (`supabase/migrations/`) with Row-Level Security enabled on all 26 tables, least-privilege grants, `security_invoker` views isolating provider secrets, weighted `tsvector` + `pg_trgm` hybrid search, and `supabase_realtime` publication.
+| Layer | Technologies and Runtime Controls |
+| :--- | :--- |
+| Frontend Application | Vite 6, React 19, TypeScript 5.9 (strict), Tailwind CSS v4 (`@tailwindcss/vite`), React Router v7, `lucide-react`, `qrcode`, `html5-qrcode`, `jsPDF`. |
+| Serverless Edge API Layer | Vercel Node Functions (`api/**/*.ts`) with `zod` schema validation, server-only Supabase admin client (`SUPABASE_SECRET_KEY` isolated exclusively to server runtimes), fail-closed outbound mail guard, and RFC 5545 `.ics` generator. |
+| Database, Storage and Realtime | PostgreSQL 17 on Supabase (`supabase/migrations/001` through `007`) comprising 34 public tables with Row-Level Security enabled on 100% of tables, zero unindexed foreign keys, 3 `security_invoker = true` views isolating provider secrets, weighted `tsvector` + `pg_trgm` hybrid search, `tsl-media` Storage bucket, and 10 Realtime-published CMS tables. |
 
 ```text
 .
-├── api/                         # Serverless API routes (MCP, UCP, llms, sitemap, render, payments, notifications)
-│   └── _lib/supabase.ts         # Server-only Supabase admin client, JWT/RBAC verifier, HTTP & Zod helpers
-├── docs/                        # Formal audit, TRD, proposal (.md/.docx), and research artifacts
-├── public/                      # Static assets, robots.txt, and _redirects
-├── scripts/                     # Migration runner, admin bootstrap, DB verifier, and API endpoint test suite
+├── api/
+│   ├── _lib/
+│   │   ├── antiAbuse.ts         # Fail-closed email guard, Turnstile + SVG CAPTCHA, Postgres rate limits
+│   │   ├── ics.ts               # RFC 5545 iCalendar (.ics) serializer for feeds and email attachments
+│   │   └── supabase.ts          # Server-only Supabase admin client, JWT/RBAC permission verifier, Zod helpers
+│   ├── admin-users.ts           # Staff user lifecycle, role editor, batch role assignment, permission matrix
+│   ├── calendar.ts              # Public /calendar.ics live subscription feed and single-event downloads
+│   ├── captcha.ts               # GET /api/captcha (auto-selects Cloudflare Turnstile or cryptographic SVG math)
+│   ├── consent.ts               # Ghana Act 843 cookie consent ledger and accessibility feedback intake
+│   ├── llms.ts                  # Dynamic /llms.txt and /llms-full.txt (including leadership/staff directory)
+│   ├── mcp.ts                   # Streamable-HTTP JSON-RPC 2.0 MCP server (9 tools) + /.well-known manifests
+│   ├── notifications.ts         # Fail-closed email/SMS dispatcher, Brevo SMTP/API, ICS attachments, anti-abuse admin API
+│   ├── payments.ts              # Per-event payment enforcement + Paystack, Hubtel, Flutterwave, Stripe, Bank Transfer
+│   ├── public-submit.ts         # Hardened anti-abuse submission gateway for all 7 public forms
+│   ├── render.ts                # Edge bot/social/Markdown renderer (item-specific og:image + Person/Event JSON-LD)
+│   ├── robots.ts                # Dynamic Admin-governed /robots.txt endpoint
+│   ├── sitemap.ts               # Live database-driven /sitemap.xml endpoint
+│   └── ucp.ts                   # Universal Commerce Protocol discovery and live catalog
+├── docs/                        # Forensic audit & TRD, formal proposal (.md/.docx), and research dossiers
+├── public/                      # Static assets and Netlify _redirects parity file
+├── scripts/                     # Migration runner, admin bootstrap, WebP storage migrator, DB/API test suites, DOCX builder
 ├── src/
-│   ├── components/              # Public layout, ad campaign engine, registration modal, admin data table
-│   ├── context/                 # Real-time CMS & settings context
-│   ├── lib/                     # Browser Supabase client, Database types, WebMCP tool registry
-│   ├── pages/                   # Public routes (`pages/public`) and lazy-loaded Admin console (`pages/admin`)
-│   └── styles/                  # WCAG-calibrated design tokens (`tokens.css`) and Tailwind v4 / print styles (`index.css`)
-├── supabase/migrations/         # Idempotent PostgreSQL schema, RLS/indexes, RPCs, and verified TSL content seeds
-├── vercel.json                  # Production rewrites, bot/Markdown routing, security headers, discovery CORS
+│   ├── components/
+│   │   ├── admin/               # AdminDataTable, AdminDialog, ConfirmDialog, AdminImageUploader, AdminMultiImageUploader
+│   │   ├── ads/                 # Five-placement real-time AdCampaignEngine
+│   │   ├── events/              # EventRegistrationModal (3 payment modes) and CalendarSyncMenu
+│   │   ├── layout/              # Navbar, Footer, CookieConsent, AccessibilityPanel, SearchModal, MaintenanceGate
+│   │   ├── sections/            # Modular public page sections, dialogs, and certificate scanner
+│   │   └── ui/                  # WCAG 2.2 AA primitives and reusable PublicFormGuard CAPTCHA/honeypot component
+│   ├── context/                 # Real-time CmsContext subscribing to Supabase Realtime
+│   ├── lib/                     # Supabase browser client, mediaUpload.ts WebP converter, mediaDefaults.ts, SEO, WebMCP
+│   ├── pages/
+│   │   ├── admin/               # Lazy-loaded AdminRouter, auth/password recovery views, and 13 operational modules
+│   │   └── public/              # Public website routes including legal, accessibility, and certificate verification
+│   └── styles/                  # WCAG-calibrated design tokens (tokens.css) and Tailwind v4 / print rules (index.css)
+├── supabase/migrations/         # Idempotent checksum-tracked SQL migrations (001 through 007)
+├── vercel.json                  # Production rewrites, dynamic /robots.txt, bot/Markdown routing, security & CORS headers
 └── netlify.toml                 # Netlify build, redirects, and security/CORS header parity
 ```
 
@@ -46,25 +75,24 @@ This platform replaces the static site previously hosted at `tslsustainability.c
 
 ### Prerequisites
 
-- Node.js `>= 20.0.0` (verified on Node 24 LTS) and npm
-- Access to the target Supabase project (`wkrgdrzqiwspcmsaodcm`)
+Ensure Node.js `>= 20.0.0` (verified on Node 24 LTS), npm, and Python 3.10+ (for proposal DOCX generation and storage migration utilities) are installed, with access to the target Supabase project.
 
-### Installation & Local Server
+### Installation and Local Execution
 
-1. Copy `.env.example` to `.env.local` and supply the project Supabase URL, publishable key, server secret key, and PostgreSQL connection strings. Never commit `.env.local`.
-2. Install exact pinned dependencies:
+1. Copy `.env.example` to `.env.local` and supply your Supabase project URL, publishable key, server secret key, PostgreSQL connection strings, and optional provider or Turnstile keys. Never commit `.env.local`.
+2. Install pinned project dependencies:
 
    ```bash
    npm install
    ```
 
-3. Start the Vite development server:
+3. Start the Vite development server (local middleware proxies `/api/*`, `/robots.txt`, `/sitemap.xml`, `/calendar.ics`, `/llms.txt`, `/llms-full.txt`, and `/.well-known/*`):
 
    ```bash
    npm run dev
    ```
 
-4. Run strict TypeScript validation and production bundle build:
+4. Run strict TypeScript validation and production bundling:
 
    ```bash
    npm run typecheck
@@ -73,82 +101,139 @@ This platform replaces the static site previously hosted at `tslsustainability.c
 
 ### Environment Variable Separation
 
-| Prefix / Scope | Purpose | Exposure |
+Only variable names defined in `.env.example` are referenced here; never embed real secrets or passwords in tracked files.
+
+| Variable Group (`.env.example`) | Operational Role | Runtime Exposure |
 | :--- | :--- | :--- |
-| `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `VITE_SITE_URL` | Browser Supabase client and Realtime subscriptions | Public client bundle (safe publishable key only) |
-| `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_JWKS_URL` | Serverless API routes (`api/**/*.ts`) and admin verification | Server-only (never expose to browser) |
-| `DATABASE_URL`, `DIRECT_URL`, `SESSION_POOLER_URL` | Migration execution and verification scripts (`scripts/*.mjs`) | Local / CI server-only |
-| Payment, Email & SMS env vars (`.env.example`) | Optional fallback credentials when not yet saved in Admin System Config | Server-only |
+| `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `VITE_SITE_URL`, `VITE_PAYSTACK_PUBLIC_KEY`, `VITE_TURNSTILE_SITE_KEY` | Browser Supabase client, Realtime channels, client Paystack checkout key, and optional Cloudflare Turnstile public site key | Browser bundle (public keys only) |
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_JWKS_URL`, `SITE_URL` | Serverless API handlers (`api/**/*.ts`), JWT/RBAC verification, and server-side storage/database operations | Server-only |
+| `TURNSTILE_SECRET_KEY`, `TURNSTILE_SITE_KEY` | Server-side Cloudflare Turnstile verification (when both secret and site key are set, Turnstile activates automatically; otherwise server-issued cryptographic SVG arithmetic CAPTCHA runs) | Server-only (`TURNSTILE_SECRET_KEY`) |
+| `DATABASE_URL`, `DIRECT_URL`, `SESSION_POOLER_URL` | Idempotent SQL migration execution and PostgreSQL verification harness (`scripts/*.mjs`) | Local / CI server-only |
+| `DEFAULT_PAYMENT_PROVIDER`, `PAYSTACK_*`, `HUBTEL_*`, `FLUTTERWAVE_*`, `STRIPE_*` | Fallback payment gateway credentials when not overridden in Admin System Configuration (`payment_providers.secret_config`) | Server-only |
+| `DEFAULT_EMAIL_PROVIDER`, `EMAIL_FROM_*`, `BREVO_API_KEY`, `BREVO_SMTP_*`, `BREVO_SENDER_*`, `RESEND_API_KEY`, `SMTP_*` | Fallback transactional email and Brevo SMTP relay credentials (`smtp-relay.brevo.com:587`) | Server-only |
+| `DEFAULT_SMS_PROVIDER`, `SMS_DEFAULT_SENDER_ID`, `ARKESEL_API_KEY`, `HUBTEL_SMS_*`, `MNOTIFY_API_KEY`, `TWILIO_*` | Fallback Ghana and international SMS gateway credentials | Server-only |
+| `TSL_ADMIN_EMAIL`, `TSL_ADMIN_PASSWORD`, `TSL_BOOTSTRAP_ADMIN_EMAIL`, `TSL_BOOTSTRAP_ADMIN_PASSWORD` | Local super-administrator bootstrap and automated API verification harness credentials | Local / CI server-only |
 
 ---
 
-## 4. Database Migrations, Bootstrap & Verification
+## 4. Database Migrations, Media Migration and Verification
 
-All database scripts load credentials from `.env.local` and run idempotently against PostgreSQL:
+All migrations (`001_initial_schema.sql` through `007_anti_abuse_and_event_payments.sql`) are checksum-tracked and idempotent.
 
 ```bash
-# 1. Apply all SQL migrations in supabase/migrations/ (001 through 004) and reload PostgREST schema cache
+# 1. Apply SQL migrations 001 through 007 and reload PostgREST schema cache
 node scripts/apply-migrations.mjs
 
 # 2. Ensure the initial super_admin account exists in Supabase Auth and public.user_profiles
 node scripts/bootstrap-admin.mjs
 
-# 3. Verify all 26 tables, RLS policies, indexes, Realtime publication, views, and RPCs
+# 3. (Optional) Re-sync server provider secrets from .env.local into database secret_config
+node scripts/sync-provider-secrets.mjs
+
+# 4. Verify all 34 public tables, RLS policies, zero unindexed FKs, Realtime, views, tsl-media bucket, and RPCs
 node scripts/verify-db.mjs
 
-# 4. Run end-to-end live verification of all serverless API endpoints against Supabase
+# 5. Execute end-to-end live verification of all serverless API endpoints against Supabase
 node scripts/test-api-endpoints.mjs
 ```
 
 ---
 
-## 5. Deployment (Vercel & Netlify)
+## 5. Outbound Email Anti-Abuse and Provider Protection Architecture
+
+Public websites that automatically transmit confirmation emails to unverified addresses submitted through open web forms face an acute operational risk: automated spam bots exploit contact, newsletter, inquiry, and registration forms to trigger high-volume backscatter messages toward third-party inboxes, leading rapidly to SMTP, Private Email, or Brevo account suspension and domain reputation damage on `tslsustainability.com`.
+
+The platform neutralizes this attack surface through four coordinated defense layers implemented across `supabase/migrations/007_anti_abuse_and_event_payments.sql`, `api/_lib/antiAbuse.ts`, `api/captcha.ts`, `api/public-submit.ts`, `api/notifications.ts`, and `src/components/ui/PublicFormGuard.tsx`:
+
+| Defense Layer | Technical Control and Database Backing |
+| :--- | :--- |
+| Zero Automated Outbound Replies to Unverified Submitters | `public.email_anti_abuse_settings` defaults `disable_unverified_external_replies = true`. Every public submission routed through `POST /api/public-submit` writes cleanly to PostgreSQL without triggering an automatic reply email to the unverified submitter address. External emails (such as workshop receipts, QR tickets, and `.ics` invites) fire strictly after a cryptographically verified online payment (`payment_status = 'paid'` verified server-side) or an explicit authenticated staff action in `/admin`. |
+| Mandatory Dual-Mode CAPTCHA Across All 7 Public Forms | Contact/Advisory/RFP inquiries (`ContactPage`), TSL Academy inquiries (`AcademyInquiryDialog`), interactive ad callback requests (`AdCampaignEngine`), career applications (`CareerApplicationDialog`), newsletter sign-ups (`HomePage` and `Footer`), accessibility feedback (`AccessibilityStatementPage`), and event registrations (`EventRegistrationModal`) embed `<PublicFormGuard>` backed by `GET /api/captcha`. When `TURNSTILE_SECRET_KEY` and a Turnstile site key are present, Cloudflare Turnstile activates automatically. When Turnstile keys are absent, the server automatically issues a single-use cryptographic SVG arithmetic challenge persisted in `public.captcha_challenges` (5-minute TTL, HMAC-SHA256 hashed tokens and answers, atomic `used_at` redemption, zero `anon`/`authenticated` table access). |
+| Honeypot, Fill-Timing and Persistent Rate Limiting | `verifyPublicFormGuard` inspects an off-screen honeypot input (`company_website_url`), rejects sub-human submissions completed faster than `min_form_fill_ms` (default 2,500 ms), and enforces sliding-window IP-hash rate limits persisted in `public.form_rate_limits` (default 5 submissions per 15-minute window per form type, returning HTTP 429 on breach). |
+| Fail-Closed Outbound Mail Guard, Kill Switch and Audit Trail | Every outbound send in `api/notifications.ts` passes through `assertOutboundEmailAllowed`. If `email_anti_abuse_settings` cannot be queried, the guard fails closed and blocks transmission. Super administrators and administrators control a Master Outbound Email On/Off Kill Switch (`outbound_email_enabled`, guarded by `<ConfirmDialog>` and a prominent live operational/paused status banner) plus a configurable `daily_outbound_email_cap` (default 250/day) inside `/admin/system?tab=anti-abuse`. Every blocked or allowed anti-abuse event is recorded in `public.email_anti_abuse_logs` with event-type, form-type, and date-range filters plus CSV export. |
+
+---
+
+## 6. Supabase Storage WebP Media Pipeline and Live Client-Side Conversion
+
+Migration `006_storage_buckets.sql` provisions the dedicated public `tsl-media` Supabase Storage bucket (15 MB object limit; permitted MIME types `image/webp`, `image/jpeg`, `image/png`, `image/avif`, `image/svg+xml`, `application/pdf`) governed by four explicit RLS policies on `storage.objects`: public read (`tsl_media_public_select`) and authenticated staff write (`tsl_media_staff_insert`, `tsl_media_staff_update`, `tsl_media_staff_delete` covering `super_admin`, `admin`, `content_manager`, `event_coordinator`, and `marketing_officer`).
+
+All 49 legacy external images previously hotlinked from `tslsustainability.com` and `eventregistration.online`, the generated 1200x630 branded OpenGraph card (`brand/tsl-og-default.webp`), and 6 bespoke realistic Accra ESG editorial photographs (covering Scope 1 & 2 GHG industrial accounting, ISSA 5000 boardroom assurance, Accra green finance, supply chain ESG assessment, IFRS virtual clinics, and the ICAG 2027/2028 roadmap briefing)—56 verified `image/webp` assets in total—are hosted inside `tsl-media` across logical folders (`brand/`, `team/`, `services/`, `academy/`, `events/`, `news/`, `gallery/`, `ads/`, `badges/`, `certificates/`). Zero legacy external image URLs remain in database records, SQL seed migrations, or source code.
+
+For ongoing publishing, `src/lib/mediaUpload.ts` converts JPEG, PNG, AVIF, and GIF files directly inside the administrator's browser to aspect-preserved WebP (with lossless pass-through for SVG vectors) before uploading to `tsl-media` and reporting byte savings. All image fields across the Admin Console use `<AdminImageUploader>` (global logos, default OG image, CMS sections, services, academy programmes, news covers, event flyers, badge and certificate logos, and ad creatives), while Gallery albums support concurrent multi-photo WebP batch ingestion via `<AdminMultiImageUploader>` with audit logging.
+
+---
+
+## 7. Per-Event Configurable Registration and Payment Modes
+
+Migration `007_anti_abuse_and_event_payments.sql` extends `public.events` with four payment governance columns (`require_payment`, `online_payment_enabled`, `allowed_payment_providers`, and `payment_instructions`), configurable per event inside `/admin/events` (`EventsOperationsManager`) and enforced end-to-end across `create_event_registration`, `api/payments.ts`, `EventDetailPage`, and `EventRegistrationModal`.
+
+| Registration Mode | Event Columns | Checkout and Server Enforcement Behaviour |
+| :--- | :--- | :--- |
+| Online Payment and Proforma Invoice | `require_payment = true`, `online_payment_enabled = true` | Displays active online gateways (optionally restricted to `allowed_payment_providers`) alongside Bank Transfer / Corporate Proforma Invoice and custom `payment_instructions`. Online payment verification triggers receipt and `.ics` confirmation. |
+| Invoice / Bank Transfer Only | `require_payment = true`, `online_payment_enabled = false` | Hides online payment gateways in the registration modal and coerces `payment_provider = 'bank_transfer'` inside `create_event_registration` and `api/payments.ts`. Displays corporate proforma invoice instructions for Finance Officer reconciliation. |
+| Complimentary / Free Registration | `require_payment = false` | Switches `EventRegistrationModal` to a streamlined 2-step flow (delegate roster + CAPTCHA straight to confirmed QR pass, badge reference, and calendar sync). Sets `unit_price = 0`, `total_amount = 0`, `payment_status = 'waived'`, `status = 'confirmed'`, and `payment_provider = 'free_registration'`. |
+
+---
+
+## 8. Dynamic Admin-Driven SEO, AI Discovery, Social OG Sharing and Staff Directory
+
+All machine-readable search, social preview, calendar, and AI-agent endpoints pull live published data directly from Supabase PostgreSQL, incorporating Admin-managed Services, TSL Academy programmes, Events (including payment mode), Insights/News, Gallery albums, Careers, and the Leadership/Staff directory (sourced from live `about/team` CMS records and public staff role metadata without exposing private email addresses or auth PII).
+
+| Public Endpoint | Handler | Content Type | Live Database Capabilities |
+| :--- | :--- | :--- | :--- |
+| `/robots.txt` | `api/robots.ts` | `text/plain` | Dynamic crawler policy governed from `/admin/cms?tab=settings` (`seo_defaults.robots_allow_ai_bots` and `robots_extra_disallow`), canonical host, `/sitemap.xml` and `/llms.txt` directives, and permanent `/admin/` and `/api/admin-*` disallows. |
+| `/sitemap.xml` | `api/sitemap.ts` | `application/xml` | Live XML sitemap covering core routes, CMS-managed pages, and all published services, programmes, events, news articles, gallery albums, and 24 career openings with live `lastmod` timestamps. |
+| `/llms.txt` and `/llms-full.txt` | `api/llms.ts` | `text/markdown` | Concise and full Markdown catalogues summarizing TSL Sustainability, Leadership and Staff directory, ESG services, ICAG IFRS S1/S2 alignment, TSL Academy programmes, upcoming events, pricing/payment modes, and careers. |
+| `/.well-known/mcp.json` and `/.well-known/agent.json` | `api/mcp.ts` | `application/json` | Public Model Context Protocol discovery manifest and Agent-to-Agent (A2A) capability card. |
+| `/api/mcp` | `api/mcp.ts` | `application/json` | Streamable-HTTP JSON-RPC 2.0 MCP server (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) exposing 9 live tools: `get_organization_profile`, `list_leadership_and_staff`, `list_services`, `list_academy_programs`, `list_events`, `get_event_details`, `search_tsl_content`, `verify_certificate`, and `submit_inquiry`. |
+| `/.well-known/ucp.json` and `/api/ucp/catalog` | `api/ucp.ts` | `application/json` | Universal Commerce Protocol discovery manifest and live catalog publishing academy courses, event schedules, pricing tiers, payment modes, and active checkout methods. |
+| `/calendar.ics` | `api/calendar.ts` | `text/calendar` | Subscribable RFC 5545 iCalendar feed for all upcoming TSL events plus single-event (`?slug=`) and per-registration (`?registration=`) `.ics` downloads in `Africa/Accra` timezone. |
+| `/*` (Bot UA or `Accept: text/markdown`) | `api/render.ts` | `text/html` or `text/markdown` | Edge renderer serving clean Markdown to AI agents or lightweight semantic HTML with JSON-LD (`Organization`, `EducationalOrganization`, `Person` on `/about`, `Service`, `Course`, `Event`, `Article`, `JobPosting`) and item-specific `og:image` / `twitter:image` tags falling back to `brand/tsl-og-default.webp` or `brand/tsl-logo.webp`. |
+| Browser `navigator.modelContext` | `src/lib/webmcp.ts` | WebMCP API | Feature-detected browser tool registry (`search_tsl_catalog`, `filter_academy_programs`, `open_event_registration`, `verify_certificate_code`, `request_consultation`). |
+
+---
+
+## 9. Interactive RBAC, Admin Console, Provider Gateways and Act 843 Compliance
+
+### Hardened 8-Role RBAC and Interactive Role Governance
+
+Migration `005_identity_and_access.sql` replaces static role checks with `public.roles` (8 defined roles: `super_admin`, `admin`, `content_manager`, `event_coordinator`, `finance_officer`, `marketing_officer`, `viewer`, `member`), `public.role_permissions` (25 granular permissions), and `private.has_permission()`. Inside `/admin/users?tab=roles`, super administrators manage an Interactive Role Editor (`update_role`), Batch User Assignment (`assign_role_members`), and a live toggleable Permission Matrix (`set_role_permissions`). Database trigger `private.guard_super_admin_changes()` and API guards in `api/admin-users.ts` permanently lock `super_admin` permissions and prevent any caller—including `super_admin` or `service_role`—from demoting, deactivating, or deleting the last active `super_admin` account.
+
+### Self-Service Authentication, Bulk Operations and Ergonomics
+
+Dedicated password and invite routes operate independently of active sessions (`/admin/forgot-password`, `/admin/reset-password`, `/admin/accept-invite`), complemented by `/admin/account` (`MyAccountManager`) for profile updates and self-service password changes audited via `log_auth_event`. All 13 Admin Console modules implement standardized `AdminDataTable` pagination (`10/25/50/100`), multi-field filtering, sorting, CSV export, multi-select bulk actions (including role changes, album moves, and batch deletes), structured Navigation/Footer editing (`/admin/cms?tab=navigation`), walk-in manual delegate registration, Attendance Check-In Logs history with undo, default-template delete protection, and universal accessible `<ConfirmDialog>` modals (zero native browser `window.confirm` or `window.alert` dialogs).
+
+### Modular Payment, Email Relay, Calendar Sync and SMS Providers
+
+Provider credentials reside in `public.payment_providers` and `public.notification_providers` with `secret_config` revoked at the PostgreSQL column level from `anon` and `authenticated` roles. Payment checkout (`/api/payments`) supports Paystack Ghana (sandbox and live modes covering MTN MoMo, Telecel Cash, AT Money, cards), Hubtel, Flutterwave, Stripe, and Bank Transfer / Corporate Proforma Invoice. Notification dispatch (`/api/notifications`) supports Brevo REST API v3 and Brevo SMTP relay (`smtp-relay.brevo.com:587`), Resend API, Custom SMTP (STARTTLS/implicit TLS), and Ghana SMS gateways (Arkesel, Hubtel SMS, mNotify, Twilio), automatically attaching RFC 5545 `.ics` calendar invites to verified confirmation and calendar-invite dispatches.
+
+### Ghana Data Protection Act (Act 843) and WCAG 2.2 AA Governance
+
+Public visitors manage granular storage preferences via `<CookieConsent>` persisted to `public.cookie_consents` via `POST /api/consent` and reviewed read-only inside `/admin/compliance`. A floating `<AccessibilityPanel>` provides live text scaling (`100%`, `112%`, `125%`), high-contrast mode, underlined links, reduced motion, and readable spacing alongside a public accessibility reporting form backed by `public.accessibility_feedback` and Admin triage workflows.
+
+---
+
+## 10. Deployment (Vercel and Netlify)
 
 ### Vercel (Primary Full-Stack Target)
 
-`vercel.json` configures Vite static output (`dist/`), 30-second max duration for `api/**/*.ts` serverless functions, discovery endpoint rewrites, `Accept: text/markdown` and AI/social crawler routing to `/api/render`, SPA fallback to `/index.html`, strict security headers (preserving `camera=(self)` in `Permissions-Policy` for QR badge check-in via `html5-qrcode`), and open CORS on public discovery endpoints.
+`vercel.json` configures Vite static output (`dist/`), 30-second execution limits for `api/**/*.ts` serverless functions, live rewrites for `/robots.txt`, `/sitemap.xml`, `/calendar.ics`, `/llms.txt`, `/llms-full.txt`, `/.well-known/*`, `Accept: text/markdown` and social/AI crawler routing to `/api/render`, SPA fallback to `/index.html`, strict security headers (`Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` preserving `camera=(self)` for QR check-in), and public discovery CORS headers. Configure all required variables from `.env.example` in Vercel Project Settings, isolating server-only keys from browser bundles.
 
-Set all variables listed in `.env.example` in the Vercel Project Settings (marking `SUPABASE_SECRET_KEY`, database URLs, and gateway keys as server-only).
+### Netlify (Static and Redirect Parity)
 
-### Netlify (Static & Redirect Parity)
-
-`netlify.toml` and `public/_redirects` mirror the public discovery rewrites, SPA fallback (`/* -> /index.html 200`), cache control rules, and security/CORS headers for Netlify deployments.
+`netlify.toml` and `public/_redirects` mirror the dynamic discovery rewrites (`/robots.txt`, `/sitemap.xml`, `/calendar.ics`, `/llms.txt`, `/llms-full.txt`, `/.well-known/*`), SPA fallback (`/* -> /index.html 200`), immutable asset caching, and security/CORS headers for Netlify deployments.
 
 ---
 
-## 6. 2026 AI-Discoverability, MCP & UCP Endpoints
+## 11. Project Documentation and Formal Deliverables
 
-| Public Path | Target Handler | Format | Purpose |
-| :--- | :--- | :--- | :--- |
-| `/sitemap.xml` | `api/sitemap.ts` | `application/xml` | Live XML sitemap covering core routes and all published services, programmes, events, insights, albums, and careers |
-| `/llms.txt` | `api/llms.ts?mode=summary` | `text/markdown` | Concise machine-readable organization, service, Academy, and pricing index |
-| `/llms-full.txt` | `api/llms.ts?mode=full` | `text/markdown` | Expanded Markdown catalog with deliverables, curricula, agendas, inclusions, and pricing tiers |
-| `/.well-known/mcp.json` | `api/mcp.ts?manifest=mcp` | `application/json` | Public Model Context Protocol discovery manifest |
-| `/.well-known/agent.json` | `api/mcp.ts?manifest=agent` | `application/json` | Agent-to-Agent (A2A) capability card |
-| `/api/mcp` | `api/mcp.ts` | `application/json` | Streamable HTTP JSON-RPC 2.0 public MCP server (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) exposing 8 live Supabase tools and 4 `tsl://` resources |
-| `/.well-known/ucp.json` | `api/ucp.ts?mode=discovery` | `application/json` | Universal Commerce Protocol (UCP) merchant discovery manifest |
-| `/api/ucp/catalog` | `api/ucp.ts?mode=catalog` | `application/json` | Live UCP catalog of open events, pricing/group tiers, Academy courses, advisory services, and active checkout methods |
-| `/*` (`Accept: text/markdown` or crawler UA) | `api/render.ts` | `text/markdown` or `text/html` | Edge AEO/GEO renderer returning live Markdown or lightweight semantic HTML with Schema.org JSON-LD (`Organization`, `EducationalOrganization`, `Service`, `Course`, `Event`, `Article`, `JobPosting`) |
-| Browser `navigator.modelContext` | `src/lib/webmcp.ts` | WebMCP | Feature-detected browser tool registry (`search_tsl_catalog`, `filter_academy_programs`, `open_event_registration`, `verify_certificate_code`, `request_consultation`) |
+All audit evidence, requirements specifications, and commercial documents reside under `docs/`:
 
----
-
-## 7. Modular Payment, Email & SMS Configuration
-
-Provider credentials are stored in `public.payment_providers` and `public.notification_providers` with `secret_config` blocked at the PostgreSQL column level from `anon` and `authenticated` roles. Configuration updates, live credential tests, checkout initialization, and message dispatch execute exclusively through server-side API endpoints (`/api/payments`, `/api/notifications`):
-
-- **Payment Gateways (`/api/payments`)**: Paystack Ghana (default configurable template supporting MTN MoMo, Telecel Cash, AT Money, cards), Hubtel Online Checkout, Flutterwave, Stripe International, and Direct Bank Transfer / Corporate Proforma Invoice. Supports `list_public_providers`, `initiate`, `verify`, plus admin-authenticated `test_provider` and `save_provider_config`.
-- **Email Providers (`/api/notifications`)**: Brevo API v3 (default template), Resend API, and Custom SMTP (implicit TLS port 465 or STARTTLS port 587 with `AUTH LOGIN` for `tslsustainability.com` domain mail relays).
-- **SMS Providers (`/api/notifications`)**: Arkesel SMS Ghana (default template), Hubtel SMS, mNotify, and Twilio Programmable SMS. Supports transactional registration confirmations (`send_confirmation`), admin-authenticated `test_provider` (live probe or test dispatch), opt-in-enforced bulk campaigns (`send_campaign`), and `save_provider_config`.
-
----
-
-## 8. Project Documentation & Formal Deliverables
-
-All audit evidence, technical specifications, and commercial documents reside under `docs/`:
-
-- **Forensic Audit & Technical Requirements Document**: `docs/TSL_Website_Audit_and_Technical_Requirements_Document.md`
-- **Technical & Financial Proposal (Markdown)**: `docs/TSL_Technical_and_Financial_Proposal_SFE-TSL-2026-001.md`
-- **Technical & Financial Proposal (Client DOCX)**: `docs/TSL_Technical_and_Financial_Proposal_SFE-TSL-2026-001.docx`
-- **Modern Web Platform & Accessibility Standards**: `docs/research/modern-web-guidance-notes.md`
-- **Research & Live Audit Dossiers**: `docs/research/tsl-live-site-audit.md`, `docs/research/preregistration-and-sfe-audit.md`, `docs/research/industry-and-vendor-research.md`, and `docs/research/reference-proposals-analysis.md`
+| Deliverable | File Path |
+| :--- | :--- |
+| Forensic Audit and Technical Requirements Document (TRD) | `docs/TSL_Website_Audit_and_Technical_Requirements_Document.md` |
+| Formal Technical and Financial Proposal (Markdown) | `docs/TSL_Technical_and_Financial_Proposal_SFE-TSL-2026-001.md` |
+| Formal Technical and Financial Proposal (Client Word Document) | `docs/TSL_Technical_and_Financial_Proposal_SFE-TSL-2026-001.docx` |
+| Modern Web Platform and Accessibility Engineering Notes | `docs/research/modern-web-guidance-notes.md` |
+| Forensic Live Site, External Form, Vendor and Proposal Dossiers | `docs/research/tsl-live-site-audit.md`, `docs/research/preregistration-and-sfe-audit.md`, `docs/research/industry-and-vendor-research.md`, `docs/research/reference-proposals-analysis.md` |

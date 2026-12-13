@@ -13,8 +13,11 @@ import {
 import {
   Button,
   PageHero,
+  PublicFormGuard,
   Section,
+  submitPublicForm,
   Tabs,
+  usePublicFormGuard,
   useToast,
   type TabItem,
 } from '../../components/ui';
@@ -30,7 +33,6 @@ import {
 import { useCms } from '../../context/CmsContext';
 import type { InquiryType } from '../../lib/database.types';
 import { usePageSeo } from '../../lib/seo';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 
 type ContactTab = 'general' | 'academy' | 'rfp';
 type ContactFieldKey = 'fullName' | 'email' | 'organization' | 'message';
@@ -75,7 +77,6 @@ export function ContactPage() {
   const rfpScopeId = useId();
   const acadDeliveryId = useId();
   const acadDelegatesId = useId();
-  const honeypotId = useId();
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -83,7 +84,8 @@ export function ContactPage() {
   const [organization, setOrganization] = useState('');
   const [subject, setSubject] = useState(prefilledService ? `RFP: ${prefilledService}` : '');
   const [message, setMessage] = useState('');
-  const [honeypot, setHoneypot] = useState('');
+  const [guardError, setGuardError] = useState<string | null>(null);
+  const formGuard = usePublicFormGuard({ active: true });
 
   // Structured RFP fields
   const [industry, setIndustry] = useState<string>(VERIFIED_INDUSTRY_VERTICALS[0]);
@@ -222,20 +224,10 @@ export function ContactPage() {
     e.preventDefault();
     if (submitting) return;
     setSubmitError(null);
+    setGuardError(null);
 
     const refPrefix = activeTab === 'rfp' ? 'RFP' : activeTab === 'academy' ? 'ACD' : 'ENQ';
     const referenceCode = generateReferenceCode(refPrefix);
-
-    // Silent honeypot protection against automated form bots
-    if (honeypot.trim().length > 0) {
-      setConfirmation({
-        reference: referenceCode,
-        tab: activeTab,
-        email: email.trim(),
-        subject: subject.trim() || 'Enquiry Received',
-      });
-      return;
-    }
 
     const keys: ContactFieldKey[] = ['fullName', 'email', 'organization', 'message'];
     const nextErrors: ContactFieldErrors = {};
@@ -255,6 +247,13 @@ export function ContactPage() {
       window.requestAnimationFrame(() => {
         errorSummaryRef.current?.focus();
       });
+      return;
+    }
+
+    const captchaErr = formGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      setLiveStatus(captchaErr);
       return;
     }
 
@@ -287,8 +286,9 @@ export function ContactPage() {
     const submittedEmail = email.trim().toLowerCase();
 
     try {
-      if (isSupabaseConfigured) {
-        const { error: insertErr } = await supabase.from('inquiries').insert({
+      const result = await submitPublicForm(
+        activeTab === 'academy' ? 'academy_inquiry' : 'contact_inquiry',
+        {
           inquiry_type: inquiryType,
           full_name: fullName.trim(),
           email: submittedEmail,
@@ -297,17 +297,30 @@ export function ContactPage() {
           subject: resolvedSubject,
           message: `${structuredPrefix}${message.trim()}`,
           source_page: `/contact?tab=${activeTab}`,
-        });
+        },
+        formGuard.getGuardPayload()
+      );
 
-        if (insertErr) {
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void formGuard.resetChallenge(true);
+        } else {
           setSubmitError(
-            `Unable to record your submission right now. Please email ${
-              settings.primary_email || 'info@tslsustainability.com'
-            } directly.`
+            result.error ||
+              `Unable to record your submission right now. Please email ${
+                settings.primary_email || 'info@tslsustainability.com'
+              } directly.`
           );
-          setLiveStatus('Submission could not be recorded.');
-          return;
+          if (result.code !== 'rate_limited') {
+            void formGuard.resetChallenge(true);
+          }
+          window.requestAnimationFrame(() => {
+            errorSummaryRef.current?.focus();
+          });
         }
+        setLiveStatus('Submission could not be recorded.');
+        return;
       }
 
       setConfirmation({
@@ -325,6 +338,8 @@ export function ContactPage() {
       setMessage('');
       setFieldErrors({});
       setTouched({});
+      setGuardError(null);
+      void formGuard.resetChallenge(false);
     } finally {
       setSubmitting(false);
     }
@@ -450,19 +465,7 @@ export function ContactPage() {
         </div>
       ) : null}
 
-      {/* Honeypot Anti-Spam Field */}
-      <div className="visually-hidden" aria-hidden="true">
-        <label htmlFor={honeypotId}>Company Website</label>
-        <input
-          id={honeypotId}
-          name="company_website"
-          type="text"
-          tabIndex={-1}
-          autoComplete="off"
-          value={honeypot}
-          onChange={(e) => setHoneypot(e.target.value)}
-        />
-      </div>
+      {/* Anti-abuse honeypot & CAPTCHA verification handled via PublicFormGuard */}
 
       <div className="grid gap-4 sm:grid-cols-2">
         <div>
@@ -790,6 +793,8 @@ export function ContactPage() {
           </p>
         ) : null}
       </div>
+
+      <PublicFormGuard guard={formGuard} error={guardError} />
 
       <div className="flex items-center justify-end pt-2">
         <Button

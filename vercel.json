@@ -10,6 +10,10 @@
   },
   "rewrites": [
     {
+      "source": "/robots.txt",
+      "destination": "/api/robots"
+    },
+    {
       "source": "/llms.txt",
       "destination": "/api/llms?mode=summary"
     },
@@ -146,7 +150,7 @@
       ]
     },
     {
-      "source": "/(llms\\.txt|llms-full\\.txt|sitemap\\.xml|calendar\\.ics)",
+      "source": "/(robots\\.txt|llms\\.txt|llms-full\\.txt|sitemap\\.xml|calendar\\.ics)",
       "headers": [
         {
           "key": "Access-Control-Allow-Origin",

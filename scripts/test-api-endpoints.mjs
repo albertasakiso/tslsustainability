@@ -8,6 +8,7 @@
  * Usage: node scripts/test-api-endpoints.mjs
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -116,6 +117,7 @@ async function main() {
   const tmpDir = fs.mkdtempSync(path.join(cacheRoot, 'tsl-api-test-'));
 
   const endpoints = [
+    'robots',
     'sitemap',
     'llms',
     'mcp',
@@ -126,6 +128,8 @@ async function main() {
     'notifications',
     'admin-users',
     'consent',
+    'captcha',
+    'public-submit',
   ];
 
   const results = [];
@@ -141,6 +145,8 @@ async function main() {
     disposableUserId: null,
     consentId: null,
     a11yFeedbackId: null,
+    publicInquiryId: null,
+    rateLimitIpHash: null,
   };
 
   try {
@@ -179,6 +185,22 @@ async function main() {
       }
     }
 
+    // 0. Dynamic Robots.txt
+    await runCheck('GET /api/robots (dynamic admin-driven robots.txt)', async () => {
+      const r = await invokeHandler(handlers.robots, { method: 'GET' });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      assert(String(r.headers['content-type']).includes('text/plain'), 'Expected text/plain');
+      const txt = String(r.body ?? '');
+      assert(
+        txt.includes('Disallow: /admin/') &&
+          txt.includes('Disallow: /api/admin-*') &&
+          txt.includes('Sitemap:') &&
+          txt.includes('/llms.txt'),
+        'Missing required directives in dynamic robots.txt'
+      );
+      return `${txt.length} chars dynamic robots.txt`;
+    });
+
     // 1. Sitemap XML
     await runCheck('GET /api/sitemap', async () => {
       const r = await invokeHandler(handlers.sitemap, { method: 'GET' });
@@ -197,9 +219,15 @@ async function main() {
       assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
       assert(String(r.headers['content-type']).includes('text/markdown'), 'Expected text/markdown');
       const md = String(r.body ?? '');
-      assert(md.includes('# ') && md.includes('/api/mcp'), 'Missing heading or MCP link');
+      assert(
+        md.includes('# ') &&
+          md.includes('/api/mcp') &&
+          md.includes('## Leadership & Staff Directory') &&
+          md.includes('Dr. Ing. Shelter Lotsu'),
+        'Missing heading, MCP link, or dynamic Leadership & Staff Directory'
+      );
       summaryLen = md.length;
-      return `${summaryLen} chars Markdown`;
+      return `${summaryLen} chars Markdown (incl. Staff Directory)`;
     });
 
     await runCheck('GET /api/llms?mode=full', async () => {
@@ -216,7 +244,7 @@ async function main() {
       const r = await invokeHandler(handlers.mcp, { method: 'GET', query: { manifest: 'mcp' } });
       assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
       assert(r.body?.transport === 'streamable-http', 'Missing streamable-http transport');
-      assert(Array.isArray(r.body?.tools) && r.body.tools.length === 8, 'Expected 8 MCP tools');
+      assert(Array.isArray(r.body?.tools) && r.body.tools.length === 9, 'Expected 9 MCP tools');
       return `${r.body.tools.length} tools declared`;
     });
 
@@ -250,8 +278,25 @@ async function main() {
       });
       assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
       const tools = r.body?.result?.tools;
-      assert(Array.isArray(tools) && tools.length === 8, 'Expected 8 tools in tools/list');
+      assert(Array.isArray(tools) && tools.length === 9, 'Expected 9 tools in tools/list');
       return tools.map((t) => t.name).join(', ');
+    });
+
+    await runCheck('POST /api/mcp (tools/call: list_leadership_and_staff)', async () => {
+      const r = await invokeHandler(handlers.mcp, {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 22,
+          method: 'tools/call',
+          params: { name: 'list_leadership_and_staff', arguments: {} },
+        },
+      });
+      assert(r.statusCode === 200 && r.body?.result?.isError === false, 'list_leadership_and_staff failed');
+      const sc = r.body.result.structuredContent;
+      assert(sc?.count >= 4, `Expected >=4 leadership/staff profiles, got ${sc?.count}`);
+      assert(!JSON.stringify(sc).includes('admin@tslsustainability.com'), 'Must not leak private admin auth email');
+      return `${sc.count} public leadership/staff profiles`;
     });
 
     await runCheck('POST /api/mcp (tools/call: list_services)', async () => {
@@ -424,17 +469,172 @@ async function main() {
       return 'fallback -> brand/tsl-og-default.webp';
     });
 
-    await runCheck('Supabase Storage public WebP assets respond HTTP 200 image/webp', async () => {
+    await runCheck('GET /api/render?path=/about (Person JSON-LD & Leadership Directory)', async () => {
+      const r = await invokeHandler(handlers.render, {
+        method: 'GET',
+        query: { path: '/about' },
+        headers: { 'user-agent': 'LinkedInBot/1.0', accept: 'text/html' },
+      });
+      assert(r.statusCode === 200, `Expected 200, got ${r.statusCode}`);
+      const html = String(r.body ?? '');
+      assert(html.includes('"@type":"Person"') && html.includes('Dr. Ing. Shelter Lotsu'), 'Missing Person JSON-LD on /about');
+      return 'Person JSON-LD + Leadership Directory verified';
+    });
+
+    await runCheck('Supabase Storage public WebP assets (brand + 6 editorial Accra ESG) respond HTTP 200 image/webp', async () => {
       const urls = [
         `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-og-default.webp`,
         `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-logo.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/services/scope-1-2-ghg-industrial.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/services/issa-5000-assurance-boardroom.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/services/green-finance-accra.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/services/supply-chain-esg-assessment.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/events/ifrs-virtual-executive-clinic.webp`,
+        `${supabaseUrl}/storage/v1/object/public/tsl-media/news/icag-ifrs-roadmap-briefing.webp`,
       ];
       for (const u of urls) {
         const resp = await fetch(u, { method: 'HEAD' });
         const ct = resp.headers.get('content-type') || '';
         assert(resp.status === 200 && ct.toLowerCase().includes('image/webp'), `Expected 200 image/webp for ${u}, got ${resp.status} (${ct})`);
       }
-      return 'tsl-og-default.webp & tsl-logo.webp verified (HTTP 200 image/webp)';
+      return `${urls.length}/${urls.length} WebP assets verified (HTTP 200 image/webp)`;
+    });
+
+    // 5c. Public Form Anti-Abuse Pipeline (/api/captcha & /api/public-submit)
+    const qaIp = '198.51.100.77';
+    let issuedChallengeId = '';
+    await runCheck('GET /api/captcha (issues cryptographic SVG arithmetic challenge)', async () => {
+      const r = await invokeHandler(handlers.captcha, {
+        method: 'GET',
+        headers: { 'x-forwarded-for': qaIp },
+      });
+      assert(r.statusCode === 200 && r.body?.ok === true, `Captcha endpoint failed: ${JSON.stringify(r.body)}`);
+      assert(r.body.mode === 'svg_math' || r.body.mode === 'turnstile', `Unexpected mode: ${r.body.mode}`);
+      if (r.body.mode === 'svg_math') {
+        assert(Boolean(r.body.challenge_id) && String(r.body.svg_data_uri).startsWith('data:image/svg+xml;base64,'), 'Invalid SVG challenge payload');
+        issuedChallengeId = r.body.challenge_id;
+      }
+      return `mode=${r.body.mode}, min_fill_ms=${r.body.min_fill_ms}`;
+    });
+
+    await runCheck('POST /api/public-submit (honeypot populated -> 400 honeypot_triggered)', async () => {
+      const r = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'Spam Bot',
+          email: 'bot@example.com',
+          message: 'Automated spam test',
+          honeypot: 'https://spam.example',
+          started_at: Date.now() - 10_000,
+        },
+      });
+      assert(r.statusCode === 400 && r.body?.code === 'honeypot_triggered', `Expected honeypot_triggered, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+      return 'honeypot_triggered enforced';
+    });
+
+    await runCheck('POST /api/public-submit (timing too fast -> 400 timing_too_fast)', async () => {
+      const r = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'Fast Bot',
+          email: 'fast@example.com',
+          message: 'Too fast submission',
+          honeypot: '',
+          started_at: Date.now(),
+        },
+      });
+      assert(r.statusCode === 400 && r.body?.code === 'timing_too_fast', `Expected timing_too_fast, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+      return 'timing_too_fast enforced';
+    });
+
+    await runCheck('POST /api/public-submit (wrong CAPTCHA answer -> 400 captcha_failed)', async () => {
+      const r = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'Wrong Captcha',
+          email: 'wrong@example.com',
+          message: 'Testing wrong captcha answer',
+          honeypot: '',
+          started_at: Date.now() - 10_000,
+          challenge_id: issuedChallengeId || 'invalid-token',
+          challenge_answer: '9999',
+        },
+      });
+      assert(r.statusCode === 400 && r.body?.code === 'captcha_failed', `Expected captcha_failed, got ${r.statusCode}: ${JSON.stringify(r.body)}`);
+      return 'captcha_failed enforced';
+    });
+
+    const hmacSecret = process.env.ANTI_ABUSE_HMAC_SECRET || secretKey;
+    const hmac = (scope, val) =>
+      crypto.createHmac('sha256', hmacSecret).update(`${scope}:${val}`).digest('hex');
+    cleanupIds.rateLimitIpHash = hmac('ip', qaIp);
+
+    async function mintQaChallenge(answerStr = '42') {
+      const token = `qa-${crypto.randomBytes(12).toString('base64url')}`;
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { error } = await adminClient.from('captcha_challenges').insert({
+        token_hash: hmac('captcha_token', token),
+        answer_hash: hmac('captcha_answer', answerStr),
+        ip_hash: cleanupIds.rateLimitIpHash,
+        expires_at: new Date(Date.now() + 300_000).toISOString(),
+      });
+      assert(!error, `Failed seeding QA challenge: ${error?.message}`);
+      return { token, answer: answerStr };
+    }
+
+    await runCheck('POST /api/public-submit (valid single-use CAPTCHA -> 201 & replay blocked -> 400)', async () => {
+      const ch = await mintQaChallenge('42');
+      const r1 = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'QA Verified Submitter',
+          email: 'qa-contact@tslsustainability.com',
+          subject: 'QA Anti-Abuse Test',
+          message: 'Automated verification of hardened public submission endpoint.',
+          guard: {
+            honeypot: '',
+            started_at: Date.now() - 10_000,
+            captcha_mode: 'svg_math',
+            challenge_id: ch.token,
+            challenge_answer: ch.answer,
+          },
+        },
+      });
+      assert(
+        r1.statusCode === 201 && r1.body?.ok === true && r1.body?.automated_external_email_sent === false,
+        `Valid submit failed: ${r1.statusCode} ${JSON.stringify(r1.body)}`
+      );
+      cleanupIds.publicInquiryId = r1.body.id;
+
+      const r2 = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          form_type: 'contact_inquiry',
+          full_name: 'Replay Attacker',
+          email: 'replay@example.com',
+          message: 'Attempting single-use challenge replay.',
+          guard: {
+            honeypot: '',
+            started_at: Date.now() - 10_000,
+            captcha_mode: 'svg_math',
+            challenge_id: ch.token,
+            challenge_answer: ch.answer,
+          },
+        },
+      });
+      assert(r2.statusCode === 400 && r2.body?.code === 'captcha_failed', `Replay should be blocked, got ${r2.statusCode}: ${JSON.stringify(r2.body)}`);
+      return `id=${String(r1.body.id).slice(0, 8)}..., automated_external_email_sent=false, replay blocked`;
     });
 
     // 6. RFC 5545 Calendar Feed & Single Event Download
@@ -826,6 +1026,106 @@ async function main() {
         }
         return `toggled ${testPerm} & restored ${origPerms.length} original viewer permissions`;
       });
+
+      // 8h. Outbound Email Anti-Abuse Status, Master Kill Switch & Per-Event Payments
+      await runCheck('POST /api/notifications (get_anti_abuse_status with admin JWT)', async () => {
+        const r = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'get_anti_abuse_status' },
+        });
+        assert(r.statusCode === 200 && r.body?.ok === true, `get_anti_abuse_status failed: ${JSON.stringify(r.body)}`);
+        assert(r.body.settings?.id === 1 && (r.body.captcha_mode === 'svg_math' || r.body.captcha_mode === 'turnstile'), 'Invalid anti-abuse status payload');
+        return `mode=${r.body.captcha_mode}, outbound=${r.body.settings.outbound_email_enabled}, today=${r.body.today_outbound_email_count}/${r.body.daily_outbound_email_cap}`;
+      });
+
+      await runCheck('POST /api/notifications (Master Kill Switch blocks outbound calendar invite -> 403 & restores)', async () => {
+        try {
+          const rOff = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_anti_abuse_settings', outbound_email_enabled: false },
+          });
+          assert(rOff.statusCode === 200 && rOff.body?.settings?.outbound_email_enabled === false, 'Failed pausing outbound email');
+
+          const rBlocked = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'send_calendar_invite',
+              event_slug: 'ifrs-s1-s2-preparers-workshop-dec-2026',
+              recipient_email: 'qa-blocked@example.com',
+              recipient_name: 'QA Blocked',
+            },
+          });
+          assert(
+            rBlocked.statusCode === 403 && rBlocked.body?.code === 'master_switch_blocked',
+            `Expected 403 master_switch_blocked, got ${rBlocked.statusCode}: ${JSON.stringify(rBlocked.body)}`
+          );
+          return 'master_switch_blocked enforced (HTTP 403) & restored';
+        } finally {
+          await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_anti_abuse_settings', outbound_email_enabled: true },
+          });
+        }
+      });
+
+      await runCheck('POST /api/payments (per-event online_payment_enabled=false blocks paystack & unverified email reply)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data: ev } = await adminClient
+          .from('events')
+          .select('id, online_payment_enabled, require_payment')
+          .eq('slug', 'ifrs-s1-s2-preparers-workshop-dec-2026')
+          .single();
+        assert(ev?.id, 'Expected flagship event');
+
+        let testRegId = null;
+        try {
+          await adminClient.from('events').update({ online_payment_enabled: false }).eq('id', ev.id);
+          const { data: regReceipt, error: regErr } = await adminClient.rpc('create_event_registration', {
+            p_event_id: ev.id,
+            p_booking_type: 'individual',
+            p_primary_contact_name: 'QA Invoice Delegate',
+            p_primary_contact_email: 'qa-invoice@example.com',
+            p_primary_contact_phone: '+233240000099',
+          });
+          assert(!regErr && regReceipt?.registration_id, `RPC failed: ${regErr?.message}`);
+          testRegId = regReceipt.registration_id;
+          assert(regReceipt.payment_provider === 'bank_transfer', `Expected bank_transfer, got ${regReceipt.payment_provider}`);
+
+          const rUnverified = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            body: { action: 'send_confirmation', registration_id: testRegId, channels: ['email'] },
+          });
+          assert(
+            rUnverified.statusCode === 200 && rUnverified.body?.deliveries?.email?.code === 'unverified_reply_blocked',
+            `Expected unverified_reply_blocked, got ${JSON.stringify(rUnverified.body)}`
+          );
+
+          const rPay = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            body: { action: 'initiate', registration_id: testRegId, provider_key: 'paystack' },
+          });
+          assert(
+            rPay.statusCode === 400 && rPay.body?.code === 'online_payment_disabled',
+            `Expected 400 online_payment_disabled, got ${rPay.statusCode}: ${JSON.stringify(rPay.body)}`
+          );
+          return 'online_payment_disabled (400) + unverified_reply_blocked verified';
+        } finally {
+          if (testRegId) {
+            try { await adminClient.from('event_registrations').delete().eq('id', testRegId); } catch {}
+            try { await adminClient.from('contacts').delete().eq('email', 'qa-invoice@example.com'); } catch {}
+          }
+          await adminClient
+            .from('events')
+            .update({ online_payment_enabled: ev.online_payment_enabled, require_payment: ev.require_payment })
+            .eq('id', ev.id);
+        }
+      });
     }
 
     // 9. Act 843 Cookie Consent & Accessibility Feedback Endpoint
@@ -854,15 +1154,22 @@ async function main() {
       return `id=${String(r.body.id).slice(0, 8)}..., policy=${r.body.policy_version}`;
     });
 
-    await runCheck('POST /api/consent (accessibility_feedback -> 201)', async () => {
+    await runCheck('POST /api/consent (accessibility_feedback with valid CAPTCHA -> 201)', async () => {
+      const ch = await mintQaChallenge('17');
       const r = await invokeHandler(handlers.consent, {
         method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
         body: {
           type: 'accessibility_feedback',
           page_url: 'https://tslsustainability.com/events',
           message: 'Automated QA check for accessibility feedback recording.',
           contact: 'qa@tslsustainability.com',
           assistive_tech: 'Keyboard navigation',
+          honeypot: '',
+          started_at: Date.now() - 10_000,
+          captcha_mode: 'svg_math',
+          challenge_id: ch.token,
+          challenge_answer: ch.answer,
         },
       });
       assert(r.statusCode === 201 && r.body?.ok === true && r.body?.id, `A11y feedback failed: ${JSON.stringify(r.body)}`);
@@ -895,6 +1202,22 @@ async function main() {
       if (cleanupIds.a11yFeedbackId) {
         try {
           await adminClient.from('accessibility_feedback').delete().eq('id', cleanupIds.a11yFeedbackId);
+        } catch {}
+      }
+      if (cleanupIds.publicInquiryId) {
+        try {
+          await adminClient.from('inquiries').delete().eq('id', cleanupIds.publicInquiryId);
+        } catch {}
+        try {
+          await adminClient.from('contacts').delete().eq('email', 'qa-contact@tslsustainability.com');
+        } catch {}
+      }
+      if (cleanupIds.rateLimitIpHash) {
+        try {
+          await adminClient.from('form_rate_limits').delete().eq('ip_hash', cleanupIds.rateLimitIpHash);
+        } catch {}
+        try {
+          await adminClient.from('captcha_challenges').delete().eq('ip_hash', cleanupIds.rateLimitIpHash);
         } catch {}
       }
     }

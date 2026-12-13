@@ -7,6 +7,12 @@
 
 # Public AI / Agent Discovery & Sitemap Endpoints
 [[redirects]]
+  from = "/robots.txt"
+  to = "/api/robots"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/llms.txt"
   to = "/api/llms?mode=summary"
   status = 200
@@ -88,6 +94,13 @@
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
     Access-Control-Allow-Headers = "Content-Type, Accept"
+    Cache-Control = "public, max-age=300, stale-while-revalidate=600"
+
+[[headers]]
+  for = "/robots.txt"
+  [headers.values]
+    Access-Control-Allow-Origin = "*"
+    Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]

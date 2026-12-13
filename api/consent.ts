@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import { extractGuardPayload, verifyPublicFormGuard } from './_lib/antiAbuse';
 import {
   applyCors,
   checkRateLimit,
@@ -72,6 +73,26 @@ export default async function handler(
 
   try {
     if (parsed.data.type === 'accessibility_feedback') {
+      const rawBody =
+        typeof req.body === 'string'
+          ? (JSON.parse(req.body || '{}') as Record<string, unknown>)
+          : ((req.body ?? {}) as Record<string, unknown>);
+      const guard = await verifyPublicFormGuard(
+        req,
+        extractGuardPayload('accessibility_feedback', rawBody)
+      );
+      if (!guard.ok) {
+        if (guard.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(guard.retryAfterSeconds));
+        }
+        sendJson(res, guard.status, {
+          ok: false,
+          code: guard.code,
+          error: guard.error,
+        });
+        return;
+      }
+
       const { data, error } = await untyped
         .from('accessibility_feedback')
         .insert({

@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { loadPublicStaffDirectory } from './_lib/staffDirectory';
 import {
   applyCors,
   asStringArray,
@@ -26,6 +27,19 @@ function formatDateRange(start: string, end: string): string {
   return `${sText} – ${e.toLocaleDateString('en-GB', opts)}`;
 }
 
+function describeEventPaymentMode(ev: {
+  require_payment?: boolean;
+  online_payment_enabled?: boolean;
+  allowed_payment_providers?: string[] | null;
+}): string {
+  if (ev.require_payment === false) return 'Complimentary / Free Registration (No Payment Required)';
+  if (ev.online_payment_enabled === false) return 'Corporate Invoice / Bank Transfer Only';
+  if (Array.isArray(ev.allowed_payment_providers) && ev.allowed_payment_providers.length > 0) {
+    return `Online Payment & Invoice (${ev.allowed_payment_providers.join(', ')})`;
+  }
+  return 'Online Payment (Paystack / Card / Mobile Money) & Corporate Invoice';
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -43,36 +57,50 @@ export default async function handler(
   try {
     const supabase = getAdminSupabase();
 
-    const [settingsRes, servicesRes, programsRes, eventsRes, newsRes, careersRes] =
-      await Promise.all([
-        supabase.from('site_settings').select('*').limit(1).maybeSingle(),
-        supabase
-          .from('services')
-          .select('*')
-          .eq('is_published', true)
-          .order('sort_order', { ascending: true }),
-        supabase
-          .from('academy_programs')
-          .select('*')
-          .eq('is_published', true)
-          .order('sort_order', { ascending: true }),
-        supabase
-          .from('events')
-          .select('*')
-          .in('status', ['registration_open', 'published', 'sold_out', 'completed'])
-          .order('start_date', { ascending: true }),
-        supabase
-          .from('news_articles')
-          .select('*')
-          .eq('is_published', true)
-          .order('published_at', { ascending: false })
-          .limit(mode === 'full' ? 25 : 8),
-        supabase
-          .from('career_openings')
-          .select('*')
-          .eq('is_published', true)
-          .order('created_at', { ascending: false }),
-      ]);
+    const [
+      settingsRes,
+      staffDirectory,
+      servicesRes,
+      programsRes,
+      eventsRes,
+      newsRes,
+      galleryRes,
+      careersRes,
+    ] = await Promise.all([
+      supabase.from('site_settings').select('*').limit(1).maybeSingle(),
+      loadPublicStaffDirectory(supabase),
+      supabase
+        .from('services')
+        .select('*')
+        .eq('is_published', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('academy_programs')
+        .select('*')
+        .eq('is_published', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('events')
+        .select('*')
+        .in('status', ['registration_open', 'published', 'sold_out', 'completed'])
+        .order('start_date', { ascending: true }),
+      supabase
+        .from('news_articles')
+        .select('*')
+        .eq('is_published', true)
+        .order('published_at', { ascending: false })
+        .limit(mode === 'full' ? 25 : 8),
+      supabase
+        .from('gallery_albums')
+        .select('slug, title, description, location, event_date')
+        .eq('is_published', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('career_openings')
+        .select('*')
+        .eq('is_published', true)
+        .order('created_at', { ascending: false }),
+    ]);
 
     const settings = settingsRes.data;
     const orgName = settings?.org_name || 'TSL Sustainability';
@@ -97,6 +125,7 @@ export default async function handler(
 
     lines.push('## AI Agent & Machine-Readable Endpoints');
     lines.push('');
+    lines.push(`- [Robots & Crawler Policy](${siteUrl}/robots.txt): Dynamic admin-configured crawler rules`);
     lines.push(`- [LLMs Summary](${siteUrl}/llms.txt): Concise machine-readable index`);
     lines.push(`- [LLMs Full Reference](${siteUrl}/llms-full.txt): Complete structured Markdown catalog`);
     lines.push(`- [MCP Manifest](${siteUrl}/.well-known/mcp.json): Public Model Context Protocol discovery`);
@@ -104,8 +133,27 @@ export default async function handler(
     lines.push(`- [MCP Server Endpoint](${siteUrl}/api/mcp): Streamable HTTP JSON-RPC 2.0 MCP server`);
     lines.push(`- [UCP Discovery](${siteUrl}/.well-known/ucp.json): Universal Commerce Protocol manifest`);
     lines.push(`- [UCP Live Catalog](${siteUrl}/api/ucp/catalog): Live JSON catalog of workshops, academy courses, services & checkout providers`);
-    lines.push(`- [XML Sitemap](${siteUrl}/sitemap.xml): Canonical page index`);
+    lines.push(`- [XML Sitemap](${siteUrl}/sitemap.xml): Canonical dynamic page index`);
+    lines.push(`- [Live Event Calendar (.ics)](${siteUrl}/calendar.ics): RFC 5545 subscribable workshop schedule`);
     lines.push(`- Markdown Negotiation: Send \`Accept: text/markdown\` to any public URL on \`${siteUrl}\` for live Markdown rendering.`);
+    lines.push('');
+
+    // Leadership & Staff Directory
+    lines.push('## Leadership & Staff Directory');
+    lines.push('');
+    if (staffDirectory.length === 0) {
+      lines.push(`- View leadership and team profiles at ${siteUrl}/about`);
+    } else {
+      for (const member of staffDirectory) {
+        const dept = member.department ? ` (${member.department})` : '';
+        const contact = member.public_email ? ` · Contact: ${member.public_email}` : '';
+        lines.push(`- **${member.name}** — ${member.role}${dept}${contact}`);
+        if (member.bio) {
+          lines.push(`  - Profile: ${mode === 'full' ? member.bio : member.bio.slice(0, 260)}`);
+        }
+      }
+    }
+    lines.push(`- Full institutional background & partners: ${siteUrl}/about`);
     lines.push('');
 
     // Services
@@ -164,7 +212,7 @@ export default async function handler(
     }
     lines.push('');
 
-    // Events & Pricing Tiers
+    // Events & Pricing Tiers (including per-event payment configuration)
     const events = eventsRes.data ?? [];
     lines.push('## Upcoming Workshops, Cohorts & Events');
     lines.push('');
@@ -173,13 +221,17 @@ export default async function handler(
     } else {
       for (const ev of events) {
         const url = `${siteUrl}/events/${ev.slug}`;
-        const regular = formatMoney(ev.regular_price, ev.currency);
+        const paymentMode = describeEventPaymentMode(ev);
+        const regular =
+          ev.require_payment === false
+            ? 'Complimentary (Free)'
+            : formatMoney(ev.regular_price, ev.currency);
         const earlyBird =
-          ev.early_bird_price != null
+          ev.require_payment !== false && ev.early_bird_price != null
             ? ` | Early-Bird/Seasonal: ${formatMoney(ev.early_bird_price, ev.currency)}${ev.early_bird_deadline ? ` (by ${new Date(ev.early_bird_deadline).toLocaleDateString('en-GB', { timeZone: 'Africa/Accra' })})` : ''}`
             : '';
         const groupTier =
-          ev.group_discount_percent > 0
+          ev.require_payment !== false && ev.group_discount_percent > 0
             ? ` | Group Discount: ${ev.group_discount_percent}% off for ${ev.group_discount_min_qty}+ delegates`
             : '';
         const seats =
@@ -191,6 +243,7 @@ export default async function handler(
           `- [${ev.title}](${url}) [${ev.status}] — ${formatDateRange(ev.start_date, ev.end_date)} · ${ev.location_name || ev.delivery_mode}`
         );
         lines.push(`  - Pricing: Regular ${regular}${earlyBird}${groupTier}${seats}`);
+        lines.push(`  - Payment Mode: ${paymentMode}`);
         if (ev.summary) lines.push(`  - Summary: ${ev.summary}`);
 
         if (mode === 'full') {
@@ -198,6 +251,9 @@ export default async function handler(
           if (ev.location_address) lines.push(`  - Venue Address: ${ev.location_address}`);
           if (ev.registration_deadline) {
             lines.push(`  - Registration Deadline: ${ev.registration_deadline}`);
+          }
+          if (ev.payment_instructions) {
+            lines.push(`  - Payment Instructions: ${ev.payment_instructions}`);
           }
           const inclusions = asStringArray(ev.inclusions);
           if (inclusions.length > 0) {
@@ -224,6 +280,21 @@ export default async function handler(
         if (mode === 'full' && art.body) {
           lines.push(`  - Excerpt/Content: ${art.body.slice(0, 1200)}${art.body.length > 1200 ? '…' : ''}`);
         }
+      }
+      lines.push('');
+    }
+
+    // Gallery Albums
+    const albums = galleryRes.data ?? [];
+    if (albums.length > 0) {
+      lines.push('## Summit & Workshop Photo Galleries');
+      lines.push('');
+      for (const album of albums) {
+        const url = `${siteUrl}/gallery/${album.slug}`;
+        const meta = [album.location, album.event_date].filter(Boolean).join(' · ');
+        lines.push(
+          `- [${album.title}](${url})${meta ? ` (${meta})` : ''}: ${album.description || 'Event photo album.'}`
+        );
       }
       lines.push('');
     }

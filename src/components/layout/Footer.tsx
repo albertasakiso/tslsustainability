@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -10,12 +10,18 @@ import {
   PlayCircle,
   Share2,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { useCms } from '../../context/CmsContext';
 import { openCookiePreferences } from '../../lib/consent';
+import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { normalizePhoneHref } from '../../lib/format';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import {
+  PublicFormGuard,
+  submitPublicForm,
+  usePublicFormGuard,
+} from '../ui';
 
 interface SocialLinkEntry {
   key: string;
@@ -51,10 +57,22 @@ export function Footer() {
   const { settings, footerColumns } = useCms();
   const emailInputId = useId();
   const feedbackId = useId();
+  const verifyHeadingId = useId();
+  const verifyDialogRef = useRef<HTMLDialogElement>(null);
+  const verifyInputRef = useRef<HTMLInputElement>(null);
+
   const [nlEmail, setNlEmail] = useState('');
+  const [nlVerifyOpen, setNlVerifyOpen] = useState(false);
+  const [nlGuardError, setNlGuardError] = useState<string | null>(null);
   const [nlSubmitting, setNlSubmitting] = useState(false);
   const [nlState, setNlState] = useState<'idle' | 'success' | 'error'>('idle');
   const [nlFeedback, setNlFeedback] = useState('');
+
+  const nlGuard = usePublicFormGuard({ active: nlVerifyOpen });
+  useModalDialog(verifyDialogRef, nlVerifyOpen, () => setNlVerifyOpen(false), {
+    lightDismiss: !nlSubmitting,
+    preventClose: nlSubmitting,
+  });
 
   const socials = extractSocialLinks(settings.social_links);
   const currentYear = new Date().getFullYear();
@@ -76,7 +94,7 @@ export function Footer() {
       ? String((settings.social_links as Record<string, unknown>).academy_contact_email)
       : 'u.abiba@tslsustainability.com';
 
-  async function handleNewsletterSubmit(e: React.FormEvent) {
+  function handleNewsletterSubmit(e: React.FormEvent) {
     e.preventDefault();
     const cleaned = nlEmail.trim().toLowerCase();
     if (!cleaned || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleaned)) {
@@ -84,24 +102,62 @@ export function Footer() {
       setNlFeedback('Enter a valid work email address.');
       return;
     }
+    setNlState('idle');
+    setNlFeedback('');
+    setNlGuardError(null);
+    setNlVerifyOpen(true);
+    window.setTimeout(() => verifyInputRef.current?.focus(), 120);
+  }
+
+  async function handleConfirmNewsletter(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = nlEmail.trim().toLowerCase();
+    if (!cleaned || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleaned)) {
+      setNlVerifyOpen(false);
+      setNlState('error');
+      setNlFeedback('Enter a valid work email address.');
+      return;
+    }
+
+    const captchaErr = nlGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setNlGuardError(captchaErr);
+      verifyInputRef.current?.focus();
+      return;
+    }
 
     setNlSubmitting(true);
-    setNlState('idle');
+    setNlGuardError(null);
     try {
-      if (isSupabaseConfigured) {
-        const { error } = await supabase.rpc('subscribe_newsletter', {
-          p_email: cleaned,
-          p_full_name: '',
-        });
-        if (error) {
-          setNlState('error');
-          setNlFeedback('Unable to subscribe right now. Please try again shortly.');
-          return;
+      const result = await submitPublicForm(
+        'newsletter_subscribe',
+        {
+          email: cleaned,
+          full_name: null,
+        },
+        nlGuard.getGuardPayload()
+      );
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setNlGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void nlGuard.resetChallenge(true);
+        } else {
+          setNlGuardError(
+            result.error || 'Unable to subscribe right now. Please try again shortly.'
+          );
+          if (result.code !== 'rate_limited') {
+            void nlGuard.resetChallenge(true);
+          }
         }
+        return;
       }
+
+      setNlVerifyOpen(false);
       setNlState('success');
       setNlFeedback('Subscribed to TSL Sustainability technical briefings and cohort notices.');
       setNlEmail('');
+      setNlGuardError(null);
+      void nlGuard.resetChallenge(false);
     } finally {
       setNlSubmitting(false);
     }
@@ -397,6 +453,70 @@ export function Footer() {
           </nav>
         </div>
       </div>
+
+      {/* Native <dialog> Security Verification for Footer Newsletter */}
+      <dialog
+        ref={verifyDialogRef}
+        aria-labelledby={verifyHeadingId}
+        className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-0 text-slate-900 shadow-2xl"
+        {...getClosedByProps(nlSubmitting ? 'none' : 'any')}
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-[#024526] px-5 py-4 text-white">
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold tracking-wider text-emerald-200 uppercase">
+              Technical Briefings
+            </p>
+            <h2 id={verifyHeadingId} className="mt-0.5 text-base font-bold text-white">
+              Verify Subscription
+            </h2>
+          </div>
+          <button
+            type="button"
+            disabled={nlSubmitting}
+            onClick={() => setNlVerifyOpen(false)}
+            aria-label="Close subscription verification dialog"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-emerald-100 transition-colors hover:bg-white/15 hover:text-white"
+          >
+            <X className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleConfirmNewsletter(e)} noValidate className="space-y-4 p-5">
+          <p className="text-xs leading-relaxed text-slate-600">
+            Confirming briefings subscription for{' '}
+            <strong className="font-semibold text-slate-900 break-all">{nlEmail.trim().toLowerCase()}</strong>.
+          </p>
+
+          <PublicFormGuard
+            guard={nlGuard}
+            compact
+            error={nlGuardError}
+            inputRef={verifyInputRef}
+          />
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 pt-3">
+            <button
+              type="button"
+              disabled={nlSubmitting}
+              onClick={() => setNlVerifyOpen(false)}
+              className="min-h-11 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={nlSubmitting}
+              aria-busy={nlSubmitting}
+              className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-[#0C6460] px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#024526] disabled:opacity-60"
+            >
+              {nlSubmitting ? (
+                <Loader2 className="h-4 w-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+              ) : null}
+              {nlSubmitting ? 'Subscribing…' : 'Confirm Subscription'}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </footer>
   );
 }

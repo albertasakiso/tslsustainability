@@ -136,7 +136,9 @@ async function handleInitiate(
 
   let regQuery = supabase
     .from('event_registrations')
-    .select('*, events(id, slug, title, currency)')
+    .select(
+      '*, events(id, slug, title, currency, require_payment, online_payment_enabled, allowed_payment_providers, payment_instructions)'
+    )
     .limit(1);
 
   regQuery = payload.registration_id
@@ -149,12 +151,37 @@ async function handleInitiate(
     return;
   }
 
+  const eventRow = Array.isArray(reg.events) ? reg.events[0] : reg.events;
+  const requirePayment = eventRow?.require_payment !== false;
+  const onlinePaymentEnabled = eventRow?.online_payment_enabled !== false;
+  const allowedProviders = Array.isArray(eventRow?.allowed_payment_providers)
+    ? eventRow.allowed_payment_providers.filter(
+        (p: unknown): p is string => typeof p === 'string' && p.trim().length > 0
+      )
+    : [];
+  const paymentInstructions = eventRow?.payment_instructions ?? null;
+
+  if (!requirePayment) {
+    sendJson(res, 200, {
+      ok: true,
+      payment_required: false,
+      already_settled: true,
+      payment_status: 'waived',
+      payment_provider: 'free_registration',
+      registration_code: reg.registration_code,
+      payment_instructions: paymentInstructions,
+      message: 'This event does not require payment. Your registration is confirmed.',
+    });
+    return;
+  }
+
   if (reg.payment_status === 'paid' || reg.payment_status === 'waived') {
     sendJson(res, 200, {
       ok: true,
       already_settled: true,
       payment_status: reg.payment_status,
       registration_code: reg.registration_code,
+      payment_instructions: paymentInstructions,
     });
     return;
   }
@@ -162,23 +189,56 @@ async function handleInitiate(
   const amount = Number(reg.total_amount ?? 0);
   const currency = (reg.currency || 'GHS').toUpperCase();
 
-  // Select requested active provider or default active provider
+  // Enforce per-event online_payment_enabled and allowed_payment_providers
+  let requestedProviderKey: PaymentProviderKey | undefined = payload.provider_key;
+
+  if (!onlinePaymentEnabled) {
+    if (requestedProviderKey && requestedProviderKey !== 'bank_transfer') {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'online_payment_disabled',
+        error:
+          'Online payment gateways are disabled for this event. Please use Bank Transfer / Corporate Invoice.',
+      });
+      return;
+    }
+    requestedProviderKey = 'bank_transfer';
+  }
+
+  if (allowedProviders.length > 0) {
+    if (requestedProviderKey && !allowedProviders.includes(requestedProviderKey)) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'provider_not_allowed',
+        error: `Payment provider "${requestedProviderKey}" is not enabled for this event.`,
+        allowed_payment_providers: allowedProviders,
+      });
+      return;
+    }
+  }
+
+  // Select requested active provider or default active provider (respecting allowed_payment_providers)
   let provQuery = supabase
     .from('payment_providers')
     .select('*')
     .eq('is_active', true);
 
-  provQuery = payload.provider_key
-    ? provQuery.eq('provider_key', payload.provider_key)
-    : provQuery.order('is_default', { ascending: false }).limit(1);
+  if (requestedProviderKey) {
+    provQuery = provQuery.eq('provider_key', requestedProviderKey);
+  } else {
+    if (allowedProviders.length > 0) {
+      provQuery = provQuery.in('provider_key', allowedProviders);
+    }
+    provQuery = provQuery.order('is_default', { ascending: false }).limit(1);
+  }
 
   const { data: provider, error: provErr } = await provQuery.maybeSingle();
   if (provErr || !provider) {
     sendJson(res, 400, {
       ok: false,
-      error: payload.provider_key
-        ? `Payment provider "${payload.provider_key}" is not active.`
-        : 'No active payment provider is configured.',
+      error: requestedProviderKey
+        ? `Payment provider "${requestedProviderKey}" is not active.`
+        : 'No active payment provider is configured for this event.',
     });
     return;
   }
@@ -239,6 +299,7 @@ async function handleInitiate(
       amount,
       currency,
       bank_details: provider.public_config,
+      payment_instructions: paymentInstructions,
       message:
         'Corporate invoice generated. Quote your invoice number when completing bank transfer or cheque settlement.',
     });

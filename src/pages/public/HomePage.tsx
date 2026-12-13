@@ -24,15 +24,17 @@ import {
   EmptyState,
   IconBadge,
   MediaFrame,
+  PublicFormGuard,
   Section,
   SectionHeader,
   ServiceIcon,
+  submitPublicForm,
+  usePublicFormGuard,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
 import { asRecordArray, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 
 const FALLBACK_HERO_FACTS = [
   { label: 'Accreditation', value: 'ISSB Training Partner' },
@@ -81,12 +83,17 @@ export function HomePage() {
   const nameId = useId();
   const orgId = useId();
   const emailInputRef = useRef<HTMLInputElement>(null);
+  const nlGuardInputRef = useRef<HTMLInputElement>(null);
   const [nlName, setNlName] = useState('');
   const [nlEmail, setNlEmail] = useState('');
   const [nlOrg, setNlOrg] = useState('');
+  const [nlGuardOpen, setNlGuardOpen] = useState(false);
+  const [nlGuardError, setNlGuardError] = useState<string | null>(null);
   const [nlSubmitting, setNlSubmitting] = useState(false);
   const [nlStatus, setNlStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [nlMessage, setNlMessage] = useState('');
+
+  const nlGuard = usePublicFormGuard({ active: nlGuardOpen });
 
   usePageSeo({
     title: 'TSL Sustainability & TSL Academy | ESG Advisory & IFRS S1/S2 Training Ghana',
@@ -100,6 +107,7 @@ export function HomePage() {
 
   async function handleNewsletterSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setNlGuardError(null);
     const cleanEmail = nlEmail.trim().toLowerCase();
     if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
       setNlStatus('error');
@@ -107,24 +115,47 @@ export function HomePage() {
       emailInputRef.current?.focus();
       return;
     }
+    if (!nlGuardOpen) {
+      setNlGuardOpen(true);
+      setNlStatus('idle');
+      setNlMessage('');
+      window.setTimeout(() => nlGuardInputRef.current?.focus(), 120);
+      return;
+    }
+    const captchaErr = nlGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setNlGuardError(captchaErr);
+      nlGuardInputRef.current?.focus();
+      return;
+    }
     setNlSubmitting(true);
     setNlStatus('idle');
     setNlMessage('');
     try {
-      if (isSupabaseConfigured) {
-        const { error } = await supabase.rpc('subscribe_newsletter', {
-          p_email: cleanEmail,
-          p_full_name: nlName.trim(),
-          p_organization: nlOrg.trim() || null,
-        });
-        if (error) {
+      const result = await submitPublicForm(
+        'newsletter_subscribe',
+        {
+          email: cleanEmail,
+          full_name: nlName.trim() || null,
+          organization: nlOrg.trim() || null,
+        },
+        nlGuard.getGuardPayload()
+      );
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setNlGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void nlGuard.resetChallenge(true);
+        } else {
           setNlStatus('error');
           setNlMessage(
-            error.message ||
+            result.error ||
               'Subscription could not be recorded at this time. Please retry or email info@tslsustainability.com.'
           );
-          return;
+          if (result.code !== 'rate_limited') {
+            void nlGuard.resetChallenge(true);
+          }
         }
+        return;
       }
       setNlStatus('success');
       setNlMessage(
@@ -133,6 +164,9 @@ export function HomePage() {
       setNlName('');
       setNlEmail('');
       setNlOrg('');
+      setNlGuardError(null);
+      setNlGuardOpen(false);
+      void nlGuard.resetChallenge(false);
     } finally {
       setNlSubmitting(false);
     }
@@ -526,8 +560,14 @@ export function HomePage() {
                     aria-invalid={emailInvalid}
                     aria-describedby={emailInvalid ? emailErrorId : undefined}
                     value={nlEmail}
+                    onFocus={() => {
+                      if (!nlGuardOpen) setNlGuardOpen(true);
+                    }}
                     onChange={(e) => {
                       setNlEmail(e.target.value);
+                      if (!nlGuardOpen && e.target.value.trim().length > 0) {
+                        setNlGuardOpen(true);
+                      }
                       if (nlStatus === 'error') {
                         setNlStatus('idle');
                         setNlMessage('');
@@ -549,6 +589,15 @@ export function HomePage() {
                   Subscribe
                 </Button>
               </div>
+
+              {nlGuardOpen ? (
+                <PublicFormGuard
+                  guard={nlGuard}
+                  compact
+                  error={nlGuardError}
+                  inputRef={nlGuardInputRef}
+                />
+              ) : null}
 
               <div aria-live="polite">
                 {nlStatus === 'success' ? (

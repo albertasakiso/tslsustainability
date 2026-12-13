@@ -10,8 +10,6 @@ import {
   CreditCard,
   ExternalLink,
   Landmark,
-  Loader2,
-  MailCheck,
   Plus,
   Printer,
   QrCode,
@@ -33,7 +31,15 @@ import {
 } from '../../lib/format';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { AttendanceMode, BookingType, PaymentProviderKey } from '../../lib/database.types';
-import { Badge, Button, Tabs, type TabItem } from '../ui';
+import {
+  Badge,
+  Button,
+  PublicFormGuard,
+  submitPublicForm,
+  Tabs,
+  usePublicFormGuard,
+  type TabItem,
+} from '../ui';
 import { CalendarSyncMenu } from './CalendarSyncMenu';
 
 interface AttendeeInput {
@@ -59,14 +65,6 @@ interface PublicPaymentProvider {
   public_config: Record<string, unknown>;
 }
 
-interface EmailDispatchState {
-  status: 'idle' | 'sending' | 'sent' | 'fallback';
-  calendarAttached?: boolean;
-  providerKey?: string;
-  calendarUrl?: string;
-  detail?: string;
-}
-
 interface RegistrationConfirmation {
   registration_id: string;
   registration_code: string;
@@ -79,6 +77,10 @@ interface RegistrationConfirmation {
   total_amount: number;
   currency: string;
   payment_status: string;
+  payment_provider?: string;
+  require_payment?: boolean;
+  online_payment_enabled?: boolean;
+  payment_instructions?: string | null;
   status: string;
   attendees: {
     full_name: string;
@@ -182,14 +184,56 @@ export function EventRegistrationModal({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [guardError, setGuardError] = useState<string | null>(null);
+  const [step2ReverifyNeeded, setStep2ReverifyNeeded] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [liveStatus, setLiveStatus] = useState('');
   const [confirmation, setConfirmation] = useState<RegistrationConfirmation | null>(null);
-  const [emailDispatch, setEmailDispatch] = useState<EmailDispatchState>({ status: 'idle' });
   const [qrMap, setQrMap] = useState<Record<string, string>>({});
   const [printView, setPrintView] = useState<'pass' | 'invoice' | 'badge'>('pass');
 
   const open = Boolean(event);
+  const regGuard = usePublicFormGuard({ active: open && step !== 'confirmation' });
+
+  const requirePayment = event ? event.require_payment !== false : true;
+  const onlinePaymentEnabled =
+    requirePayment && (event ? event.online_payment_enabled !== false : true);
+  const allowedProviderKeys = useMemo(
+    () =>
+      event &&
+      Array.isArray(event.allowed_payment_providers) &&
+      event.allowed_payment_providers.length > 0
+        ? event.allowed_payment_providers.map((k) => k.trim().toLowerCase())
+        : null,
+    [event]
+  );
+  const customPaymentInstructions = event?.payment_instructions?.trim() || null;
+
+  const availableProviders = useMemo<PublicPaymentProvider[]>(() => {
+    if (!requirePayment) return [];
+    const bankFallback = FALLBACK_PROVIDERS.find((p) => p.provider_key === 'bank_transfer')!;
+    if (!onlinePaymentEnabled) {
+      const bankOnly = providers.filter((p) => p.provider_key === 'bank_transfer');
+      return bankOnly.length > 0 ? bankOnly : [bankFallback];
+    }
+    if (allowedProviderKeys) {
+      const filtered = providers.filter((p) =>
+        allowedProviderKeys.includes(p.provider_key.toLowerCase())
+      );
+      if (filtered.length > 0) return filtered;
+    }
+    return providers;
+  }, [requirePayment, onlinePaymentEnabled, allowedProviderKeys, providers]);
+
+  useEffect(() => {
+    if (!requirePayment || availableProviders.length === 0) return;
+    const stillValid = availableProviders.some((p) => p.provider_key === selectedProvider);
+    if (!stillValid) {
+      const def = availableProviders.find((p) => p.is_default) ?? availableProviders[0];
+      if (def) setSelectedProvider(def.provider_key);
+    }
+  }, [requirePayment, availableProviders, selectedProvider]);
+
   const hasUnsavedDetails = step === 'details' && Boolean(primaryName.trim() || primaryEmail.trim());
   useModalDialog(dialogRef, open, onClose, {
     lightDismiss: !hasUnsavedDetails,
@@ -210,9 +254,10 @@ export function EventRegistrationModal({
     setAttendees([]);
     setFieldErrors({});
     setErrorMessage(null);
+    setGuardError(null);
+    setStep2ReverifyNeeded(false);
     setLiveStatus('');
     setConfirmation(null);
-    setEmailDispatch({ status: 'idle' });
     setQrMap({});
     setPrintView('pass');
   }, [event?.id, event?.delivery_mode]);
@@ -385,18 +430,43 @@ export function EventRegistrationModal({
     return true;
   }
 
-  function handleContinueToPayment(e: React.FormEvent) {
+  async function handleStep1Submit(e: React.FormEvent) {
     e.preventDefault();
     setErrorMessage(null);
+    setGuardError(null);
     if (!validateStep1()) return;
+
+    const captchaErr = regGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      setLiveStatus(captchaErr);
+      return;
+    }
+
+    if (!requirePayment) {
+      await handleFinalizeRegistration();
+      return;
+    }
+
     setStep('payment');
+    setStep2ReverifyNeeded(false);
     setLiveStatus('Step 2 of 3: Select payment or settlement method.');
   }
 
   async function handleFinalizeRegistration() {
     if (!event) return;
-    setSubmitting(true);
     setErrorMessage(null);
+    setGuardError(null);
+
+    const captchaErr = regGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      if (step === 'payment') setStep2ReverifyNeeded(true);
+      setLiveStatus(captchaErr);
+      return;
+    }
+
+    setSubmitting(true);
 
     const attendeePayload =
       bookingType === 'group'
@@ -422,40 +492,62 @@ export function EventRegistrationModal({
           ];
 
     try {
-      const { data: rpcData, error: rpcError } = await supabase.rpc('create_event_registration', {
-        p_event_id: event.id,
-        p_booking_type: attendeePayload.length > 1 ? 'group' : 'individual',
-        p_primary_contact_name: primaryName.trim(),
-        p_primary_contact_email: primaryEmail.trim().toLowerCase(),
-        p_primary_contact_phone: primaryPhone.trim(),
-        p_organization: organization.trim() || null,
-        p_job_title: jobTitle.trim() || null,
-        p_attendance_mode: attendanceMode,
-        p_marketing_opt_in: marketingOptIn,
-        p_sms_opt_in: smsOptIn,
-        p_notes: notes.trim() || null,
-        p_attendees: attendeePayload,
-      });
+      const submitRes = await submitPublicForm<{
+        registration?: RegistrationConfirmation;
+        automated_external_email_sent?: boolean;
+      }>(
+        'event_registration',
+        {
+          event_id: event.id,
+          booking_type: attendeePayload.length > 1 ? 'group' : 'individual',
+          primary_contact_name: primaryName.trim(),
+          primary_contact_email: primaryEmail.trim().toLowerCase(),
+          primary_contact_phone: primaryPhone.trim(),
+          organization: organization.trim() || null,
+          job_title: jobTitle.trim() || null,
+          attendance_mode: attendanceMode,
+          marketing_opt_in: marketingOptIn,
+          sms_opt_in: smsOptIn,
+          notes: notes.trim() || null,
+          attendees: attendeePayload,
+        },
+        regGuard.getGuardPayload()
+      );
 
-      if (rpcError || !rpcData) {
+      if (!submitRes.ok || !submitRes.data?.registration) {
         const msg =
-          rpcError?.message ||
+          submitRes.error ||
           'Could not complete registration. Please check your details and try again.';
-        setErrorMessage(msg);
+        if (submitRes.code === 'captcha_failed') {
+          setGuardError(msg);
+          if (step === 'payment') setStep2ReverifyNeeded(true);
+          void regGuard.resetChallenge(true);
+        } else {
+          setErrorMessage(msg);
+          if (submitRes.code !== 'rate_limited') {
+            if (step === 'payment') setStep2ReverifyNeeded(true);
+            void regGuard.resetChallenge(true);
+          }
+        }
         setLiveStatus(msg);
         return;
       }
 
-      const regResult = rpcData as unknown as RegistrationConfirmation;
-      // Enrich returned attendees with organization/job_title for physical badge preview
-      regResult.attendees = (regResult.attendees ?? []).map((att, idx) => ({
-        ...att,
-        organization: attendeePayload[idx]?.organization ?? organization.trim() ?? '',
-        job_title: attendeePayload[idx]?.job_title ?? jobTitle.trim() ?? '',
-      }));
+      const regResult: RegistrationConfirmation = {
+        ...submitRes.data.registration,
+        attendees: (submitRes.data.registration.attendees ?? []).map((att, idx) => ({
+          ...att,
+          organization: attendeePayload[idx]?.organization ?? organization.trim() ?? '',
+          job_title: attendeePayload[idx]?.job_title ?? jobTitle.trim() ?? '',
+        })),
+      };
 
-      // Initiate selected payment provider (if total > 0)
-      if (Number(regResult.total_amount ?? 0) > 0) {
+      // Initiate selected payment provider ONLY when event requires payment and total > 0
+      const effectiveProvider: PaymentProviderKey = onlinePaymentEnabled
+        ? selectedProvider
+        : 'bank_transfer';
+
+      if (requirePayment && Number(regResult.total_amount ?? 0) > 0) {
         try {
           const payRes = await fetch('/api/payments', {
             method: 'POST',
@@ -463,90 +555,45 @@ export function EventRegistrationModal({
             body: JSON.stringify({
               action: 'initiate',
               registration_id: regResult.registration_id,
-              provider_key: selectedProvider,
+              provider_key: effectiveProvider,
               callback_url: `${window.location.origin}/events/${encodeURIComponent(event.slug)}?payment_callback=1&reg=${encodeURIComponent(regResult.registration_code)}`,
             }),
           });
-          if (payRes.ok) {
-            regResult.paymentInit = (await payRes.json()) as RegistrationConfirmation['paymentInit'];
+          const payJson = (await payRes.json().catch(() => null)) as
+            | (RegistrationConfirmation['paymentInit'] & { error?: string })
+            | null;
+          if (payRes.ok && payJson) {
+            regResult.paymentInit = payJson;
+          } else {
+            regResult.paymentInit = {
+              ok: false,
+              configured: false,
+              provider_key: effectiveProvider,
+              message:
+                payJson?.error ||
+                payJson?.message ||
+                'Your registration and proforma invoice are recorded. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
+            };
           }
         } catch {
           regResult.paymentInit = {
             ok: true,
             configured: false,
-            provider_key: selectedProvider,
+            provider_key: effectiveProvider,
             message:
               'Your registration and proforma invoice are recorded. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
           };
         }
       }
 
+      // Security invariant: never trigger automated external emails for unverified unpaid registrations.
+      // Automated receipts + .ics invites dispatch strictly after verified online payment or Admin action.
       setConfirmation(regResult);
       setStep('confirmation');
-      setEmailDispatch({ status: 'sending' });
+      setStep2ReverifyNeeded(false);
+      setGuardError(null);
       setLiveStatus(`Registration confirmed. Reference code ${regResult.registration_code}.`);
-
-      // Dispatch confirmation email + RFC 5545 calendar invite (.ics) via /api/notifications
-      void fetch('/api/notifications', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send_confirmation',
-          registration_id: regResult.registration_id,
-          channels: smsOptIn ? ['email', 'sms'] : ['email'],
-        }),
-      })
-        .then(async (resp) => {
-          if (!resp.ok) {
-            setEmailDispatch({
-              status: 'fallback',
-              detail:
-                'Your registration and passes are ready below. Use Sync to Calendar to add the event immediately.',
-            });
-            return;
-          }
-          const data = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            calendar_url?: string;
-            deliveries?: {
-              email?: {
-                ok?: boolean;
-                providerKey?: string;
-                calendarAttached?: boolean;
-                skipped?: boolean;
-                reason?: string;
-                error?: string;
-              };
-            };
-          };
-          const emailRes = data.deliveries?.email;
-          if (emailRes && emailRes.ok) {
-            setEmailDispatch({
-              status: 'sent',
-              calendarAttached: Boolean(emailRes.calendarAttached ?? true),
-              providerKey: emailRes.providerKey,
-              calendarUrl: data.calendar_url,
-            });
-            setLiveStatus(
-              `Confirmation email with calendar invite dispatched to ${primaryEmail.trim().toLowerCase()}.`
-            );
-          } else {
-            setEmailDispatch({
-              status: 'fallback',
-              calendarUrl: data.calendar_url,
-              detail:
-                emailRes?.reason ||
-                'Your registration passes and invoice are ready below. Use Sync to Calendar to save this event to your calendar.',
-            });
-          }
-        })
-        .catch(() => {
-          setEmailDispatch({
-            status: 'fallback',
-            detail:
-              'Your registration passes and invoice are ready below. Use Sync to Calendar to save this event to your calendar.',
-          });
-        });
+      void regGuard.resetChallenge(false);
     } finally {
       setSubmitting(false);
     }
@@ -557,8 +604,20 @@ export function EventRegistrationModal({
   const remainingSeats =
     event.capacity !== null ? Math.max(0, event.capacity - (event.registered_count ?? 0)) : null;
 
-  const selectedProviderObj = providers.find((p) => p.provider_key === selectedProvider);
-  const activeStepNumber = step === 'details' ? 1 : step === 'payment' ? 2 : 3;
+  const selectedProviderObj = availableProviders.find((p) => p.provider_key === selectedProvider);
+  const totalSteps = requirePayment ? 3 : 2;
+  const stepItems = requirePayment
+    ? [
+        { id: 'details', num: 1, label: 'Participant Details' },
+        { id: 'payment', num: 2, label: onlinePaymentEnabled ? 'Payment Method' : 'Proforma Settlement' },
+        { id: 'confirmation', num: 3, label: 'QR Pass & Calendar' },
+      ]
+    : [
+        { id: 'details', num: 1, label: 'Participant Details' },
+        { id: 'confirmation', num: 2, label: 'QR Pass & Calendar' },
+      ];
+  const activeStepNumber =
+    step === 'details' ? 1 : step === 'payment' ? 2 : totalSteps;
 
   const errorEntries = Object.entries(fieldErrors).filter(([, msg]) => Boolean(msg));
   const fieldTargetMap: Record<string, string> = {
@@ -574,11 +633,15 @@ export function EventRegistrationModal({
       label: 'QR Tickets',
       icon: <QrCode className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />,
     },
-    {
-      id: 'invoice',
-      label: 'Proforma Invoice',
-      icon: <Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />,
-    },
+    ...(requirePayment
+      ? [
+          {
+            id: 'invoice',
+            label: 'Proforma Invoice',
+            icon: <Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />,
+          },
+        ]
+      : []),
     {
       id: 'badge',
       label: 'Lanyard Name Badge',
@@ -629,11 +692,7 @@ export function EventRegistrationModal({
         <div className="no-print border-b border-slate-200 bg-slate-50 px-5 py-3.5 sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <ol className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-semibold sm:text-sm">
-              {[
-                { id: 'details', num: 1, label: 'Participant Details' },
-                { id: 'payment', num: 2, label: 'Payment Method' },
-                { id: 'confirmation', num: 3, label: 'QR Pass & Calendar' },
-              ].map((item) => {
+              {stepItems.map((item) => {
                 const active = step === item.id;
                 const done = activeStepNumber > item.num;
                 return (
@@ -667,7 +726,7 @@ export function EventRegistrationModal({
             </ol>
 
             <span className="text-xs font-semibold text-slate-600 tabular-nums">
-              Step {activeStepNumber} of 3
+              Step {activeStepNumber} of {totalSteps}
             </span>
           </div>
 
@@ -679,7 +738,7 @@ export function EventRegistrationModal({
               className="h-full rounded-full bg-[#0C6460] motion-safe:transition-transform duration-200"
               style={{
                 transformOrigin: 'left center',
-                transform: `scaleX(${activeStepNumber / 3})`,
+                transform: `scaleX(${activeStepNumber / totalSteps})`,
               }}
             />
           </div>
@@ -703,7 +762,7 @@ export function EventRegistrationModal({
 
           {/* STEP 1: PARTICIPANT DETAILS */}
           {step === 'details' ? (
-            <form onSubmit={handleContinueToPayment} noValidate className="grid gap-6 lg:grid-cols-12">
+            <form onSubmit={(e) => void handleStep1Submit(e)} noValidate className="grid gap-6 lg:grid-cols-12">
               <div className="min-w-0 space-y-5 lg:col-span-8">
                 {/* Inline Error Summary */}
                 {errorEntries.length > 0 ? (
@@ -873,7 +932,7 @@ export function EventRegistrationModal({
                         Work Email <span className="text-rose-700" aria-hidden="true">*</span>
                       </label>
                       <p id={`${primaryEmailId}-hint`} className="text-xs text-slate-600">
-                        Confirmation, QR pass, and calendar invite are sent here.
+                        Used for your registration record, QR pass, and verified payment receipt.
                       </p>
                       <input
                         id={primaryEmailId}
@@ -1168,9 +1227,21 @@ export function EventRegistrationModal({
                   </label>
                 </div>
 
+                <PublicFormGuard guard={regGuard} compact error={guardError} />
+
                 <div className="flex justify-end pt-2">
-                  <Button type="submit" variant="primary" size="lg">
-                    Proceed to Payment &amp; Invoice
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="lg"
+                    loading={submitting}
+                    loadingText="Confirming Registration…"
+                  >
+                    {!requirePayment
+                      ? 'Complete Complimentary Registration'
+                      : onlinePaymentEnabled
+                        ? 'Proceed to Payment & Invoice'
+                        : 'Proceed to Proforma Invoice'}
                   </Button>
                 </div>
               </div>
@@ -1179,69 +1250,104 @@ export function EventRegistrationModal({
               <aside className="min-w-0 lg:col-span-4">
                 <div className="sticky top-0 rounded-2xl border border-[#0C6460]/25 bg-[#EFFDFC]/75 p-5">
                   <h2 className="text-xs font-bold tracking-[0.12em] text-[#024526] uppercase">
-                    Order Summary
+                    {requirePayment ? 'Order Summary' : 'Registration Summary'}
                   </h2>
                   <p className="mt-1 text-xs text-slate-600">
                     {formatDeliveryMode(event.delivery_mode)}
                   </p>
 
-                  <dl className="mt-4 space-y-2.5 border-t border-[#0C6460]/15 pt-4 text-sm">
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-700">
-                        {quote.isEarlyBirdActive ? 'Early-Bird / Seasonal Rate' : 'Standard Rate'}
-                      </dt>
-                      <dd className="font-semibold text-slate-900 tabular-nums">
-                        {formatCurrency(quote.unitPrice, quote.currency)}
-                      </dd>
-                    </div>
-                    {quote.isEarlyBirdActive ? (
-                      <div className="flex justify-between gap-2 text-xs text-[#0C6460]">
-                        <dt>Standard rate</dt>
-                        <dd className="line-through tabular-nums">
-                          {formatCurrency(quote.regularPrice, quote.currency)}
-                        </dd>
+                  {!requirePayment ? (
+                    <div className="mt-4 space-y-3 border-t border-[#0C6460]/15 pt-4 text-sm">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-700">Participants</span>
+                        <span className="font-semibold text-slate-900 tabular-nums">
+                          {participantCount}
+                        </span>
                       </div>
-                    ) : null}
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-700">Participants</dt>
-                      <dd className="font-semibold text-slate-900 tabular-nums">
-                        {participantCount}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-700">Subtotal</dt>
-                      <dd className="font-semibold text-slate-900 tabular-nums">
-                        {formatCurrency(quote.subtotal, quote.currency)}
-                      </dd>
-                    </div>
-                    {quote.groupDiscountApplied ? (
-                      <div className="flex justify-between gap-2 font-semibold text-[#024526]">
-                        <dt>Group Reduction ({quote.groupDiscountPercent}%)</dt>
-                        <dd className="tabular-nums">
-                          -{formatCurrency(quote.groupDiscountAmount, quote.currency)}
-                        </dd>
+                      <div className="flex items-center justify-between gap-2 border-t border-[#0C6460]/20 pt-3 text-base font-bold text-[#024526]">
+                        <span>Fee Due</span>
+                        <span className="tabular-nums">Complimentary</span>
                       </div>
-                    ) : null}
-                    <div className="flex justify-between gap-2 border-t border-[#0C6460]/20 pt-3 text-base font-bold text-slate-900">
-                      <dt>Total Payable</dt>
-                      <dd className="tabular-nums">
-                        {formatCurrency(quote.totalAmount, quote.currency)}
-                      </dd>
+                      <p className="rounded-xl border border-emerald-200 bg-white/85 p-3 text-xs leading-relaxed text-slate-700">
+                        No payment is required for this event. Complete your details to receive an
+                        instant QR Check-In Pass and calendar sync link.
+                      </p>
                     </div>
-                  </dl>
+                  ) : (
+                    <>
+                      <dl className="mt-4 space-y-2.5 border-t border-[#0C6460]/15 pt-4 text-sm">
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-700">
+                            {quote.isEarlyBirdActive ? 'Early-Bird / Seasonal Rate' : 'Standard Rate'}
+                          </dt>
+                          <dd className="font-semibold text-slate-900 tabular-nums">
+                            {formatCurrency(quote.unitPrice, quote.currency)}
+                          </dd>
+                        </div>
+                        {quote.isEarlyBirdActive ? (
+                          <div className="flex justify-between gap-2 text-xs text-[#0C6460]">
+                            <dt>Standard rate</dt>
+                            <dd className="line-through tabular-nums">
+                              {formatCurrency(quote.regularPrice, quote.currency)}
+                            </dd>
+                          </div>
+                        ) : null}
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-700">Participants</dt>
+                          <dd className="font-semibold text-slate-900 tabular-nums">
+                            {participantCount}
+                          </dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-700">Subtotal</dt>
+                          <dd className="font-semibold text-slate-900 tabular-nums">
+                            {formatCurrency(quote.subtotal, quote.currency)}
+                          </dd>
+                        </div>
+                        {quote.groupDiscountApplied ? (
+                          <div className="flex justify-between gap-2 font-semibold text-[#024526]">
+                            <dt>Group Reduction ({quote.groupDiscountPercent}%)</dt>
+                            <dd className="tabular-nums">
+                              -{formatCurrency(quote.groupDiscountAmount, quote.currency)}
+                            </dd>
+                          </div>
+                        ) : null}
+                        <div className="flex justify-between gap-2 border-t border-[#0C6460]/20 pt-3 text-base font-bold text-slate-900">
+                          <dt>Total Payable</dt>
+                          <dd className="tabular-nums">
+                            {formatCurrency(quote.totalAmount, quote.currency)}
+                          </dd>
+                        </div>
+                      </dl>
 
-                  {participantCount > 1 ? (
-                    <p className="mt-2 text-right text-xs text-[#0C6460] tabular-nums">
-                      Effective fee: {formatCurrency(quote.effectivePerSeat, quote.currency)} per
-                      delegate
-                    </p>
-                  ) : null}
+                      {participantCount > 1 ? (
+                        <p className="mt-2 text-right text-xs text-[#0C6460] tabular-nums">
+                          Effective fee: {formatCurrency(quote.effectivePerSeat, quote.currency)} per
+                          delegate
+                        </p>
+                      ) : null}
 
-                  {!quote.groupDiscountApplied && event.group_discount_percent > 0 && quote.regularPrice > 0 ? (
-                    <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
-                      <strong className="font-semibold">Corporate Group Rate:</strong> Nominate{' '}
-                      {event.group_discount_min_qty} or more participants to qualify for an
-                      automatic {event.group_discount_percent}% fee reduction.
+                      {!quote.groupDiscountApplied && event.group_discount_percent > 0 && quote.regularPrice > 0 ? (
+                        <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
+                          <strong className="font-semibold">Corporate Group Rate:</strong> Nominate{' '}
+                          {event.group_discount_min_qty} or more participants to qualify for an
+                          automatic {event.group_discount_percent}% fee reduction.
+                        </div>
+                      ) : null}
+
+                      {!onlinePaymentEnabled ? (
+                        <div className="mt-4 rounded-xl border border-[#0C6460]/20 bg-white/85 p-3 text-xs leading-relaxed text-slate-700">
+                          <strong className="font-semibold text-[#024526]">Invoice Settlement:</strong>{' '}
+                          This event uses Bank Transfer / Proforma Invoice settlement.
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+
+                  {customPaymentInstructions ? (
+                    <div className="mt-4 rounded-xl border border-slate-200 bg-white p-3 text-xs leading-relaxed text-slate-700">
+                      <p className="font-semibold text-slate-900">Settlement Instructions</p>
+                      <p className="mt-1 whitespace-pre-line">{customPaymentInstructions}</p>
                     </div>
                   ) : null}
                 </div>
@@ -1250,22 +1356,32 @@ export function EventRegistrationModal({
           ) : null}
 
           {/* STEP 2: PAYMENT PROVIDER SELECTION */}
-          {step === 'payment' ? (
+          {step === 'payment' && requirePayment ? (
             <div className="grid gap-6 lg:grid-cols-12">
               <div className="min-w-0 space-y-5 lg:col-span-8">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    Select Payment or Settlement Method
+                    {onlinePaymentEnabled
+                      ? 'Select Payment or Settlement Method'
+                      : 'Corporate Proforma Invoice & Bank Settlement'}
                   </h2>
                   <p className="mt-1 text-sm text-slate-600">
-                    Choose online checkout (Mobile Money or Card) or generate a corporate proforma
-                    invoice for bank transfer settlement.
+                    {onlinePaymentEnabled
+                      ? 'Choose online checkout (Mobile Money or Card) or generate a corporate proforma invoice for bank transfer settlement.'
+                      : 'Online card and mobile money checkout is disabled for this event. Confirm below to generate your official Proforma Invoice for bank transfer settlement.'}
                   </p>
                 </div>
 
+                {customPaymentInstructions ? (
+                  <div className="rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC]/70 px-4 py-3 text-xs leading-relaxed text-slate-800">
+                    <p className="font-bold text-[#024526]">Event Payment &amp; Settlement Instructions</p>
+                    <p className="mt-1 whitespace-pre-line">{customPaymentInstructions}</p>
+                  </div>
+                ) : null}
+
                 <fieldset className="space-y-3">
                   <legend className="visually-hidden">Payment provider options</legend>
-                  {providers.map((provider) => {
+                  {availableProviders.map((provider) => {
                     const selected = selectedProvider === provider.provider_key;
                     const isBank = provider.provider_key === 'bank_transfer';
                     return (
@@ -1331,6 +1447,10 @@ export function EventRegistrationModal({
                     );
                   })}
                 </fieldset>
+
+                {step2ReverifyNeeded ? (
+                  <PublicFormGuard guard={regGuard} compact error={guardError} />
+                ) : null}
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <Button variant="secondary" onClick={() => setStep('details')}>
@@ -1401,13 +1521,22 @@ export function EventRegistrationModal({
                         Registration Confirmed — {confirmation.registration_code}
                       </h2>
                       <p className="mt-1 text-sm text-emerald-950/90">
-                        Invoice <strong className="font-mono">{confirmation.invoice_number}</strong>{' '}
-                        has been generated for {confirmation.participant_count} participant
-                        {confirmation.participant_count > 1 ? 's' : ''} (
-                        <span className="font-semibold tabular-nums">
-                          {formatCurrency(confirmation.total_amount, confirmation.currency)}
-                        </span>
-                        ).
+                        {!requirePayment || confirmation.payment_status === 'waived' ? (
+                          <>
+                            Complimentary registration recorded for {confirmation.participant_count}{' '}
+                            participant{confirmation.participant_count > 1 ? 's' : ''}. No fee is due.
+                          </>
+                        ) : (
+                          <>
+                            Invoice <strong className="font-mono">{confirmation.invoice_number}</strong>{' '}
+                            has been generated for {confirmation.participant_count} participant
+                            {confirmation.participant_count > 1 ? 's' : ''} (
+                            <span className="font-semibold tabular-nums">
+                              {formatCurrency(confirmation.total_amount, confirmation.currency)}
+                            </span>
+                            ).
+                          </>
+                        )}
                       </p>
                     </div>
                   </div>
@@ -1436,44 +1565,31 @@ export function EventRegistrationModal({
                 ) : null}
               </div>
 
-              {/* Email & Calendar Invite Sync Confirmation Notice */}
+              {/* Calendar Sync & Verification Notice (No Unverified Auto-Email Claim) */}
               <div className="no-print rounded-2xl border border-[#0C6460]/25 bg-[#EFFDFC]/80 p-4 sm:p-5">
                 <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                   <div className="flex min-w-0 items-start gap-3">
-                    {emailDispatch.status === 'sending' ? (
-                      <Loader2
-                        className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460] motion-safe:animate-spin"
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                    ) : emailDispatch.status === 'sent' ? (
-                      <MailCheck
-                        className="mt-0.5 h-5 w-5 shrink-0 text-[#024526]"
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <CalendarCheck2
-                        className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]"
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                    )}
+                    <CalendarCheck2
+                      className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
                     <div className="min-w-0 text-xs leading-relaxed text-slate-700">
                       <p className="text-sm font-bold text-[#024526]">
-                        {emailDispatch.status === 'sending'
-                          ? 'Dispatching Confirmation Email & Calendar Invite…'
-                          : emailDispatch.status === 'sent'
-                            ? 'Confirmation Email & Calendar Invite (.ics) Dispatched'
-                            : 'Sync Event Directly to Your Calendar'}
+                        {!requirePayment || confirmation.payment_status === 'waived'
+                          ? 'Save Your QR Pass & Sync Directly to Your Calendar'
+                          : confirmation.paymentInit?.authorization_url ||
+                              confirmation.paymentInit?.checkout_url
+                            ? 'Complete Checkout & Sync Directly to Your Calendar'
+                            : 'Proforma Invoice Recorded — Sync Directly to Your Calendar'}
                       </p>
                       <p className="mt-1">
-                        {emailDispatch.status === 'sending'
-                          ? `Sending your registration receipt and RFC 5545 calendar invitation to ${primaryEmail}.`
-                          : emailDispatch.status === 'sent'
-                            ? `Sent to ${primaryEmail} with an embedded .ics calendar invitation (text/calendar; method=REQUEST) for automatic sync in Google Calendar, Outlook, and Apple Mail.`
-                            : emailDispatch.detail ||
-                              'Add this session directly to Google Calendar, Outlook, Office 365, Yahoo, or download the .ics file below.'}
+                        {!requirePayment || confirmation.payment_status === 'waived'
+                          ? 'Your complimentary QR Check-In Pass and Lanyard Name Badge are ready below. Add this session to Google Calendar, Outlook, or Apple Calendar now. Official follow-up correspondence is issued by our Accra coordination desk.'
+                          : confirmation.paymentInit?.authorization_url ||
+                              confirmation.paymentInit?.checkout_url
+                            ? 'Use Complete Online Payment above to finish settlement. Official email receipts and .ics calendar invites are dispatched automatically only after online payment verification.'
+                            : 'To protect email deliverability, automated external email confirmations are sent only after payment verification or manual confirmation by our Accra coordination desk. Save or print your Proforma Invoice and QR Pass below and sync the event to your calendar now.'}
                       </p>
                     </div>
                   </div>
@@ -1669,6 +1785,11 @@ export function EventRegistrationModal({
                   </div>
 
                   <p className="mt-5 text-xs leading-relaxed text-slate-600">
+                    {customPaymentInstructions ? (
+                      <span className="mb-2 block whitespace-pre-line font-medium text-slate-800">
+                        {customPaymentInstructions}
+                      </span>
+                    ) : null}
                     For corporate EFT, cheque, or procurement onboarding, quote{' '}
                     <strong>{confirmation.invoice_number}</strong> and send remittance confirmation
                     to <strong>{settings.primary_email || 'info@tslsustainability.com'}</strong>.

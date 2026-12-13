@@ -13,7 +13,13 @@ import {
 import type { CareerOpeningRow } from '../../../context/CmsContext';
 import { getClosedByProps, useModalDialog } from '../../../lib/dialog';
 import { isSupabaseConfigured, supabase } from '../../../lib/supabase';
-import { Button, useToast } from '../../ui';
+import {
+  Button,
+  PublicFormGuard,
+  submitPublicForm,
+  usePublicFormGuard,
+  useToast,
+} from '../../ui';
 import {
   formatFileSize,
   generateReferenceCode,
@@ -55,7 +61,6 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
   const fileId = useId();
   const coverId = useId();
   const consentId = useId();
-  const honeypotId = useId();
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -65,15 +70,17 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
   const [resumeFile, setResumeFile] = useState<File | null>(null);
   const [coverLetter, setCoverLetter] = useState('');
   const [consentAccepted, setConsentAccepted] = useState(false);
-  const [honeypot, setHoneypot] = useState('');
 
   const [touched, setTouched] = useState<Partial<Record<FieldKey, boolean>>>({});
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [guardError, setGuardError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submittedRef, setSubmittedRef] = useState<string | null>(null);
   const [submittedRoleTitle, setSubmittedRoleTitle] = useState<string>('');
   const [liveStatus, setLiveStatus] = useState('');
+
+  const formGuard = usePublicFormGuard({ active: open && !submittedRef });
 
   const isDirty = Boolean(
     !submittedRef &&
@@ -107,6 +114,7 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
     if (open) {
       setSubmittedRef(null);
       setSubmitError(null);
+      setGuardError(null);
       setFieldErrors({});
       setTouched({});
       setLiveStatus('');
@@ -293,14 +301,7 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
     e.preventDefault();
     if (!role || submitting) return;
     setSubmitError(null);
-
-    // Silent honeypot check
-    if (honeypot.trim().length > 0) {
-      const fakeRef = generateReferenceCode('APP');
-      setSubmittedRef(fakeRef);
-      setSubmittedRoleTitle(role.title);
-      return;
-    }
+    setGuardError(null);
 
     const keys: FieldKey[] = [
       'fullName',
@@ -339,6 +340,13 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
       return;
     }
 
+    const captchaErr = formGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      setLiveStatus(captchaErr);
+      return;
+    }
+
     const referenceCode = generateReferenceCode('APP');
     setSubmitting(true);
     setLiveStatus('Submitting your application…');
@@ -350,26 +358,43 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
         referenceCode
       );
 
+      const safePortfolioUrl =
+        storedUrl && isValidHttpUrl(storedUrl) ? storedUrl : null;
+
       const finalCoverLetter = `${coverLetter.trim()}${fileNote}\n\n[Application Reference: ${referenceCode} | Data Protection Consent: Confirmed under Ghana Act 843]`;
 
-      if (isSupabaseConfigured) {
-        const { error: insertErr } = await supabase.from('career_applications').insert({
+      const result = await submitPublicForm(
+        'career_application',
+        {
           career_id: role.id,
           full_name: fullName.trim(),
           email: email.trim().toLowerCase(),
           phone: phone.trim() || null,
           linkedin_url: linkedinUrl.trim() || null,
-          portfolio_url: storedUrl,
+          portfolio_url: safePortfolioUrl,
           cover_letter: finalCoverLetter,
-        });
+        },
+        formGuard.getGuardPayload()
+      );
 
-        if (insertErr) {
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void formGuard.resetChallenge(true);
+        } else {
           setSubmitError(
-            'Your application could not be saved right now. Please retry or email info@tslsustainability.com with your CV.'
+            result.error ||
+              'Your application could not be saved right now. Please retry or email info@tslsustainability.com with your CV.'
           );
-          setLiveStatus('Application submission failed. Please review the notice.');
-          return;
+          if (result.code !== 'rate_limited') {
+            void formGuard.resetChallenge(true);
+          }
+          window.requestAnimationFrame(() => {
+            errorSummaryRef.current?.focus();
+          });
         }
+        setLiveStatus('Application submission failed. Please review the notice.');
+        return;
       }
 
       setSubmittedRef(referenceCode);
@@ -385,6 +410,8 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
       setConsentAccepted(false);
       setFieldErrors({});
       setTouched({});
+      setGuardError(null);
+      void formGuard.resetChallenge(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     } finally {
       setSubmitting(false);
@@ -527,19 +554,7 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
                 </div>
               ) : null}
 
-              {/* Honeypot anti-spam field */}
-              <div className="visually-hidden" aria-hidden="true">
-                <label htmlFor={honeypotId}>Leave this field blank</label>
-                <input
-                  id={honeypotId}
-                  name="organization_website"
-                  type="text"
-                  tabIndex={-1}
-                  autoComplete="off"
-                  value={honeypot}
-                  onChange={(e) => setHoneypot(e.target.value)}
-                />
-              </div>
+              {/* Anti-abuse honeypot & CAPTCHA verification handled via PublicFormGuard */}
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
@@ -852,6 +867,8 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
                   </p>
                 ) : null}
               </div>
+
+              <PublicFormGuard guard={formGuard} compact error={guardError} />
 
               <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 pt-4">
                 <Button variant="secondary" onClick={onClose} disabled={submitting}>

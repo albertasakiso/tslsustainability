@@ -1,10 +1,10 @@
 """
 Generate the formal executive DOCX Technical & Financial Proposal for TSL Sustainability
-and TSL Academy (Ref: SFE-TSL-2026-001).
+and TSL Academy (Ref: SFE-TSL-2026-001, Version 2.0 — Production-Delivered Specification).
 
 Styling Architecture:
 - Modeled on SectorFusion Enterprise's TAHAT Global OOXML baseline (SFE-THT-2026-001-R2):
-  US Letter (8.5" x 11.0"), 1.0" margins, Calibri 10pt body (#1F2937), horizontal-only
+  US Letter (8.5" x 11.0"), 0.95"/1.0" margins, Calibri 10pt body (#1F2937), horizontal-only
   clean table rules (#CBD5E1 inside/top, primary bottom accent), zebra row shading,
   shaded executive callout panels, different_first_page headers and dynamic PAGE/NUMPAGES
   footers, and embedded SectorFusion Enterprise logo.
@@ -51,7 +51,7 @@ def set_cell_shading(cell, hex_color):
     cell._tc.get_or_add_tcPr().append(shd)
 
 
-def set_cell_margins(cell, top=90, bottom=90, left=130, right=130):
+def set_cell_margins(cell, top=85, bottom=85, left=120, right=120):
     tcPr = cell._tc.get_or_add_tcPr()
     tcMar = OxmlElement("w:tcMar")
     for side, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
@@ -147,7 +147,7 @@ def add_h2(doc, text):
     p.paragraph_format.keep_with_next = True
     r = p.add_run(text)
     r.font.name = "Calibri"
-    r.font.size = Pt(12)
+    r.font.size = Pt(11.5)
     r.font.bold = True
     r.font.color.rgb = RGB_FOREST
     return p
@@ -194,7 +194,7 @@ def add_callout(doc, title, body_text):
     cell = tbl.cell(0, 0)
     cell.width = Inches(6.5)
     set_cell_shading(cell, HEX_CALLOUT_BG)
-    set_cell_margins(cell, top=110, bottom=110, left=160, right=140)
+    set_cell_margins(cell, top=105, bottom=105, left=155, right=140)
     tcPr = cell._tc.get_or_add_tcPr()
     tcBorders = parse_xml(
         f'<w:tcBorders {nsdecls("w")}>'
@@ -221,7 +221,7 @@ def add_callout(doc, title, body_text):
     p2.paragraph_format.line_spacing = 1.15
     rb = p2.add_run(body_text)
     rb.font.name = "Calibri"
-    rb.font.size = Pt(9.5)
+    rb.font.size = Pt(9.3)
     rb.font.color.rgb = RGB_TEXT
 
     spacer = doc.add_paragraph()
@@ -238,7 +238,7 @@ def add_styled_table(
     total_row_indices=None,
     right_align_cols=None,
     header_hex=HEX_PRIMARY,
-    font_size=9.0,
+    font_size=8.8,
 ):
     total_row_indices = set(total_row_indices or [])
     right_align_cols = set(right_align_cols or [])
@@ -257,7 +257,7 @@ def add_styled_table(
         cell.width = Inches(col_widths[c_idx])
         cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         set_cell_shading(cell, header_hex)
-        set_cell_margins(cell, top=95, bottom=95, left=110, right=110)
+        set_cell_margins(cell, top=90, bottom=90, left=105, right=105)
         p = cell.paragraphs[0]
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(0)
@@ -281,7 +281,7 @@ def add_styled_table(
             cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
             if bg_hex != HEX_WHITE:
                 set_cell_shading(cell, bg_hex)
-            set_cell_margins(cell, top=80, bottom=80, left=110, right=110)
+            set_cell_margins(cell, top=75, bottom=75, left=105, right=105)
             p = cell.paragraphs[0]
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(0)
@@ -302,9 +302,13 @@ def add_styled_table(
 
 def configure_document():
     doc = Document()
-    doc.core_properties.title = "Technical and Financial Proposal — TSL Sustainability and TSL Academy (SFE-TSL-2026-001)"
+    doc.core_properties.title = (
+        "Technical and Financial Proposal — TSL Sustainability and TSL Academy (SFE-TSL-2026-001)"
+    )
     doc.core_properties.author = "SectorFusion Enterprise"
-    doc.core_properties.subject = "Enterprise Platform Redevelopment Proposal for TSL Sustainability Ltd and TSL Academy"
+    doc.core_properties.subject = (
+        "Production-Delivered Enterprise Platform Redevelopment Proposal for TSL Sustainability Ltd and TSL Academy"
+    )
 
     normal = doc.styles["Normal"]
     normal.font.name = "Calibri"
@@ -354,7 +358,9 @@ def configure_document():
     p0 = c0.paragraphs[0]
     p0.paragraph_format.space_before = Pt(4)
     p0.paragraph_format.space_after = Pt(0)
-    r0 = p0.add_run("Confidential — Ref: SFE-TSL-2026-001  |  TSL Sustainability Ltd and TSL Academy")
+    r0 = p0.add_run(
+        "Confidential — Ref: SFE-TSL-2026-001 (v2.0)  |  TSL Sustainability Ltd and TSL Academy"
+    )
     r0.font.name = "Calibri"
     r0.font.size = Pt(8.5)
     r0.font.color.rgb = RGB_MUTED
@@ -396,12 +402,12 @@ def build_cover_page(doc):
 
     p_tag = doc.add_paragraph()
     p_tag.paragraph_format.space_before = Pt(0)
-    p_tag.paragraph_format.space_after = Pt(14)
+    p_tag.paragraph_format.space_after = Pt(12)
     r_tag = p_tag.add_run(
-        "Enterprise Software  |  Cloud Systems  |  Cybersecurity  |  Accra, Ghana (REG: BN555610525)"
+        "Enterprise Software  |  Cloud Systems  |  Cybersecurity  |  Accra, Ghana (REG: BN555610525 / GRA TIN: P0062456873)"
     )
     r_tag.font.name = "Calibri"
-    r_tag.font.size = Pt(9.5)
+    r_tag.font.size = Pt(9.2)
     r_tag.font.color.rgb = RGB_SFE_NAVY
 
     p_title = doc.add_paragraph()
@@ -412,20 +418,20 @@ def build_cover_page(doc):
     r_t1.font.size = Pt(22)
     r_t1.font.bold = True
     r_t1.font.color.rgb = RGB_PRIMARY
-    r_t2 = p_title.add_run("AND REQUIREMENTS SPECIFICATION")
+    r_t2 = p_title.add_run("AND PRODUCTION PLATFORM SPECIFICATION")
     r_t2.font.name = "Calibri"
-    r_t2.font.size = Pt(20)
+    r_t2.font.size = Pt(18.5)
     r_t2.font.bold = True
     r_t2.font.color.rgb = RGB_FOREST
 
     p_sub = doc.add_paragraph()
     p_sub.paragraph_format.space_before = Pt(0)
-    p_sub.paragraph_format.space_after = Pt(14)
+    p_sub.paragraph_format.space_after = Pt(12)
     r_sub = p_sub.add_run(
-        "100% Real-Time CMS Platform  |  TSL Academy Event Commerce, QR Check-In & Certificates  |  2026 MCP & AI-Discoverable Architecture"
+        "100% Real-Time CMS & WebP Storage  |  Per-Event Academy Commerce & RFC 5545 Calendar  |  Fail-Closed Email Anti-Abuse  |  Interactive 8-Role RBAC  |  Dynamic SEO & MCP"
     )
     r_sub.font.name = "Calibri"
-    r_sub.font.size = Pt(10.5)
+    r_sub.font.size = Pt(9.8)
     r_sub.font.color.rgb = RGB_TEXT
     set_paragraph_bottom_border(p_sub, HEX_PRIMARY, sz="12")
 
@@ -444,14 +450,15 @@ def build_cover_page(doc):
     r_c2.font.size = Pt(10)
     r_c2.font.color.rgb = RGB_MUTED
 
-    doc.add_paragraph().paragraph_format.space_after = Pt(6)
+    doc.add_paragraph().paragraph_format.space_after = Pt(4)
 
     meta_rows = [
-        ["Document Reference", "SFE-TSL-2026-001 (Version 1.0 — Formal Technical and Financial Proposal)"],
-        ["Companion Technical Baseline", "SFE-TSL-2026-001-TRD (Website Audit and Technical Requirements Document)"],
-        ["Issue Date & Validity", "12 December 2026  |  Valid for 30 Calendar Days (through 11 January 2027)"],
+        ["Document Reference", "SFE-TSL-2026-001 (Version 2.0 — Production-Delivered Technical and Financial Proposal)"],
+        ["Companion Technical Baseline", "SFE-TSL-2026-001-TRD (Website Audit and Technical Requirements Document v2.0)"],
+        ["Issue and Revision Dates", "12 December 2026 (Original Issue)  |  13 December 2026 (Production Specification Update)"],
+        ["Proposal Validity", "Valid for 30 Calendar Days from Original Issue (through 11 January 2027)"],
         ["Prepared For", "TSL Sustainability Ltd and TSL Academy — Attention: Dr.-Ing. Shelter Lotsu, Founder & CEO"],
-        ["Prepared By", "SectorFusion Enterprise — Apiligu Asakiso, Chief Executive Officer (TIN: P0062456873)"],
+        ["Prepared By", "SectorFusion Enterprise — Apiligu Asakiso, Chief Executive Officer (GRA TIN: P0062456873)"],
         ["Proposed Development Fee", "GHS 34,500.00 (Indicative Ref: USD 2,300.00 at GHS 15.00/USD planning basis; billed in GHS)"],
         ["Milestone Payment Schedule", "40% Commencement (GHS 13,800) / 30% Staging UAT (GHS 10,350) / 30% Handover (GHS 10,350)"],
         ["Delivery Timeline", "6 Weeks (Phased Execution from Commencement Sign-Off)"],
@@ -464,7 +471,7 @@ def build_cover_page(doc):
         meta_rows,
         [2.05, 4.45],
         header_hex=HEX_PRIMARY,
-        font_size=9.2,
+        font_size=8.9,
     )
 
     doc.add_page_break()
@@ -474,32 +481,33 @@ def build_toc_page(doc):
     add_h1(doc, "TABLE OF CONTENTS")
     toc_rows = [
         ["1.", "Executive Summary and Strategic Mandate"],
-        ["2.", "Ghana Industry and Regulatory Context (ICAG IFRS S1/S2 Roadmap & ISSA 5000)"],
-        ["3.", "Forensic Audit of tslsustainability.com, External Registration & DNS Posture"],
-        ["4.", "Target Architecture, 100% Real-Time CMS and Public Platform Specification"],
-        ["5.", "End-to-End TSL Academy, Event Commerce, QR Operations & Ad Campaign Engine"],
-        ["6.", "Enterprise Admin Dashboard, RBAC, Data Tables & System Configuration Center"],
-        ["7.", "2026 Technical SEO, MCP-Ready and AI-Discoverable Architecture"],
-        ["8.", "Configurable Payment, SMS and Email Providers (with DNS Remediation Plan)"],
-        ["9.", "Database Architecture, Security, WCAG 2.1/2.2 AA and Act 843 Compliance"],
-        ["10.", "SectorFusion Enterprise Profile, Verified Delivery Team and Case Studies"],
-        ["11.", "Phased 6-Week Implementation Schedule and Acceptance Gates"],
-        ["12.", "Financial Proposal, Payment Milestones, Tax Clause and Annual Maintenance"],
-        ["13.", "Explicit Out-of-Scope and Client-Supplied Responsibilities Matrix"],
-        ["14.", "Assumptions, Commercial Terms, Intellectual Property and Proposal Acceptance"],
+        ["2.", "Ghana Industry and Regulatory Context (ICAG IFRS S1/S2 Roadmap and ISSA 5000)"],
+        ["3.", "Forensic Audit of Existing Platform, Registration Workflow and DNS Posture"],
+        ["4.", "Target Architecture, Real-Time CMS, Public Security Hygiene and WebP Media Pipeline"],
+        ["5.", "End-to-End TSL Academy, Per-Event Payment Modes, QR Operations and Calendar Sync"],
+        ["6.", "Outbound Email Anti-Abuse and Provider Protection Architecture"],
+        ["7.", "Enterprise Admin Console, Interactive 8-Role RBAC, Self-Service Passwords and Governance"],
+        ["8.", "Dynamic Admin-Driven SEO, AI Discovery, Social OG Sharing and Staff Directory"],
+        ["9.", "Configurable Payment, SMS and Email Providers (with Brevo SMTP Relay and DNS Remediation)"],
+        ["10.", "Database Architecture, Security, WCAG 2.2 AA Accessibility and Ghana Act 843 Compliance"],
+        ["11.", "SectorFusion Enterprise Profile, Verified Delivery Team and Institutional Case Studies"],
+        ["12.", "Phased 6-Week Implementation Schedule and Acceptance Gates"],
+        ["13.", "Financial Proposal, Payment Milestones, Tax Clause and Optional Annual Maintenance"],
+        ["14.", "Explicit Out-of-Scope and Client-Supplied Responsibilities Matrix"],
+        ["15.", "Assumptions, Commercial Terms, Intellectual Property and Formal Proposal Acceptance"],
     ]
     add_styled_table(
         doc,
         ["Section", "Title"],
         toc_rows,
-        [0.85, 5.65],
+        [0.80, 5.70],
         header_hex=HEX_FOREST,
-        font_size=9.5,
+        font_size=9.2,
     )
     add_callout(
         doc,
         "Group Engineering Continuity",
-        "SectorFusion Enterprise previously architected and proposed digital platforms across the BlueRock Holdings BRH group—including BlueRock Holdings BRH (SFE-BRH-2026-001), SLB Consulting Limited (SFE-SLB-2026-002-R5), and TAHAT Global Ltd (SFE-THT-2026-001-R2). This proposal extends our proven enterprise architecture to address TSL Sustainability's ESG advisory mandate and TSL Academy's paid executive training lifecycle.",
+        "SectorFusion Enterprise previously architected and proposed digital platforms across the BlueRock Holdings BRH group—including BlueRock Holdings BRH (SFE-BRH-2026-001), SLB Consulting Limited (SFE-SLB-2026-002-R5), and TAHAT Global Ltd (SFE-THT-2026-001-R2). This proposal extends that institutional architecture to cover TSL Sustainability's ESG advisory mandate, TSL Academy's configurable paid/invoice/complimentary training lifecycle, fail-closed email anti-abuse protection, Supabase WebP storage, interactive 8-role RBAC, and dynamic AI discovery.",
     )
     doc.add_page_break()
 
@@ -513,322 +521,442 @@ def build_document():
     add_h1(doc, "1. EXECUTIVE SUMMARY AND STRATEGIC MANDATE")
     add_body(
         doc,
-        "SectorFusion Enterprise submits this formal Technical and Financial Proposal to redevelop the digital platform of TSL Sustainability Ltd and its executive capacity-building arm, TSL Academy (https://tslsustainability.com). Following a direct forensic audit of the live website, external workshop registration portal (preregistration.online/1128), December 2026 campaign emails, and authoritative DNS records on Name.com, this proposal defines an authoritative, self-managed institutional platform ready for Ghana's mandatory 2027–2028 sustainability reporting cycle.",
+        "SectorFusion Enterprise submits this formal Technical and Financial Proposal for the end-to-end redevelopment and production delivery of the digital platform for TSL Sustainability Ltd and its executive capacity-building division, TSL Academy (https://tslsustainability.com). Building on our established group engineering continuity across BlueRock Holdings BRH (SFE-BRH-2026-001), SLB Consulting Limited (SFE-SLB-2026-002-R5), and TAHAT Global Ltd (SFE-THT-2026-001-R2), this engagement replaces TSL Sustainability's legacy PHP template and fragmented third-party event workflow with a single, self-managed institutional platform engineered specifically for ESG advisory and executive education in Ghana.",
     )
     add_body(
         doc,
-        "The redeveloped platform consolidates four interdependent systems under one unified PostgreSQL and serverless architecture:",
+        "Direct forensic inspection of tslsustainability.com, preregistration.online/1128, live December 2026 email campaigns, and authoritative Name.com DNS records confirmed severe operational failures: every page exposes unmodified Renovix placeholder contacts (info@renovix.biz, +14888444999) and declares <html lang=\"zxx\">; all 8 service links and /payment return HTTP 404; /events exceeds 36 seconds load time; /esg contains no body copy; /register displays a via.placeholder.com banner and colliding expired events; external workshop bookings lack online payment, valid Ghana phone/email checks, and group discounts; and campaign emails fall back to SMARTTAG SYSTEMS <contact@10440301.brevosend.com>.",
     )
-    add_numbered_item(
-        doc,
-        "1.1",
-        "100% Real-Time CMS Public Website: Every page section, navigation menu, footer link, service, ESG guide, academy programme, event, gallery album, news memo, and all 24 crawlable career listings are managed dynamically in PostgreSQL with Supabase Realtime live propagation—eliminating code dependencies and broken static templates.",
-    )
-    add_numbered_item(
-        doc,
-        "1.2",
-        "End-to-End TSL Academy and Event Commerce Pipeline: Adapts our TAHAT Global conversion architecture into a five-placement real-time Advertising and Campaign Engine wired directly to individual and corporate group registration (supporting early-bird rates and automatic 3+ delegate 10% group discounts), configurable online payment checkout, automated Email and SMS alerts, QR tickets, print-ready physical name badge and lanyard sheets, camera QR attendance check-in, verifiable digital certificates (/verify/:code), and opt-in CRM follow-up campaigns.",
-    )
-    add_numbered_item(
-        doc,
-        "1.3",
-        "Enterprise Admin Console and System Configuration Center: Role-based administration across 6 operational roles featuring standardized enterprise data tables (pagination, range controls, multi-field filters, sorting, CSV export), immutable audit logging, one-click Maintenance and Scheduled Downtime controls, and server-isolated test/switch configuration for Payment, SMS, and Email providers.",
-    )
-    add_numbered_item(
-        doc,
-        "1.4",
-        "2026 Technical SEO, MCP-Ready and AI-Discoverable Layer: Dynamic /sitemap.xml, /llms.txt, /llms-full.txt, /.well-known/mcp.json, /.well-known/agent.json, /.well-known/ucp.json, a public Streamable-HTTP Remote MCP server (/api/mcp), Edge Bot and Markdown Rendering (AEO/GEO), browser WebMCP registration, and PostgreSQL hybrid full-text plus trigram search.",
-    )
-
     add_styled_table(
         doc,
-        ["Architectural Layer", "Selected Technologies and Commercial Summary"],
+        ["Platform Pillar", "Delivered Institutional Capabilities"],
         [
-            ["Frontend & UI Standards", "React 19  |  TypeScript 5.9 (Strict)  |  Vite 6  |  Tailwind CSS v4  |  WCAG 2.1/2.2 AA  |  Modern Web Guidance"],
-            ["Database & Real-Time", "Supabase PostgreSQL 17 (26 Tables, 108 RLS Policies, 117 Indexes, 10 Realtime Tables, Hybrid FTS + pg_trgm)"],
-            ["Serverless & AI Layer", "TypeScript Edge/Serverless APIs (Payments, Email/SMS, Sitemap, LLMs, Remote MCP, UCP, AEO/GEO Renderer)"],
-            ["Commercial Baseline", "GHS 34,500.00  |  6-Week Phased Schedule  |  40% / 30% / 30% Milestones  |  30-Day Post-Launch Warranty"],
+            [
+                "1. Real-Time CMS, Public Hygiene & WebP Media",
+                "Zero hardcoded public copy across all public routes; 10 Realtime CMS tables; zero visible Admin Portal links on public chrome (direct /admin URL access); 56 verified WebP assets in Supabase Storage bucket tsl-media (49 migrated assets, 1200x630 OG card, 6 bespoke realistic Accra ESG editorial photographs); live browser-side WebP conversion across all single-image and batch Gallery Admin uploaders.",
+            ],
+            [
+                "2. TSL Academy Commerce, Per-Event Payments & Calendar Sync",
+                "Five-placement real-time Ad Engine wired to individual, corporate group, and walk-in registration (early-bird + 3+ 10% group discounts), per-event configurable payment modes (Online + Invoice, Invoice-Only, Complimentary/Free), Paystack/Hubtel/Flutterwave/Stripe and Bank Transfer settlement, RFC 5545 /calendar.ics feed & .ics attachments, QR tickets, physical lanyard badge sheets, camera QR check-in with undo logs, verifiable certificates (/verify/:code), and opt-in CRM broadcasts.",
+            ],
+            [
+                "3. Outbound Email Anti-Abuse & Provider Protection",
+                "Prevents SMTP/Private Email/Brevo provider suspension from bot form-bombing. Disables automated outgoing replies to unverified external form submitters (disable_unverified_external_replies = true default; external emails fire strictly after verified online payment or authenticated staff action), enforces dual-mode CAPTCHA across all 7 public forms (auto Cloudflare Turnstile with server-issued single-use cryptographic SVG arithmetic fallback), honeypots, timing checks, Postgres rate limits, fail-closed outbound mail guard, Admin Master Kill Switch, daily cap, and security audit log.",
+            ],
+            [
+                "4. Admin Console & Interactive 8-Role RBAC",
+                "Direct-URL 13-module console enforcing 8 database-backed RBAC roles and 25 granular permissions; Interactive Role Editor, Batch User Assignment, live toggleable Permission Matrix with permanent super_admin and last-super-admin database guards; self-service Forgot/Reset/Accept-Invite/Change Password flows; standardized paginated tables with bulk actions; structured Navigation/Footer editors; universal accessible ConfirmDialog modals; Maintenance Mode.",
+            ],
+            [
+                "5. Dynamic SEO, AI Discovery, Social OG & Staff Directory",
+                "Live database-backed /robots.txt (with Admin AI-bot and disallow controls), /sitemap.xml, /llms.txt, /llms-full.txt, 9-tool Streamable-HTTP MCP server (/api/mcp including list_leadership_and_staff), A2A Agent Card, UCP catalog, Edge Renderer emitting Person JSON-LD on /about and item-specific og:image tags falling back to brand/tsl-og-default.webp, WebMCP, and hybrid FTS + pg_trgm search.",
+            ],
+            [
+                "6. Ghana Act 843 & WCAG 2.2 AA Compliance",
+                "Persistent Act 843 cookie consent ledger (cookie_consents + /admin/compliance), dedicated /privacy, /cookies, /terms, and /accessibility pages, floating WCAG 2.2 AA AccessibilityPanel display controls, public accessibility reporting and Admin triage inbox (accessibility_feedback), and verified contrast across desktop and mobile viewports.",
+            ],
+        ],
+        [1.90, 4.60],
+        font_size=8.4,
+    )
+    add_styled_table(
+        doc,
+        ["Architectural Layer", "Production Technology and Commercial Baseline"],
+        [
+            ["Frontend and Accessibility", "React 19  |  TypeScript 5.9 (Strict)  |  Vite 6  |  Tailwind CSS v4  |  WCAG 2.1/2.2 AA  |  Browser WebP Conversion"],
+            ["Database, Storage & Realtime", "Supabase PostgreSQL 17 (34 Public Tables, 100% RLS, Zero Unindexed FKs, 3 security_invoker Views, 10 Realtime Tables, tsl-media Bucket)"],
+            ["Serverless Security & AI", "TypeScript Serverless APIs (Fail-Closed Email Anti-Abuse, Dual-Mode CAPTCHA, Payments, Brevo API/SMTP Relay, RFC 5545 .ics, Dynamic /robots.txt, Sitemap, LLMs, 9-Tool MCP, UCP, Edge OG/Markdown Renderer)"],
+            ["Commercial Baseline", "GHS 34,500.00  |  6-Week Phased Schedule  |  40% / 30% / 30% Milestones  |  30-Day Post-Launch Engineering Warranty"],
         ],
         [1.85, 4.65],
-        font_size=9.0,
+        font_size=8.6,
     )
 
     # SECTION 2
     add_h1(doc, "2. GHANA INDUSTRY AND REGULATORY CONTEXT")
     add_body(
         doc,
-        "Under the Companies Act, 2019 (Act 992) and the Institute of Chartered Accountants, Ghana Act, 2020 (Act 1058), ICAG formally approved Ghana's phased adoption roadmap for the International Sustainability Standards Board (ISSB) standards—IFRS S1 (General Requirements for Disclosure of Sustainability-related Financial Information) and IFRS S2 (Climate-related Disclosures). Both standards structure corporate disclosures across four core pillars: Governance, Strategy, Risk Management, and Metrics and Targets.",
+        "Under the Companies Act, 2019 (Act 992) and the Institute of Chartered Accountants, Ghana Act, 2020 (Act 1058), ICAG formally approved Ghana's phased adoption roadmap for the International Sustainability Standards Board (ISSB) standards—IFRS S1 (General Requirements for Disclosure of Sustainability-related Financial Information) and IFRS S2 (Climate-related Disclosures). Both standards structure corporate disclosures across Governance, Strategy, Risk Management, and Metrics and Targets.",
     )
     add_styled_table(
         doc,
-        ["ICAG Adoption Phase", "Effective Date", "Covered Entities in Ghana", "Statutory Reporting & Assurance Rules"],
+        ["ICAG Adoption Phase", "Mandatory Effective Date", "Covered Entities in Ghana", "Statutory Reporting and Assurance Rules"],
         [
             [
                 "Phase 1: Voluntary Adoption",
-                "1 Jan 2024 – 2026",
-                "Early-adopting companies and financial institutions",
-                "Voluntary adoption aligned with ISSB global effective date and Bank of Ghana climate risk directives.",
+                "1 January 2024 – 2026",
+                "Early-adopting companies and regulated financial institutions",
+                "Voluntary adoption aligned with ISSB effective dates and Bank of Ghana climate-risk directives.",
             ],
             [
-                "Phase 2 (Group 1): Mandatory SPIEs",
+                "Phase 2 (Group 1): Significant Public Interest Entities (SPIEs)",
                 "1 January 2027",
-                "GSE-listed firms, regulated banks, insurers, corporate trustees, pension schemes, public limited companies, mining, upstream oil & gas, refineries, cement, auto manufacturing, non-renewable power",
-                "Mandatory Annual Report inclusion placed after the Directors' Report and before the Independent Auditor's Report; signed by two directors and the Chief Sustainability Officer (or designated executive).",
+                "GSE-listed firms, regulated banks, insurers, corporate trustees, pension schemes, public limited companies, mining, upstream oil and gas, refineries, cement, automobile manufacturing, non-renewable power",
+                "Mandatory inclusion in the Annual Report positioned after the Directors' Report and before the Independent Auditor's Report, signed by two directors and the Chief Sustainability Officer (or designated executive).",
             ],
             [
-                "Phase 2/3 (Group 2): Mandatory OMAs",
+                "Phase 2/3 (Group 2): Other Mandatory Adopters (OMAs)",
                 "1 January 2028",
                 "Remaining companies incorporated under Act 992 outside statutory exemptions",
-                "Broad corporate preparer compliance across Ghana's private sector using IFRS S1/S2 transition reliefs where applicable.",
+                "Full mandatory adoption across private-sector corporate preparers using IFRS S1/S2 transition reliefs where applicable.",
             ],
             [
-                "GHG & Independent Assurance (ISSA 5000)",
+                "GHG Accounting & Assurance (ISSA 5000)",
                 "Voluntary Year 1; Mandatory Year 2+",
                 "All adopting entities under ICAG guidelines",
                 "GHG Protocol Scope 1 (direct) and Scope 2 (purchased electricity/energy) inventories required under IFRS S2; external assurance under ISSA 5000 progresses from limited to reasonable assurance via ICAG-licensed practitioners.",
             ],
         ],
-        [1.3, 1.0, 2.05, 2.15],
-        font_size=8.6,
+        [1.30, 1.00, 2.05, 2.15],
+        font_size=8.4,
     )
     add_body(
         doc,
-        "As an ISSB Training Partner convening regional stakeholders through the Africa Global ESG and Sustainability Reporting Summit and executing intensive preparer cohorts (including the 16–17 December 2026 IFRS S1 and S2 Sustainability Reporting for Preparers Workshop at GHS 7,500 regular / GHS 5,000 seasonal / GHS 4,500 group rate for 3+ delegates), TSL Sustainability requires institutional digital infrastructure capable of converting rising regulatory demand directly into enrolled cohorts and advisory mandates.",
+        "As an ISSB Training Partner convening regional decision-makers through the Africa Global ESG and Sustainability Reporting Summit and executing intensive preparer cohorts (including the 16–17 December 2026 IFRS S1 and S2 Sustainability Reporting for Preparers workshop priced at GHS 7,500 regular / GHS 5,000 seasonal / GHS 4,500 group rate for 3+ delegates), TSL Sustainability requires institutional digital infrastructure capable of converting statutory demand directly into enrolled cohorts and advisory mandates without external vendor friction.",
     )
 
     # SECTION 3
     add_h1(doc, "3. FORENSIC AUDIT OF EXISTING PLATFORM, REGISTRATION AND DNS")
     add_body(
         doc,
-        "On 12 December 2026, SectorFusion Enterprise performed a direct browser, source-code, performance, and DNS inspection of https://tslsustainability.com, https://preregistration.online/1128, and live December 2026 TSL Academy email broadcasts. The audit documented severe technical, editorial, conversion, and deliverability failures requiring ground-up redevelopment rather than incremental patching.",
+        "Full line-by-line technical evidence is recorded in the companion TRD (SFE-TSL-2026-001-TRD). The table below contrasts every verified live defect recorded on 12 December 2026 across tslsustainability.com, preregistration.online/1128, and Name.com DNS against the production-delivered architecture.",
     )
     add_styled_table(
         doc,
-        ["Audit Dimension", "Verified Live Defect (12 December 2026)", "Target Platform Resolution"],
+        ["Audit Dimension", "Verified Legacy State (12 December 2026)", "Delivered Production Platform (SFE-TSL-2026-001)"],
         [
             [
-                "Platform & Caching",
-                "Apache/PHP CodeIgniter running unmodified Renovix template; Cache-Control: no-store breaks browser bfcache; unused DataTables, pdfmake, and JSZip loaded.",
-                "React 19 + Vite 6 + TypeScript 5.9 + Supabase PostgreSQL 17 with edge CDN caching and route code splitting.",
+                "Core Technology & Caching",
+                "Apache/PHP CodeIgniter on unmodified Renovix HTML template; Cache-Control: no-store breaks browser bfcache; unused DataTables, pdfmake, and JSZip loaded.",
+                "React 19, TypeScript 5.9, Vite 6, Tailwind CSS v4, Supabase PostgreSQL 17, and edge serverless APIs with immutable asset caching and route code splitting.",
             ],
             [
-                "SEO & Language",
-                "<html lang=\"zxx\"> on every page; identical <title>TSL - Welcome</title>; blank meta descriptions; 404 on /robots.txt, /sitemap.xml, /llms.txt; Desktop Lighthouse SEO 60/100.",
-                "<html lang=\"en\">, unique per-route metadata, 6 JSON-LD schema types, dynamic /sitemap.xml, /llms.txt, MCP, and AEO/GEO Edge Renderer.",
+                "SEO, Language & AI Discovery",
+                "<html lang=\"zxx\">, duplicate <title>TSL - Welcome</title>, empty meta descriptions, HTTP 404 on /robots.txt, /sitemap.xml, /llms.txt; Desktop Lighthouse SEO 60/100.",
+                "<html lang=\"en\">, unique per-route metadata, dynamic database-backed /robots.txt, /sitemap.xml, /llms.txt, /llms-full.txt, 9-tool MCP, UCP catalog, and Edge Renderer with item-specific og:image.",
             ],
             [
-                "Template Contact Leakage",
-                "Top header on every page links to Renovix placeholders mailto:info@renovix.biz and tel:+14888444999; /home body contains typo mailto:info@tslsustainability.co.",
-                "Single-source site_settings table syncing verified Accra contacts (+233 (0) 535 065 476, +233 (0) 555 551 917, info@tslsustainability.com, u.abiba@tslsustainability.com).",
+                "Brand Integrity, Chrome & Navigation",
+                "Header displays Renovix mailto:info@renovix.biz and tel:+14888444999; /home has typo info@tslsustainability.co; relative links 404 on /blog/*; malformed footer hides 5 links.",
+                "Single-source site_settings syncing verified Accra contacts globally; structured CMS navigation/footer editors; non-overlapping search across 1024px–1536px; zero visible Admin links on public chrome.",
             ],
             [
-                "Broken Services & Navigation",
-                "8 of 8 /services cards link to non-existent Renovix .html pages (HTTP 404). Relative href links 404 on /blog/*; all 10 nav items marked active; malformed footer HTML hides 5 links.",
-                "9 complete service detail pages (/services/:slug), clean root-relative routing, semantic navigation landmarks, and verified footer columns.",
+                "Services & ESG Content",
+                "8 of 8 /services cards link to missing .html files (HTTP 404); /esg has zero body content below the hero.",
+                "9 complete advisory detail pages (/services/:slug) with bespoke Storage WebP imagery and an authoritative /esg Knowledge Hub covering ICAG 2027/2028 rules, Scope 1/2 GHG, and ISSA 5000.",
             ],
             [
-                "Events Timeout & Payment 404",
-                "/events exceeded 36 seconds load time (navigation timeout) loading 43+ unoptimized JPGs including a 21.7MP (3854x5628) poster; style.css sets height: 200%; /payment returns HTTP 404.",
-                "Sub-2.5s LCP events hub with lazy-loaded responsive images and integrated multi-provider checkout + bank transfer proforma workflow.",
+                "Events Performance, Media & Checkout",
+                "/events exceeded 36 seconds load time loading 43+ unoptimized JPGs including a 21.7MP poster; /payment returns HTTP 404; /register shows via.placeholder.com/1500x500 and expired 2025/2026 events.",
+                "Sub-2.5s LCP events hub backed by tsl-media WebP storage, per-event configurable payment modes (Online + Invoice, Invoice-Only, Free), early-bird and 3+ 10% group pricing, and RFC 5545 .ics calendar sync.",
             ],
             [
-                "Blank /esg & Broken /register",
-                "/esg has zero body content below the hero. /register displays https://via.placeholder.com/1500x500, broken Visa graphic, and colliding expired 2025/2026 event details.",
-                "Authoritative /esg Knowledge Hub (ICAG 2027/2028 roadmap, Scope 1/2 GHG, ISSA 5000) and unified event registration per active cohort.",
+                "TSL Academy & External Form",
+                "/academy omits ISSB Training Partner status and has no catalogue; external preregistration.online/1128 traps copy in one JPEG, breaks Ghana phone entry (type=\"number\"), disables email checks (noValidate), clips submit button, and has no checkout.",
+                "Native TSL Academy portal across In-Person, Virtual, and Hybrid programmes, CAPTCHA-protected booking, QR tickets, physical lanyard badge print sheets, camera QR check-in with undo logs, and /verify/:code certificates.",
             ],
             [
-                "External Form (preregistration.online/1128)",
-                "Smarttag Systems form traps copy/contacts inside one JPEG, omits venue/times/agenda, uses broken phone type=\"number\" min=\"10\" (blocks +233), disables email checks via noValidate, clips Submit button, and lacks payment/group tiers.",
-                "Native TSL Academy booking with accessible tel/email validation, individual & group rosters, early-bird/group discounts, online payment, QR passes, and badge/certificate pipeline.",
+                "Email Auth, SMS & Anti-Abuse Risk",
+                "Campaign emails sent from SMARTTAG SYSTEMS <contact@10440301.brevosend.com>; tslsustainability.com SPF and DKIM omit Brevo/Resend; DMARC p=none lacks rua; open forms risk provider suspension from bot abuse.",
+                "Authenticated @tslsustainability.com delivery via Brevo REST/SMTP relay, Resend, or Custom SMTP with SPF/DKIM/DMARC remediation, Ghana SMS gateways, disabled unverified external form replies, dual-mode CAPTCHA, rate limits, and Admin Master Kill Switch.",
             ],
             [
-                "Email Auth & Name.com DNS",
-                "Campaign emails sent from SMARTTAG SYSTEMS <contact@10440301.brevosend.com>. Live DNS (Name.com) shows SPF lacks Brevo/Resend, no Brevo/Resend DKIM, and DMARC p=none lacks rua reporting.",
-                "Full SPF/DKIM/DMARC remediation on tslsustainability.com so all confirmations and campaigns send cleanly from @tslsustainability.com.",
-            ],
-            [
-                "Careers, Console Errors & Mobile Contrast",
-                "24 roles hidden in JS <select> (uncrawlable); JS console errors on /blog, /careers, /request; Desktop Lighthouse Accessibility 88/100; mobile hero clips text; #FF6D00 (2.82:1) & black-on-teal (3.0:1) fail WCAG AA.",
-                "24 crawlable career listings with JobPosting JSON-LD; zero console errors; WCAG 2.1/2.2 AA contrast tokens (>=4.5:1) verified across 375px–1920px.",
+                "Careers, Contrast & Accessibility",
+                "24 roles hidden inside a JS <select> (uncrawlable); JS console errors on /blog, /careers, /request; Lighthouse Accessibility 88/100; #FF6D00 (2.82:1) and black-on-teal (3.0:1) fail WCAG AA.",
+                "All 24 Accra Hybrid roles indexed with JobPosting JSON-LD; zero console errors; WCAG 2.2 AA contrast tokens (>=4.5:1); floating AccessibilityPanel, Act 843 cookie consent ledger, and accessibility feedback inbox.",
             ],
         ],
-        [1.35, 2.75, 2.40],
-        font_size=8.4,
+        [1.35, 2.65, 2.50],
+        font_size=8.2,
     )
 
     # SECTION 4
-    add_h1(doc, "4. TARGET ARCHITECTURE, REAL-TIME CMS AND PUBLIC PLATFORM")
+    add_h1(doc, "4. REAL-TIME CMS, PUBLIC SECURITY HYGIENE AND WEBP MEDIA PIPELINE")
+    add_h2(doc, "4.1 100% Real-Time CMS Public Website and Security Separation")
     add_body(
         doc,
-        "Every public route reads directly from Supabase PostgreSQL (site_settings, cms_sections, and domain tables) with zero hardcoded copy. Ten public CMS tables publish to Supabase Realtime so updates saved in the Admin Console propagate immediately to active visitors without redeployment or manual browser refresh.",
+        "Every public route reads directly from Supabase PostgreSQL (site_settings, cms_sections, and domain tables) with zero hardcoded marketing copy. Ten public CMS tables publish to Supabase Realtime so edits saved in /admin propagate immediately to connected browser sessions without redeployment or manual refresh. To preserve strict administrative separation, public website chrome (Navbar, Footer, NotFoundPage, MaintenanceGate, and mobile drawers) exposes zero visible Admin Portal links or /admin anchors; authorized TSL personnel access /admin directly by URL.",
     )
     add_styled_table(
         doc,
-        ["Public Module / Route", "Functional Scope and Authentic TSL Content Coverage"],
+        ["Public Route Group", "Dynamic Content Scope and Authentic TSL Coverage"],
         [
-            ["Home (/)", "Real-time CMS hero, active interactive ad placements, flagship December 2026 IFRS S1/S2 workshop spotlight, TSL Academy overview, 9 advisory services showcase, 1st Africa Global ESG Summit highlights, and latest insights."],
-            ["About & Leadership (/about)", "Firm profile, BlueRock Holdings group affiliation, verified 4-member team (Dr.-Ing. Shelter Lotsu, Ms. Abiba Nibalanaa Umar, Ms. Hilda Sowah, Mr. MacDonald Bubuama), institutional partners, and sponsors."],
+            ["Home (/)", "CMS hero, five-placement interactive ad engine, flagship December 2026 IFRS S1/S2 workshop spotlight, TSL Academy overview, 9 advisory services showcase, summit highlights, latest insights, and CAPTCHA-guarded newsletter sign-up."],
+            ["About & Leadership (/about)", "Firm profile, BlueRock Holdings group context, verified 4-member leadership team (Dr.-Ing. Shelter Lotsu, Ms. Abiba Nibalanaa Umar, Ms. Hilda Sowah, Mr. MacDonald Bubuama) projected into Person JSON-LD and AI discovery feeds, institutional partners, and sponsors."],
             ["Advisory Services (/services, /:slug)", "9 dedicated service pages: ESG Strategy Crafting, IFRS S1 & S2 Reporting, Scope 1 & 2 GHG Accounting, Limited Assurance & ISSA 5000 Readiness, Stakeholder Governance, Supply Chain Sustainability, ESG Metrics, Green Finance Counsel, and Corporate Training."],
-            ["ESG Knowledge Hub (/esg)", "Authoritative guidance across Environmental, Social, and Governance pillars, ICAG Ghana IFRS S1/S2 2027/2028 mandatory compliance matrix, Scope 1/2 GHG boundaries, and ISSA 5000 assurance checklists."],
-            ["TSL Academy (/academy, /:slug)", "Prominent ISSB Training Partner positioning; In-Person, Virtual, and Hybrid programme catalogue across 6 structured courses with curricula, learning outcomes, faculty metadata, technical memos, and cohort registration."],
-            ["Events & Galleries (/events, /gallery)", "Fast lazy-loaded directory for upcoming workshops (Dec 2026 IFRS S1/S2 Intensive, Jan 2027 Scope 1/2 Virtual Clinic) and completed flagships (March 2026 Roundtable, Sept 2025 Summit) plus tagged photo albums with native <dialog> lightbox."],
-            ["Insights, Careers & Contact", "Editorial articles and summit media (YouTube 95aEOvN9smM); all 24 authentic Accra Hybrid career openings indexed with JobPosting JSON-LD; structured advisory/RFP/sponsorship contact desk and public /verify/:code certificate portal."],
+            ["ESG Knowledge Hub (/esg)", "Environmental, Social, and Governance pillar guides, ICAG Ghana 2027/2028 mandatory compliance matrix, Scope 1/2 GHG boundaries, and ISSA 5000 limited assurance checklists."],
+            ["TSL Academy (/academy, /:slug)", "Prominent ISSB Training Partner positioning across 6 structured In-Person, Virtual, and Hybrid courses with curricula, learning outcomes, faculty metadata, technical memos, and CAPTCHA-guarded programme inquiries."],
+            ["Events & Galleries (/events, /gallery)", "WebP lazy-loaded directory for upcoming workshops and completed flagships, per-event payment indicators, RFC 5545 CalendarSyncMenu, and tagged photo albums with native <dialog> lightbox."],
+            ["Insights, Careers, Verify & Governance", "Editorial memos and summit media (YouTube 95aEOvN9smM), all 24 authentic Accra Hybrid openings with JobPosting JSON-LD, CAPTCHA-guarded /contact desk, QR/manual /verify/:code portal, and statutory /privacy, /cookies, /terms, and /accessibility routes."],
         ],
-        [1.95, 4.55],
-        font_size=8.8,
+        [1.90, 4.60],
+        font_size=8.6,
+    )
+
+    add_h2(doc, "4.2 Supabase Storage WebP Media Pipeline and Live Client-Side Conversion")
+    add_body(
+        doc,
+        "Migration 006_storage_buckets.sql provisions the dedicated public Supabase Storage bucket tsl-media (15 MB file limit, strict MIME allowlist) governed by four explicit Row-Level Security policies on storage.objects: public read (SELECT) and authenticated staff-only write (INSERT, UPDATE for upsert replacements, and DELETE).",
+    )
+    add_body(
+        doc,
+        "All 49 legacy external images previously hotlinked from tslsustainability.com and eventregistration.online, the generated 1200x630 branded OpenGraph card (brand/tsl-og-default.webp), and 6 bespoke realistic Accra ESG editorial photographs (Scope 1 & 2 GHG industrial accounting, ISSA 5000 boardroom assurance, Accra green finance, supply chain ESG assessment, IFRS virtual clinic, and the ICAG 2027/2028 roadmap briefing)—56 verified image/webp assets in total—are served cleanly from tsl-media with zero external legacy image hotlinks anywhere in PostgreSQL or source code.",
+    )
+    add_body(
+        doc,
+        "For ongoing publishing, every image field in the Admin Console embeds AdminImageUploader (backed by src/lib/mediaUpload.ts), converting uploaded JPEG, PNG, AVIF, and GIF files into aspect-preserved WebP directly in the administrator's browser before uploading to tsl-media and reporting byte savings. Gallery administration additionally includes AdminMultiImageUploader for concurrent multi-photo batch WebP uploads directly into gallery_media with full audit logging.",
     )
 
     # SECTION 5
-    add_h1(doc, "5. END-TO-END TSL ACADEMY, EVENT COMMERCE AND AD ENGINE")
+    add_h1(doc, "5. TSL ACADEMY, PER-EVENT PAYMENT MODES, QR OPS AND CALENDAR SYNC")
     add_body(
         doc,
-        "Extending the commercial training enrolment and inquiry architecture developed for TAHAT Global (SFE-THT-2026-001-R2), the TSL platform automates the complete executive event lifecycle from urgent campaign promotion through verifiable certificate issuance and repeat participant marketing:",
+        "Extending our TAHAT Global conversion architecture (SFE-THT-2026-001-R2), the platform manages the complete executive training and summit lifecycle from promotional launch through verifiable credentials:",
     )
-    add_numbered_item(
+    add_styled_table(
         doc,
-        "5.1",
-        "Interactive Real-Time Advertising and Campaign Engine (ad_campaigns): Purpose-built for high-urgency 8–9 day workshop campaigns. Marketing officers manage five non-intrusive placements (announcement_bar, hero_spotlight, slide_in_card, modal_offer, inline_banner) with theme variants (emerald, gold, slate, urgent), countdown timers, page targeting, active windows, direct registration/callback CTAs, and impression/click tracking via the track_ad_event RPC.",
+        ["Lifecycle Stage", "Operational Modules and Engineering Controls"],
+        [
+            [
+                "1. Real-Time Ad & Campaign Engine (ad_campaigns)",
+                "Supports urgent 8–9 day workshop campaigns across five non-intrusive placements (announcement_bar, hero_spotlight, slide_in_card, modal_offer, inline_banner) with four themes (emerald, gold, slate, urgent), countdown timers, page targeting, active windows, direct registration or CAPTCHA-guarded callback CTAs, and impression/click analytics via track_ad_event.",
+            ],
+            [
+                "2. Individual, Corporate Group & Walk-In Registration",
+                "Row-locked PostgreSQL booking (create_event_registration) enforces seat capacity, accessible Ghanaian telephone (+233) and email validation, single or multi-delegate corporate rosters, automatic early-bird rates (GHS 5,000 vs. GHS 7,500 regular) and 3+ delegate 10% group discounts (GHS 4,500 each), and unique attendee QR tokens. Event coordinators can also enter walk-in or telephone delegates directly inside /admin/events?tab=registrations.",
+            ],
+            [
+                "3. Per-Event Configurable Payment Modes",
+                "Migration 007_anti_abuse_and_event_payments.sql adds per-event controls (require_payment, online_payment_enabled, allowed_payment_providers, payment_instructions) configured inside EventsOperationsManager (with payment-mode badges and filtering) and enforced across create_event_registration, api/payments.ts, EventDetailPage, and EventRegistrationModal.",
+            ],
+            [
+                "4. Multi-Provider Checkout & Proforma Reconciliation",
+                "Routes online checkout through allowed active gateways (Paystack sandbox/live, Hubtel, Flutterwave, or Stripe) with mandatory server-side webhook verification, alongside Bank Transfer / Corporate Proforma Invoice reconciliation by Finance Officers.",
+            ],
+            [
+                "5. RFC 5545 Calendar Sync & .ics Email Attachments",
+                "Publishes a live subscribable /calendar.ics feed (Africa/Accra timezone) and single-event/registration .ics downloads via CalendarSyncMenu (Google Calendar, Outlook, Apple Calendar), while verified confirmation and calendar-invite emails automatically attach RFC 5545 .ics files.",
+            ],
+            [
+                "6. Badges, Camera QR Check-In, Certificates & CRM",
+                "Configurable 90mm x 125mm lanyard badge print sheets (default-delete protected), browser-camera QR scanning (html5-qrcode) into attendance_logs with searchable Attendance Logs History and ConfirmDialog undo support, configurable A4 PDF certificate templates, public QR/manual verification at /verify/:code, and opt-in former-participant CRM broadcasts.",
+            ],
+        ],
+        [1.90, 4.60],
+        font_size=8.4,
     )
-    add_numbered_item(
+
+    add_h2(doc, "5.1 Per-Event Configurable Registration and Payment Matrix")
+    add_styled_table(
         doc,
-        "5.2",
-        "Dynamic Individual and Corporate Group Registration: Atomic PostgreSQL booking (create_event_registration) locks event seat capacity, enforces accessible Ghanaian telephone (+233) and email validation, supports single and multi-delegate corporate group rosters, automatically computes active early-bird offers (e.g., GHS 5,000 vs. GHS 7,500 regular) and 3+ participant 10% group discounts (GHS 4,500 each), and generates unique attendee QR tokens.",
-    )
-    add_numbered_item(
-        doc,
-        "5.3",
-        "Multi-Provider Online Payment Checkout and Proforma Invoicing: Routes online payments through the configured active gateway (Paystack, Hubtel, Flutterwave, or Stripe) with mandatory server-side webhook verification, alongside an automated Bank Transfer / Corporate Proforma Invoice flow reconciled by Finance Officers.",
-    )
-    add_numbered_item(
-        doc,
-        "5.4",
-        "Automated Multi-Channel Confirmations: Immediately triggers branded HTML confirmation emails from @tslsustainability.com and Ghanaian SMS confirmations containing registration codes, payment receipts, venue/virtual instructions, and digital QR passes.",
-    )
-    add_numbered_item(
-        doc,
-        "5.5",
-        "Physical Name Badge and Lanyard Print Sheets (badge_templates): Configurable badge designer (default 90mm x 125mm portrait/landscape) incorporating TSL Academy and partner logos, role ribbons, organization labels, and embedded QR check-in codes—exported as print-ready sheets directly matched to TSL's conference lanyards.",
-    )
-    add_numbered_item(
-        doc,
-        "5.6",
-        "Camera QR Code Attendance Check-In (attendance_logs): Browser-camera QR scanning (html5-qrcode) and instant attendee lookup inside the Admin Console recording multi-day and multi-session attendance logs with operator timestamps.",
-    )
-    add_numbered_item(
-        doc,
-        "5.7",
-        "Configurable Certificate Designer and Public Verification Portal (certificate_templates, issued_certificates): Designs landscape/portrait certificates with custom borders, ISSB Training Partner and co-host logos, executive signatories, and QR verification links. Public verification at /verify/:code validates authenticity in real time without exposing private contact fields.",
-    )
-    add_numbered_item(
-        doc,
-        "5.8",
-        "Former-Participant CRM and Opt-In Marketing Engine (contacts, marketing_campaigns, campaign_deliveries): Consolidates past workshop delegates, advisory inquiries, and subscribers into filterable cohorts for targeted Email and SMS promotions strictly honouring Ghana DPA email_opt_in and sms_opt_in preferences.",
+        ["Configured Event Mode", "Event Database Flags", "Public Checkout and Backend Enforcement"],
+        [
+            [
+                "Online Payment & Proforma Invoice",
+                "require_payment = true, online_payment_enabled = true",
+                "Displays active online gateways (filtered to allowed_payment_providers if set) alongside Bank Transfer / Proforma Invoice and custom payment_instructions. Verified online payment triggers receipt and .ics email dispatch.",
+            ],
+            [
+                "Invoice / Bank Transfer Only",
+                "require_payment = true, online_payment_enabled = false",
+                "Hides online checkout gateways in the registration modal and coerces payment_provider = 'bank_transfer' server-side; displays custom corporate invoicing instructions for Finance Officer verification.",
+            ],
+            [
+                "Complimentary / Free Registration",
+                "require_payment = false",
+                "Switches registration into a streamlined 2-step flow (Details + CAPTCHA directly to Confirmed QR Pass, Badge code, and Calendar Sync), skipping checkout and recording total_amount = 0, payment_status = 'waived', status = 'confirmed', and payment_provider = 'free_registration'.",
+            ],
+        ],
+        [1.45, 1.85, 3.20],
+        font_size=8.4,
     )
 
     # SECTION 6
-    add_h1(doc, "6. ENTERPRISE ADMIN DASHBOARD, RBAC AND CONFIGURATION CENTER")
+    add_h1(doc, "6. OUTBOUND EMAIL ANTI-ABUSE AND PROVIDER PROTECTION ARCHITECTURE")
     add_body(
         doc,
-        "The protected Admin Console (/admin) enforces server-verified JWT authentication and 6-role RBAC (super_admin, content_manager, event_coordinator, finance_officer, marketing_officer, member). Every administrative listing implements one standardized Enterprise Data Table pattern featuring configurable pagination (10 / 25 / 50 / 100 rows), visible range counts, multi-field filtering, column sorting, debounced search, tabular numeric formatting, and filtered CSV export.",
+        "Websites that automatically dispatch email replies to unverified addresses submitted on public forms are routinely targeted by botnets performing form-bombing and backscatter attacks. Because unsolicited replies generate rapid bounce spikes and spam complaints against third-party mailboxes, email providers (hosted SMTP, Private Email, and Brevo) suspend offending domains or accounts—disrupting legitimate corporate communications across @tslsustainability.com.",
     )
     add_styled_table(
         doc,
-        ["Admin Capability", "Operational Scope and Governance Controls"],
+        ["Protection Layer", "Engineered Control and Runtime Guarantee"],
         [
-            ["Modular System Configuration Center", "Unified control panels for Payment, SMS, and Email providers supporting Active/Inactive toggles, Default Primary switching, Sandbox/Live mode, server-side secret isolation, and one-click live Test Provider diagnostics."],
-            ["Real-Time CMS & Media Manager", "Edit all public page sections, navigation, footer, services, ESG guides, academy programmes, events, news, gallery albums, and career openings with immediate Realtime propagation."],
-            ["Event Desk, Finance & Credentials", "Manage attendee rosters, verify corporate bank transfers, export badge print sheets, run live QR check-in sessions, bulk-issue certificates, and revoke credentials if required."],
-            ["Audit Logs & Maintenance Mode", "Chronological audit_logs capturing every admin mutation, plus one-toggle Scheduled Downtime Banner and Full Maintenance Mode shielding public routes while preserving admin console access."],
+            [
+                "Disabled Unverified External Auto-Replies",
+                "email_anti_abuse_settings.disable_unverified_external_replies defaults to true. All 7 public forms (Contact/RFP, Academy Inquiry, Ad Callback, Career Application, Newsletter, Accessibility Feedback, and Event Registration) persist submissions through POST /api/public-submit without firing automated emails to unverified external addresses. External confirmations dispatch strictly after cryptographically verified online payment (payment_status = 'paid') or an explicit authenticated staff action in /admin.",
+            ],
+            [
+                "Mandatory Auto-Selecting Dual-Mode CAPTCHA",
+                "Every public form embeds PublicFormGuard backed by GET /api/captcha. When TURNSTILE_SECRET_KEY and a Turnstile site key (TURNSTILE_SITE_KEY, VITE_TURNSTILE_SITE_KEY, or Admin-configured turnstile_site_key) are configured, Cloudflare Turnstile activates automatically. When Turnstile credentials are absent, the server automatically issues a single-use cryptographic SVG arithmetic challenge stored in public.captcha_challenges (5-minute TTL, HMAC-SHA256 hashed tokens and answers, atomic used_at claim, zero anon/authenticated access).",
+            ],
+            [
+                "Honeypot, Timing & Persistent Rate Limits",
+                "Rejects automated scripts via off-screen honeypot trapping (company_website_url), minimum form-fill timing (min_form_fill_ms, default 2,500 ms), and persistent PostgreSQL sliding-window IP-hash rate limits (form_rate_limits, default 5 submissions per 15 minutes per form type, returning HTTP 429).",
+            ],
+            [
+                "Fail-Closed Guard & Master Kill Switch",
+                "assertOutboundEmailAllowed() wraps every email dispatch in api/notifications.ts. If settings cannot be queried from PostgreSQL, outbound mail fails closed and halts. Administrators control an immediate Master Outbound Email On/Off Kill Switch (outbound_email_enabled, protected by ConfirmDialog and a prominent operational/paused banner) plus a configurable daily_outbound_email_cap (default 250/day, shown with a live daily sent meter) inside /admin/system?tab=anti-abuse.",
+            ],
+            [
+                "Security Forensics Audit Log (email_anti_abuse_logs)",
+                "Records every blocked and permitted anti-abuse event (master_switch_blocked, daily_cap_blocked, unverified_reply_blocked, captcha_failed, honeypot_triggered, timing_too_fast, rate_limited, allowed) inside /admin/system?tab=anti-abuse with event-type, form-type, and date-range filters plus CSV export.",
+            ],
         ],
-        [2.05, 4.45],
-        font_size=8.8,
+        [1.90, 4.60],
+        font_size=8.4,
+    )
+    add_callout(
+        doc,
+        "Fail-Closed Provider Protection Guarantee",
+        "Even under database connectivity degradation or credential misconfiguration, the outbound mail dispatcher fails closed rather than failing open. Combined with zero automated replies to unverified external form submitters, mandatory CAPTCHA on all 7 public forms, persistent PostgreSQL rate limiting, and a one-click Master Kill Switch, TSL Sustainability's Private Email/SMTP and Brevo accounts remain insulated against bot-triggered provider suspension.",
     )
 
     # SECTION 7
-    add_h1(doc, "7. 2026 TECHNICAL SEO, MCP-READY AND AI-DISCOVERABLE ARCHITECTURE")
+    add_h1(doc, "7. ENTERPRISE ADMIN CONSOLE, INTERACTIVE 8-ROLE RBAC AND GOVERNANCE")
     add_body(
         doc,
-        "Beyond fixing legacy search defects, the platform implements 2026 machine-readability standards so enterprise decision-makers and AI assistants (ChatGPT Search, Perplexity, Claude, Gemini) accurately cite TSL Sustainability's services, ICAG IFRS S1/S2 programmes, upcoming event pricing, and certificate authenticity.",
+        "The direct-URL Admin Console (/admin) spans 13 lazy-loaded operational modules enforcing server-verified JWT authentication, 8 database-backed RBAC roles (super_admin, admin, content_manager, event_coordinator, finance_officer, marketing_officer, viewer, member), and 25 granular permissions stored in public.roles and public.role_permissions and evaluated via private.has_permission().",
     )
     add_styled_table(
         doc,
-        ["Endpoint / Protocol", "Specification and Live Supabase Integration"],
+        ["Governance Module", "Delivered Operational Capabilities"],
         [
-            ["/sitemap.xml & /robots.txt", "Dynamically generated XML sitemap indexing all published services, academy courses, events, articles, albums, and 24 career openings with live lastmod metadata."],
-            ["/llms.txt & /llms-full.txt", "Structured text/markdown summaries and complete catalogues of TSL Sustainability, TSL Academy courses, active pricing tiers, and API discovery links."],
-            ["/.well-known/mcp.json, agent.json & POST /api/mcp", "Public Remote MCP Server (JSON-RPC 2.0 over Streamable HTTP) exposing live tools: get_organization_profile, list_services, list_academy_programs, list_events, get_event_details, search_tsl_content, verify_certificate, and Zod-validated submit_inquiry."],
-            ["/.well-known/ucp.json & /api/ucp/catalog", "Universal Commerce Protocol discovery and live structured catalogue publishing active academy cohorts, early-bird/group pricing rules, and supported payment methods."],
-            ["Edge Bot & Markdown Renderer (/api/render)", "Serves clean Markdown on Accept: text/markdown requests and lightweight semantic HTML with JSON-LD (Organization, EducationalOrganization, Course, Event, Article, JobPosting) to search and social crawlers."],
-            ["WebMCP & PostgreSQL Hybrid Search", "Browser-side navigator.modelContext tool registration with graceful fallback, paired with PostgreSQL weighted full-text (ts_rank_cd) + trigram (pg_trgm) search across all public collections."],
+            [
+                "Interactive Role Management & Permission Matrix",
+                "Inside /admin/users?tab=roles, super administrators operate an Interactive Role Editor (update_role display names and descriptions), Batch User Assignment (assign_role_members with search and membership filters), and a live toggleable 8-role x 25-permission matrix (set_role_permissions) with sticky unsaved-changes review. UI and PostgreSQL trigger private.guard_super_admin_changes() permanently lock super_admin permissions and block any caller from demoting, deactivating, or deleting the last active super_admin account.",
+            ],
+            [
+                "Self-Service Authentication & Account Security",
+                "Session-independent password recovery and invite onboarding routes (/admin/forgot-password, /admin/reset-password, /admin/accept-invite), /admin/account (MyAccountManager) for profile editing and self-service password change, must_change_password enforcement, and log_auth_event audit logging.",
+            ],
+            [
+                "Standardized Enterprise Tables & Bulk Actions",
+                "Uniform pagination (10 / 25 / 50 / 100), visible range indicators, multi-field filters, aria-sort column sorting, tabular numeric formatting, filtered CSV export, and multi-select bulk actions (including bulk role changes, user activation/deactivation, bulk Move to Album on gallery_media, and batch status/delete operations).",
+            ],
+            [
+                "Universal ConfirmDialog & Structured CMS",
+                "Zero browser window.confirm, window.alert, or window.prompt calls across all 13 Admin modules; every destructive action requires an accessible native ConfirmDialog modal. /admin/cms?tab=navigation provides structured Header Navigation and Footer Column editors with Up/Down ordering (zero raw JSON editing).",
+            ],
+            [
+                "System Configuration, Maintenance & Audit Logs",
+                "Unified panels for Payment, Email, SMS, Email Security & Anti-Abuse (?tab=anti-abuse), live test_provider diagnostics, chronological audit_logs, and one-toggle Scheduled Downtime Banner and Full Maintenance Mode preserving direct /admin access.",
+            ],
         ],
-        [2.15, 4.35],
-        font_size=8.7,
+        [1.95, 4.55],
+        font_size=8.4,
     )
 
     # SECTION 8
-    add_h1(doc, "8. CONFIGURABLE PROVIDERS AND DNS DELIVERABILITY REMEDIATION")
+    add_h1(doc, "8. DYNAMIC ADMIN-DRIVEN SEO, AI DISCOVERY, SOCIAL OG AND STAFF DIRECTORY")
     add_body(
         doc,
-        "All third-party payment, SMS, and email providers are integrated behind modular server-side adapters so TSL Sustainability retains vendor independence. Client-owned accounts and usage commissions remain directly under TSL's control.",
+        "Every search directive, sitemap entry, social preview card, and AI discovery catalog queries live Supabase PostgreSQL records dynamically—propagating Admin-published News, Events, TSL Academy programmes, Services, Galleries, Careers, and Leadership/Staff profiles immediately without code deployments.",
     )
     add_styled_table(
         doc,
-        ["Provider", "Category", "Verified Rate Baseline (Client Out-of-Scope)", "Integration Role"],
+        ["Endpoint / Protocol", "Live Database Specification"],
         [
-            ["Paystack Ghana", "Payment", "1.95% flat (MTN/Telecel/AT MoMo + Cards); GHS 0 monthly; T+1 settlement; GHS 1 MoMo / GHS 8 Bank payout.", "Default primary online checkout (HMAC-SHA512 webhooks)."],
+            [
+                "Dynamic /robots.txt (api/robots.ts)",
+                "Replaces static public/robots.txt; reads Admin-configured site_settings.seo_defaults.robots_allow_ai_bots and robots_extra_disallow (editable in /admin/cms?tab=settings), publishes /sitemap.xml, /llms.txt, and /llms-full.txt directives, and permanently disallows /admin/ and /api/admin-*.",
+            ],
+            [
+                "Dynamic /sitemap.xml (api/sitemap.ts)",
+                "Indexes core routes, CMS sections, 9 advisory services, 6 TSL Academy programmes, published events, news articles, gallery albums, and 24 career openings with live lastmod timestamps.",
+            ],
+            [
+                "/llms.txt & /llms-full.txt (api/llms.ts)",
+                "Generates structured Markdown summaries and expanded catalogues covering ESG services, ICAG IFRS S1/S2 alignment, Leadership and Staff Directory (excluding private emails and auth PII), TSL Academy courses, event pricing and payment modes, and careers.",
+            ],
+            [
+                "/.well-known/mcp.json, agent.json & POST /api/mcp",
+                "Streamable-HTTP JSON-RPC 2.0 public MCP server exposing 9 live tools: get_organization_profile, list_leadership_and_staff, list_services, list_academy_programs, list_events, get_event_details, search_tsl_content, verify_certificate, and Zod-validated submit_inquiry.",
+            ],
+            [
+                "/.well-known/ucp.json & /api/ucp/catalog",
+                "Universal Commerce Protocol discovery and live structured catalogue publishing active academy courses, upcoming events, pricing/group tiers, per-event payment modes, and active checkout methods.",
+            ],
+            [
+                "Edge Bot, Social Crawler & Markdown Renderer (api/render.ts)",
+                "Serves clean Markdown on Accept: text/markdown and lightweight semantic HTML with JSON-LD (Organization, EducationalOrganization, Person for Leadership/Staff on /about, Service, Course, Event, Article, JobPosting) plus item-specific social share og:image / twitter:image (summary_large_image) falling back cleanly to brand/tsl-og-default.webp (1200x630) or brand/tsl-logo.webp.",
+            ],
+            [
+                "Browser WebMCP & Hybrid Search",
+                "Feature-detected navigator.modelContext tool registration (src/lib/webmcp.ts) paired with PostgreSQL weighted full-text (ts_rank_cd) plus trigram (pg_trgm) search across all published collections.",
+            ],
+        ],
+        [2.05, 4.45],
+        font_size=8.4,
+    )
+
+    # SECTION 9
+    add_h1(doc, "9. CONFIGURABLE PROVIDERS, BREVO SMTP RELAY AND DNS REMEDIATION")
+    add_body(
+        doc,
+        "All third-party payment, SMS, and email services execute behind modular server-side adapters with strict secret_config column revocation so TSL Sustainability retains vendor independence and direct ownership of all merchant accounts and usage commissions.",
+    )
+    add_styled_table(
+        doc,
+        ["Provider", "Category", "Verified Rate Baseline (Client Out-of-Scope)", "Architectural Integration Role"],
+        [
+            ["Paystack Ghana", "Payment", "1.95% flat (MTN/Telecel/AT MoMo + Cards); GHS 0 monthly; T+1 settlement; GHS 1 MoMo / GHS 8 Bank payout.", "Default primary online checkout (sandbox & live; HMAC-SHA512 webhooks)."],
             ["Hubtel Ghana", "Payment", "~1.95% standard (1.5%–2.0% by tier); Bank of Ghana Enhanced PSP; supports GHQR and USSD.", "Configurable Ghanaian alternative."],
             ["Flutterwave Ghana", "Payment", "MoMo ~1.85%–2.0% (Telecel up to 2.2%); Local Cards ~2.3%–2.6%; Intl Cards 4.8%; 1.5% MoMo / GHS 10 Bank payout.", "Pan-African multi-currency summit option."],
-            ["Stripe", "Payment", "US standard 2.9% + $0.30 (+1.5% intl + FX); Ghana is on Extended Network (no direct Ghana accounts).", "Optional adapter for foreign USD/EUR subsidiary only."],
-            ["Bank Transfer / Proforma", "Payment", "0% gateway commission; automated invoice code with Finance Officer approval.", "Active companion for large corporate group bookings."],
+            ["Stripe", "Payment", "US standard 2.9% + $0.30 (+1.5% intl + FX); Ghana is on Extended Network (no direct Ghana accounts).", "Optional adapter for eligible foreign USD/EUR subsidiary only."],
+            ["Bank Transfer / Proforma", "Payment", "0% gateway commission; automated invoice code reconciled by Finance Officers.", "Active companion for corporate group bookings and sole mode on Invoice-Only events."],
             ["Arkesel", "SMS", "Expiring ~GHS 0.0219–0.0288/SMS; Non-expiring ~GHS 0.025–0.031/SMS; OTP ~GHS 0.035.", "Default primary Ghana SMS gateway (free sandbox, DLR webhooks)."],
             ["Hubtel SMS / mNotify", "SMS", "Hubtel ~GHS 0.0151/SMS; mNotify ~GHS 0.027–0.035/SMS (non-expiring prepaid credits).", "Switchable domestic Ghana SMS alternatives."],
             ["Twilio", "SMS", "~$0.3741 USD/segment outbound to Ghana (>10x local gateway cost).", "Optional fallback solely for non-Ghana international delegates."],
-            ["Brevo", "Email", "Free: 300 emails/day (~9,000/mo); Starter from ~$9/mo; Standard ~$18/mo (unbranded).", "Default primary (aligns with existing TSL account; API + SMTP)."],
-            ["Resend / Custom SMTP", "Email", "Resend: Free 3,000/mo (100/day), Pro $20/mo (50k/mo); Custom SMTP: existing hosted mail.", "Switchable transactional API or domain SMTP failover."],
+            ["Brevo (API v3 + SMTP Relay)", "Email", "Free: 300 emails/day (~9,000/mo); Starter from ~$9/mo; Standard ~$18/mo (unbranded).", "Default primary supporting Brevo REST API v3 and Brevo SMTP relay (smtp-relay.brevo.com:587) with .ics attachments, shielded by the fail-closed anti-abuse guard and daily cap."],
+            ["Resend / Custom SMTP", "Email", "Resend: Free 3,000/mo (100/day), Pro $20/mo (50k/mo); Custom SMTP: existing hosted mail.", "Switchable transactional API or TLS domain SMTP failover."],
         ],
-        [1.35, 0.72, 2.58, 1.85],
-        font_size=8.3,
+        [1.35, 0.72, 2.48, 1.95],
+        font_size=8.1,
     )
     add_callout(
         doc,
         "Mandatory Email DNS Authentication Remediation (tslsustainability.com)",
-        "Live DNS inspection on Name.com confirmed that tslsustainability.com currently lacks Brevo/Resend SPF authorization, lacks Brevo/Resend DKIM selectors, and publishes DMARC as p=none without an aggregate reporting address—causing December 2026 Brevo broadcasts to fall back to SMARTTAG SYSTEMS <contact@10440301.brevosend.com>. During deployment, SectorFusion Enterprise will merge Brevo/Resend DNS records cleanly within RFC 7208 SPF lookup limits, publish 2048-bit DKIM keys, enable DMARC aggregate reporting (rua=mailto:dmarc@tslsustainability.com), preserve existing MX and Google Search Console verification records, and establish a staged progression to p=quarantine and p=reject compliant with Google and Yahoo 2024+ sender rules.",
-    )
-
-    # SECTION 9
-    add_h1(doc, "9. DATABASE, SECURITY, ACCESSIBILITY AND COMPLIANCE")
-    add_body(
-        doc,
-        "The platform runs on 26 normalized PostgreSQL 17 tables protected by 108 Row-Level Security policies and 117 performance indexes (zero unindexed foreign keys). Administrative authorization never relies on client-modifiable raw_user_meta_data; all policies verify authenticated role membership via hardened private schema helpers. Provider secret_config columns are revoked at the column privilege level from anon and authenticated roles and exposed strictly inside server-side API functions.",
-    )
-    add_body(
-        doc,
-        "Frontend engineering adheres to WCAG 2.1/2.2 Level AA and Modern Web Guidance standards: minimum 4.5:1 text contrast (replacing contrast-failing #FF6D00 and black-on-teal legacy elements), native <dialog> modals with Safari light-dismiss pointer fallbacks, :user-invalid accessible validation with synchronized ARIA states, container-query responsive tables, prefers-reduced-motion compliance with pause/play controls on auto-advancing spotlights, and Ghana Data Protection Act, 2012 (Act 843) consent and privacy controls.",
+        "Live DNS inspection on Name.com confirmed that tslsustainability.com currently lacks Brevo/Resend SPF authorization, lacks Brevo/Resend DKIM selectors, and publishes DMARC as p=none without an aggregate reporting address—causing December 2026 Brevo broadcasts to fall back to SMARTTAG SYSTEMS <contact@10440301.brevosend.com>. During cutover, SectorFusion Enterprise merges Brevo/Resend DNS records cleanly within RFC 7208 SPF lookup limits, publishes 2048-bit DKIM keys, enables DMARC aggregate reporting (rua=mailto:dmarc@tslsustainability.com), preserves existing MX and Google Search Console verification records, and stages progression to p=quarantine and p=reject compliant with Google and Yahoo 2024+ sender rules.",
     )
 
     # SECTION 10
-    add_h1(doc, "10. SECTORFUSION ENTERPRISE PROFILE, DELIVERY TEAM AND CASE STUDIES")
+    add_h1(doc, "10. DATABASE, SECURITY, WCAG 2.2 AA AND ACT 843 COMPLIANCE")
     add_body(
         doc,
-        "SectorFusion Enterprise (RGD Ghana Registration: BN555610525; GRA TIN: P0062456873) is a Ghanaian software engineering, enterprise systems, and cybersecurity firm based at Adjringanor, East Legon, Accra (with operations in Accra and Tamale and remote global delivery; Contact: +233 246 904 618 | info@sectorfusionenterprise.com | www.sectorfusionenterprise.com). Originating in hands-on technical engineering in 2013 and expanding into enterprise institutional platforms, SectorFusion Enterprise aligns every delivery with the Ghana Data Protection Act (Act 843) and WCAG 2.1 AA standards.",
+        "The platform runs on 34 normalized PostgreSQL 17 tables across migrations 001 through 007 with Row-Level Security enabled on 100% of public tables (34/34), zero unindexed foreign keys, 3 security_invoker = true views, 10 Realtime-published CMS tables, and 4 explicit Storage RLS policies protecting the tsl-media bucket. Administrative authorization never relies on client-modifiable raw_user_meta_data; all policies verify active database role and permission membership via hardened private schema helpers (private.has_permission() and private.guard_super_admin_changes()). Provider secret_config columns are revoked at the PostgreSQL column level from anon and authenticated roles and accessed strictly inside serverless functions; anti-abuse tables (captcha_challenges, form_rate_limits) are strictly server-only.",
     )
-    add_h2(doc, "10.1 Assigned Verified Delivery Team")
+    add_body(
+        doc,
+        "Frontend engineering satisfies WCAG 2.1 / 2.2 Level AA and Modern Web Guidance standards: minimum 4.5:1 body contrast (replacing legacy #FF6D00 and black-on-teal defects), native <dialog> modals with Safari light-dismiss pointer fallbacks, :user-invalid accessible validation with synced ARIA states, container-query responsive tables, prefers-reduced-motion discipline with pause/play controls on auto-advancing spotlights, floating AccessibilityPanel display preferences (text scaling, high contrast, link underlines, reduced motion, readable spacing), and a public accessibility_feedback reporting and Admin triage inbox.",
+    )
+    add_body(
+        doc,
+        "Alignment with the Ghana Data Protection Act, 2012 (Act 843) includes a persistent CookieConsent preference manager logged to public.cookie_consents (reviewable read-only in /admin/compliance), dedicated /privacy, /cookies, and /terms routes, explicit Email/SMS opt-in tracking, zero private staff email exposure in public discovery/MCP feeds, and minimal public PII on /verify/:code.",
+    )
+
+    # SECTION 11
+    add_h1(doc, "11. SECTORFUSION ENTERPRISE PROFILE, DELIVERY TEAM AND CASE STUDIES")
+    add_body(
+        doc,
+        "SectorFusion Enterprise (RGD Ghana Registration: BN555610525; GRA TIN: P0062456873) is a Ghanaian software engineering, enterprise systems, and cybersecurity firm based at Adjringanor, East Legon, Accra (with operations in Accra and Tamale and remote global delivery; Contact: +233 246 904 618 | info@sectorfusionenterprise.com | www.sectorfusionenterprise.com). Operating in IT and software engineering since 2013 and expanding into enterprise institutional platforms, SectorFusion Enterprise aligns every delivery with the Ghana Data Protection Act (Act 843) and WCAG 2.1/2.2 AA standards.",
+    )
+    add_h2(doc, "11.1 Assigned Verified Delivery Team")
     add_styled_table(
         doc,
-        ["Name", "Verified Role & Credentials", "TSL Sustainability Engagement Ownership"],
+        ["Name", "Verified Role and Credentials", "TSL Sustainability Engagement Ownership"],
         [
-            ["Apiligu Asakiso", "Founder, CEO & Principal Solutions Architect (BSc CS, UDS; ISC2 CC; Meta Advanced React; 8+ yrs architecture & payments)", "Executive sponsor, overall platform architecture, payment/notification design, and client governance."],
-            ["Ahmed Abdul Karim", "Chief Technology Officer (BSc CS, UDS; ISC2 CC; IBM Cybersecurity Analyst; 8+ yrs enterprise systems & AI/LLM)", "Serverless API layer, Remote MCP/UCP endpoints, AEO/GEO Edge Renderer, and deployment reliability."],
-            ["Hermas Songtaa Wasaal", "Chief Information Security & Cloud Officer (BSc CSE, UMaT; ex-AITI-KACE Researcher; Cisco CyberOps, AWS CP, CCNA)", "Supabase RLS audit, secret isolation, Cloudflare WAF/HSTS hardening, and SPF/DKIM/DMARC DNS cutover."],
-            ["Fadlu Mohammed Haruna", "Senior Solutions Architect & Systems Integration Lead", "TSL Academy booking flows, QR badge/ticket pipelines, camera attendance scanner, and certificate portal."],
-            ["Bernard Bitian Jabituk", "Creative Director & Content Strategist", "TSL ESG visual identity system, WCAG AA contrast tokens, badge/certificate layouts, and ad slot UX."],
-            ["Abdul Basid Yakubu Kpaachi", "Operations & Executive Administration Lead", "Authentic content migration coordination, UAT management, 2-hour admin training, and handover docs."],
+            ["Apiligu Asakiso", "Founder, CEO & Principal Solutions Architect (BSc CS, UDS; ISC2 CC; Meta Advanced React; 8+ yrs architecture & payments)", "Executive sponsor, overall platform architecture, payment/notification/anti-abuse design, and client governance."],
+            ["Ahmed Abdul Karim", "Chief Technology Officer (BSc CS, UDS; ISC2 CC; IBM Cybersecurity Analyst; 8+ yrs enterprise systems & AI/LLM)", "Serverless API layer, Remote MCP/UCP endpoints, dynamic /robots.txt and Edge Renderer, and deployment reliability."],
+            ["Hermas Songtaa Wasaal", "Chief Information Security & Cloud Officer (BSc CSE, UMaT; ex-AITI-KACE Researcher; Cisco CyberOps, AWS CP, CCNA)", "Supabase 34-table RLS audit, fail-closed email anti-abuse hardening, secret isolation, Cloudflare WAF/HSTS, and SPF/DKIM/DMARC DNS cutover."],
+            ["Fadlu Mohammed Haruna", "Senior Solutions Architect & Systems Integration Lead", "TSL Academy per-event payment flows, QR badge/ticket pipelines, camera attendance scanner, RFC 5545 calendar sync, and certificate verification."],
+            ["Bernard Bitian Jabituk", "Creative Director & Content Strategist", "TSL ESG visual identity system, WCAG AA contrast tokens, bespoke Accra ESG editorial direction, badge/certificate layouts, and ad slot UX."],
+            ["Abdul Basid Yakubu Kpaachi", "Operations & Executive Administration Lead", "Authentic content and WebP media migration coordination, UAT scheduling, 2-hour recorded admin training, and handover docs."],
             ["Basiru Habib", "Electrical Systems & Field Infrastructure Specialist", "Optional on-site summit/workshop check-in desk hardware and venue network readiness support if requested."],
         ],
-        [1.45, 2.50, 2.55],
-        font_size=8.4,
+        [1.45, 2.45, 2.60],
+        font_size=8.3,
     )
-    add_h2(doc, "10.2 Relevant Verified Institutional Case Studies")
+    add_h2(doc, "11.2 Relevant Verified Institutional Case Studies")
     add_styled_table(
         doc,
         ["Institutional Client / Platform", "Verified Technical Scope and Relevance to TSL Sustainability"],
@@ -839,33 +967,33 @@ def build_document():
             ["AxonPass & BlueRock Holdings BRH", "React 19 + Supabase offline-first certification engine (AxonPass) and BlueRock Holdings group corporate platform uniting SLB Consulting, TSL Sustainability, and TAHAT Global."],
         ],
         [2.05, 4.45],
-        font_size=8.6,
-    )
-
-    # SECTION 11
-    add_h1(doc, "11. PHASED 6-WEEK IMPLEMENTATION SCHEDULE")
-    add_body(
-        doc,
-        "Development executes across six structured one-week phases beginning within 3 business days of signed acceptance and Milestone 1 deposit receipt.",
-    )
-    add_styled_table(
-        doc,
-        ["Phase", "Window", "Core Engineering Activities", "Milestone Gate"],
-        [
-            ["Phase 1", "Week 1 (Days 1–5)", "Kickoff, TSL ESG design system, 26-table Supabase PostgreSQL + 108 RLS policies + Realtime deployment, Paystack KYC & Ghana SMS Sender ID checklists.", "Approved UI system & live DB baseline."],
-            ["Phase 2", "Week 2 (Days 6–10)", "Build 100% Real-Time CMS public website (Home, About, 9 Services, ESG Hub, Academy, Events, Galleries, Insights, 24 Careers, Contact) & 5-slot Interactive Ad Engine.", "Core public frontend & live CMS preview."],
-            ["Phase 3", "Week 3 (Days 11–15)", "Build individual/group registration (early-bird + 3+ 10% group discount), QR passes, physical badge designer/print sheets, camera QR check-in, certificate designer & /verify/:code.", "End-to-end event lifecycle staging build."],
-            ["Phase 4", "Week 4 (Days 16–20)", "Build server-side Payment, SMS & Email adapters with live Test Provider diagnostics, standardized Admin Data Tables, 6-role RBAC, Audit Logs, CRM broadcasts & Maintenance Mode.", "Milestone 2: Full Staging UAT Readiness."],
-            ["Phase 5", "Week 5 (Days 21–25)", "Deploy /sitemap.xml, /llms.txt, Remote MCP (/api/mcp), UCP catalog, AEO/GEO Edge Renderer, WebMCP & hybrid search; complete WCAG AA, mobile/browser & Lighthouse QA.", "Signed UAT & verified QA report."],
-            ["Phase 6", "Week 6 (Days 26–30)", "Seed verified authentic TSL content/media; execute SPF/DKIM/DMARC DNS remediation on tslsustainability.com; production cutover; 2-hour recorded admin training & handover docs.", "Milestone 3: Live Launch & Handover."],
-        ],
-        [0.70, 0.95, 3.25, 1.60],
         font_size=8.5,
     )
 
     # SECTION 12
-    add_h1(doc, "12. FINANCIAL PROPOSAL, PAYMENT MILESTONES AND MAINTENANCE")
-    add_h2(doc, "12.1 Workstream Investment Breakdown")
+    add_h1(doc, "12. PHASED 6-WEEK IMPLEMENTATION SCHEDULE AND ACCEPTANCE GATES")
+    add_body(
+        doc,
+        "Development executes across six structured one-week phases commencing within 3 business days of signed acceptance and receipt of Milestone 1 deposit.",
+    )
+    add_styled_table(
+        doc,
+        ["Phase", "Window", "Core Engineering Activities and Deliverables", "Milestone Gate"],
+        [
+            ["Phase 1", "Week 1 (Days 1–5)", "Kickoff, TSL ESG WCAG AA design tokens, 34-table Supabase PostgreSQL deployment (001–007), tsl-media WebP storage bucket + RLS, 8-role/25-permission RBAC triggers, Paystack KYC & Ghana SMS Sender ID checklists.", "Approved UI system, live DB & Storage baseline."],
+            ["Phase 2", "Week 2 (Days 6–10)", "Zero-hardcoding public website (Home, About/Leadership, 9 Services, ESG Hub, Academy, Events, Galleries, Insights, 24 Careers, Legal/Accessibility, Contact), 10 Realtime CMS tables, zero public Admin chrome links, 5-placement Ad Engine, live WebP Admin uploaders (single + batch Gallery).", "Staging preview of public site, WebP & CMS."],
+            ["Phase 3", "Week 3 (Days 11–15)", "Individual/group/walk-in booking (early-bird + 3+ 10% group discounts), per-event payment modes (Online + Invoice, Invoice-Only, Free), RFC 5545 /calendar.ics & .ics attachments, physical lanyard badge print sheets, camera QR check-in with undo logs, certificate designer & /verify/:code.", "End-to-end event lifecycle staging build."],
+            ["Phase 4", "Week 4 (Days 16–20)", "Outbound email anti-abuse architecture (disabled unverified replies, dual-mode Turnstile/SVG CAPTCHA on all 7 forms, honeypot, timing, Postgres rate limits, fail-closed Master Kill Switch, daily cap, audit logs), Paystack/Brevo SMTP relay/SMS adapters, Interactive Role Editor/Assignment/Matrix, self-service passwords, bulk actions, universal ConfirmDialog, Act 843 cookie consent & Maintenance Mode.", "Milestone 2: Full Staging UAT Readiness."],
+            ["Phase 5", "Week 5 (Days 21–25)", "Dynamic /robots.txt (Admin-governed), /sitemap.xml, /llms.txt, /llms-full.txt, 9-tool /api/mcp (incl. list_leadership_and_staff), UCP catalog, Edge Renderer (Person JSON-LD + item-specific og:image), WebMCP, hybrid search, WCAG 2.2 AA & multi-viewport QA.", "Signed UAT & verified QA report."],
+            ["Phase 6", "Week 6 (Days 26–30)", "Complete 56-asset WebP media & authentic content seeding; tslsustainability.com SPF/DKIM/DMARC authentication cutover; live production verification; 2-hour recorded admin training & complete handover documentation.", "Milestone 3: Live Launch & Handover."],
+        ],
+        [0.65, 0.90, 3.45, 1.50],
+        font_size=8.2,
+    )
+
+    # SECTION 13
+    add_h1(doc, "13. FINANCIAL PROPOSAL, PAYMENT MILESTONES AND MAINTENANCE")
+    add_h2(doc, "13.1 Workstream Investment Breakdown")
     add_body(
         doc,
         "Binding contract currency is Ghana Cedis (GHS). Indicative USD equivalents are provided strictly for executive planning at GHS 15.00 = USD 1.00; optional USD invoicing applies the prevailing Bank of Ghana interbank mid-rate on invoice date.",
@@ -874,43 +1002,43 @@ def build_document():
         doc,
         ["#", "Engineering Workstream", "Included Deliverables", "GHS", "Ref. USD"],
         [
-            ["1", "Forensic Audit, Regulatory IA & Design System", "Live-site remediation architecture, ICAG IFRS S1/S2 ESG Hub structure, WCAG AA tokens & print stylesheets.", "4,200.00", "280.00"],
-            ["2", "Public Platform, Real-Time CMS & Ad Engine", "Zero-hardcoding public site, 10 Realtime CMS tables, 24 crawlable careers, galleries & 5-placement Ad Campaign Engine.", "6,800.00", "453.00"],
-            ["3", "TSL Academy Commerce, QR Ops & Certificates", "Individual/group checkout, early-bird & 3+ 10% group discounts, QR passes, badge sheets, camera check-in & /verify/:code.", "7,500.00", "500.00"],
-            ["4", "Modular Payment, SMS, Email, CRM & DNS Auth", "5 payment adapters, 4 SMS gateways, 3 email providers, Test Mode diagnostics, CRM campaigns & SPF/DKIM/DMARC fix.", "5,500.00", "367.00"],
-            ["5", "Admin Console, 26-Table DB, RBAC & Maintenance", "26 tables, 108 RLS policies, 6-role RBAC, standardized enterprise data tables with CSV export, audit logs & Maintenance Mode.", "4,800.00", "320.00"],
-            ["6", "2026 Technical SEO, MCP & AI Discovery", "/sitemap.xml, /llms.txt, Remote MCP (/api/mcp), UCP catalog, AEO/GEO Edge Renderer, WebMCP & hybrid search.", "3,200.00", "213.00"],
-            ["7", "QA, Content Migration, Cutover & Training", "WCAG AA & Lighthouse verification, authentic content seeding, production launch, 2-hour recorded training & handover docs.", "2,500.00", "167.00"],
+            ["1", "Forensic Audit, Regulatory IA & Design System", "Live-site & external-form remediation plan, ICAG IFRS S1/S2 ESG Hub IA, WCAG 2.2 AA tokens, bespoke Accra ESG editorial direction & print stylesheets.", "4,200.00", "280.00"],
+            ["2", "Public Platform, Real-Time CMS, WebP Pipeline & Ad Engine", "Zero-hardcoding public site, 10 Realtime CMS tables, zero public Admin chrome links, tsl-media WebP bucket + 56 WebP assets + live browser WebP single/batch Admin uploaders, 24 crawlable careers, galleries & 5-slot Ad Engine.", "6,800.00", "453.00"],
+            ["3", "TSL Academy Commerce, Per-Event Payments, QR Ops, Calendar & Certificates", "Individual/group/walk-in checkout, early-bird & 3+ 10% group discounts, per-event configurable payment modes (Online + Invoice, Invoice-Only, Free), RFC 5545 /calendar.ics & .ics attachments, QR tickets, badge sheets, camera check-in + undo logs & /verify/:code.", "7,500.00", "500.00"],
+            ["4", "Outbound Email Anti-Abuse, Providers, CRM & DNS Auth", "Fail-closed outbound email anti-abuse architecture (disabled unverified replies, dual-mode Turnstile/SVG CAPTCHA on 7 forms, Postgres rate limits, Master Kill Switch, daily cap, audit logs), 5 payment adapters, 4 SMS gateways, 3 email providers (incl. Brevo SMTP relay), CRM & SPF/DKIM/DMARC fix.", "5,500.00", "367.00"],
+            ["5", "Admin Console, 34-Table DB, Interactive 8-Role RBAC & Compliance", "34-table PostgreSQL schema (100% RLS), 8-role/25-permission Interactive Role Editor, Batch Assignment, Permission Matrix & last-super-admin guards, self-service passwords, bulk actions, universal ConfirmDialog, Act 843 cookie consent ledger, AccessibilityPanel, audit logs & Maintenance Mode.", "4,800.00", "320.00"],
+            ["6", "Dynamic Admin-Driven SEO, MCP, Social OG & AI Discovery", "Dynamic /robots.txt (api/robots.ts), /sitemap.xml, /llms.txt, /llms-full.txt, 9-tool Remote MCP (/api/mcp incl. list_leadership_and_staff), UCP catalog, Edge Renderer (Person JSON-LD + item-specific og:image with default fallback), WebMCP & hybrid search.", "3,200.00", "213.00"],
+            ["7", "QA, Content Migration, Cutover & Training", "Cross-browser/mobile WCAG 2.2 AA & Lighthouse verification, authentic content/media seeding, production launch, 2-hour recorded training & handover docs.", "2,500.00", "167.00"],
             ["", "TOTAL DEVELOPMENT INVESTMENT", "Complete Turnkey Platform Redevelopment (Ref: SFE-TSL-2026-001)", "34,500.00", "2,300.00"],
         ],
-        [0.32, 1.75, 2.63, 0.95, 0.85],
+        [0.30, 1.70, 2.75, 0.90, 0.85],
         total_row_indices=[7],
         right_align_cols=[3, 4],
-        font_size=8.4,
+        font_size=8.1,
     )
 
-    add_h2(doc, "12.2 Milestone Payment Schedule and GRA Withholding Tax Clause")
+    add_h2(doc, "13.2 Milestone Payment Schedule and GRA Withholding Tax Clause")
     add_styled_table(
         doc,
         ["Milestone", "Share", "Amount (GHS)", "Payment Trigger and Commercial Terms"],
         [
             ["Milestone 1 — Commencement Deposit", "40%", "13,800.00", "Due upon signed proposal acceptance to commence Phase 1 engineering."],
-            ["Milestone 2 — Staging & UAT Readiness", "30%", "10,350.00", "Due upon Staging Platform delivery covering CMS, Academy sandbox, QR ops, and Admin Console."],
-            ["Milestone 3 — Production Cutover & Handover", "30%", "10,350.00", "Coterminous with production launch on tslsustainability.com, DNS auth cutover, training & docs."],
+            ["Milestone 2 — Staging & UAT Readiness", "30%", "10,350.00", "Due upon Staging Platform delivery covering Real-Time CMS, Academy payment modes, Anti-Abuse controls, QR ops, and Admin Console."],
+            ["Milestone 3 — Production Cutover & Handover", "30%", "10,350.00", "Coterminous with production launch on tslsustainability.com, DNS auth cutover, 2-hour recorded training & handover docs."],
             ["TOTAL CONTRACT INVESTMENT", "100%", "34,500.00", "Bank Transfer or Corporate Mobile Money (MTN / Telecel)."],
         ],
         [1.85, 0.55, 1.00, 3.10],
         total_row_indices=[3],
         right_align_cols=[1, 2],
-        font_size=8.7,
+        font_size=8.6,
     )
     add_body(
         doc,
-        "GRA 2026 Withholding Tax Provision: Quoted development fees are exclusive of applicable statutory levies where required. Where TSL Sustainability Ltd deducts 7.5% Withholding Tax (WHT) on technical services under Ghana Revenue Authority rules, TSL Sustainability Ltd shall issue the official GRA Withholding Tax Credit Certificate in favour of SectorFusion Enterprise (TIN: P0062456873) within 30 calendar days of remittance.",
-        size=9.5,
+        "GRA 2026 Withholding Tax Provision: Quoted development fees are exclusive of applicable statutory levies where required. Where TSL Sustainability Ltd deducts 7.5% Withholding Tax (WHT) on technical services under Ghana Revenue Authority rules, TSL Sustainability Ltd shall issue the official GRA Withholding Tax Credit Certificate in favour of SectorFusion Enterprise (GRA TIN: P0062456873) within 30 calendar days of remittance.",
+        size=9.4,
     )
 
-    add_h2(doc, "12.3 Optional Annual Maintenance and Support Plans")
+    add_h2(doc, "13.3 Optional Annual Maintenance and Support Plans")
     add_body(
         doc,
         "A 30-day post-launch engineering warranty is included at no extra cost. Optional post-warranty annual SLA tiers are offered below:",
@@ -919,17 +1047,17 @@ def build_document():
         doc,
         ["Annual SLA Tier", "Annual Fee (GHS)", "Included Support, Security and Operational Coverage"],
         [
-            ["Standard SLA", "2,400.00 / yr", "Up to 10 routine content/event updates/mo; 5-business-day bug SLA; monthly security patches; Cloudflare/SSL/DNS monitoring; monthly uptime/backup report; 48-hour email/WhatsApp support."],
-            ["Professional SLA", "4,800.00 / yr", "Up to 25 routine updates/mo; 2-business-day bug SLA; payment/SMS/email API version maintenance; quarterly SEO & AI-discoverability audit; 2 new template enhancements/yr; 24-hour priority support; bi-annual review."],
+            ["Standard SLA", "2,400.00 / yr", "Up to 10 routine content/event updates/mo; 5-business-day bug SLA; monthly security patches; Cloudflare/SSL/DNS and anti-abuse health monitoring; monthly uptime/backup report; 48-hour email/WhatsApp support."],
+            ["Professional SLA", "4,800.00 / yr", "Up to 25 routine updates/mo; 2-business-day bug SLA; payment/SMS/email API version maintenance; quarterly SEO, Search Console & AI-discoverability audit; 2 new template enhancements/yr; 24-hour priority support; bi-annual review."],
             ["Enterprise SLA", "8,400.00 / yr", "Unlimited routine updates; same-day critical response SLA during flagship TSL summits/workshops; up to 40 hrs/yr custom feature engineering; weekly security/uptime reports; dedicated Principal Solutions Architect; monthly call."],
         ],
         [1.30, 1.15, 4.05],
         right_align_cols=[1],
-        font_size=8.6,
+        font_size=8.5,
     )
 
-    # SECTION 13
-    add_h1(doc, "13. EXPLICIT OUT-OF-SCOPE AND CLIENT-SUPPLIED RESPONSIBILITIES")
+    # SECTION 14
+    add_h1(doc, "14. EXPLICIT OUT-OF-SCOPE AND CLIENT-SUPPLIED RESPONSIBILITIES")
     add_body(
         doc,
         "All ongoing third-party accounts, regulatory merchant registrations, usage fees, and physical event consumables listed below remain client-owned and excluded from SectorFusion Enterprise's development fee:",
@@ -939,41 +1067,42 @@ def build_document():
         ["Out-of-Scope Category", "Client Responsibility and Scope Boundary", "Indicative External Cost"],
         [
             ["Domain & DNS Ownership", "Continued renewal of tslsustainability.com (Name.com) and timely DNS access for SPF/DKIM/DMARC and hosting cutover.", "Existing client asset (~GHS 200–350/yr)."],
-            ["Domain Email / SMTP", "Dedicated @tslsustainability.com corporate mailboxes (info@, u.abiba@, dmarc@) and SMTP login credentials.", "Existing client hosted mail plan."],
+            ["Domain Email / SMTP", "Dedicated @tslsustainability.com corporate mailboxes (info@, u.abiba@, dmarc@) and hosted mailbox SMTP credentials.", "Existing client hosted mail plan."],
             ["Payment Gateways & Fees", "Merchant onboarding, Bank of Ghana KYC, corporate bank settlement accounts, per-transaction fees, and payout/FX charges across Paystack, Hubtel, Flutterwave, or Stripe.", "Paystack 1.95%/txn; Hubtel ~1.95%; Flutterwave 1.85%–4.8%; Bank Transfer 0%."],
             ["SMS Credits & Sender ID", "Prepaid SMS credit top-ups and Ghana carrier alphanumeric Sender ID whitelisting (MTN/Telecel/AT, 3–14 business days).", "Arkesel ~GHS 0.0219–0.031/SMS; Hubtel ~GHS 0.0151/SMS; mNotify ~GHS 0.027–0.035/SMS."],
-            ["Transactional Email Plans", "Direct Brevo or Resend subscriptions when monthly sending volumes exceed free tiers.", "Brevo Free (300/day) to ~$9–$18+/mo; Resend Free (3,000/mo) to $20+/mo."],
-            ["Cloud Hosting Upgrades", "Vercel/Netlify, Cloudflare, Supabase, Sentry, and Better Uptime Pro upgrades as traffic or database backups scale beyond free tiers.", "Free tiers at launch; optional $20–$25/mo per service when scaling."],
+            ["Email & Optional Turnstile Plans", "Direct Brevo or Resend subscriptions when monthly volumes exceed free tiers; optional Cloudflare account if TSL activates Turnstile keys (built-in server cryptographic SVG CAPTCHA incurs GHS 0 external cost).", "Brevo Free (300/day) to ~$9–$18+/mo; Resend Free (3,000/mo) to $20+/mo; Turnstile Free tier available."],
+            ["Cloud Hosting Upgrades", "Vercel/Netlify, Cloudflare, Supabase, Sentry, and Better Uptime Pro upgrades as traffic, Storage, or backups scale beyond free tiers.", "Free tiers at launch; optional $20–$25/mo per service when scaling."],
             ["Physical Badge Hardware", "Colour badge printers, PVC/cardstock blanks, lanyard clips, venue check-in tablets, and conference hall Wi-Fi.", "Procured directly by TSL event ops."],
-            ["Stock Media & Legal Review", "Commercial photography/videography, paid stock licenses, original copywriting beyond site migration, and independent legal counsel review of Act 843 Privacy/Terms templates.", "Client-supplied assets and legal counsel."],
+            ["Commercial Media & Legal Review", "On-site event photography/videography, paid stock licenses, original editorial authoring beyond site migration, and independent legal counsel review of Act 843 Privacy/Cookie/Terms templates.", "Client-supplied assets and legal counsel."],
+            ["Phase 2 / Future Expansions", "Native iOS/Android mobile apps, external ERP/accounting synchronization, or separate platforms for sister BlueRock Holdings subsidiaries.", "Available under separate Change Request or Phase 2 proposal."],
         ],
         [1.55, 3.15, 1.80],
-        font_size=8.4,
+        font_size=8.2,
     )
 
-    # SECTION 14
-    add_h1(doc, "14. ASSUMPTIONS, COMMERCIAL TERMS AND ACCEPTANCE")
-    add_h2(doc, "14.1 Operational Assumptions")
-    add_numbered_item(doc, "1.", "TSL Sustainability Ltd provides high-resolution brand assets (TSL Sustainability, TSL Academy, ISSB Training Partner, and partner logos), approved bios, and active cohort calendars within 5 business days of kickoff.")
-    add_numbered_item(doc, "2.", "Client supplies @tslsustainability.com SMTP credentials and sandbox/live gateway API keys by Week 3, and Name.com/Cloudflare DNS access prior to Week 6 production cutover.")
+    # SECTION 15
+    add_h1(doc, "15. ASSUMPTIONS, COMMERCIAL TERMS AND PROPOSAL ACCEPTANCE")
+    add_h2(doc, "15.1 Operational Assumptions")
+    add_numbered_item(doc, "1.", "TSL Sustainability Ltd provides high-resolution brand assets (TSL Sustainability, TSL Academy, ISSB Training Partner, and partner logos), approved leadership biographies, and active cohort calendars within 5 business days of kickoff.")
+    add_numbered_item(doc, "2.", "Client supplies @tslsustainability.com SMTP credentials and sandbox/live gateway API keys (plus optional Cloudflare Turnstile keys if desired) by Week 3, and Name.com/Cloudflare DNS access prior to Week 6 production cutover.")
     add_numbered_item(doc, "3.", "Client completes UI/UX and staging sign-off reviews within 48 business hours (one consolidated revision round per milestone) to protect the 6-week launch schedule.")
-    add_numbered_item(doc, "4.", "Phase 1 content is published in English; schema and frontend architecture support future localization if required.")
+    add_numbered_item(doc, "4.", "Phase 1 content is published in English; database schema and frontend structures remain clean for future localization if required.")
 
-    add_h2(doc, "14.2 Contractual Terms and Governance")
+    add_h2(doc, "15.2 Contractual Terms and Governance")
     add_body(
         doc,
         "Intellectual Property: Upon receipt of Milestone 3 final payment, 100% of custom source code, PostgreSQL schemas, migration scripts, design tokens, badge/certificate templates, and documentation transfer unconditionally to TSL Sustainability Ltd. SectorFusion Enterprise retains the right to reference the completed platform in its portfolio unless excluded in writing.",
     )
     add_body(
         doc,
-        "Confidentiality, Warranty and Change Control: All attendee records, financial transactions, and gateway credentials remain strictly confidential. SectorFusion Enterprise provides a 30-day post-launch defect warranty covering delivered engineering code (excluding third-party outages or client-introduced edits). Material scope expansions require a written Change Request approved prior to work. Milestone payments are non-refundable once the corresponding engineering phase is delivered.",
+        "Confidentiality, Warranty and Change Control: All attendee records, financial transactions, provider credentials, anti-abuse logs, and unpublished regulatory advisory materials remain strictly confidential. SectorFusion Enterprise provides a 30-day post-launch defect warranty covering delivered engineering code (excluding third-party outages or client-introduced edits). Material scope expansions require a written Change Request approved prior to work. Milestone payments are non-refundable once the corresponding engineering phase is delivered.",
     )
     add_body(
         doc,
         "Governing Law: This proposal and any ensuing contract are governed by the laws of the Republic of Ghana. Disputes shall be resolved first through executive negotiation and thereafter by arbitration under the Ghana Arbitration Centre rules.",
     )
 
-    add_h2(doc, "14.3 Formal Proposal Acceptance")
+    add_h2(doc, "15.3 Formal Proposal Acceptance")
     add_body(
         doc,
         "By signing below, both parties confirm agreement to the technical requirements (SFE-TSL-2026-001-TRD), scope of work, 6-week timeline, out-of-scope boundaries, and total development investment of GHS 34,500.00 specified in this proposal (Ref: SFE-TSL-2026-001).",
@@ -984,7 +1113,7 @@ def build_document():
         [
             ["Authorized Representative", "APILIGU ASAKISO", "DR.-ING. SHELTER LOTSU"],
             ["Title", "Chief Executive Officer", "Founder and Chief Executive Officer"],
-            ["Registration / Domain", "REG: BN555610525  |  TIN: P0062456873", "tslsustainability.com  |  Accra, Ghana"],
+            ["Registration / Domain", "REG: BN555610525  |  GRA TIN: P0062456873", "tslsustainability.com  |  Accra, Ghana"],
             ["Signature", "\n___________________________________", "\n___________________________________"],
             ["Date", "12 December 2026", "___________________________________"],
         ],

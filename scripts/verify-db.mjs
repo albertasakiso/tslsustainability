@@ -72,7 +72,13 @@ const EXPECTED_TABLES = [
   'audit_logs',
   'cookie_consents',
   'accessibility_feedback',
+  'email_anti_abuse_settings',
+  'captcha_challenges',
+  'form_rate_limits',
+  'email_anti_abuse_logs',
 ];
+
+const SERVER_ONLY_TABLES = new Set(['captcha_challenges', 'form_rate_limits']);
 
 const EXPECTED_REALTIME_TABLES = [
   'site_settings',
@@ -197,11 +203,16 @@ async function run() {
       ORDER BY tablename, policyname
     `);
     const tablesWithPolicies = new Set(polRes.rows.map((r) => r.tablename));
-    const tablesWithoutPolicies = EXPECTED_TABLES.filter((t) => !tablesWithPolicies.has(t));
+    const tablesWithoutPolicies = EXPECTED_TABLES.filter(
+      (t) => !SERVER_ONLY_TABLES.has(t) && !tablesWithPolicies.has(t)
+    );
+    const serverOnlyPolicyLeaks = [...SERVER_ONLY_TABLES].filter((t) =>
+      tablesWithPolicies.has(t)
+    );
     check(
-      'Every public table has RLS policies',
-      tablesWithoutPolicies.length === 0,
-      `total_policies=${polRes.rows.length}`
+      'Every non-server-only public table has RLS policies (and server-only tables are default-deny)',
+      tablesWithoutPolicies.length === 0 && serverOnlyPolicyLeaks.length === 0,
+      `total_policies=${polRes.rows.length}, server_only=${[...SERVER_ONLY_TABLES].join(',')}`
     );
 
     const badPolicies = polRes.rows.filter((p) => {
@@ -519,6 +530,91 @@ async function run() {
         'both denied'
       );
 
+      // 9j. Migration 007 anti-abuse tables strictly blocked for anon
+      const blkAaSettings = await expectError(
+        client,
+        'SELECT * FROM public.email_anti_abuse_settings',
+        [],
+        'sp_aa_settings'
+      );
+      const blkAaLogs = await expectError(
+        client,
+        'SELECT * FROM public.email_anti_abuse_logs',
+        [],
+        'sp_aa_logs'
+      );
+      const blkCaptcha = await expectError(
+        client,
+        'SELECT * FROM public.captcha_challenges',
+        [],
+        'sp_aa_captcha'
+      );
+      const blkRateLimits = await expectError(
+        client,
+        'SELECT * FROM public.form_rate_limits',
+        [],
+        'sp_aa_rl'
+      );
+      check(
+        'anon BLOCKED from email_anti_abuse_settings, email_anti_abuse_logs, captcha_challenges, form_rate_limits',
+        blkAaSettings.blocked &&
+          blkAaLogs.blocked &&
+          blkCaptcha.blocked &&
+          blkRateLimits.blocked,
+        'all 4 anti-abuse tables denied'
+      );
+
+      // 9k. Migration 007 per-event payment modes in create_event_registration()
+      await client.query('RESET ROLE');
+      const freeEvt = await client.query(`
+        INSERT INTO public.events (
+          slug, title, start_date, end_date, regular_price, currency,
+          status, require_payment, online_payment_enabled
+        )
+        VALUES (
+          'verify-free-event', 'Verify Free Event', now() + interval '10 days',
+          now() + interval '11 days', 1500, 'GHS', 'registration_open', false, false
+        )
+        RETURNING id
+      `);
+      const invEvt = await client.query(`
+        INSERT INTO public.events (
+          slug, title, start_date, end_date, regular_price, currency,
+          status, require_payment, online_payment_enabled
+        )
+        VALUES (
+          'verify-invoice-event', 'Verify Invoice Event', now() + interval '12 days',
+          now() + interval '13 days', 1800, 'GHS', 'registration_open', true, false
+        )
+        RETURNING id
+      `);
+      await client.query('SET LOCAL ROLE anon');
+      const freeRegRes = await client.query(
+        `SELECT public.create_event_registration(
+          $1, 'individual', 'Ama Free', 'ama.free@example.com', '+233240000010'
+        ) AS receipt`,
+        [freeEvt.rows[0].id]
+      );
+      const invRegRes = await client.query(
+        `SELECT public.create_event_registration(
+          $1, 'individual', 'Kofi Invoice', 'kofi.inv@example.com', '+233240000011'
+        ) AS receipt`,
+        [invEvt.rows[0].id]
+      );
+      const fr = freeRegRes.rows[0].receipt;
+      const ir = invRegRes.rows[0].receipt;
+      check(
+        'create_event_registration() enforces require_payment=false (free) and online_payment_enabled=false (bank_transfer)',
+        Number(fr.total_amount) === 0 &&
+          fr.payment_status === 'waived' &&
+          fr.status === 'confirmed' &&
+          fr.payment_provider === 'free_registration' &&
+          Number(ir.total_amount) === 1800 &&
+          ir.payment_status === 'pending' &&
+          ir.payment_provider === 'bank_transfer',
+        `free=${fr.payment_status}/${fr.payment_provider}; invoice=${ir.payment_status}/${ir.payment_provider}`
+      );
+
       // Switch back to postgres inside transaction to test Super-Admin guard trigger
       await client.query('RESET ROLE');
 
@@ -702,10 +798,25 @@ async function run() {
       const rolesGetResp = await fetch(`${supabaseUrl}/rest/v1/roles?select=*`, {
         headers,
       });
+      const aaSettingsResp = await fetch(
+        `${supabaseUrl}/rest/v1/email_anti_abuse_settings?select=*`,
+        { headers }
+      );
+      const aaLogsResp = await fetch(`${supabaseUrl}/rest/v1/email_anti_abuse_logs?select=*`, {
+        headers,
+      });
+      const captchaResp = await fetch(`${supabaseUrl}/rest/v1/captcha_challenges?select=*`, {
+        headers,
+      });
       check(
-        'PostgREST blocks anon SELECT on cookie_consents, accessibility_feedback, and roles',
-        !consentGetResp.ok && !a11yGetResp.ok && !rolesGetResp.ok,
-        `statuses=${consentGetResp.status}/${a11yGetResp.status}/${rolesGetResp.status}`
+        'PostgREST blocks anon SELECT on cookie_consents, accessibility_feedback, roles, and anti-abuse tables',
+        !consentGetResp.ok &&
+          !a11yGetResp.ok &&
+          !rolesGetResp.ok &&
+          !aaSettingsResp.ok &&
+          !aaLogsResp.ok &&
+          !captchaResp.ok,
+        `statuses=${consentGetResp.status}/${a11yGetResp.status}/${rolesGetResp.status}/${aaSettingsResp.status}/${aaLogsResp.status}/${captchaResp.status}`
       );
     } else {
       console.warn('[warn] Skipping PostgREST HTTP checks (SUPABASE_URL or publishable key missing).');
@@ -807,6 +918,24 @@ async function run() {
         policyCmds.has('UPDATE') &&
         policyCmds.has('DELETE'),
       storagePolicyCheck.rows.map((r) => `${r.policyname}:${r.cmd}`).join(', ')
+    );
+
+    // 14. Verify Migration 007 anti-abuse singleton & per-event payment columns
+    const mig007Check = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM public.email_anti_abuse_settings WHERE id = 1) AS aa_singleton,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'events'
+           AND column_name IN (
+             'require_payment', 'online_payment_enabled',
+             'allowed_payment_providers', 'payment_instructions'
+           )) AS event_payment_cols
+    `);
+    const m07 = mig007Check.rows[0];
+    check(
+      'Migration 007 anti-abuse singleton (id=1) & 4 per-event payment columns exist',
+      m07.aa_singleton === 1 && m07.event_payment_cols === 4,
+      JSON.stringify(m07)
     );
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);

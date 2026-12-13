@@ -1,4 +1,5 @@
 # Public AI / Agent Discovery & Sitemap Rewrites
+/robots.txt              /api/robots                    200!
 /llms.txt                /api/llms?mode=summary         200!
 /llms-full.txt           /api/llms?mode=full            200!
 /sitemap.xml             /api/sitemap                   200!

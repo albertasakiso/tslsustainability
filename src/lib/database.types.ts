@@ -510,6 +510,10 @@ export interface Database {
           certificate_template_id: string | null;
           status: EventStatus;
           is_featured: boolean;
+          require_payment: boolean;
+          online_payment_enabled: boolean;
+          allowed_payment_providers: string[] | null;
+          payment_instructions: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -549,6 +553,10 @@ export interface Database {
           certificate_template_id?: string | null;
           status?: EventStatus;
           is_featured?: boolean;
+          require_payment?: boolean;
+          online_payment_enabled?: boolean;
+          allowed_payment_providers?: string[] | null;
+          payment_instructions?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -1269,6 +1277,98 @@ export interface Database {
           updated_at?: string;
         };
         Update: Partial<Database['public']['Tables']['accessibility_feedback']['Insert']>;
+        Relationships: [];
+      };
+      email_anti_abuse_settings: {
+        Row: {
+          id: number;
+          outbound_email_enabled: boolean;
+          disable_unverified_external_replies: boolean;
+          require_captcha_public_forms: boolean;
+          turnstile_site_key: string | null;
+          rate_limit_max_submissions: number;
+          rate_limit_window_minutes: number;
+          min_form_fill_ms: number;
+          daily_outbound_email_cap: number;
+          internal_alert_recipients: string[];
+          updated_at: string;
+        };
+        Insert: {
+          id?: number;
+          outbound_email_enabled?: boolean;
+          disable_unverified_external_replies?: boolean;
+          require_captcha_public_forms?: boolean;
+          turnstile_site_key?: string | null;
+          rate_limit_max_submissions?: number;
+          rate_limit_window_minutes?: number;
+          min_form_fill_ms?: number;
+          daily_outbound_email_cap?: number;
+          internal_alert_recipients?: string[];
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['email_anti_abuse_settings']['Insert']>;
+        Relationships: [];
+      };
+      captcha_challenges: {
+        Row: {
+          id: string;
+          token_hash: string;
+          answer_hash: string;
+          ip_hash: string;
+          expires_at: string;
+          used_at: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          token_hash: string;
+          answer_hash: string;
+          ip_hash: string;
+          expires_at: string;
+          used_at?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['captcha_challenges']['Insert']>;
+        Relationships: [];
+      };
+      form_rate_limits: {
+        Row: {
+          id: string;
+          ip_hash: string;
+          form_type: string;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          ip_hash: string;
+          form_type: string;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['form_rate_limits']['Insert']>;
+        Relationships: [];
+      };
+      email_anti_abuse_logs: {
+        Row: {
+          id: string;
+          event_type: string;
+          form_type: string | null;
+          ip_hash: string | null;
+          recipient_domain: string | null;
+          provider_key: string | null;
+          details: Json;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          event_type: string;
+          form_type?: string | null;
+          ip_hash?: string | null;
+          recipient_domain?: string | null;
+          provider_key?: string | null;
+          details?: Json;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['email_anti_abuse_logs']['Insert']>;
         Relationships: [];
       };
     };

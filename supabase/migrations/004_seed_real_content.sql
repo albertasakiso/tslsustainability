@@ -568,7 +568,7 @@ VALUES
     'Operations Directors, Finance & Sustainability Teams, Manufacturing, Extractives, Energy & Banking Sectors',
     'GHG Protocol Corporate Standard / IFRS S2',
     'CloudFog',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-3.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/scope-1-2-ghg-industrial.webp',
     30,
     true,
     true
@@ -588,7 +588,7 @@ VALUES
     'Audit Committees, Internal Audit Heads, CFOs, Compliance Officers',
     'ISSA 5000 / ISAE 3000 / IFRS S1 & S2',
     'ShieldCheck',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-8.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/issa-5000-assurance-boardroom.webp',
     40,
     true,
     true
@@ -628,7 +628,7 @@ VALUES
     'Procurement Heads, Supply Chain Directors, Manufacturing, Construction, Retail & Extractives',
     'GHG Protocol Scope 3 / IFRS S2 Value Chain / UNGP',
     'Truck',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-10.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/supply-chain-esg-assessment.webp',
     60,
     false,
     true
@@ -668,7 +668,7 @@ VALUES
     'Commercial & Development Banks, Insurers, Fund Managers, Corporate Treasurers',
     'IFRS S2 Financial Sector / ICMA Green Principles / Bank of Ghana Sustainable Banking Principles',
     'Landmark',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-14.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/green-finance-accra.webp',
     80,
     true,
     true
@@ -797,7 +797,7 @@ VALUES
     3500.00,
     'GHS',
     '8 CPD Hours (Verifiable Certificate)',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-16.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/scope-1-2-ghg-industrial.webp',
     true,
     true,
     20
@@ -830,7 +830,7 @@ VALUES
     5500.00,
     'GHS',
     '14 CPD Hours (Verifiable Certificate)',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-17.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/issa-5000-assurance-boardroom.webp',
     true,
     true,
     30
@@ -894,7 +894,7 @@ VALUES
     3800.00,
     'GHS',
     '8 CPD Hours (Verifiable Certificate)',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-20.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/green-finance-accra.webp',
     false,
     true,
     50
@@ -926,7 +926,7 @@ VALUES
     3200.00,
     'GHS',
     '7 CPD Hours (Verifiable Certificate)',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-22.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/supply-chain-esg-assessment.webp',
     false,
     true,
     60
@@ -1081,7 +1081,7 @@ VALUES
     3,
     10.00,
     'GHS',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/academy/training-3.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/events/ifrs-virtual-executive-clinic.webp',
     '[
       {"name": "TSL Academy", "badge": "ISSB Training Partner"}
     ]'::jsonb,
@@ -1327,7 +1327,7 @@ VALUES
     'Request Advisory Diagnostic',
     '/contact?type=assurance',
     NULL,
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/academy/training-3.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/issa-5000-assurance-boardroom.webp',
     'gold',
     '2027-01-01T00:00:00+00:00',
     ARRAY['/', '/esg', '/services', '/insights'],
@@ -1402,7 +1402,7 @@ VALUES
     'Technical Memo',
     'Dr. Ing. Shelter Lotsu',
     'Founder, CEO & ESG and Sustainability Specialist',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/academy/training-1.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/news/icag-ifrs-roadmap-briefing.webp',
     'Finance and ESG leaders reviewing IFRS S1 and S2 reporting requirements in Accra',
     ARRAY['ifrs-s1', 'ifrs-s2', 'icag', 'ghana', 'technical-memo', 'spie'],
     true,
@@ -1419,7 +1419,7 @@ VALUES
     'Technical Memo',
     'Dr. Ing. Shelter Lotsu',
     'Founder, CEO & ESG and Sustainability Specialist',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-16.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/scope-1-2-ghg-industrial.webp',
     'Technical specialists working on greenhouse gas calculation workbooks',
     ARRAY['scope-1', 'scope-2', 'ghg-protocol', 'ifrs-s2', 'climate-disclosure'],
     false,
@@ -1436,7 +1436,7 @@ VALUES
     'Technical Memo',
     'Dr. Ing. Shelter Lotsu',
     'Founder, CEO & ESG and Sustainability Specialist',
-    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/about-17.webp',
+    'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/services/issa-5000-assurance-boardroom.webp',
     'Audit and risk professionals evaluating sustainability reporting evidence controls',
     ARRAY['issa-5000', 'limited-assurance', 'internal-audit', 'governance', 'technical-memo'],
     false,

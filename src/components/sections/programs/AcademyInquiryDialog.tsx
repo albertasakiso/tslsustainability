@@ -2,7 +2,11 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
 import type { AcademyProgramRow } from '../../../context/CmsContext';
 import { getClosedByProps, useModalDialog } from '../../../lib/dialog';
-import { isSupabaseConfigured, supabase } from '../../../lib/supabase';
+import {
+  PublicFormGuard,
+  submitPublicForm,
+  usePublicFormGuard,
+} from '../../ui';
 
 interface AcademyInquiryDialogProps {
   program: AcademyProgramRow | null;
@@ -39,8 +43,11 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const [guardError, setGuardError] = useState<string | null>(null);
   const [liveStatus, setLiveStatus] = useState('');
   const [submitted, setSubmitted] = useState(false);
+
+  const formGuard = usePublicFormGuard({ active: open && !submitted });
 
   const isDirty = Boolean(fullName.trim() || email.trim() || message.trim());
   useModalDialog(dialogRef, open, onClose, { lightDismiss: !isDirty || submitted });
@@ -49,6 +56,7 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
     if (open) {
       setSubmitted(false);
       setSubmitError(null);
+      setGuardError(null);
       setFieldErrors({});
       setLiveStatus('');
       if (program?.delivery_mode) {
@@ -74,6 +82,7 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSubmitError(null);
+    setGuardError(null);
 
     const nextErrors: FieldErrors = {};
     const nameErr = validateField('fullName', fullName);
@@ -92,10 +101,18 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
       return;
     }
 
+    const captchaErr = formGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      setLiveStatus(captchaErr);
+      return;
+    }
+
     setSubmitting(true);
     try {
-      if (isSupabaseConfigured) {
-        const { error: insertErr } = await supabase.from('inquiries').insert({
+      const result = await submitPublicForm(
+        'academy_inquiry',
+        {
           inquiry_type: 'academy_training',
           full_name: fullName.trim(),
           email: email.trim().toLowerCase(),
@@ -109,15 +126,25 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
             'Requesting full syllabus, upcoming cohort dates, and institutional fee schedule.'
           }`,
           source_page: program ? `/academy/${program.slug}` : '/academy',
-        });
+        },
+        formGuard.getGuardPayload()
+      );
 
-        if (insertErr) {
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void formGuard.resetChallenge(true);
+        } else {
           setSubmitError(
-            'Your enquiry could not be submitted right now. Please try again or email u.abiba@tslsustainability.com directly.'
+            result.error ||
+              'Your enquiry could not be submitted right now. Please try again or email u.abiba@tslsustainability.com directly.'
           );
-          setLiveStatus('Enquiry submission failed. Please try again or contact our desk by email.');
-          return;
+          if (result.code !== 'rate_limited') {
+            void formGuard.resetChallenge(true);
+          }
         }
+        setLiveStatus('Enquiry submission failed. Please review the notice.');
+        return;
       }
 
       setSubmitted(true);
@@ -128,6 +155,8 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
       setOrganization('');
       setMessage('');
       setFieldErrors({});
+      setGuardError(null);
+      void formGuard.resetChallenge(false);
     } finally {
       setSubmitting(false);
     }
@@ -440,6 +469,8 @@ export function AcademyInquiryDialog({ program, open, onClose }: AcademyInquiryD
                   className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-slate-900"
                 />
               </div>
+
+              <PublicFormGuard guard={formGuard} compact error={guardError} />
 
               <div className="flex flex-wrap justify-end gap-3 border-t border-slate-200 pt-4">
                 <button

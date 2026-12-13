@@ -13,6 +13,7 @@ import {
   ArrowDown,
   ArrowUp,
   Building2,
+  Bot,
   CheckCircle2,
   Code2,
   Compass,
@@ -510,6 +511,8 @@ export function CmsManager() {
   const [seoTitle, setSeoTitle] = useState('');
   const [seoDescription, setSeoDescription] = useState('');
   const [seoOgImage, setSeoOgImage] = useState('');
+  const [robotsAllowAiBots, setRobotsAllowAiBots] = useState(true);
+  const [robotsExtraDisallowText, setRobotsExtraDisallowText] = useState('');
 
   // Navigation & Footer structured editor state
   const [navItemsDraft, setNavItemsDraft] = useState<NavItemDraft[]>([]);
@@ -573,6 +576,17 @@ export function CmsManager() {
         setSeoTitle(String(seo.title ?? ''));
         setSeoDescription(String(seo.description ?? ''));
         setSeoOgImage(String(seo.og_image ?? ''));
+        setRobotsAllowAiBots(seo.robots_allow_ai_bots !== false);
+        const rawDisallow = seo.robots_extra_disallow;
+        if (Array.isArray(rawDisallow)) {
+          setRobotsExtraDisallowText(
+            rawDisallow.map((v) => String(v ?? '').trim()).filter(Boolean).join('\n')
+          );
+        } else if (typeof rawDisallow === 'string') {
+          setRobotsExtraDisallowText(rawDisallow.trim());
+        } else {
+          setRobotsExtraDisallowText('');
+        }
 
         const parsedNav = normalizeNavItemsDraft(s.nav_items);
         setNavItemsDraft(parsedNav.length > 0 ? parsedNav : getDefaultNavItemsDraft());
@@ -845,11 +859,19 @@ export function CmsManager() {
         office_hours: officeHours.trim() || null,
       };
 
+      const extraDisallowPaths = robotsExtraDisallowText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => (line.startsWith('/') ? line : `/${line}`));
+
       const seo_defaults: Json = {
         ...(asRecord(settingsRow?.seo_defaults) as Record<string, Json>),
         title: seoTitle.trim() || null,
         description: seoDescription.trim() || null,
         og_image: seoOgImage.trim() || null,
+        robots_allow_ai_bots: robotsAllowAiBots,
+        robots_extra_disallow: extraDisallowPaths,
       };
 
       const payload = {
@@ -875,8 +897,12 @@ export function CmsManager() {
           action: 'site_settings.update',
           entityType: 'site_settings',
           entityId: settingsRow.id,
-          summary: `Updated global site settings & social channels for ${payload.org_name}`,
-          metadata: { active_social_channels: configuredSocialCount },
+          summary: `Updated global site settings, socials & crawler governance for ${payload.org_name}`,
+          metadata: {
+            active_social_channels: configuredSocialCount,
+            robots_allow_ai_bots: robotsAllowAiBots,
+            robots_extra_disallow_count: extraDisallowPaths.length,
+          },
         });
       } else {
         const { data, error } = await supabase
@@ -2421,25 +2447,6 @@ export function CmsManager() {
             title="SEO & Open Graph Defaults"
             description="Fallback metadata titles, descriptions, and social sharing imagery for public routes."
             icon={<Search className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-            footer={
-              <>
-                <span className="text-xs text-slate-600">
-                  {settingsRow
-                    ? `Last published: ${formatDate(settingsRow.updated_at, true)}`
-                    : 'Not saved yet'}
-                </span>
-                {canEdit && (
-                  <button
-                    type="submit"
-                    disabled={savingSettings}
-                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-                  >
-                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    {savingSettings ? 'Saving Settings…' : 'Save Site Settings'}
-                  </button>
-                )}
-              </>
-            }
           >
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="md:col-span-2">
@@ -2484,6 +2491,115 @@ export function CmsManager() {
                   onChange={(e) => setSeoDescription(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 />
+              </div>
+            </div>
+          </AdminSectionCard>
+
+          {/* 5. Search, AI Discovery & Crawler Governance */}
+          <AdminSectionCard
+            title="Search, AI Discovery & Crawler Governance"
+            description="Control dynamic /robots.txt directives and inspect live machine-readable feeds populated from your published Services, Academy programmes, Events, News, Galleries, Careers, and About Team Staff."
+            icon={<Bot className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              <AdminStatusPill
+                label={robotsAllowAiBots ? 'AI Crawlers Permitted' : 'AI Crawlers Disallowed'}
+                tone={robotsAllowAiBots ? 'emerald' : 'amber'}
+                dot
+              />
+            }
+            footer={
+              <>
+                <span className="text-xs text-slate-600">
+                  {settingsRow
+                    ? `Last published: ${formatDate(settingsRow.updated_at, true)}`
+                    : 'Not saved yet'}
+                </span>
+                {canEdit && (
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {savingSettings ? 'Saving Settings…' : 'Save Site Settings'}
+                  </button>
+                )}
+              </>
+            }
+          >
+            <div className="space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-4 rounded-xl border border-slate-200 bg-slate-50/70">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-slate-900">
+                    Permit AI Search &amp; Research Crawlers in /robots.txt
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Allows public indexing by AI assistants (GPTBot, ClaudeBot, PerplexityBot, Google-Extended) alongside standard search engines. Protected <code className="font-mono text-slate-800">/admin/</code> and <code className="font-mono text-slate-800">/api/admin-*</code> paths always remain disallowed.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded-lg shrink-0 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canEdit}
+                    checked={robotsAllowAiBots}
+                    onChange={(e) => setRobotsAllowAiBots(e.target.checked)}
+                    className="w-4 h-4 accent-[#0C6460]"
+                  />
+                  {robotsAllowAiBots ? 'Allowed' : 'Blocked'}
+                </label>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${formIdPrefix}-robots-disallow`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Additional Disallowed Paths (one path per line)
+                </label>
+                <textarea
+                  id={`${formIdPrefix}-robots-disallow`}
+                  rows={3}
+                  spellCheck={false}
+                  disabled={!canEdit}
+                  value={robotsExtraDisallowText}
+                  onChange={(e) => setRobotsExtraDisallowText(e.target.value)}
+                  placeholder={'/internal-drafts/\n/private-briefings/'}
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Saved to <code className="font-mono text-slate-800">site_settings.seo_defaults.robots_extra_disallow</code> and applied immediately on the live <code className="font-mono text-slate-800">/robots.txt</code> endpoint.
+                </p>
+              </div>
+
+              <div className="border-t border-slate-200 pt-4 space-y-2.5">
+                <div>
+                  <p className="text-xs font-semibold text-slate-800">
+                    Live Dynamic Discovery &amp; Indexing Endpoints
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Every published Service, TSL Academy programme, Event, News article, Gallery album, Career opening, and About Team Staff profile updates these endpoints automatically from Supabase without code redeployment.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { href: '/robots.txt', label: 'Inspect /robots.txt' },
+                    { href: '/sitemap.xml', label: 'Inspect /sitemap.xml' },
+                    { href: '/llms.txt', label: 'Inspect /llms.txt' },
+                    { href: '/llms-full.txt', label: 'Inspect /llms-full.txt' },
+                    { href: '/.well-known/mcp.json', label: 'Inspect /.well-known/mcp.json' },
+                  ].map((item) => (
+                    <a
+                      key={item.href}
+                      href={item.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{item.label}</span>
+                    </a>
+                  ))}
+                </div>
               </div>
             </div>
           </AdminSectionCard>

@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { loadPublicStaffDirectory } from './_lib/staffDirectory';
 import {
   applyCors,
   asStringArray,
@@ -451,9 +452,17 @@ export default async function handler(
 
       if (ev) {
         const inclusions = asStringArray(ev.inclusions);
-        const regularText = formatMoney(ev.regular_price, ev.currency);
+        const isFreeEvent = ev.require_payment === false;
+        const paymentModeLabel = isFreeEvent
+          ? 'Complimentary Registration (No Payment Required)'
+          : ev.online_payment_enabled === false
+            ? 'Corporate Invoice / Bank Transfer Only'
+            : 'Online Payment & Corporate Invoice';
+        const regularText = isFreeEvent
+          ? 'Complimentary (Free)'
+          : formatMoney(ev.regular_price, ev.currency);
         const earlyText =
-          ev.early_bird_price != null
+          !isFreeEvent && ev.early_bird_price != null
             ? formatMoney(ev.early_bird_price, ev.currency)
             : null;
         const ogImage = resolveOgImage(ev.cover_image_url, seoOgImage, settings?.logo_url);
@@ -461,8 +470,8 @@ export default async function handler(
         const offers: Record<string, unknown>[] = [
           {
             '@type': 'Offer',
-            name: 'Regular Delegate Fee',
-            price: Number(ev.regular_price ?? 0),
+            name: isFreeEvent ? 'Complimentary Registration' : 'Regular Delegate Fee',
+            price: isFreeEvent ? 0 : Number(ev.regular_price ?? 0),
             priceCurrency: ev.currency,
             url: `${siteUrl}/events/${ev.slug}?register=1`,
             availability:
@@ -471,7 +480,7 @@ export default async function handler(
                 : 'https://schema.org/InStock',
           },
         ];
-        if (ev.early_bird_price != null) {
+        if (!isFreeEvent && ev.early_bird_price != null) {
           offers.push({
             '@type': 'Offer',
             name: 'Early-Bird / Seasonal Rate',
@@ -496,11 +505,13 @@ export default async function handler(
             `- Status: ${ev.status}`,
             `- Dates: ${ev.start_date} to ${ev.end_date} (${ev.timezone})`,
             `- Location: ${ev.location_name || ev.delivery_mode}${ev.location_address ? ` — ${ev.location_address}` : ''}`,
+            `- Payment Mode: ${paymentModeLabel}`,
             `- Regular Fee: ${regularText}`,
             earlyText ? `- Early-Bird Rate: ${earlyText}` : '',
-            ev.group_discount_percent > 0
+            !isFreeEvent && ev.group_discount_percent > 0
               ? `- Group Discount: ${ev.group_discount_percent}% off for ${ev.group_discount_min_qty}+ delegates`
               : '',
+            ev.payment_instructions ? `- Payment Instructions: ${ev.payment_instructions}` : '',
             '',
             ev.summary || '',
             ev.description ? `\n${ev.description}` : '',
@@ -511,7 +522,7 @@ export default async function handler(
           ]
             .filter(Boolean)
             .join('\n'),
-          bodyHtml: `<article><h1>${escapeHtml(ev.title)}</h1><p>${escapeHtml(ev.summary)}</p><p><strong>Dates:</strong> ${escapeHtml(ev.start_date)} – ${escapeHtml(ev.end_date)} · <strong>Venue:</strong> ${escapeHtml(ev.location_name || ev.delivery_mode)}</p><p><strong>Regular Fee:</strong> ${escapeHtml(regularText)}${earlyText ? ` · <strong>Early-Bird:</strong> ${escapeHtml(earlyText)}` : ''}</p><p>${escapeHtml(ev.description)}</p></article>`,
+          bodyHtml: `<article><h1>${escapeHtml(ev.title)}</h1><p>${escapeHtml(ev.summary)}</p><p><strong>Dates:</strong> ${escapeHtml(ev.start_date)} – ${escapeHtml(ev.end_date)} · <strong>Venue:</strong> ${escapeHtml(ev.location_name || ev.delivery_mode)}</p><p><strong>Payment Mode:</strong> ${escapeHtml(paymentModeLabel)} · <strong>Regular Fee:</strong> ${escapeHtml(regularText)}${earlyText ? ` · <strong>Early-Bird:</strong> ${escapeHtml(earlyText)}` : ''}</p>${ev.payment_instructions ? `<p><strong>Payment Instructions:</strong> ${escapeHtml(ev.payment_instructions)}</p>` : ''}<p>${escapeHtml(ev.description)}</p></article>`,
           jsonLd: [
             orgLd,
             {
@@ -710,7 +721,7 @@ export default async function handler(
       const meta = PAGE_METADATA_DEFAULTS[pageKey];
       const cmsPageSlug = meta?.cmsSlug ?? pageKey;
 
-      const [sectionsRes, servicesRes, programsRes, eventsRes, articlesRes, albumsRes] =
+      const [sectionsRes, servicesRes, programsRes, eventsRes, articlesRes, albumsRes, staffList] =
         await Promise.all([
           supabase
             .from('cms_sections')
@@ -733,7 +744,7 @@ export default async function handler(
           supabase
             .from('events')
             .select(
-              'slug, title, start_date, location_name, regular_price, early_bird_price, currency, status, cover_image_url'
+              'slug, title, start_date, location_name, regular_price, early_bird_price, currency, require_payment, online_payment_enabled, status, cover_image_url'
             )
             .in('status', ['registration_open', 'published'])
             .order('start_date', { ascending: true })
@@ -754,6 +765,9 @@ export default async function handler(
                 .order('sort_order', { ascending: true })
                 .limit(10)
             : Promise.resolve({ data: null }),
+          pageKey === 'about'
+            ? loadPublicStaffDirectory(supabase)
+            : Promise.resolve([]),
         ]);
 
       const sections = sectionsRes.data ?? [];
@@ -802,6 +816,25 @@ export default async function handler(
           htmlParts.push(`<p>${escapeHtml(sec.body)}</p>`);
         }
         mdParts.push('');
+      }
+
+      if (pageKey === 'about' && staffList.length > 0) {
+        mdParts.push(
+          '## Leadership & Staff Directory',
+          ...staffList.map(
+            (m) =>
+              `- **${m.name}** — ${m.role}${m.department ? ` (${m.department})` : ''}${m.bio ? `: ${m.bio}` : ''}`
+          ),
+          ''
+        );
+        htmlParts.push(
+          `<h2>Leadership &amp; Staff Directory</h2><ul>${staffList
+            .map(
+              (m) =>
+                `<li><strong>${escapeHtml(m.name)}</strong> — ${escapeHtml(m.role)}${m.department ? ` (${escapeHtml(m.department)})` : ''}${m.bio ? `<p>${escapeHtml(m.bio)}</p>` : ''}</li>`
+            )
+            .join('')}</ul>`
+        );
       }
 
       if (pageKey === 'home' || pageKey === 'services') {
@@ -879,6 +912,20 @@ export default async function handler(
         }
       }
 
+      const personJsonLd: Record<string, unknown>[] =
+        pageKey === 'about'
+          ? staffList.map((m) => ({
+              '@context': 'https://schema.org',
+              '@type': 'Person',
+              name: m.name,
+              jobTitle: m.role,
+              ...(m.bio ? { description: m.bio } : {}),
+              ...(m.photo_url ? { image: m.photo_url } : {}),
+              ...(m.public_email ? { email: m.public_email } : {}),
+              worksFor: { '@id': `${siteUrl}/#organization` },
+            }))
+          : [];
+
       const canonicalUrl = `${siteUrl}${routePath === '/' ? '/' : routePath}`;
       payload = {
         title:
@@ -894,6 +941,7 @@ export default async function handler(
         bodyHtml: htmlParts.join('\n'),
         jsonLd: [
           orgLd,
+          ...personJsonLd,
           pageKey === 'home'
             ? {
                 '@context': 'https://schema.org',

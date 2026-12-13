@@ -6,7 +6,10 @@ import {
   Container,
   PageHero,
   Prose,
+  PublicFormGuard,
   Section,
+  submitPublicForm,
+  usePublicFormGuard,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
 import { normalizePhoneHref } from '../../lib/format';
@@ -28,8 +31,11 @@ export function AccessibilityStatementPage() {
   const [contact, setContact] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [guardError, setGuardError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<{ pageUrl?: string; message?: string }>({});
   const [submitted, setSubmitted] = useState(false);
+
+  const formGuard = usePublicFormGuard({ active: !submitted });
 
   usePageSeo({
     title: 'Accessibility Statement',
@@ -44,6 +50,7 @@ export function AccessibilityStatementPage() {
   async function handleFeedbackSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setGuardError(null);
     const nextErrors: { pageUrl?: string; message?: string } = {};
     if (!pageUrl.trim()) {
       nextErrors.pageUrl = 'Enter the web address of the page where you encountered the issue.';
@@ -58,30 +65,44 @@ export function AccessibilityStatementPage() {
       return;
     }
 
+    const captchaErr = formGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const res = await fetch('/api/consent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'accessibility_feedback',
+      const result = await submitPublicForm(
+        'accessibility_feedback',
+        {
           page_url: pageUrl.trim(),
           message: message.trim(),
           assistive_tech: assistiveTech.trim() || null,
           contact: contact.trim() || null,
-        }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        setError(body.error || `Unable to submit feedback right now. Please email ${email}.`);
+        },
+        formGuard.getGuardPayload()
+      );
+      if (!result.ok) {
+        if (result.code === 'captcha_failed') {
+          setGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
+          void formGuard.resetChallenge(true);
+        } else {
+          setError(
+            result.error || `Unable to submit feedback right now. Please email ${email}.`
+          );
+          if (result.code !== 'rate_limited') {
+            void formGuard.resetChallenge(true);
+          }
+        }
         return;
       }
       setSubmitted(true);
       setMessage('');
       setAssistiveTech('');
       setContact('');
-    } catch {
-      setError(`Network issue while submitting feedback. You can email ${email} directly.`);
+      setGuardError(null);
+      void formGuard.resetChallenge(false);
     } finally {
       setSubmitting(false);
     }
@@ -276,6 +297,8 @@ export function AccessibilityStatementPage() {
                       />
                     </div>
                   </div>
+
+                  <PublicFormGuard guard={formGuard} error={guardError} />
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <a

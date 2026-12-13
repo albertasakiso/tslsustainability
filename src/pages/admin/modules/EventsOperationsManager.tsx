@@ -132,6 +132,10 @@ interface EventFormState {
   description: string;
   inclusions: string[];
   is_featured: boolean;
+  require_payment: boolean;
+  online_payment_enabled: boolean;
+  allowed_payment_providers: string[];
+  payment_instructions: string;
 }
 
 const EMPTY_EVENT_FORM: EventFormState = {
@@ -164,6 +168,10 @@ const EMPTY_EVENT_FORM: EventFormState = {
   description: '',
   inclusions: [],
   is_featured: false,
+  require_payment: true,
+  online_payment_enabled: true,
+  allowed_payment_providers: [],
+  payment_instructions: '',
 };
 
 interface BadgeFormState {
@@ -224,6 +232,34 @@ const REGISTRATION_STATUS_TONES: Record<RegistrationStatus, AdminTone> = {
   attended: 'teal',
   pending: 'amber',
   cancelled: 'rose',
+};
+
+type EventPaymentMode = 'online' | 'invoice_only' | 'free';
+
+const PAYMENT_PROVIDER_OPTIONS: ReadonlyArray<{
+  key: string;
+  label: string;
+  hint: string;
+}> = [
+  { key: 'paystack', label: 'Paystack', hint: 'Cards & Ghana Mobile Money' },
+  { key: 'hubtel', label: 'Hubtel', hint: 'Ghana Mobile Money & Cards' },
+  { key: 'flutterwave', label: 'Flutterwave', hint: 'Pan-African Payments' },
+  { key: 'stripe', label: 'Stripe', hint: 'International Cards' },
+  { key: 'bank_transfer', label: 'Bank Transfer', hint: 'Corporate Proforma Invoice' },
+];
+
+function getEventPaymentMode(
+  ev: Pick<EventRow, 'require_payment' | 'online_payment_enabled'>
+): EventPaymentMode {
+  if (!ev.require_payment) return 'free';
+  if (!ev.online_payment_enabled) return 'invoice_only';
+  return 'online';
+}
+
+const PAYMENT_MODE_META: Record<EventPaymentMode, { label: string; tone: AdminTone }> = {
+  online: { label: 'Online + Invoice', tone: 'teal' },
+  invoice_only: { label: 'Invoice Only', tone: 'amber' },
+  free: { label: 'Free / No Payment', tone: 'emerald' },
 };
 
 interface WalkInAttendeeDraft {
@@ -543,6 +579,12 @@ export function EventsOperationsManager() {
       description: ev.description ?? '',
       inclusions: asStringArray(ev.inclusions),
       is_featured: ev.is_featured,
+      require_payment: ev.require_payment ?? true,
+      online_payment_enabled: ev.online_payment_enabled ?? true,
+      allowed_payment_providers: Array.isArray(ev.allowed_payment_providers)
+        ? ev.allowed_payment_providers
+        : [],
+      payment_instructions: ev.payment_instructions ?? '',
     });
     setInclusionDraft('');
     setEventModalOpen(true);
@@ -559,6 +601,14 @@ export function EventsOperationsManager() {
 
     setSaving(true);
     try {
+      const requirePayment = eventForm.require_payment;
+      const onlinePaymentEnabled = requirePayment ? eventForm.online_payment_enabled : false;
+      const allowedProviders =
+        requirePayment && onlinePaymentEnabled && eventForm.allowed_payment_providers.length > 0
+          ? eventForm.allowed_payment_providers
+          : null;
+      const paymentInstructions = eventForm.payment_instructions.trim() || null;
+
       const payload = {
         title: eventForm.title.trim(),
         slug: (eventForm.slug.trim() || slugify(eventForm.title)).toLowerCase(),
@@ -591,6 +641,21 @@ export function EventsOperationsManager() {
         description: eventForm.description.trim() || null,
         inclusions: eventForm.inclusions as unknown as Json,
         is_featured: eventForm.is_featured,
+        require_payment: requirePayment,
+        online_payment_enabled: onlinePaymentEnabled,
+        allowed_payment_providers: allowedProviders,
+        payment_instructions: paymentInstructions,
+      };
+
+      const paymentMode = getEventPaymentMode(payload);
+      const paymentModeLabel = PAYMENT_MODE_META[paymentMode].label;
+      const auditMetadata = {
+        status: payload.status,
+        payment_mode: paymentMode,
+        require_payment: payload.require_payment,
+        online_payment_enabled: payload.online_payment_enabled,
+        allowed_payment_providers: payload.allowed_payment_providers,
+        has_payment_instructions: Boolean(payload.payment_instructions),
       };
 
       if (eventForm.id) {
@@ -600,7 +665,8 @@ export function EventsOperationsManager() {
           action: 'event.update',
           entityType: 'events',
           entityId: eventForm.id,
-          summary: `Updated event "${payload.title}" (${payload.status})`,
+          summary: `Updated event "${payload.title}" (${payload.status}, ${paymentModeLabel})`,
+          metadata: auditMetadata,
         });
         notify('success', `Saved "${payload.title}".`);
       } else {
@@ -614,7 +680,8 @@ export function EventsOperationsManager() {
           action: 'event.create',
           entityType: 'events',
           entityId: data.id,
-          summary: `Created event "${payload.title}"`,
+          summary: `Created event "${payload.title}" (${paymentModeLabel})`,
+          metadata: auditMetadata,
         });
         notify('success', `Created event "${payload.title}".`);
       }
@@ -1463,6 +1530,10 @@ export function EventsOperationsManager() {
       align: 'right',
       className: 'px-3',
       exportValue: (ev) => {
+        const payModeLabel = PAYMENT_MODE_META[getEventPaymentMode(ev)].label;
+        if (!ev.require_payment) {
+          return `Complimentary | ${payModeLabel}`;
+        }
         const reg = formatCurrency(ev.regular_price ?? 0, ev.currency);
         const eb =
           ev.early_bird_price !== null
@@ -1472,25 +1543,37 @@ export function EventsOperationsManager() {
           ev.group_discount_percent > 0
             ? ` | Group: ${ev.group_discount_min_qty}+ seats (${ev.group_discount_percent}% off)`
             : '';
-        return `${reg}${eb}${grp}`;
+        return `${reg}${eb}${grp} | ${payModeLabel}`;
       },
-      render: (ev) => (
-        <div className="tabular-nums whitespace-nowrap">
-          <p className="font-semibold text-slate-900">
-            {formatCurrency(ev.regular_price ?? 0, ev.currency)}
-          </p>
-          {ev.early_bird_price !== null && (
-            <p className="text-xs text-[#0C6460]">
-              EB: {formatCurrency(ev.early_bird_price, ev.currency)}
-            </p>
-          )}
-          {ev.group_discount_percent > 0 && (
-            <p className="text-[11px] text-slate-600">
-              {ev.group_discount_min_qty}+ seats · {ev.group_discount_percent}% off
-            </p>
-          )}
-        </div>
-      ),
+      render: (ev) => {
+        const payMeta = PAYMENT_MODE_META[getEventPaymentMode(ev)];
+        return (
+          <div className="tabular-nums whitespace-nowrap">
+            {ev.require_payment ? (
+              <>
+                <p className="font-semibold text-slate-900">
+                  {formatCurrency(ev.regular_price ?? 0, ev.currency)}
+                </p>
+                {ev.early_bird_price !== null && (
+                  <p className="text-xs text-[#0C6460]">
+                    EB: {formatCurrency(ev.early_bird_price, ev.currency)}
+                  </p>
+                )}
+                {ev.group_discount_percent > 0 && (
+                  <p className="text-[11px] text-slate-600">
+                    {ev.group_discount_min_qty}+ seats · {ev.group_discount_percent}% off
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="font-semibold text-emerald-800">Complimentary</p>
+            )}
+            <div className="mt-1 flex justify-end">
+              <AdminStatusPill label={payMeta.label} tone={payMeta.tone} />
+            </div>
+          </div>
+        );
+      },
     },
     {
       key: 'actions',
@@ -2155,6 +2238,16 @@ export function EventsOperationsManager() {
                     { value: 'hybrid', label: 'Hybrid' },
                   ],
                   predicate: (e, v) => e.delivery_mode === v,
+                },
+                {
+                  key: 'payment_mode',
+                  label: 'Payment Mode',
+                  options: [
+                    { value: 'online', label: 'Online + Invoice' },
+                    { value: 'invoice_only', label: 'Invoice Only' },
+                    { value: 'free', label: 'Free / No Payment' },
+                  ],
+                  predicate: (e, v) => getEventPaymentMode(e) === v,
                 },
               ]}
               dateAccessor={(e) => e.start_date}
@@ -3055,10 +3148,180 @@ export function EventsOperationsManager() {
             </div>
           </div>
 
+          <fieldset className="p-4 bg-[#EFFDFC]/55 border border-[#0C6460]/25 rounded-xl space-y-3.5">
+            <legend className="text-xs font-bold uppercase tracking-wide text-[#024526] px-1">
+              Registration &amp; Payment Configuration
+            </legend>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-700">
+                Control whether delegates pay online, settle by corporate invoice, or register free of charge.
+              </p>
+              <AdminStatusPill
+                label={PAYMENT_MODE_META[getEventPaymentMode(eventForm)].label}
+                tone={PAYMENT_MODE_META[getEventPaymentMode(eventForm)].tone}
+              />
+            </div>
+
+            <div className="space-y-2.5">
+              <label className="flex items-start gap-3 p-3 bg-white border border-slate-200 rounded-lg min-h-[44px] cursor-pointer hover:border-[#0C6460]/40 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={eventForm.require_payment}
+                  onChange={(e) =>
+                    setEventForm((p) => ({
+                      ...p,
+                      require_payment: e.target.checked,
+                    }))
+                  }
+                  className="mt-0.5 w-4 h-4 accent-[#0C6460] shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-sm font-semibold text-slate-900">
+                    Accept / Require Payment on Registration Form
+                  </span>
+                  <span className="block text-xs text-slate-600 mt-0.5">
+                    When disabled, delegates complete a complimentary pre-registration with no checkout step and receive an immediate confirmed QR pass.
+                  </span>
+                </span>
+              </label>
+
+              {eventForm.require_payment ? (
+                <label className="flex items-start gap-3 p-3 bg-white border border-slate-200 rounded-lg min-h-[44px] cursor-pointer hover:border-[#0C6460]/40 transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={eventForm.online_payment_enabled}
+                    onChange={(e) =>
+                      setEventForm((p) => ({
+                        ...p,
+                        online_payment_enabled: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 w-4 h-4 accent-[#0C6460] shrink-0"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-semibold text-slate-900">
+                      Enable Online Payment Gateways (Paystack / Card / Mobile Money)
+                    </span>
+                    <span className="block text-xs text-slate-600 mt-0.5">
+                      When disabled, delegates only see Bank Transfer and Corporate Proforma Invoice settlement options.
+                    </span>
+                  </span>
+                </label>
+              ) : (
+                <div
+                  role="status"
+                  className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-950"
+                >
+                  Complimentary registration active. Delegates skip payment checkout, fees are waived to 0, and bookings are confirmed automatically.
+                </div>
+              )}
+            </div>
+
+            {eventForm.require_payment && eventForm.online_payment_enabled && (
+              <div className="pt-1 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800">
+                      Allowed Payment Providers Override (Optional)
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      Leave all unchecked to inherit the active global gateways configured in System Configuration.
+                    </p>
+                  </div>
+                  {eventForm.allowed_payment_providers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEventForm((p) => ({ ...p, allowed_payment_providers: [] }))
+                      }
+                      className="inline-flex items-center min-h-[44px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      Use Global Defaults
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {PAYMENT_PROVIDER_OPTIONS.map((prov) => {
+                    const checked = eventForm.allowed_payment_providers.includes(prov.key);
+                    return (
+                      <label
+                        key={prov.key}
+                        className={`flex items-start gap-2.5 p-2.5 rounded-lg border min-h-[44px] cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-white border-[#0C6460] ring-1 ring-[#0C6460]/30'
+                            : 'bg-white/80 border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setEventForm((p) => ({
+                              ...p,
+                              allowed_payment_providers: e.target.checked
+                                ? [...p.allowed_payment_providers, prov.key]
+                                : p.allowed_payment_providers.filter((k) => k !== prov.key),
+                            }))
+                          }
+                          className="mt-0.5 w-4 h-4 accent-[#0C6460] shrink-0"
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-slate-900">
+                            {prov.label}
+                          </span>
+                          <span className="block text-[11px] text-slate-600">{prov.hint}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {eventForm.require_payment && !eventForm.online_payment_enabled && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950"
+              >
+                Invoice-only settlement active. Online gateways are hidden; registrants receive a corporate proforma invoice and bank transfer instructions.
+              </div>
+            )}
+
+            <div>
+              <label
+                htmlFor={`${fid}-epayinst`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                {eventForm.require_payment
+                  ? 'Custom Payment / Invoicing Instructions (Optional)'
+                  : 'Custom Registration / Attendance Instructions (Optional)'}
+              </label>
+              <textarea
+                id={`${fid}-epayinst`}
+                rows={2}
+                value={eventForm.payment_instructions}
+                onChange={(e) =>
+                  setEventForm((p) => ({ ...p, payment_instructions: e.target.value }))
+                }
+                placeholder={
+                  eventForm.require_payment
+                    ? 'Shown on the event detail page and registration checkout (e.g. PO submission guidance, bank reference format, or settlement deadline)…'
+                    : 'Optional attendance, check-in, or sponsor acknowledgement note shown on the event page…'
+                }
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </fieldset>
+
           <fieldset className="p-4 bg-slate-50 border border-slate-200 rounded-xl">
             <legend className="text-xs font-bold uppercase tracking-wide text-slate-700 px-1">
               Pricing, Early-Bird &amp; Group Discount Rules
             </legend>
+            {!eventForm.require_payment && (
+              <p className="text-xs text-slate-600 mt-1 mb-2">
+                Fee values below are stored for reference only while payment is disabled on the registration form.
+              </p>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 mt-2">
               <div>
                 <label
