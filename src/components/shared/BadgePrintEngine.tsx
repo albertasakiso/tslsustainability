@@ -612,77 +612,83 @@ export function triggerBadgePrint(
       : `${dims.widthMm}mm ${dims.heightMm}mm`;
   const pageMarginCss = mode === 'a4_sheet_cropmarks' ? `${a4Grid.marginMm}mm` : '0mm';
 
+  const portalId = 'tsl-dynamic-badge-print-portal';
   const styleId = 'tsl-dynamic-badge-print-style';
+  document.getElementById(portalId)?.remove();
   document.getElementById(styleId)?.remove();
 
   const target = document.getElementById(sheetRootId);
-  const markedAncestors: HTMLElement[] = [];
-  let cursor = target?.parentElement ?? null;
-  while (cursor && cursor !== document.body && cursor !== document.documentElement) {
-    cursor.setAttribute('data-tsl-badge-print-ancestor', 'true');
-    markedAncestors.push(cursor);
-    cursor = cursor.parentElement;
-  }
+  if (!target) return;
+
+  const portal = document.createElement('div');
+  portal.id = portalId;
+  const clone = target.cloneNode(true) as HTMLElement;
+  clone.id = `${sheetRootId}-print-clone`;
+  clone.classList.remove('hidden', 'print:block');
+  portal.appendChild(clone);
 
   const style = document.createElement('style');
   style.id = styleId;
   style.textContent = `
+    #${portalId} { display: none; }
     @media print {
       @page {
         size: ${pageSizeCss};
         margin: ${pageMarginCss};
       }
-      body * {
-        visibility: hidden !important;
-      }
-      [data-tsl-badge-print-ancestor="true"] {
-        display: block !important;
-        overflow: visible !important;
-        max-height: none !important;
-        height: auto !important;
-      }
-      #${sheetRootId},
-      #${sheetRootId} * {
-        visibility: visible !important;
-      }
-      #${sheetRootId} {
-        display: block !important;
-        position: absolute !important;
-        top: 0 !important;
-        left: 0 !important;
-        width: 100% !important;
+      html, body {
         margin: 0 !important;
         padding: 0 !important;
+        height: auto !important;
+        overflow: visible !important;
         background: #ffffff !important;
         -webkit-print-color-adjust: exact !important;
         print-color-adjust: exact !important;
       }
-      #${sheetRootId} .tsl-badge-print-page {
+      body > *:not(#${portalId}) {
+        display: none !important;
+      }
+      #${portalId} {
+        display: block !important;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+      }
+      #${portalId} > * {
+        display: block !important;
+        position: static !important;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+      }
+      #${portalId} .tsl-badge-print-page {
         break-after: page;
         page-break-after: always;
+        break-inside: avoid;
       }
-      #${sheetRootId} .tsl-badge-print-page:last-child {
+      #${portalId} .tsl-badge-print-page:last-child {
         break-after: auto;
         page-break-after: auto;
       }
     }
   `;
   document.head.appendChild(style);
+  document.body.appendChild(portal);
 
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    portal.remove();
     style.remove();
-    for (const el of markedAncestors) {
-      el.removeAttribute('data-tsl-badge-print-ancestor');
-    }
     window.removeEventListener('afterprint', cleanup);
   };
 
   window.addEventListener('afterprint', cleanup);
   window.print();
-  window.setTimeout(cleanup, 1500);
+  window.setTimeout(cleanup, 60_000);
 }
 
 export interface BadgePrintSheetProps {

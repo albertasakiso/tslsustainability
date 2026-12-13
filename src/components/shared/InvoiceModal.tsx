@@ -183,48 +183,49 @@ function formatPaymentMethod(method: string | null | undefined): string {
  */
 export function triggerInvoicePrint(sheetId: string): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const target = document.getElementById(sheetId);
+  if (!target) return;
+
+  const portalId = 'tsl-dynamic-invoice-print-portal';
   const styleId = 'tsl-dynamic-invoice-print-style';
+  document.getElementById(portalId)?.remove();
   document.getElementById(styleId)?.remove();
+
+  const portal = document.createElement('div');
+  portal.id = portalId;
+  const clone = target.cloneNode(true) as HTMLElement;
+  clone.id = `${sheetId}-print-clone`;
+  portal.appendChild(clone);
 
   const style = document.createElement('style');
   style.id = styleId;
   style.textContent = `
+    #${portalId} { display: none; }
     @media print {
       @page {
         size: A4 portrait;
         margin: 10mm;
       }
-      body * {
-        visibility: hidden !important;
-      }
-      dialog[data-tsl-invoice-dialog="true"] {
-        display: block !important;
-        position: static !important;
-        inset: auto !important;
-        width: 100% !important;
-        max-width: 100% !important;
-        max-height: none !important;
-        height: auto !important;
+      html, body {
         margin: 0 !important;
         padding: 0 !important;
-        border: none !important;
-        box-shadow: none !important;
+        height: auto !important;
         overflow: visible !important;
         background: #ffffff !important;
-        visibility: visible !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
       }
-      dialog[data-tsl-invoice-dialog="true"]::backdrop,
-      dialog:not([data-tsl-invoice-dialog="true"]) {
+      body > *:not(#${portalId}) {
         display: none !important;
       }
-      #${sheetId},
-      #${sheetId} * {
-        visibility: visible !important;
+      #${portalId} {
+        display: block !important;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
       }
-      #${sheetId} {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
+      #${portalId} > * {
         width: 100% !important;
         max-width: none !important;
         margin: 0 !important;
@@ -232,24 +233,24 @@ export function triggerInvoicePrint(sheetId: string): void {
         border: none !important;
         box-shadow: none !important;
         background: #ffffff !important;
-        -webkit-print-color-adjust: exact !important;
-        print-color-adjust: exact !important;
       }
     }
   `;
   document.head.appendChild(style);
+  document.body.appendChild(portal);
 
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    portal.remove();
     style.remove();
     window.removeEventListener('afterprint', cleanup);
   };
 
   window.addEventListener('afterprint', cleanup);
   window.print();
-  window.setTimeout(cleanup, 1500);
+  window.setTimeout(cleanup, 60_000);
 }
 
 export function InvoiceDocument({

@@ -166,46 +166,51 @@ export function triggerCertificatePrint(
   orientation: 'landscape' | 'portrait' = 'landscape'
 ): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const target = document.getElementById(elementId);
+  if (!target) return;
+
+  const portalId = 'tsl-dynamic-certificate-print-portal';
   const styleId = 'tsl-dynamic-certificate-print-style';
+  document.getElementById(portalId)?.remove();
   document.getElementById(styleId)?.remove();
 
-  const wMm = orientation === 'portrait' ? '210mm' : '297mm';
-  const hMm = orientation === 'portrait' ? '297mm' : '210mm';
+  const wMm = orientation === 'portrait' ? '209.6mm' : '296.6mm';
+  const hMm = orientation === 'portrait' ? '296.6mm' : '209.6mm';
 
-  const target = document.getElementById(elementId);
-  const markedAncestors: HTMLElement[] = [];
-  let cursor = target?.parentElement ?? null;
-  while (cursor && cursor !== document.body && cursor !== document.documentElement) {
-    cursor.setAttribute('data-tsl-print-ancestor', 'true');
-    markedAncestors.push(cursor);
-    cursor = cursor.parentElement;
-  }
+  const portal = document.createElement('div');
+  portal.id = portalId;
+  const clone = target.cloneNode(true) as HTMLElement;
+  clone.id = `${elementId}-print-clone`;
+  portal.appendChild(clone);
 
   const style = document.createElement('style');
   style.id = styleId;
   style.textContent = `
+    #${portalId} { display: none; }
     @media print {
       @page {
         size: A4 ${orientation};
         margin: 0;
       }
-      body * {
-        visibility: hidden !important;
+      html, body {
+        margin: 0 !important;
+        padding: 0 !important;
+        width: ${wMm} !important;
+        height: ${hMm} !important;
+        overflow: hidden !important;
+        background: #FFFFFF !important;
       }
-      [data-tsl-print-ancestor="true"] {
+      body > *:not(#${portalId}) {
+        display: none !important;
+      }
+      #${portalId} {
         display: block !important;
-        overflow: visible !important;
-        max-height: none !important;
-        height: auto !important;
+        width: ${wMm} !important;
+        height: ${hMm} !important;
+        overflow: hidden !important;
+        container-type: inline-size;
       }
-      #${elementId},
-      #${elementId} * {
-        visibility: visible !important;
-      }
-      #${elementId} {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
+      #${portalId} > * {
         width: ${wMm} !important;
         height: ${hMm} !important;
         max-width: none !important;
@@ -218,21 +223,20 @@ export function triggerCertificatePrint(
     }
   `;
   document.head.appendChild(style);
+  document.body.appendChild(portal);
 
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    portal.remove();
     style.remove();
-    for (const el of markedAncestors) {
-      el.removeAttribute('data-tsl-print-ancestor');
-    }
     window.removeEventListener('afterprint', cleanup);
   };
 
   window.addEventListener('afterprint', cleanup);
   window.print();
-  window.setTimeout(cleanup, 1500);
+  window.setTimeout(cleanup, 60_000);
 }
 
 export interface CertificateRendererProps {

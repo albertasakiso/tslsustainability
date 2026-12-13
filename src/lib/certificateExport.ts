@@ -1004,6 +1004,9 @@ export async function printCertificateExact(
   const dataUrl = canvas.toDataURL('image/png', 1.0);
 
   const dims = orientation === 'portrait' ? A4_300DPI_PORTRAIT : A4_300DPI_LANDSCAPE;
+  // Sub-millimeter tolerance (0.4mm) prevents Chrome Blink's 96-DPI float rounding from spawning a blank 2nd page
+  const safeW = `${(dims.mmWidth - 0.4).toFixed(1)}mm`;
+  const safeH = `${(dims.mmHeight - 0.4).toFixed(1)}mm`;
   const portalId = 'tsl-cert-exact-print-portal';
   const styleId = 'tsl-cert-exact-print-style';
 
@@ -1017,8 +1020,8 @@ export async function printCertificateExact(
   const img = document.createElement('img');
   img.src = dataUrl;
   img.alt = `${data.recipient_name} — ${data.certificate_code}`;
-  img.style.width = `${dims.mmWidth}mm`;
-  img.style.height = `${dims.mmHeight}mm`;
+  img.style.width = safeW;
+  img.style.height = safeH;
   img.style.display = 'block';
   img.style.objectFit = 'contain';
   portal.appendChild(img);
@@ -1046,8 +1049,9 @@ export async function printCertificateExact(
       html, body {
         margin: 0 !important;
         padding: 0 !important;
-        width: ${dims.mmWidth}mm !important;
-        height: ${dims.mmHeight}mm !important;
+        width: ${safeW} !important;
+        height: ${safeH} !important;
+        max-height: ${safeH} !important;
         overflow: hidden !important;
         background: #FFFFFF !important;
         -webkit-print-color-adjust: exact !important;
@@ -1057,23 +1061,27 @@ export async function printCertificateExact(
         display: none !important;
       }
       #${portalId} {
-        display: block !important;
-        position: fixed !important;
-        inset: 0 !important;
-        width: ${dims.mmWidth}mm !important;
-        height: ${dims.mmHeight}mm !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        width: ${safeW} !important;
+        height: ${safeH} !important;
+        max-height: ${safeH} !important;
         margin: 0 !important;
         padding: 0 !important;
+        overflow: hidden !important;
         background: #FFFFFF !important;
+        page-break-before: avoid !important;
         page-break-after: avoid !important;
-        break-after: avoid !important;
+        break-inside: avoid !important;
       }
       #${portalId} img {
         display: block !important;
-        width: ${dims.mmWidth}mm !important;
-        height: ${dims.mmHeight}mm !important;
-        max-width: none !important;
-        max-height: none !important;
+        width: ${safeW} !important;
+        height: ${safeH} !important;
+        max-width: 100% !important;
+        max-height: 100% !important;
+        object-fit: contain !important;
       }
     }
   `;

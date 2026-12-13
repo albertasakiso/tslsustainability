@@ -113,7 +113,7 @@ export function VenueEntranceQrModal({
     const portal = document.createElement('div');
     portal.id = portalId;
     portal.innerHTML = `
-      <div style="width:210mm;height:297mm;padding:16mm;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;background:#ffffff;color:#0f172a;font-family:Inter,system-ui,-apple-system,sans-serif;border:4mm solid #024526;">
+      <div style="width:209.4mm;height:296.4mm;overflow:hidden;padding:15mm;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;background:#ffffff;color:#0f172a;font-family:Inter,system-ui,-apple-system,sans-serif;border:4mm solid #024526;">
         <div style="text-align:center;">
           <img src="${logoSrc}" alt="${orgName}" style="width:24mm;height:24mm;object-fit:contain;border-radius:999px;border:1px solid #cbd5e1;padding:2mm;background:#fff;margin:0 auto 5mm;display:block;" />
           <div style="font-size:11pt;font-weight:800;letter-spacing:0.16em;text-transform:uppercase;color:#0C6460;">${orgName}</div>
