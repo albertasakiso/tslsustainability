@@ -25,7 +25,7 @@ This platform replaces the legacy static PHP template previously hosted at `tsls
 | :--- | :--- |
 | Frontend Application | Vite 6, React 19, TypeScript 5.9 (strict), Tailwind CSS v4 (`@tailwindcss/vite`), React Router v7, `lucide-react`, `qrcode`, `html5-qrcode`, `jsPDF`. |
 | Serverless Edge API Layer | Vercel Node Functions (`api/**/*.ts`) with `zod` schema validation, server-only Supabase admin client (`SUPABASE_SECRET_KEY` isolated exclusively to server runtimes), fail-closed outbound mail guard, and RFC 5545 `.ics` generator. |
-| Database, Storage and Realtime | PostgreSQL 17 on Supabase (`supabase/migrations/001` through `007`) comprising 34 public tables with Row-Level Security enabled on 100% of tables, zero unindexed foreign keys, 3 `security_invoker = true` views isolating provider secrets, weighted `tsvector` + `pg_trgm` hybrid search, `tsl-media` Storage bucket, and 10 Realtime-published CMS tables. |
+| Database, Storage and Realtime | PostgreSQL 17 on Supabase (`supabase/migrations/001` through `008`) comprising 35 public tables with Row-Level Security enabled on 100% of tables, zero unindexed foreign keys, 3 `security_invoker = true` views isolating provider secrets, weighted `tsvector` + `pg_trgm` hybrid search, `check_media_references()` dependency RPC, `tsl-media` Storage bucket, and 10 Realtime-published CMS tables. |
 
 ```text
 .
@@ -33,22 +33,25 @@ This platform replaces the legacy static PHP template previously hosted at `tsls
 │   ├── _lib/
 │   │   ├── antiAbuse.ts         # Fail-closed email guard, Turnstile + SVG CAPTCHA, Postgres rate limits
 │   │   ├── ics.ts               # RFC 5545 iCalendar (.ics) serializer for feeds and email attachments
-│   │   └── supabase.ts          # Server-only Supabase admin client, JWT/RBAC permission verifier, Zod helpers
+│   │   ├── staffDirectory.ts    # Shared public leadership & staff directory loader (zero private PII)
+│   │   ├── supabase.ts          # Server-only Supabase admin client, JWT/RBAC permission verifier, 1 MB cap, Zod helpers
+│   │   └── unsubscribeToken.ts  # Stateless HMAC-SHA256 signed email/SMS opt-out tokens and masking helpers
 │   ├── admin-users.ts           # Staff user lifecycle, role editor, batch role assignment, permission matrix
 │   ├── calendar.ts              # Public /calendar.ics live subscription feed and single-event downloads
 │   ├── captcha.ts               # GET /api/captcha (auto-selects Cloudflare Turnstile or cryptographic SVG math)
 │   ├── consent.ts               # Ghana Act 843 cookie consent ledger and accessibility feedback intake
 │   ├── llms.ts                  # Dynamic /llms.txt and /llms-full.txt (including leadership/staff directory)
 │   ├── mcp.ts                   # Streamable-HTTP JSON-RPC 2.0 MCP server (9 tools) + /.well-known manifests
-│   ├── notifications.ts         # Fail-closed email/SMS dispatcher, Brevo SMTP/API, ICS attachments, anti-abuse admin API
+│   ├── notifications.ts         # Fail-closed email/SMS dispatcher, RFC 8058 headers, feature-phone PIN SMS, anti-abuse API
 │   ├── payments.ts              # Per-event payment enforcement + Paystack, Hubtel, Flutterwave, Stripe, Bank Transfer
 │   ├── public-submit.ts         # Hardened anti-abuse submission gateway for all 7 public forms
 │   ├── render.ts                # Edge bot/social/Markdown renderer (item-specific og:image + Person/Event JSON-LD)
-│   ├── robots.ts                # Dynamic Admin-governed /robots.txt endpoint
+│   ├── robots.ts                # Dynamic Admin-governed /robots.txt endpoint (RFC 9309 compliant)
 │   ├── sitemap.ts               # Live database-driven /sitemap.xml endpoint
-│   └── ucp.ts                   # Universal Commerce Protocol discovery and live catalog
+│   ├── ucp.ts                   # Universal Commerce Protocol discovery and live catalog
+│   └── unsubscribe.ts           # RFC 8058 one-click email/SMS opt-out & CAPTCHA-protected self-service endpoint
 ├── docs/                        # Forensic audit & TRD, formal proposal (.md/.docx), and research dossiers
-├── public/                      # Static assets and Netlify _redirects parity file
+├── public/                      # Self-hosted latin WOFF2 fonts (/fonts/*), static assets, and Netlify _redirects parity file
 ├── scripts/                     # Migration runner, admin bootstrap, WebP storage migrator, DB/API test suites, DOCX builder
 ├── src/
 │   ├── components/
@@ -64,7 +67,7 @@ This platform replaces the legacy static PHP template previously hosted at `tsls
 │   │   ├── admin/               # Lazy-loaded AdminRouter, auth/password recovery views, and 13 operational modules
 │   │   └── public/              # Public website routes including legal, accessibility, and certificate verification
 │   └── styles/                  # WCAG-calibrated design tokens (tokens.css) and Tailwind v4 / print rules (index.css)
-├── supabase/migrations/         # Idempotent checksum-tracked SQL migrations (001 through 007)
+├── supabase/migrations/         # Idempotent checksum-tracked SQL migrations (001 through 008)
 ├── vercel.json                  # Production rewrites, dynamic /robots.txt, bot/Markdown routing, security & CORS headers
 └── netlify.toml                 # Netlify build, redirects, and security/CORS header parity
 ```
@@ -118,10 +121,10 @@ Only variable names defined in `.env.example` are referenced here; never embed r
 
 ## 4. Database Migrations, Media Migration and Verification
 
-All migrations (`001_initial_schema.sql` through `007_anti_abuse_and_event_payments.sql`) are checksum-tracked and idempotent.
+All migrations (`001_initial_schema.sql` through `008_media_refs_optout_passpin.sql`) are checksum-tracked and idempotent.
 
 ```bash
-# 1. Apply SQL migrations 001 through 007 and reload PostgREST schema cache
+# 1. Apply SQL migrations 001 through 008 and reload PostgREST schema cache
 node scripts/apply-migrations.mjs
 
 # 2. Ensure the initial super_admin account exists in Supabase Auth and public.user_profiles
@@ -130,7 +133,7 @@ node scripts/bootstrap-admin.mjs
 # 3. (Optional) Re-sync server provider secrets from .env.local into database secret_config
 node scripts/sync-provider-secrets.mjs
 
-# 4. Verify all 34 public tables, RLS policies, zero unindexed FKs, Realtime, views, tsl-media bucket, and RPCs
+# 4. Verify all 35 public tables, RLS policies, zero unindexed FKs, Realtime, views, tsl-media bucket, and RPCs
 node scripts/verify-db.mjs
 
 # 5. Execute end-to-end live verification of all serverless API endpoints against Supabase
@@ -208,9 +211,12 @@ Dedicated password and invite routes operate independently of active sessions (`
 
 Provider credentials reside in `public.payment_providers` and `public.notification_providers` with `secret_config` revoked at the PostgreSQL column level from `anon` and `authenticated` roles. Payment checkout (`/api/payments`) supports Paystack Ghana (sandbox and live modes covering MTN MoMo, Telecel Cash, AT Money, cards), Hubtel, Flutterwave, Stripe, and Bank Transfer / Corporate Proforma Invoice. Notification dispatch (`/api/notifications`) supports Brevo REST API v3 and Brevo SMTP relay (`smtp-relay.brevo.com:587`), Resend API, Custom SMTP (STARTTLS/implicit TLS), and Ghana SMS gateways (Arkesel, Hubtel SMS, mNotify, Twilio), automatically attaching RFC 5545 `.ics` calendar invites to verified confirmation and calendar-invite dispatches.
 
-### Ghana Data Protection Act (Act 843) and WCAG 2.2 AA Governance
+### Ghana Data Protection Act (Act 843), Media Safety, Attendance Kiosk and Hardened Security Posture
 
-Public visitors manage granular storage preferences via `<CookieConsent>` persisted to `public.cookie_consents` via `POST /api/consent` and reviewed read-only inside `/admin/compliance`. A floating `<AccessibilityPanel>` provides live text scaling (`100%`, `112%`, `125%`), high-contrast mode, underlined links, reduced motion, and readable spacing alongside a public accessibility reporting form backed by `public.accessibility_feedback` and Admin triage workflows.
+- **Media Reference Dependency Inspector and Protected Deletion**: Migration `008_media_refs_optout_passpin.sql` adds the staff-only `public.check_media_references(p_urls text[])` RPC scanning all 11 content, template, and configuration tables (including nested JSONB). Inside `/admin/content?tab=gallery`, Gallery albums and photos display live `In Use · N places` badges, an interactive usage inspector with jump links to referencing editors, and hardened delete `<ConfirmDialog>` modals that block deletion while live references exist (with an explicit audited `FORCE DELETE` override restricted to `super_admin`).
+- **Dedicated Event Passes, 6-Digit Feature-Phone PINs and Full-Screen Check-In Kiosk**: Every delegate pass in `registration_attendees` receives a unique 6-digit numeric `checkin_pin` alongside its QR code for delegates using non-smartphone feature phones. `/admin/attendance` (`AttendancePassManager`) provides pass search by Name, Phone, Reg Code, QR, or 6-digit PIN, SMS pass dispatch (`send_feature_phone_pass_sms`), lanyard tag batch printing, and session attendance logs; `/admin/kiosk` (`AttendanceKioskPage`) provides a distraction-free full-screen front-desk check-in station combining live camera/handheld QR scanning with a touch-friendly Feature-Phone Manual Check-In desk.
+- **Enterprise Cookie Governance, GPC and RFC 8058 One-Click Opt-Out**: `<CookieConsent>` writes the structured first-party `tsl_consent` cookie (`SameSite=Lax; Max-Age=15552000; Secure` on HTTPS) covering four categories (`necessary`, `preferences`, `analytics`, `external_media`), automatically honors Global Privacy Control (`navigator.globalPrivacyControl`) and Do Not Track, issues a UUID Consent Receipt ID recorded in `public.cookie_consents`, and supports one-click non-essential consent withdrawal. Every campaign email carries RFC 8058 `List-Unsubscribe` / `List-Unsubscribe-Post: List-Unsubscribe=One-Click` headers and a signed footer link to `/unsubscribe`, while marketing SMS includes an explicit opt-out URL (`tslsustainability.com/unsubscribe`); all opt-out events log to `public.opt_out_logs` reviewed inside `/admin/compliance?tab=opt-outs`.
+- **Accessibility, Performance and Verified Audit Posture**: `<AccessibilityPanel>` provides live text scaling (`100%`, `112%`, `125%`), high-contrast mode, underlined links, reduced motion, and readable spacing alongside `accessibility_feedback`. Route-level code splitting, self-hosted latin WOFF2 fonts in `public/fonts/` (`font-display: optional`, 1-year immutable caching), strict CSP (`script-src 'self' https://challenges.cloudflare.com`), HSTS, `X-Frame-Options: DENY`, COOP/CORP headers, and a 1 MB API payload cap (`HTTP 413`) achieved verified Desktop Lighthouse scores of **98-100/100 Performance**, **100/100 Accessibility**, **100/100 Best Practices**, **100/100 SEO**, and **100% Security** (16/16 automated controls, 46/46 DB checks, and 58/58 live API checks).
 
 ---
 

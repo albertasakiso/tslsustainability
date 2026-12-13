@@ -17,15 +17,15 @@ const OSM_EMBED_URL =
 
 export function ContactMapCard({ address }: ContactMapCardProps) {
   const [mapLoaded, setMapLoaded] = useState(false);
-  const [marketingConsent, setMarketingConsent] = useState<boolean>(() =>
-    hasConsent('marketing')
+  const [externalMediaConsent, setExternalMediaConsent] = useState<boolean>(() =>
+    hasConsent('external_media')
   );
 
-  // Respect live cookie preference changes; if external media/marketing consent is explicitly turned off, unload map
+  // Respect live cookie preference changes; if external media consent is turned off, unload map
   useEffect(() => {
     return subscribeConsent((record) => {
-      const allowed = record.decided && record.categories.marketing;
-      setMarketingConsent(allowed);
+      const allowed = record.decided && (record.categories.external_media || record.categories.marketing);
+      setExternalMediaConsent(allowed);
       if (record.decided && !allowed) {
         setMapLoaded(false);
       }
@@ -106,7 +106,7 @@ export function ContactMapCard({ address }: ContactMapCardProps) {
                 To protect your privacy, no third-party map is loaded automatically. Selecting{' '}
                 <strong className="font-semibold text-slate-800">Load Interactive Map</strong>{' '}
                 connects to OpenStreetMap and may share your IP address with the map provider.
-                {marketingConsent
+                {externalMediaConsent
                   ? ' External media preferences are currently enabled.'
                   : ''}
               </span>

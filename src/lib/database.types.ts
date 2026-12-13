@@ -633,6 +633,7 @@ export interface Database {
           job_title: string | null;
           dietary_requirements: string | null;
           ticket_qr_code: string;
+          checkin_pin: string;
           badge_printed: boolean;
           badge_printed_at: string | null;
           checked_in: boolean;
@@ -652,6 +653,7 @@ export interface Database {
           job_title?: string | null;
           dietary_requirements?: string | null;
           ticket_qr_code: string;
+          checkin_pin?: string;
           badge_printed?: boolean;
           badge_printed_at?: string | null;
           checked_in?: boolean;
@@ -1371,6 +1373,28 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['email_anti_abuse_logs']['Insert']>;
         Relationships: [];
       };
+      opt_out_logs: {
+        Row: {
+          id: string;
+          channel: 'email' | 'sms' | 'both';
+          action: 'opt_out' | 'opt_in';
+          contact_id: string | null;
+          identifier_hash: string;
+          source: 'one_click_header' | 'signed_link' | 'self_service_form' | 'admin';
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          channel: 'email' | 'sms' | 'both';
+          action: 'opt_out' | 'opt_in';
+          contact_id?: string | null;
+          identifier_hash: string;
+          source: 'one_click_header' | 'signed_link' | 'self_service_form' | 'admin';
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['opt_out_logs']['Insert']>;
+        Relationships: [];
+      };
     };
     Views: {
       public_payment_providers: {
@@ -1515,6 +1539,20 @@ export interface Database {
           p_metadata?: Json;
         };
         Returns: boolean;
+      };
+      check_media_references: {
+        Args: {
+          p_urls: string[];
+        };
+        Returns: {
+          url: string;
+          entity_type: string;
+          entity_id: string;
+          entity_label: string;
+          page_or_location: string;
+          field_name: string;
+          admin_route: string;
+        }[];
       };
     };
     Enums: {

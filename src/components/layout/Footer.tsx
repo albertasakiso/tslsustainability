@@ -285,21 +285,21 @@ export function Footer() {
               {settings.support_phone ? (
                 <li className="flex items-start gap-2.5">
                   <Phone
-                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
+                    className="mt-2 h-4 w-4 shrink-0 text-emerald-300"
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
                   <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
                     <a
                       href={normalizePhoneHref(settings.support_phone)}
-                      className="transition-colors hover:text-white hover:underline"
+                      className="inline-flex min-h-[28px] items-center py-1 transition-colors hover:text-white hover:underline"
                     >
                       {settings.support_phone}
                     </a>
                     {settings.secondary_phone ? (
                       <a
                         href={normalizePhoneHref(settings.secondary_phone)}
-                        className="transition-colors hover:text-white hover:underline"
+                        className="inline-flex min-h-[28px] items-center py-1 transition-colors hover:text-white hover:underline"
                       >
                         {settings.secondary_phone}
                       </a>
@@ -310,21 +310,21 @@ export function Footer() {
               {settings.primary_email ? (
                 <li className="flex min-w-0 items-start gap-2.5">
                   <Mail
-                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
+                    className="mt-2 h-4 w-4 shrink-0 text-emerald-300"
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
-                  <div className="min-w-0 space-y-1">
+                  <div className="flex min-w-0 flex-col items-start space-y-1">
                     <a
                       href={`mailto:${settings.primary_email}`}
-                      className="block break-all transition-colors hover:text-white hover:underline"
+                      className="inline-flex min-h-[28px] items-center py-1.5 break-all transition-colors hover:text-white hover:underline"
                     >
                       {settings.primary_email}
                     </a>
                     {academyEmail && academyEmail !== settings.primary_email ? (
                       <a
                         href={`mailto:${academyEmail}`}
-                        className="block text-xs text-emerald-200/90 break-all transition-colors hover:text-white hover:underline"
+                        className="inline-flex min-h-[28px] items-center py-1.5 text-xs text-emerald-200/90 break-all transition-colors hover:text-white hover:underline"
                       >
                         Academy Desk: {academyEmail}
                       </a>
@@ -440,6 +440,12 @@ export function Footer() {
               className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
             >
               Accessibility
+            </Link>
+            <Link
+              to="/unsubscribe"
+              className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
+            >
+              Manage Subscriptions / Opt Out
             </Link>
             <a
               href="https://www.sectorfusionenterprise.com/"

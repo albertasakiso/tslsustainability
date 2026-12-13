@@ -10,6 +10,7 @@
 /api/ucp/catalog         /api/ucp?mode=catalog          200!
 /api/mcp                 /api/mcp                       200
 /api/render              /api/render                    200
+/api/unsubscribe         /api/unsubscribe               200
 
 # SPA Client Route Fallback
 /*                       /index.html                    200

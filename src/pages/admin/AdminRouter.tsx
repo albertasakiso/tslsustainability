@@ -17,7 +17,9 @@ import {
   Mail,
   Megaphone,
   Menu,
+  Monitor,
   Newspaper,
+  QrCode,
   Rows3,
   Search,
   Settings,
@@ -60,6 +62,16 @@ const AcademyManager = lazy(() =>
 const EventsOperationsManager = lazy(() =>
   import('./modules/EventsOperationsManager').then((m) => ({
     default: m.EventsOperationsManager,
+  }))
+);
+const AttendancePassManager = lazy(() =>
+  import('./modules/AttendancePassManager').then((m) => ({
+    default: m.AttendancePassManager,
+  }))
+);
+const AttendanceKioskPage = lazy(() =>
+  import('./modules/AttendanceKioskPage').then((m) => ({
+    default: m.AttendanceKioskPage,
   }))
 );
 const CertificatesManager = lazy(() =>
@@ -158,6 +170,13 @@ const NAV_GROUPS: NavGroup[] = [
         keywords: 'registrations payments qr checkin lanyard ics',
       },
       {
+        to: '/admin/attendance',
+        label: 'Event Passes & Attendance',
+        icon: QrCode,
+        permission: 'events.view',
+        keywords: 'attendance pass qr scanner pin feature phone checkin kiosk lanyard badges register',
+      },
+      {
         to: '/admin/certificates',
         label: 'Certificates & Verify',
         icon: Award,
@@ -232,6 +251,8 @@ const ROUTE_TITLES: Record<string, string> = {
   '/admin/services': 'Advisory Services',
   '/admin/academy': 'TSL Academy',
   '/admin/events': 'Events, Calendar & Badges',
+  '/admin/attendance': 'Event Passes & Attendance',
+  '/admin/kiosk': 'Front-Desk Attendance Kiosk',
   '/admin/certificates': 'Certificates & Verification',
   '/admin/marketing': 'Participant CRM & Campaigns',
   '/admin/ads': 'Interactive Ads',
@@ -380,9 +401,13 @@ export default function AdminRouter() {
     };
   }, [resolveSession]);
 
-  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  const normalizedPath = location.pathname.replace(/\/+$/, '');
+  const isKioskRoute =
+    normalizedPath === '/admin/kiosk' || normalizedPath.startsWith('/admin/kiosk/');
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette (disabled in distraction-free Kiosk mode)
   useEffect(() => {
-    if (!actor) return;
+    if (!actor || isKioskRoute) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -391,11 +416,13 @@ export default function AdminRouter() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actor]);
+  }, [actor, isKioskRoute]);
 
   useEffect(() => {
     if (!actor) return;
-    const currentLabel = ROUTE_TITLES[location.pathname] ?? 'Admin Console';
+    const currentLabel = isKioskRoute
+      ? ROUTE_TITLES['/admin/kiosk']
+      : (ROUTE_TITLES[normalizedPath] ?? 'Admin Console');
     document.title = `${currentLabel} | TSL Sustainability Admin`;
     void refreshMaintenance();
     const unsubscribe = subscribeToTableChanges(
@@ -406,7 +433,7 @@ export default function AdminRouter() {
       }
     );
     return unsubscribe;
-  }, [actor, location.pathname, refreshMaintenance]);
+  }, [actor, isKioskRoute, normalizedPath, refreshMaintenance]);
 
   useEffect(() => {
     setMobileMenuOpen(false);
@@ -463,6 +490,22 @@ export default function AdminRouter() {
         };
       })
     );
+    if (
+      actor &&
+      (isSuperAdmin ||
+        actor.role === 'admin' ||
+        permissions.includes('events.checkin') ||
+        permissions.includes('events.view'))
+    ) {
+      navCommands.push({
+        id: 'nav-/admin/kiosk',
+        label: 'Launch Full-Screen Attendance Kiosk',
+        group: 'Events & Credentials',
+        keywords: 'kiosk fullscreen front desk qr scanner pin checkin badge print',
+        to: '/admin/kiosk',
+        icon: <Monitor className="w-4 h-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />,
+      });
+    }
     navCommands.push(
       {
         id: 'action-density',
@@ -487,7 +530,7 @@ export default function AdminRouter() {
       }
     );
     return navCommands;
-  }, [visibleNavGroups, density, setDensity]);
+  }, [visibleNavGroups, actor, isSuperAdmin, permissions, density, setDensity]);
 
   const handleSignOut = async () => {
     await supabase.auth.signOut();
@@ -497,7 +540,6 @@ export default function AdminRouter() {
   };
 
   // Dedicated password-reset & invite-acceptance routes must work regardless of session state
-  const normalizedPath = location.pathname.replace(/\/+$/, '');
   if (normalizedPath === '/admin/forgot-password') {
     return <AdminForgotPassword />;
   }
@@ -526,6 +568,44 @@ export default function AdminRouter() {
         unauthorizedUser={unauthorizedUser}
         onSignOutUnauthorized={handleSignOut}
       />
+    );
+  }
+
+  const adminContextValue = {
+    actor,
+    permissions,
+    hasPermission,
+    isSuperAdmin,
+    density,
+    setDensity,
+    notify,
+    refreshMaintenance,
+    refreshProfile: resolveSession,
+  };
+
+  if (isKioskRoute) {
+    return (
+      <AdminContext.Provider value={adminContextValue}>
+        <div className="min-h-dvh bg-slate-950 text-white">
+          <Suspense
+            fallback={
+              <div className="min-h-dvh flex items-center justify-center p-6 bg-slate-950 text-slate-200">
+                <div className="text-center space-y-3">
+                  <div className="w-8 h-8 border-2 border-emerald-400 border-t-transparent rounded-full motion-safe:animate-spin mx-auto" />
+                  <p className="text-sm font-semibold">Loading Front-Desk Attendance Kiosk…</p>
+                </div>
+              </div>
+            }
+          >
+            <Routes>
+              <Route path="kiosk" element={<AttendanceKioskPage />} />
+              <Route path="kiosk/:eventId" element={<AttendanceKioskPage />} />
+              <Route path="*" element={<Navigate to="/admin/kiosk" replace />} />
+            </Routes>
+          </Suspense>
+          <AdminToastList toasts={toasts} onDismiss={dismissToast} />
+        </div>
+      </AdminContext.Provider>
     );
   }
 
@@ -629,19 +709,7 @@ export default function AdminRouter() {
   );
 
   return (
-    <AdminContext.Provider
-      value={{
-        actor,
-        permissions,
-        hasPermission,
-        isSuperAdmin,
-        density,
-        setDensity,
-        notify,
-        refreshMaintenance,
-        refreshProfile: resolveSession,
-      }}
-    >
+    <AdminContext.Provider value={adminContextValue}>
       <div className="min-h-dvh bg-[#FAFBF9] text-slate-900 flex overflow-x-clip">
         <a href="#admin-main-content" className="skip-link visually-hidden focus:not-sr-only">
           Skip to main content
@@ -848,6 +916,7 @@ export default function AdminRouter() {
                 <Route path="services" element={<ServicesManager />} />
                 <Route path="academy" element={<AcademyManager />} />
                 <Route path="events" element={<EventsOperationsManager />} />
+                <Route path="attendance" element={<AttendancePassManager />} />
                 <Route path="certificates" element={<CertificatesManager />} />
                 <Route path="marketing" element={<MarketingCrmManager />} />
                 <Route path="ads" element={<AdCampaignsManager />} />

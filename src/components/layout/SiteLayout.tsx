@@ -1,8 +1,7 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { useCms } from '../../context/CmsContext';
 import { AdCampaignEngine } from '../ads/AdCampaignEngine';
-import { EventRegistrationModal } from '../events/EventRegistrationModal';
 import { AccessibilityPanel } from './AccessibilityPanel';
 import { BackToTop } from './BackToTop';
 import { CookieConsent } from './CookieConsent';
@@ -11,11 +10,50 @@ import { Footer } from './Footer';
 import { MaintenanceGate } from './MaintenanceGate';
 import { Navbar } from './Navbar';
 import { RouteProgress } from './RouteProgress';
-import { SearchModal } from './SearchModal';
+
+// Lazy-loaded heavy interactive modals (keeps QR/search bundles off initial Home LCP)
+const SearchModal = lazy(() =>
+  import('./SearchModal').then((m) => ({ default: m.SearchModal }))
+);
+const EventRegistrationModal = lazy(() =>
+  import('../events/EventRegistrationModal').then((m) => ({
+    default: m.EventRegistrationModal,
+  }))
+);
 
 export function SiteLayout() {
-  const { activeRegistrationEvent, closeEventRegistration } = useCms();
+  const {
+    searchOpen,
+    openSearch,
+    closeSearch,
+    activeRegistrationEvent,
+    closeEventRegistration,
+  } = useCms();
+  const [searchMounted, setSearchMounted] = useState(false);
   const location = useLocation();
+
+  // Mount SearchModal chunk lazily on first open
+  useEffect(() => {
+    if (searchOpen && !searchMounted) {
+      setSearchMounted(true);
+    }
+  }, [searchOpen, searchMounted]);
+
+  // Global Cmd/Ctrl + K shortcut works immediately even before SearchModal chunk loads
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (searchOpen) {
+          closeSearch();
+        } else {
+          openSearch('');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [searchOpen, openSearch, closeSearch]);
 
   // Scroll to top & route focus to main heading after SPA navigation (Modern Web Guidance)
   useEffect(() => {
@@ -46,7 +84,6 @@ export function SiteLayout() {
         </a>
 
         <DowntimeBanner />
-        <AdCampaignEngine placement="announcement_bar" />
         <Navbar />
 
         <main className="flex-1">
@@ -60,18 +97,27 @@ export function SiteLayout() {
         <AccessibilityPanel />
         <CookieConsent />
 
-        {/* Floating / Overlay Advertising Placements */}
+        {/* Floating / Overlay Advertising Placements (zero-CLS non-shifting overlays) */}
+        <AdCampaignEngine placement="announcement_bar" />
         <AdCampaignEngine placement="slide_in_card" />
         <AdCampaignEngine placement="modal_offer" />
 
-        {/* Global Search Modal */}
-        <SearchModal />
+        {/* Global Search Modal (lazy-loaded on first open) */}
+        {searchMounted ? (
+          <Suspense fallback={null}>
+            <SearchModal />
+          </Suspense>
+        ) : null}
 
-        {/* Global Event Registration & QR Ticket Modal */}
-        <EventRegistrationModal
-          event={activeRegistrationEvent}
-          onClose={closeEventRegistration}
-        />
+        {/* Global Event Registration & QR Ticket Modal (lazy-loaded on first open) */}
+        {activeRegistrationEvent ? (
+          <Suspense fallback={null}>
+            <EventRegistrationModal
+              event={activeRegistrationEvent}
+              onClose={closeEventRegistration}
+            />
+          </Suspense>
+        ) : null}
       </div>
     </MaintenanceGate>
   );

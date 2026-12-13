@@ -5,27 +5,74 @@ import { SiteLayout } from './components/layout/SiteLayout';
 import { ToastProvider } from './components/ui';
 import { registerTslWebMcpTools } from './lib/webmcp';
 
-// Public Pages
+// Keep HomePage eager for instant initial LCP
 import { HomePage } from './pages/public/HomePage';
-import { AboutPage } from './pages/public/AboutPage';
-import { ServicesPage } from './pages/public/ServicesPage';
-import { ServiceDetailPage } from './pages/public/ServiceDetailPage';
-import { EsgHubPage } from './pages/public/EsgHubPage';
-import { AcademyPage } from './pages/public/AcademyPage';
-import { ProgramDetailPage } from './pages/public/ProgramDetailPage';
-import { EventsPage } from './pages/public/EventsPage';
-import { EventDetailPage } from './pages/public/EventDetailPage';
-import { NewsPage } from './pages/public/NewsPage';
-import { ArticleDetailPage } from './pages/public/ArticleDetailPage';
-import { GalleryPage } from './pages/public/GalleryPage';
-import { CareersPage } from './pages/public/CareersPage';
-import { ContactPage } from './pages/public/ContactPage';
-import { VerifyCertificatePage } from './pages/public/VerifyCertificatePage';
-import { PrivacyPolicyPage } from './pages/public/PrivacyPolicyPage';
-import { CookiePolicyPage } from './pages/public/CookiePolicyPage';
-import { TermsPage } from './pages/public/TermsPage';
-import { AccessibilityStatementPage } from './pages/public/AccessibilityStatementPage';
-import { NotFoundPage } from './pages/public/NotFoundPage';
+
+// Lazy-loaded Public Pages (code-split to minimize root entry JS & TBT)
+const AboutPage = lazy(() =>
+  import('./pages/public/AboutPage').then((m) => ({ default: m.AboutPage }))
+);
+const ServicesPage = lazy(() =>
+  import('./pages/public/ServicesPage').then((m) => ({ default: m.ServicesPage }))
+);
+const ServiceDetailPage = lazy(() =>
+  import('./pages/public/ServiceDetailPage').then((m) => ({ default: m.ServiceDetailPage }))
+);
+const EsgHubPage = lazy(() =>
+  import('./pages/public/EsgHubPage').then((m) => ({ default: m.EsgHubPage }))
+);
+const AcademyPage = lazy(() =>
+  import('./pages/public/AcademyPage').then((m) => ({ default: m.AcademyPage }))
+);
+const ProgramDetailPage = lazy(() =>
+  import('./pages/public/ProgramDetailPage').then((m) => ({ default: m.ProgramDetailPage }))
+);
+const EventsPage = lazy(() =>
+  import('./pages/public/EventsPage').then((m) => ({ default: m.EventsPage }))
+);
+const EventDetailPage = lazy(() =>
+  import('./pages/public/EventDetailPage').then((m) => ({ default: m.EventDetailPage }))
+);
+const NewsPage = lazy(() =>
+  import('./pages/public/NewsPage').then((m) => ({ default: m.NewsPage }))
+);
+const ArticleDetailPage = lazy(() =>
+  import('./pages/public/ArticleDetailPage').then((m) => ({ default: m.ArticleDetailPage }))
+);
+const GalleryPage = lazy(() =>
+  import('./pages/public/GalleryPage').then((m) => ({ default: m.GalleryPage }))
+);
+const CareersPage = lazy(() =>
+  import('./pages/public/CareersPage').then((m) => ({ default: m.CareersPage }))
+);
+const ContactPage = lazy(() =>
+  import('./pages/public/ContactPage').then((m) => ({ default: m.ContactPage }))
+);
+const VerifyCertificatePage = lazy(() =>
+  import('./pages/public/VerifyCertificatePage').then((m) => ({
+    default: m.VerifyCertificatePage,
+  }))
+);
+const UnsubscribePage = lazy(() =>
+  import('./pages/public/UnsubscribePage').then((m) => ({ default: m.UnsubscribePage }))
+);
+const PrivacyPolicyPage = lazy(() =>
+  import('./pages/public/PrivacyPolicyPage').then((m) => ({ default: m.PrivacyPolicyPage }))
+);
+const CookiePolicyPage = lazy(() =>
+  import('./pages/public/CookiePolicyPage').then((m) => ({ default: m.CookiePolicyPage }))
+);
+const TermsPage = lazy(() =>
+  import('./pages/public/TermsPage').then((m) => ({ default: m.TermsPage }))
+);
+const AccessibilityStatementPage = lazy(() =>
+  import('./pages/public/AccessibilityStatementPage').then((m) => ({
+    default: m.AccessibilityStatementPage,
+  }))
+);
+const NotFoundPage = lazy(() =>
+  import('./pages/public/NotFoundPage').then((m) => ({ default: m.NotFoundPage }))
+);
 
 // Lazy-loaded Enterprise Admin Dashboard (isolated bundle, bypasses MaintenanceGate)
 const AdminRouter = lazy(() => import('./pages/admin/AdminRouter'));
@@ -56,6 +103,21 @@ function AdminLoadingFallback() {
   );
 }
 
+function PublicRouteFallback() {
+  return (
+    <div className="mx-auto flex min-h-screen max-w-7xl items-center justify-center px-4 py-16">
+      <div className="text-center" role="status" aria-live="polite">
+        <div className="mx-auto h-8 w-8 rounded-full border-2 border-[#0C6460] border-t-transparent motion-safe:animate-spin" />
+        <p className="mt-3 text-xs font-semibold text-slate-600">Loading page…</p>
+      </div>
+    </div>
+  );
+}
+
+function LazyPublic({ children }: { children: React.ReactNode }) {
+  return <Suspense fallback={<PublicRouteFallback />}>{children}</Suspense>;
+}
+
 export function App() {
   return (
     <CmsProvider>
@@ -77,32 +139,36 @@ export function App() {
             <Route element={<SiteLayout />}>
               <Route path="/" element={<HomePage />} />
               <Route path="/home" element={<Navigate to="/" replace />} />
-              <Route path="/about" element={<AboutPage />} />
-              <Route path="/services" element={<ServicesPage />} />
-              <Route path="/services/:slug" element={<ServiceDetailPage />} />
-              <Route path="/esg" element={<EsgHubPage />} />
-              <Route path="/academy" element={<AcademyPage />} />
-              <Route path="/academy/:slug" element={<ProgramDetailPage />} />
-              <Route path="/events" element={<EventsPage />} />
-              <Route path="/events/payment-callback" element={<EventsPage />} />
-              <Route path="/events/:slug" element={<EventDetailPage />} />
-              <Route path="/insights" element={<NewsPage />} />
-              <Route path="/insights/:slug" element={<ArticleDetailPage />} />
-              <Route path="/news" element={<NewsPage />} />
-              <Route path="/news/:slug" element={<ArticleDetailPage />} />
+              <Route path="/about" element={<LazyPublic><AboutPage /></LazyPublic>} />
+              <Route path="/services" element={<LazyPublic><ServicesPage /></LazyPublic>} />
+              <Route path="/services/:slug" element={<LazyPublic><ServiceDetailPage /></LazyPublic>} />
+              <Route path="/esg" element={<LazyPublic><EsgHubPage /></LazyPublic>} />
+              <Route path="/academy" element={<LazyPublic><AcademyPage /></LazyPublic>} />
+              <Route path="/academy/:slug" element={<LazyPublic><ProgramDetailPage /></LazyPublic>} />
+              <Route path="/events" element={<LazyPublic><EventsPage /></LazyPublic>} />
+              <Route path="/events/payment-callback" element={<LazyPublic><EventsPage /></LazyPublic>} />
+              <Route path="/events/:slug" element={<LazyPublic><EventDetailPage /></LazyPublic>} />
+              <Route path="/insights" element={<LazyPublic><NewsPage /></LazyPublic>} />
+              <Route path="/insights/:slug" element={<LazyPublic><ArticleDetailPage /></LazyPublic>} />
+              <Route path="/news" element={<LazyPublic><NewsPage /></LazyPublic>} />
+              <Route path="/news/:slug" element={<LazyPublic><ArticleDetailPage /></LazyPublic>} />
               <Route path="/blog" element={<Navigate to="/insights" replace />} />
-              <Route path="/gallery" element={<GalleryPage />} />
-              <Route path="/careers" element={<CareersPage />} />
-              <Route path="/contact" element={<ContactPage />} />
+              <Route path="/gallery" element={<LazyPublic><GalleryPage /></LazyPublic>} />
+              <Route path="/careers" element={<LazyPublic><CareersPage /></LazyPublic>} />
+              <Route path="/contact" element={<LazyPublic><ContactPage /></LazyPublic>} />
               <Route path="/request" element={<Navigate to="/contact?tab=rfp" replace />} />
               <Route path="/register" element={<Navigate to="/events" replace />} />
-              <Route path="/verify" element={<VerifyCertificatePage />} />
-              <Route path="/verify/:code" element={<VerifyCertificatePage />} />
-              <Route path="/privacy" element={<PrivacyPolicyPage />} />
-              <Route path="/cookies" element={<CookiePolicyPage />} />
-              <Route path="/terms" element={<TermsPage />} />
-              <Route path="/accessibility" element={<AccessibilityStatementPage />} />
-              <Route path="*" element={<NotFoundPage />} />
+              <Route path="/verify" element={<LazyPublic><VerifyCertificatePage /></LazyPublic>} />
+              <Route path="/verify/:code" element={<LazyPublic><VerifyCertificatePage /></LazyPublic>} />
+              <Route path="/unsubscribe" element={<LazyPublic><UnsubscribePage /></LazyPublic>} />
+              <Route path="/privacy" element={<LazyPublic><PrivacyPolicyPage /></LazyPublic>} />
+              <Route path="/cookies" element={<LazyPublic><CookiePolicyPage /></LazyPublic>} />
+              <Route path="/terms" element={<LazyPublic><TermsPage /></LazyPublic>} />
+              <Route
+                path="/accessibility"
+                element={<LazyPublic><AccessibilityStatementPage /></LazyPublic>}
+              />
+              <Route path="*" element={<LazyPublic><NotFoundPage /></LazyPublic>} />
             </Route>
           </Routes>
         </BrowserRouter>

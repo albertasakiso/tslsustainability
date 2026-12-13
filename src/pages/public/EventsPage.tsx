@@ -408,51 +408,54 @@ export function EventsPage() {
                             </p>
                           ) : null}
 
-                          <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-2 text-xs font-medium text-slate-700">
-                            <div className="flex items-center gap-1.5">
+                          <ul
+                            role="list"
+                            className="mt-4 flex flex-wrap gap-x-6 gap-y-2 text-xs font-medium text-slate-700"
+                          >
+                            <li className="flex items-center gap-1.5">
                               <Calendar
                                 className="h-4 w-4 shrink-0 text-[#0C6460]"
                                 strokeWidth={1.75}
                                 aria-hidden="true"
                               />
-                              <dt className="visually-hidden">Dates</dt>
-                              <dd>{formatDateRange(ev.start_date, ev.end_date)}</dd>
-                            </div>
-                            <div className="flex items-center gap-1.5 tabular-nums">
+                              <span className="visually-hidden">Dates: </span>
+                              <span>{formatDateRange(ev.start_date, ev.end_date)}</span>
+                            </li>
+                            <li className="flex items-center gap-1.5 tabular-nums">
                               <Clock
                                 className="h-4 w-4 shrink-0 text-[#0C6460]"
                                 strokeWidth={1.75}
                                 aria-hidden="true"
                               />
-                              <dt className="visually-hidden">Daily hours</dt>
-                              <dd>{formatTimeRange(ev.start_date, ev.end_date)}</dd>
-                            </div>
+                              <span className="visually-hidden">Daily hours: </span>
+                              <span>{formatTimeRange(ev.start_date, ev.end_date)}</span>
+                            </li>
                             {ev.location_name ? (
-                              <div className="flex items-center gap-1.5">
+                              <li className="flex items-center gap-1.5">
                                 <MapPin
                                   className="h-4 w-4 shrink-0 text-[#0C6460]"
                                   strokeWidth={1.75}
                                   aria-hidden="true"
                                 />
-                                <dt className="visually-hidden">Venue</dt>
-                                <dd>{ev.location_name}</dd>
-                              </div>
+                                <span className="visually-hidden">Venue: </span>
+                                <span>{ev.location_name}</span>
+                              </li>
                             ) : null}
                             {ev.capacity && canRegister ? (
-                              <div className="flex items-center gap-1.5 tabular-nums">
+                              <li className="flex items-center gap-1.5 tabular-nums">
                                 <Users
                                   className="h-4 w-4 shrink-0 text-[#0C6460]"
                                   strokeWidth={1.75}
                                   aria-hidden="true"
                                 />
-                                <dt className="visually-hidden">Availability</dt>
-                                <dd>
+                                <span className="visually-hidden">Availability: </span>
+                                <span>
                                   {Math.max(0, ev.capacity - ev.registered_count)} of {ev.capacity}{' '}
                                   seats available
-                                </dd>
-                              </div>
+                                </span>
+                              </li>
                             ) : null}
-                          </dl>
+                          </ul>
                         </div>
 
                         {/* Pricing & Actions Footer */}

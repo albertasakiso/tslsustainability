@@ -7,6 +7,7 @@ import {
 } from './_lib/antiAbuse';
 import {
   applyCors,
+  assertBodyWithinLimit,
   getAdminSupabase,
   sendJson,
 } from './_lib/supabase';
@@ -132,6 +133,12 @@ export default async function handler(
 
   if (req.method !== 'POST') {
     sendJson(res, 405, { ok: false, error: 'Method not allowed. Use POST.' });
+    return;
+  }
+
+  const sizeCheck = assertBodyWithinLimit(req);
+  if (!sizeCheck.ok) {
+    sendJson(res, 413, { ok: false, error: sizeCheck.error });
     return;
   }
 

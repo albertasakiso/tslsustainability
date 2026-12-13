@@ -24,7 +24,6 @@ import {
   Prose,
   Section,
   SectionHeader,
-  Skeleton,
   Stat,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
@@ -122,24 +121,24 @@ const VERIFIED_PARTNER_GROUPS: PartnerGroupItem[] = [
 const FALLBACK_OVERVIEW_FACTS = [
   {
     label: 'Headquarters',
-    value: 'Teshie-Nungua Estates, Accra, Ghana',
+    value: 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana',
   },
   {
-    label: 'Academy Status',
+    label: 'Academy Accreditation',
     value: 'ISSB Training Partner',
   },
   {
-    label: 'Advisory Mandate',
-    value: 'IFRS S1 & S2, Scope 1 & 2 GHG, ISSA 5000',
+    label: 'Core Focus',
+    value: 'ESG Advisory, IFRS S1 & S2 Disclosures, Scope 1 & 2 GHG, ISSA 5000 Assurance Readiness',
   },
   {
-    label: 'Primary Desk',
-    value: 'info@tslsustainability.com',
+    label: 'Contact Desk',
+    value: 'info@tslsustainability.com | +233 (0) 535 065 476',
   },
 ];
 
 export function AboutPage() {
-  const { settings, getSection, loading } = useCms();
+  const { settings, getSection } = useCms();
   const [selectedMember, setSelectedMember] = useState<LeadershipMember | null>(null);
 
   const overview = getSection('about', 'overview');
@@ -210,7 +209,7 @@ export function AboutPage() {
               variant="inverse"
               iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
             >
-              {overview?.cta_primary_label || 'Explore Advisory Services'}
+              {overview?.cta_primary_label || 'Explore Our Services'}
             </ButtonLink>
             <ButtonLink
               to={overview?.cta_secondary_url || '/contact'}
@@ -225,17 +224,7 @@ export function AboutPage() {
 
       {/* 1. Institutional Story & Positioning */}
       <Section tone="plain" padding="md" border="bottom" container="default">
-        {loading && !overview ? (
-          <div className="grid gap-10 lg:grid-cols-12">
-            <div className="lg:col-span-6">
-              <Skeleton variant="line" count={6} />
-            </div>
-            <div className="lg:col-span-6">
-              <Skeleton variant="media" />
-            </div>
-          </div>
-        ) : (
-          <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
+        <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
             <div className="min-w-0 lg:col-span-6">
               <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
                 Institutional Positioning
@@ -247,7 +236,7 @@ export function AboutPage() {
               <Prose className="mt-5">
                 <p>
                   {overview?.body ||
-                    'TSL Sustainability Ltd is an Accra-based sustainability advisory and executive training institution. Through our corporate advisory practice and TSL Academy — an ISSB Training Partner — we assist boards, finance executives, auditors, and public institutions in integrating environmental, social, and governance discipline into business models, financial reporting, and capital allocation.'}
+                    'TSL Sustainability Ltd is an Accra-based sustainability advisory and executive training institution committed to "Tomorrow’s Prosperity, Today’s Responsibility." Through our corporate advisory practice and TSL Academy — an ISSB Training Partner — we assist boards, finance executives, auditors, and public institutions in integrating environmental, social, and governance discipline into business models, financial reporting, and capital allocation.'}
                 </p>
                 <p>
                   {reasonsSection?.body ||
@@ -277,7 +266,6 @@ export function AboutPage() {
                   'TSL Sustainability delegates and leadership group photograph in Accra'
                 }
                 ratio="3/2"
-                priority
                 width={900}
                 height={600}
                 caption="TSL Sustainability speakers, faculty, and corporate delegates photographed during our executive convening in Accra, Ghana."
@@ -319,8 +307,7 @@ export function AboutPage() {
                 </Prose>
               </div>
             </div>
-          </div>
-        )}
+        </div>
       </Section>
 
       {/* 2. Leadership Team — Uniform aspect-[4/5] Portraits + Native Profile Dialog */}
@@ -539,27 +526,27 @@ export function AboutPage() {
           }
         />
 
-        <dl className="mt-6 grid gap-4 sm:grid-cols-3">
-          <div className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
+        <ul role="list" className="mt-6 grid gap-4 sm:grid-cols-3">
+          <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
             <MapPin className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
             <div className="min-w-0">
-              <dt className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
+              <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
                 Office Address
-              </dt>
-              <dd className="mt-1 text-sm text-slate-800">
+              </p>
+              <p className="mt-1 text-sm text-slate-800">
                 {settings.address ||
                   'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana'}
-              </dd>
+              </p>
             </div>
-          </div>
+          </li>
 
-          <div className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
+          <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
             <Phone className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
             <div className="min-w-0">
-              <dt className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
+              <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
                 Telephone
-              </dt>
-              <dd className="mt-0.5 text-sm">
+              </p>
+              <div className="mt-0.5 flex flex-col items-start text-sm">
                 {settings.support_phone ? (
                   <a
                     href={normalizePhoneHref(settings.support_phone)}
@@ -576,17 +563,17 @@ export function AboutPage() {
                     {settings.secondary_phone}
                   </a>
                 ) : null}
-              </dd>
+              </div>
             </div>
-          </div>
+          </li>
 
-          <div className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
+          <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
             <Mail className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
             <div className="min-w-0">
-              <dt className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
+              <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
                 Email Correspondence
-              </dt>
-              <dd className="mt-0.5 text-sm">
+              </p>
+              <div className="mt-0.5 flex flex-col items-start text-sm">
                 <a
                   href={`mailto:${settings.primary_email || 'info@tslsustainability.com'}`}
                   className="inline-flex min-h-11 items-center font-semibold break-all text-slate-900 underline-offset-4 hover:text-[#0C6460] hover:underline"
@@ -599,10 +586,10 @@ export function AboutPage() {
                 >
                   u.abiba@tslsustainability.com (Nominations)
                 </a>
-              </dd>
+              </div>
             </div>
-          </div>
-        </dl>
+          </li>
+        </ul>
       </Section>
 
       {/* Native <dialog> Leadership Profile Modal */}

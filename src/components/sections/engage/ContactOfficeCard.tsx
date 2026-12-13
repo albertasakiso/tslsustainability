@@ -66,32 +66,32 @@ export function ContactOfficeCard({
       </h2>
       <p className="mt-2 text-sm leading-relaxed text-emerald-100/90">{introBody}</p>
 
-      <dl className="mt-6 space-y-5 border-t border-white/15 pt-6 text-sm">
-        <div className="flex items-start gap-3">
+      <ul role="list" className="mt-6 space-y-5 border-t border-white/15 pt-6 text-sm">
+        <li className="flex items-start gap-3">
           <MapPin
             className="mt-0.5 h-5 w-5 shrink-0 text-amber-300"
             strokeWidth={1.75}
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <dt className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
+            <p className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
               Office Address
-            </dt>
-            <dd className="mt-1 leading-relaxed text-emerald-50">{address}</dd>
+            </p>
+            <p className="mt-1 leading-relaxed text-emerald-50">{address}</p>
           </div>
-        </div>
+        </li>
 
-        <div className="flex items-start gap-3">
+        <li className="flex items-start gap-3">
           <Phone
             className="mt-0.5 h-5 w-5 shrink-0 text-amber-300"
             strokeWidth={1.75}
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <dt className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
+            <p className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
               Direct Telephone
-            </dt>
-            <dd className="mt-1 space-y-1.5 tabular-nums">
+            </p>
+            <div className="mt-1 space-y-1.5 tabular-nums">
               <a
                 href={normalizePhoneHref(supportPhone)}
                 className="inline-flex min-h-11 items-center text-white underline-offset-4 transition-colors hover:text-amber-200 hover:underline"
@@ -108,21 +108,21 @@ export function ContactOfficeCard({
                   </a>
                 </div>
               ) : null}
-            </dd>
+            </div>
           </div>
-        </div>
+        </li>
 
-        <div className="flex items-start gap-3">
+        <li className="flex items-start gap-3">
           <Mail
             className="mt-0.5 h-5 w-5 shrink-0 text-amber-300"
             strokeWidth={1.75}
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <dt className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
+            <p className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
               Official Email Desks
-            </dt>
-            <dd className="mt-1 space-y-1.5">
+            </p>
+            <div className="mt-1 space-y-1.5">
               <a
                 href={`mailto:${primaryEmail}`}
                 translate="no"
@@ -143,26 +143,26 @@ export function ContactOfficeCard({
                   </a>
                 </div>
               ) : null}
-            </dd>
+            </div>
           </div>
-        </div>
+        </li>
 
         {officeHours ? (
-          <div className="flex items-start gap-3">
+          <li className="flex items-start gap-3">
             <Clock
               className="mt-0.5 h-5 w-5 shrink-0 text-amber-300"
               strokeWidth={1.75}
               aria-hidden="true"
             />
             <div className="min-w-0">
-              <dt className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
+              <p className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
                 Office Hours
-              </dt>
-              <dd className="mt-1 text-emerald-50">{officeHours}</dd>
+              </p>
+              <p className="mt-1 text-emerald-50">{officeHours}</p>
             </div>
-          </div>
+          </li>
         ) : null}
-      </dl>
+      </ul>
 
       {/* WhatsApp & Official Channels — Rendered ONLY when configured in site_settings */}
       {whatsappLink || otherSocials.length > 0 ? (

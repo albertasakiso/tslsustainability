@@ -38,10 +38,13 @@ import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
 
 const FALLBACK_HERO_FACTS = [
   { label: 'Accreditation', value: 'ISSB Training Partner' },
-  { label: 'Mandatory SPIE Date', value: '1 January 2027' },
+  { label: 'Mandatory SPIE Effective Date', value: '1 January 2027 (ICAG Roadmap)' },
   { label: 'Delivery Modes', value: 'In-Person, Virtual & Hybrid' },
   { label: 'Headquarters', value: 'Accra, Ghana' },
 ];
+
+const FALLBACK_HERO_BODY =
+  'TSL Sustainability partners with boards, finance leaders, regulators, and corporate reporting teams to prepare decision-useful sustainability disclosures ahead of Ghana’s mandatory IFRS S1 and S2 adoption timeline.';
 
 export function HomePage() {
   const {
@@ -187,7 +190,7 @@ export function HomePage() {
         />
 
         <Container className="relative py-14 sm:py-20 lg:py-24">
-          <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-12">
+          <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
             <div className="min-w-0 lg:col-span-7">
               <p className="inline-flex items-center gap-2 rounded-full border border-emerald-300/30 bg-[#0C6460]/70 px-3.5 py-1.5 text-xs font-semibold tracking-[0.12em] text-emerald-50 uppercase">
                 <ShieldCheck
@@ -208,12 +211,12 @@ export function HomePage() {
 
               <p className="mt-5 max-w-2xl text-base leading-relaxed text-emerald-50/95 sm:text-lg">
                 {hero?.subtitle ||
-                  'ESG strategy, IFRS S1 and S2 sustainability reporting, Scope 1 and 2 greenhouse gas accounting, limited assurance readiness, and ISSB Training Partner executive education across Ghana and Africa.'}
+                  'ESG strategy, IFRS S1 & S2 sustainability reporting, Scope 1 & 2 greenhouse gas accounting, limited assurance readiness, and ISSB Training Partner executive education across Ghana and Africa.'}
               </p>
 
-              {hero?.body ? (
+              {(hero ? hero.body : FALLBACK_HERO_BODY) ? (
                 <p className="mt-3 max-w-2xl text-sm leading-relaxed text-emerald-100/85">
-                  {hero.body}
+                  {hero ? hero.body : FALLBACK_HERO_BODY}
                 </p>
               ) : null}
 
@@ -253,7 +256,7 @@ export function HomePage() {
               </dl>
             </div>
 
-            <div className="min-w-0 space-y-5 lg:col-span-5">
+            <div className="min-w-0 space-y-5 lg:col-span-5 lg:pt-2">
               <figure className="overflow-hidden rounded-2xl border border-white/15 bg-[#022c22] shadow-[var(--shadow-lg)]">
                 <img
                   src={
@@ -266,8 +269,9 @@ export function HomePage() {
                   }
                   width={900}
                   height={600}
+                  loading="eager"
                   fetchPriority="high"
-                  decoding="async"
+                  decoding="sync"
                   className="aspect-[3/2] w-full object-cover"
                 />
                 <figcaption className="flex flex-wrap items-center justify-between gap-3 px-5 py-1.5 text-xs text-emerald-100">

@@ -130,6 +130,7 @@ async function main() {
     'consent',
     'captcha',
     'public-submit',
+    'unsubscribe',
   ];
 
   const results = [];
@@ -637,6 +638,112 @@ async function main() {
       return `id=${String(r1.body.id).slice(0, 8)}..., automated_external_email_sent=false, replay blocked`;
     });
 
+    await runCheck('POST /api/public-submit (oversized >1MB payload -> 413)', async () => {
+      const r = await invokeHandler(handlers['public-submit'], {
+        method: 'POST',
+        headers: { 'content-length': String(1_200_000), 'x-forwarded-for': qaIp },
+        body: { form_type: 'contact_inquiry' },
+      });
+      assert(r.statusCode === 413, `Expected 413, got ${r.statusCode}`);
+      return '1 MB payload cap enforced (HTTP 413)';
+    });
+
+    // 5d. One-Click Email & SMS Opt-Out API (/api/unsubscribe)
+    await runCheck('GET & POST /api/unsubscribe (RFC 8058 One-Click signed token + self-service CAPTCHA)', async () => {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const qaOptEmail = `qa-optout-${Date.now()}@example.com`;
+      const { data: qaContact, error: cErr } = await adminClient
+        .from('contacts')
+        .insert({
+          full_name: 'QA OptOut Contact',
+          email: qaOptEmail,
+          phone: '+233240009988',
+          source: 'newsletter',
+          email_opt_in: true,
+          sms_opt_in: true,
+        })
+        .select('id')
+        .single();
+      assert(!cErr && qaContact?.id, `Failed creating QA contact: ${cErr?.message}`);
+
+      try {
+        const unsubSecret = process.env.UNSUBSCRIBE_HMAC_SECRET || secretKey;
+        const payloadB64 = Buffer.from(
+          JSON.stringify({ email: qaOptEmail, phone: '+233240009988', contactId: qaContact.id, iat: Math.floor(Date.now() / 1000) }),
+          'utf8'
+        ).toString('base64url');
+        const sig = crypto
+          .createHmac('sha256', unsubSecret)
+          .update(`unsub:v1:${payloadB64}`)
+          .digest('base64url');
+        const signedToken = `${payloadB64}.${sig}`;
+
+        // 1. GET with signed token returns masked details
+        const rGet = await invokeHandler(handlers.unsubscribe, {
+          method: 'GET',
+          query: { token: signedToken },
+        });
+        assert(
+          rGet.statusCode === 200 && rGet.body?.ok === true && rGet.body?.masked_email?.includes('***@example.com') && rGet.body?.email_opt_in === true,
+          `GET /api/unsubscribe failed: ${JSON.stringify(rGet.body)}`
+        );
+
+        // 2. POST RFC 8058 List-Unsubscribe=One-Click immediately opts out email with zero login
+        const rOneClick = await invokeHandler(handlers.unsubscribe, {
+          method: 'POST',
+          query: { token: signedToken },
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: 'List-Unsubscribe=One-Click',
+        });
+        assert(
+          rOneClick.statusCode === 200 &&
+            rOneClick.body?.ok === true &&
+            rOneClick.body?.source === 'one_click_header' &&
+            rOneClick.body?.email_opt_in === false,
+          `RFC 8058 one-click failed: ${JSON.stringify(rOneClick.body)}`
+        );
+
+        // 3. Direct self-service opt-out for SMS with valid CAPTCHA
+        const ch = await mintQaChallenge('31');
+        const rSelf = await invokeHandler(handlers.unsubscribe, {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: {
+            identifier: '+233240009988',
+            channel: 'sms',
+            action: 'opt_out',
+            guard: {
+              honeypot: '',
+              started_at: Date.now() - 10_000,
+              captcha_mode: 'svg_math',
+              challenge_id: ch.token,
+              challenge_answer: ch.answer,
+            },
+          },
+        });
+        assert(rSelf.statusCode === 200 && rSelf.body?.ok === true && rSelf.body?.source === 'self_service_form', `Self-service opt-out failed: ${JSON.stringify(rSelf.body)}`);
+
+        const { data: afterContact } = await adminClient
+          .from('contacts')
+          .select('email_opt_in, sms_opt_in')
+          .eq('id', qaContact.id)
+          .single();
+        assert(afterContact?.email_opt_in === false && afterContact?.sms_opt_in === false, 'Expected both email_opt_in and sms_opt_in to be false');
+
+        const { count: logCount } = await adminClient
+          .from('opt_out_logs')
+          .select('id', { count: 'exact', head: true })
+          .eq('contact_id', qaContact.id);
+        assert((logCount ?? 0) >= 2, `Expected >=2 opt_out_logs rows, got ${logCount}`);
+        return 'RFC 8058 one-click + self-service CAPTCHA opt-out verified & logged';
+      } finally {
+        try { await adminClient.from('opt_out_logs').delete().eq('contact_id', qaContact.id); } catch {}
+        try { await adminClient.from('contacts').delete().eq('id', qaContact.id); } catch {}
+      }
+    });
+
     // 6. RFC 5545 Calendar Feed & Single Event Download
     await runCheck('GET /api/calendar (live subscribable .ics feed)', async () => {
       const r = await invokeHandler(handlers.calendar, { method: 'GET' });
@@ -1114,7 +1221,27 @@ async function main() {
             rPay.statusCode === 400 && rPay.body?.code === 'online_payment_disabled',
             `Expected 400 online_payment_disabled, got ${rPay.statusCode}: ${JSON.stringify(rPay.body)}`
           );
-          return 'online_payment_disabled (400) + unverified_reply_blocked verified';
+
+          // Verify feature-phone 6-digit PIN & send_feature_phone_pass_sms staff action
+          const { data: attRow } = await adminClient
+            .from('registration_attendees')
+            .select('id, checkin_pin')
+            .eq('registration_id', testRegId)
+            .single();
+          assert(attRow?.id && /^[0-9]{6}$/.test(attRow.checkin_pin || ''), `Expected 6-digit checkin_pin, got ${attRow?.checkin_pin}`);
+
+          const rSmsPass = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'send_feature_phone_pass_sms', attendee_id: attRow.id },
+          });
+          assert(
+            rSmsPass.statusCode === 200 &&
+              rSmsPass.body?.checkin_pin === attRow.checkin_pin &&
+              String(rSmsPass.body?.pass_text || '').includes(attRow.checkin_pin),
+            `send_feature_phone_pass_sms failed: ${JSON.stringify(rSmsPass.body)}`
+          );
+          return `online_payment_disabled (400) + unverified_reply_blocked + feature-phone PIN ${attRow.checkin_pin} verified`;
         } finally {
           if (testRegId) {
             try { await adminClient.from('event_registrations').delete().eq('id', testRegId); } catch {}

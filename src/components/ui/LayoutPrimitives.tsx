@@ -250,22 +250,8 @@ export function PageHero({
     >
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(12,100,96,0.62),transparent_58%),radial-gradient(ellipse_at_bottom_left,rgba(180,83,9,0.14),transparent_52%)]"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(12,100,96,0.68),transparent_58%),radial-gradient(ellipse_at_bottom_left,rgba(180,83,9,0.16),transparent_52%)]"
       />
-      {mediaUrl && !showInlineMedia ? (
-        <div aria-hidden="true" className="pointer-events-none absolute inset-0 opacity-18">
-          <img
-            src={mediaUrl}
-            alt=""
-            width={1600}
-            height={720}
-            fetchPriority="high"
-            decoding="async"
-            className="h-full w-full object-cover"
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#022c22] via-[#024526]/92 to-[#024526]/78" />
-        </div>
-      ) : null}
 
       <Container className={`relative ${compact ? 'py-10 sm:py-14' : 'py-14 sm:py-20'}`}>
         {breadcrumbs && breadcrumbs.length > 0 ? (

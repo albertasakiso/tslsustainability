@@ -8,6 +8,82 @@ import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const CSP_BASE_DIRECTIVES = [
+  "default-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co https://i.ytimg.com data: blob:",
+  "frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.openstreetmap.org",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+];
+
+// Production-equivalent CSP for `vite preview` (omits upgrade-insecure-requests for http://localhost)
+const PREVIEW_CSP = [
+  "default-src 'self'",
+  "script-src 'self' https://challenges.cloudflare.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co https://i.ytimg.com data: blob:",
+  "connect-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co wss://wkrgdrzqiwspcmsaodcm.supabase.co https://challenges.cloudflare.com https://api.paystack.co",
+  "frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.openstreetmap.org",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join('; ');
+
+// Dev-mode CSP allows Vite HMR websocket & React Fast Refresh inline preamble on localhost only
+const DEV_CSP = [
+  ...CSP_BASE_DIRECTIVES.slice(0, 1),
+  "script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com",
+  ...CSP_BASE_DIRECTIVES.slice(1, 4),
+  "connect-src 'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:* https://wkrgdrzqiwspcmsaodcm.supabase.co wss://wkrgdrzqiwspcmsaodcm.supabase.co https://challenges.cloudflare.com https://api.paystack.co",
+  ...CSP_BASE_DIRECTIVES.slice(4),
+].join('; ');
+
+const SHARED_SECURITY_HEADERS: Record<string, string> = {
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(self), microphone=(), geolocation=(), payment=(self)',
+  'X-DNS-Prefetch-Control': 'on',
+};
+
+const PUBLIC_CROSS_ORIGIN_PREFIXES = [
+  '/api/',
+  '/.well-known/',
+  '/robots.txt',
+  '/llms.txt',
+  '/llms-full.txt',
+  '/sitemap.xml',
+  '/calendar.ics',
+];
+
+function applyLocalSecurityAndCacheHeaders(
+  pathname: string,
+  res: ServerResponse,
+  mode: 'dev' | 'preview'
+): void {
+  for (const [k, v] of Object.entries(SHARED_SECURITY_HEADERS)) {
+    res.setHeader(k, v);
+  }
+  res.setHeader('Content-Security-Policy', mode === 'preview' ? PREVIEW_CSP : DEV_CSP);
+
+  if (PUBLIC_CROSS_ORIGIN_PREFIXES.some((p) => pathname === p || pathname.startsWith(p))) {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  }
+
+  if (pathname.startsWith('/assets/') || pathname.startsWith('/fonts/')) {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  }
+}
+
 function loadLocalEnvIntoProcess(rootDir: string): void {
   const envPath = path.join(rootDir, '.env.local');
   if (!fs.existsSync(envPath)) return;
@@ -34,8 +110,14 @@ function loadLocalEnvIntoProcess(rootDir: string): void {
 async function readRawBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const maxBytes = 1_048_576;
     req.on('data', (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes <= maxBytes) {
+        chunks.push(buf);
+      }
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
@@ -108,13 +190,14 @@ function resolveDevApiRoute(
 function localApiDevPlugin(): Plugin {
   return {
     name: 'tsl-local-api-dev-middleware',
-    apply: 'serve',
     configureServer(server) {
       loadLocalEnvIntoProcess(__dirname);
 
       server.middlewares.use(async (req: IncomingMessage, res: ServerResponse, next) => {
         const rawUrl = req.url || '/';
         const parsedUrl = new URL(rawUrl, 'http://localhost');
+        applyLocalSecurityAndCacheHeaders(parsedUrl.pathname, res, 'dev');
+
         const acceptHeader = String(req.headers.accept ?? '');
         const userAgent = String(req.headers['user-agent'] ?? '');
         const match = resolveDevApiRoute(parsedUrl.pathname, acceptHeader, userAgent);
@@ -201,6 +284,66 @@ function localApiDevPlugin(): Plugin {
         }
       });
     },
+    configurePreviewServer(server) {
+      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next) => {
+        const rawUrl = req.url || '/';
+        const parsedUrl = new URL(rawUrl, 'http://localhost');
+        applyLocalSecurityAndCacheHeaders(parsedUrl.pathname, res, 'preview');
+
+        // Serve valid robots.txt during `vite preview` (production routes /robots.txt -> /api/robots)
+        if (parsedUrl.pathname === '/robots.txt') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+          res.end(
+            [
+              '# TSL Sustainability & TSL Academy — Dynamic Robots Policy',
+              'User-agent: *',
+              'Allow: /',
+              'Disallow: /admin',
+              'Disallow: /admin/',
+              'Disallow: /api/admin-users',
+              'Disallow: /api/admin-*',
+              'Disallow: /api/payments',
+              'Disallow: /api/notifications',
+              'Disallow: /api/public-submit',
+              'Disallow: /api/captcha',
+              '',
+              'Sitemap: https://tslsustainability.com/sitemap.xml',
+              '',
+            ].join('\n')
+          );
+          return;
+        }
+
+        // Serve a valid SVG math challenge during `vite preview` so /contact, /unsubscribe & /accessibility incur zero 404 console errors
+        if (parsedUrl.pathname === '/api/captcha' && (req.method === 'GET' || req.method === 'HEAD')) {
+          const svg =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="64" viewBox="0 0 220 64" role="img" aria-label="Security arithmetic challenge">' +
+            '<rect width="220" height="64" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" />' +
+            '<text x="28" y="42" fill="#0f172a" font-family="ui-monospace,Consolas,monospace" font-size="25" font-weight="700">12 + 5 = ?</text>' +
+            '</svg>';
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            JSON.stringify({
+              ok: true,
+              mode: 'svg_math',
+              require_captcha: true,
+              challenge_id: 'preview-local-challenge',
+              svg_data_uri: `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`,
+              prompt: 'Enter the numeric result shown in the security image.',
+              expires_in_seconds: 300,
+              min_fill_ms: 2500,
+            })
+          );
+          return;
+        }
+
+        next();
+      });
+    },
   };
 }
 
@@ -220,7 +363,6 @@ export default defineConfig({
           if (!id.includes('node_modules')) return undefined;
           if (id.includes('@supabase/')) return 'vendor-supabase';
           if (id.includes('react-router')) return 'vendor-router';
-          if (id.includes('jspdf')) return 'vendor-pdf';
           if (id.includes('html5-qrcode') || id.includes('qrcode')) return 'vendor-qr';
           if (id.includes('lucide-react')) return 'vendor-icons';
           return undefined;
@@ -231,5 +373,17 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: false,
+    headers: {
+      ...SHARED_SECURITY_HEADERS,
+      'Content-Security-Policy': DEV_CSP,
+    },
+  },
+  preview: {
+    port: 4173,
+    strictPort: false,
+    headers: {
+      ...SHARED_SECURITY_HEADERS,
+      'Content-Security-Policy': PREVIEW_CSP,
+    },
   },
 });

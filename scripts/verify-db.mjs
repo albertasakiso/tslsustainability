@@ -76,6 +76,7 @@ const EXPECTED_TABLES = [
   'captcha_challenges',
   'form_rate_limits',
   'email_anti_abuse_logs',
+  'opt_out_logs',
 ];
 
 const SERVER_ONLY_TABLES = new Set(['captcha_challenges', 'form_rate_limits']);
@@ -442,15 +443,18 @@ async function run() {
       );
       const receipt = regRes.rows[0].receipt;
       // 3 delegates * GHS 2000 early bird = 6000; 10% group discount = 600; total = 5400
+      const pinsValid =
+        Array.isArray(receipt.attendees) &&
+        receipt.attendees.length === 3 &&
+        receipt.attendees.every((a) => /^[0-9]{6}$/.test(String(a.checkin_pin || '')));
       check(
-        'create_event_registration() enforces early-bird & group discount + QR tickets',
+        'create_event_registration() enforces early-bird & group discount + QR tickets + 6-digit feature-phone PINs',
         receipt.participant_count === 3 &&
           Number(receipt.unit_price) === 2000 &&
           Number(receipt.discount_amount) === 600 &&
           Number(receipt.total_amount) === 5400 &&
-          Array.isArray(receipt.attendees) &&
-          receipt.attendees.length === 3,
-        `code=${receipt.registration_code}, total=${receipt.currency} ${receipt.total_amount}`
+          pinsValid,
+        `code=${receipt.registration_code}, total=${receipt.currency} ${receipt.total_amount}, pins=${receipt.attendees?.map((a) => a.checkin_pin).join('/')}`
       );
 
       // 9g. Public inquiry insert succeeds while forged status fails
@@ -562,6 +566,25 @@ async function run() {
           blkCaptcha.blocked &&
           blkRateLimits.blocked,
         'all 4 anti-abuse tables denied'
+      );
+
+      // 9j2. Migration 008: anon BLOCKED from opt_out_logs and check_media_references()
+      const blkOptOut = await expectError(
+        client,
+        'SELECT * FROM public.opt_out_logs',
+        [],
+        'sp_opt_out'
+      );
+      const blkMediaRef = await expectError(
+        client,
+        "SELECT * FROM public.check_media_references(ARRAY['https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/brand/tsl-logo.webp'])",
+        [],
+        'sp_media_ref'
+      );
+      check(
+        'anon BLOCKED from opt_out_logs and check_media_references() RPC',
+        blkOptOut.blocked && blkMediaRef.blocked,
+        'both denied'
       );
 
       // 9k. Migration 007 per-event payment modes in create_event_registration()
@@ -808,15 +831,19 @@ async function run() {
       const captchaResp = await fetch(`${supabaseUrl}/rest/v1/captcha_challenges?select=*`, {
         headers,
       });
+      const optOutResp = await fetch(`${supabaseUrl}/rest/v1/opt_out_logs?select=*`, {
+        headers,
+      });
       check(
-        'PostgREST blocks anon SELECT on cookie_consents, accessibility_feedback, roles, and anti-abuse tables',
+        'PostgREST blocks anon SELECT on cookie_consents, accessibility_feedback, roles, anti-abuse, and opt_out_logs',
         !consentGetResp.ok &&
           !a11yGetResp.ok &&
           !rolesGetResp.ok &&
           !aaSettingsResp.ok &&
           !aaLogsResp.ok &&
-          !captchaResp.ok,
-        `statuses=${consentGetResp.status}/${a11yGetResp.status}/${rolesGetResp.status}/${aaSettingsResp.status}/${aaLogsResp.status}/${captchaResp.status}`
+          !captchaResp.ok &&
+          !optOutResp.ok,
+        `statuses=${consentGetResp.status}/${a11yGetResp.status}/${rolesGetResp.status}/${aaSettingsResp.status}/${aaLogsResp.status}/${captchaResp.status}/${optOutResp.status}`
       );
     } else {
       console.warn('[warn] Skipping PostgREST HTTP checks (SUPABASE_URL or publishable key missing).');
@@ -936,6 +963,28 @@ async function run() {
       'Migration 007 anti-abuse singleton (id=1) & 4 per-event payment columns exist',
       m07.aa_singleton === 1 && m07.event_payment_cols === 4,
       JSON.stringify(m07)
+    );
+
+    // 15. Verify Migration 008: check_media_references RPC, registration_attendees.checkin_pin & opt_out_logs
+    const mig008Refs = await client.query(`
+      SELECT entity_type, field_name
+      FROM public.check_media_references(
+        ARRAY['https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/brand/tsl-logo.webp']
+      )
+    `);
+    const mig008Pin = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'registration_attendees' AND column_name = 'checkin_pin') AS pin_col,
+        (SELECT count(*)::int FROM public.registration_attendees WHERE checkin_pin IS NULL OR checkin_pin !~ '^[0-9]{6}$') AS invalid_pins
+    `);
+    check(
+      'Migration 008 check_media_references() detects live logo usage & registration_attendees.checkin_pin is enforced',
+      mig008Refs.rows.length >= 1 &&
+        mig008Refs.rows.some((r) => r.entity_type === 'site_settings') &&
+        mig008Pin.rows[0].pin_col === 1 &&
+        mig008Pin.rows[0].invalid_pins === 0,
+      `refs=${mig008Refs.rows.length}, pin_col=${mig008Pin.rows[0].pin_col}, invalid_pins=${mig008Pin.rows[0].invalid_pins}`
     );
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);

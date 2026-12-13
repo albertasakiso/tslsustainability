@@ -297,55 +297,81 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     setSiteSeoFallback(ogImg, settings.logo_url);
   }, [settings.seo_defaults, settings.logo_url]);
 
-  // Live Supabase Realtime subscription across all CMS/public tables for zero-refresh updates
+  // Defer Supabase Realtime WebSocket subscription until browser idle so WebSockets never block LCP/TBT
   useEffect(() => {
     if (!isSupabaseConfigured) return;
 
-    const unsubscribe = subscribeToTableChanges(
-      'tsl-public-cms-live',
-      REALTIME_CMS_TABLES,
-      (payload) => {
-        setRealtimeConnected(true);
-        setLastUpdatedAt(new Date().toISOString());
-        switch (payload.table) {
-          case 'site_settings':
-            void fetchSettings();
-            break;
-          case 'cms_sections':
-            void fetchSections();
-            break;
-          case 'ad_campaigns':
-            void fetchAds();
-            break;
-          case 'services':
-            void fetchServices();
-            break;
-          case 'academy_programs':
-            void fetchPrograms();
-            break;
-          case 'events':
-            void fetchEvents();
-            break;
-          case 'news_articles':
-            void fetchArticles();
-            break;
-          case 'gallery_albums':
-          case 'gallery_media':
-            void fetchGallery();
-            break;
-          case 'career_openings':
-            void fetchCareers();
-            break;
-          default:
-            break;
-        }
-      }
-    );
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    let idleHandle: number | null = null;
+    let timeoutHandle: number | null = null;
 
-    setRealtimeConnected(true);
+    const connectRealtime = () => {
+      if (disposed) return;
+      unsubscribe = subscribeToTableChanges(
+        'tsl-public-cms-live',
+        REALTIME_CMS_TABLES,
+        (payload) => {
+          setRealtimeConnected(true);
+          setLastUpdatedAt(new Date().toISOString());
+          switch (payload.table) {
+            case 'site_settings':
+              void fetchSettings();
+              break;
+            case 'cms_sections':
+              void fetchSections();
+              break;
+            case 'ad_campaigns':
+              void fetchAds();
+              break;
+            case 'services':
+              void fetchServices();
+              break;
+            case 'academy_programs':
+              void fetchPrograms();
+              break;
+            case 'events':
+              void fetchEvents();
+              break;
+            case 'news_articles':
+              void fetchArticles();
+              break;
+            case 'gallery_albums':
+            case 'gallery_media':
+              void fetchGallery();
+              break;
+            case 'career_openings':
+              void fetchCareers();
+              break;
+            default:
+              break;
+          }
+        }
+      );
+      setRealtimeConnected(true);
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      idleHandle = win.requestIdleCallback(connectRealtime, { timeout: 1500 });
+    } else {
+      timeoutHandle = window.setTimeout(connectRealtime, 1200);
+    }
+
     return () => {
+      disposed = true;
+      if (idleHandle !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleHandle);
+      }
+      if (timeoutHandle !== null) {
+        window.clearTimeout(timeoutHandle);
+      }
       setRealtimeConnected(false);
-      unsubscribe();
+      unsubscribe?.();
     };
   }, [
     fetchSettings,

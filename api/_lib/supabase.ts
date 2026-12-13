@@ -391,14 +391,54 @@ export function getQueryParam(req: VercelRequest, key: string): string {
   return typeof val === 'string' ? val.trim() : '';
 }
 
+export const MAX_JSON_BODY_BYTES = 1_048_576; // 1 MB hard payload cap
+
+export function assertBodyWithinLimit(
+  req: VercelRequest,
+  maxBytes = MAX_JSON_BODY_BYTES
+): { ok: true } | { ok: false; error: string } {
+  const contentLengthRaw = req.headers['content-length'];
+  const contentLength =
+    typeof contentLengthRaw === 'string' ? Number(contentLengthRaw) : NaN;
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return {
+      ok: false,
+      error: `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`,
+    };
+  }
+  if (typeof req.body === 'string' && Buffer.byteLength(req.body, 'utf8') > maxBytes) {
+    return {
+      ok: false,
+      error: `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`,
+    };
+  }
+  if (Buffer.isBuffer(req.body) && req.body.byteLength > maxBytes) {
+    return {
+      ok: false,
+      error: `Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).`,
+    };
+  }
+  return { ok: true };
+}
+
 export type ParseBodyResult<T> =
   | { ok: true; data: T }
-  | { ok: false; error: string; issues: { path: string; message: string }[] };
+  | { ok: false; error: string; issues: { path: string; message: string }[]; status?: number };
 
 export function parseBody<T>(
   req: VercelRequest,
   schema: z.ZodType<T>
 ): ParseBodyResult<T> {
+  const sizeCheck = assertBodyWithinLimit(req);
+  if (!sizeCheck.ok) {
+    return {
+      ok: false,
+      status: 413,
+      error: sizeCheck.error,
+      issues: [{ path: '', message: sizeCheck.error }],
+    };
+  }
+
   let raw: unknown = req.body;
   if (typeof raw === 'string') {
     try {

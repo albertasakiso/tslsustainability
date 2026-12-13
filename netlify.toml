@@ -5,7 +5,7 @@
 [build.environment]
   NODE_VERSION = "22"
 
-# Public AI / Agent Discovery & Sitemap Endpoints
+# Public AI / Agent Discovery, Opt-Out & Sitemap Endpoints
 [[redirects]]
   from = "/robots.txt"
   to = "/api/robots"
@@ -70,30 +70,39 @@
   to = "/api/render"
   status = 200
 
+[[redirects]]
+  from = "/api/unsubscribe"
+  to = "/api/unsubscribe"
+  status = 200
+
 # SPA fallback for all client-side routes
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
 
-# Global Security Headers
+# Global Security Headers (90%+ Grade Hardening)
 [[headers]]
   for = "/*"
   [headers.values]
-    X-Content-Type-Options = "nosniff"
-    X-Frame-Options = "SAMEORIGIN"
-    Referrer-Policy = "strict-origin-when-cross-origin"
-    Permissions-Policy = "camera=(self), microphone=(), geolocation=(), interest-cohort=()"
+    Content-Security-Policy = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co https://i.ytimg.com data: blob:; connect-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co wss://wkrgdrzqiwspcmsaodcm.supabase.co https://challenges.cloudflare.com https://api.paystack.co; frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.openstreetmap.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'; upgrade-insecure-requests"
     Strict-Transport-Security = "max-age=63072000; includeSubDomains; preload"
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Cross-Origin-Opener-Policy = "same-origin"
+    Cross-Origin-Resource-Policy = "same-origin"
+    Permissions-Policy = "camera=(self), microphone=(), geolocation=(), payment=(self)"
     X-DNS-Prefetch-Control = "on"
 
-# Public Discovery Endpoints CORS + Caching
+# Public Discovery Endpoints CORS + CORP + Caching
 [[headers]]
   for = "/.well-known/*"
   [headers.values]
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
     Access-Control-Allow-Headers = "Content-Type, Accept"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]
@@ -101,6 +110,7 @@
   [headers.values]
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]
@@ -108,6 +118,7 @@
   [headers.values]
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]
@@ -115,6 +126,7 @@
   [headers.values]
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]
@@ -122,6 +134,7 @@
   [headers.values]
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]
@@ -129,6 +142,7 @@
   [headers.values]
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, HEAD, OPTIONS"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=300, stale-while-revalidate=600"
 
 [[headers]]
@@ -138,6 +152,7 @@
     Access-Control-Allow-Methods = "GET, POST, DELETE, OPTIONS"
     Access-Control-Allow-Headers = "Content-Type, Accept, Mcp-Session-Id, Last-Event-ID, Authorization"
     Access-Control-Expose-Headers = "Mcp-Session-Id"
+    Cross-Origin-Resource-Policy = "cross-origin"
 
 [[headers]]
   for = "/api/ucp/*"
@@ -145,10 +160,21 @@
     Access-Control-Allow-Origin = "*"
     Access-Control-Allow-Methods = "GET, POST, OPTIONS"
     Access-Control-Allow-Headers = "Content-Type, Accept"
+    Cross-Origin-Resource-Policy = "cross-origin"
     Cache-Control = "public, max-age=120, stale-while-revalidate=300"
 
-# Immutable Hashed Assets
+[[headers]]
+  for = "/api/*"
+  [headers.values]
+    Cross-Origin-Resource-Policy = "cross-origin"
+
+# Immutable Hashed Assets & Fonts
 [[headers]]
   for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/fonts/*"
   [headers.values]
     Cache-Control = "public, max-age=31536000, immutable"

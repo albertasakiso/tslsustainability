@@ -8,8 +8,9 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   Archive,
   Briefcase,
   CheckCircle2,
@@ -21,6 +22,7 @@ import {
   Image as ImageIcon,
   Inbox,
   LayoutGrid,
+  Link2,
   List,
   Mail,
   Newspaper,
@@ -28,6 +30,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  ShieldAlert,
   Star,
   Trash2,
   UserCheck,
@@ -78,6 +81,40 @@ type DeletableTable =
   | 'career_openings'
   | 'career_applications'
   | 'inquiries';
+
+interface MediaReferenceRow {
+  url: string;
+  entity_type: string;
+  entity_id: string;
+  entity_label: string;
+  page_or_location: string;
+  field_name: string;
+  admin_route: string;
+}
+
+function dedupeExternalMediaRefs(
+  refs: MediaReferenceRow[],
+  excludeMediaIds: Set<string>,
+  excludeAlbumIds: Set<string>
+): MediaReferenceRow[] {
+  const seen = new Set<string>();
+  const out: MediaReferenceRow[] = [];
+  for (const r of refs) {
+    if (r.entity_type === 'gallery_media' && excludeMediaIds.has(r.entity_id)) continue;
+    if (r.entity_type === 'gallery_albums' && excludeAlbumIds.has(r.entity_id)) continue;
+    const key = `${r.entity_type}|${r.entity_id}|${r.field_name}|${r.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out;
+}
+
+function formatRefEntityType(entityType: string): string {
+  return entityType
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
 
 function isFlyerMedia(photo: Pick<MediaRow, 'image_url' | 'tags'>): boolean {
   const tags = (photo.tags ?? []).map((t) => t.toLowerCase());
@@ -196,6 +233,19 @@ export function ContentMediaManager() {
   const [batchUploadOpen, setBatchUploadOpen] = useState(false);
   const [batchUploadAlbumId, setBatchUploadAlbumId] = useState<string>('');
 
+  // Protected Media Usage & Delete Guard state
+  const [mediaRefMap, setMediaRefMap] = useState<Map<string, MediaReferenceRow[]>>(new Map());
+  const [usageInspect, setUsageInspect] = useState<{
+    title: string;
+    subtitle: string;
+    thumbnailUrl?: string | null;
+    refs: MediaReferenceRow[];
+  } | null>(null);
+  const [checkingDeleteRefs, setCheckingDeleteRefs] = useState(false);
+  const [deleteActiveRefs, setDeleteActiveRefs] = useState<MediaReferenceRow[]>([]);
+  const [forceDeleteAck, setForceDeleteAck] = useState(false);
+  const [forceDeletePhrase, setForceDeletePhrase] = useState('');
+
   // Single & Bulk Delete Confirm
   const [deleteConfirm, setDeleteConfirm] = useState<{
     table: DeletableTable;
@@ -226,13 +276,44 @@ export function ContentMediaManager() {
         .eq('is_active', true),
     ]);
 
+    const nextAlbums = albRes.data ?? [];
+    const nextMedia = medRes.data ?? [];
     setArticles(newsRes.data ?? []);
-    setAlbums(albRes.data ?? []);
-    setMediaItems(medRes.data ?? []);
+    setAlbums(nextAlbums);
+    setMediaItems(nextMedia);
     setCareers(carRes.data ?? []);
     setApplications(appRes.data ?? []);
     setInquiries(inqRes.data ?? []);
     setStaff(staffRes.data ?? []);
+
+    // Compute live frontend usage references across all 11 tables via check_media_references RPC
+    const uniqueUrls = Array.from(
+      new Set(
+        [
+          ...nextAlbums.map((a) => a.cover_image_url),
+          ...nextMedia.map((m) => m.image_url),
+        ]
+          .map((u) => (u ?? '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (uniqueUrls.length > 0) {
+      const { data: refRows, error: refErr } = await supabase.rpc('check_media_references', {
+        p_urls: uniqueUrls,
+      });
+      if (!refErr && Array.isArray(refRows)) {
+        const map = new Map<string, MediaReferenceRow[]>();
+        for (const r of refRows as MediaReferenceRow[]) {
+          const existing = map.get(r.url) ?? [];
+          existing.push(r);
+          map.set(r.url, existing);
+        }
+        setMediaRefMap(map);
+      }
+    } else {
+      setMediaRefMap(new Map());
+    }
+
     setLoading(false);
   }, []);
 
@@ -734,9 +815,124 @@ export function ContentMediaManager() {
     await loadAll();
   };
 
+  // --- Protected Media Reference Helpers & Live Pre-Delete Check ---
+  const getMediaExternalRefs = useCallback(
+    (photo: MediaRow): MediaReferenceRow[] => {
+      const raw = mediaRefMap.get(photo.image_url.trim()) ?? [];
+      return dedupeExternalMediaRefs(raw, new Set([photo.id]), new Set());
+    },
+    [mediaRefMap]
+  );
+
+  const getAlbumExternalRefs = useCallback(
+    (album: AlbumRow): MediaReferenceRow[] => {
+      const albumPhotos = mediaItems.filter((m) => m.album_id === album.id);
+      const excludeMedia = new Set(albumPhotos.map((m) => m.id));
+      const excludeAlbums = new Set([album.id]);
+      const raw: MediaReferenceRow[] = [];
+      if (album.cover_image_url?.trim()) {
+        raw.push(...(mediaRefMap.get(album.cover_image_url.trim()) ?? []));
+      }
+      for (const m of albumPhotos) {
+        raw.push(...(mediaRefMap.get(m.image_url.trim()) ?? []));
+      }
+      return dedupeExternalMediaRefs(raw, excludeMedia, excludeAlbums);
+    },
+    [mediaItems, mediaRefMap]
+  );
+
+  const runLiveDeleteReferenceCheck = useCallback(
+    async (table: DeletableTable, ids: string[]) => {
+      setForceDeleteAck(false);
+      setForceDeletePhrase('');
+      setDeleteActiveRefs([]);
+      if (table !== 'gallery_media' && table !== 'gallery_albums') {
+        setCheckingDeleteRefs(false);
+        return;
+      }
+
+      const targetIds = new Set(ids);
+      const excludeMedia = new Set<string>();
+      const excludeAlbums = new Set<string>();
+      const urlsToCheck = new Set<string>();
+
+      if (table === 'gallery_media') {
+        for (const m of mediaItems) {
+          if (targetIds.has(m.id)) {
+            excludeMedia.add(m.id);
+            if (m.image_url.trim()) urlsToCheck.add(m.image_url.trim());
+          }
+        }
+      } else {
+        for (const a of albums) {
+          if (targetIds.has(a.id)) {
+            excludeAlbums.add(a.id);
+            if (a.cover_image_url?.trim()) urlsToCheck.add(a.cover_image_url.trim());
+          }
+        }
+        for (const m of mediaItems) {
+          if (targetIds.has(m.album_id)) {
+            excludeMedia.add(m.id);
+            if (m.image_url.trim()) urlsToCheck.add(m.image_url.trim());
+          }
+        }
+      }
+
+      const urls = Array.from(urlsToCheck);
+      if (urls.length === 0) {
+        setCheckingDeleteRefs(false);
+        return;
+      }
+
+      setCheckingDeleteRefs(true);
+      try {
+        const { data, error } = await supabase.rpc('check_media_references', { p_urls: urls });
+        if (error) {
+          // Fall back to cached map on transient RPC error
+          const fallbackRaw: MediaReferenceRow[] = [];
+          for (const u of urls) fallbackRaw.push(...(mediaRefMap.get(u) ?? []));
+          setDeleteActiveRefs(dedupeExternalMediaRefs(fallbackRaw, excludeMedia, excludeAlbums));
+        } else {
+          const liveRefs = dedupeExternalMediaRefs(
+            (data ?? []) as MediaReferenceRow[],
+            excludeMedia,
+            excludeAlbums
+          );
+          setDeleteActiveRefs(liveRefs);
+        }
+      } finally {
+        setCheckingDeleteRefs(false);
+      }
+    },
+    [albums, mediaItems, mediaRefMap]
+  );
+
+  const requestSingleDelete = (table: DeletableTable, id: string, label: string) => {
+    setDeleteConfirm({ table, id, label });
+    void runLiveDeleteReferenceCheck(table, [id]);
+  };
+
+  const requestBulkDelete = (
+    table: DeletableTable,
+    ids: string[],
+    entityLabel: string,
+    clear: () => void
+  ) => {
+    setBulkDeleteConfirm({ table, ids, entityLabel, clear });
+    void runLiveDeleteReferenceCheck(table, ids);
+  };
+
+  const isMediaDeleteBlocked =
+    checkingDeleteRefs ||
+    (deleteActiveRefs.length > 0 &&
+      (!isSuperAdmin || !forceDeleteAck || forceDeletePhrase.trim() !== 'FORCE DELETE'));
+
   // --- Single & Bulk Deletes ---
   const handleConfirmDelete = async () => {
     if (!deleteConfirm) return;
+    const isMediaTable =
+      deleteConfirm.table === 'gallery_media' || deleteConfirm.table === 'gallery_albums';
+    if (isMediaTable && isMediaDeleteBlocked) return;
     setBusy(true);
     try {
       const { error } = await supabase
@@ -744,11 +940,28 @@ export function ContentMediaManager() {
         .delete()
         .eq('id', deleteConfirm.id);
       if (error) throw error;
+      const hadOverride = isMediaTable && deleteActiveRefs.length > 0;
       await logAudit(actor, {
-        action: `${deleteConfirm.table}.delete`,
+        action: hadOverride
+          ? `${deleteConfirm.table}.force_delete`
+          : `${deleteConfirm.table}.delete`,
         entityType: deleteConfirm.table,
         entityId: deleteConfirm.id,
-        summary: `Deleted ${deleteConfirm.label}`,
+        summary: hadOverride
+          ? `Super Admin force-deleted ${deleteConfirm.label} despite ${deleteActiveRefs.length} active frontend reference(s)`
+          : `Deleted ${deleteConfirm.label}`,
+        metadata: hadOverride
+          ? {
+              force_override: true,
+              active_reference_count: deleteActiveRefs.length,
+              affected_locations: deleteActiveRefs.map((r) => ({
+                entity_type: r.entity_type,
+                entity_label: r.entity_label,
+                page_or_location: r.page_or_location,
+                field_name: r.field_name,
+              })),
+            }
+          : undefined,
       });
       notify('success', `Deleted “${deleteConfirm.label}”.`);
       if (
@@ -761,6 +974,7 @@ export function ContentMediaManager() {
         setSelectedInquiry(null);
       }
       setDeleteConfirm(null);
+      setDeleteActiveRefs([]);
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Delete failed.');
@@ -808,6 +1022,9 @@ export function ContentMediaManager() {
 
   const handleConfirmBulkDelete = async () => {
     if (!bulkDeleteConfirm) return;
+    const isMediaTable =
+      bulkDeleteConfirm.table === 'gallery_media' || bulkDeleteConfirm.table === 'gallery_albums';
+    if (isMediaTable && isMediaDeleteBlocked) return;
     setBusy(true);
     try {
       const { error } = await supabase
@@ -815,11 +1032,31 @@ export function ContentMediaManager() {
         .delete()
         .in('id', bulkDeleteConfirm.ids);
       if (error) throw error;
+      const hadOverride = isMediaTable && deleteActiveRefs.length > 0;
       await logAudit(actor, {
-        action: `${bulkDeleteConfirm.table}.bulk_delete`,
+        action: hadOverride
+          ? `${bulkDeleteConfirm.table}.bulk_force_delete`
+          : `${bulkDeleteConfirm.table}.bulk_delete`,
         entityType: bulkDeleteConfirm.table,
-        summary: `Deleted ${bulkDeleteConfirm.ids.length} ${bulkDeleteConfirm.entityLabel}(s)`,
-        metadata: { count: bulkDeleteConfirm.ids.length, ids: bulkDeleteConfirm.ids },
+        summary: hadOverride
+          ? `Super Admin force-deleted ${bulkDeleteConfirm.ids.length} ${bulkDeleteConfirm.entityLabel}(s) despite ${deleteActiveRefs.length} active frontend reference(s)`
+          : `Deleted ${bulkDeleteConfirm.ids.length} ${bulkDeleteConfirm.entityLabel}(s)`,
+        metadata: {
+          count: bulkDeleteConfirm.ids.length,
+          ids: bulkDeleteConfirm.ids,
+          ...(hadOverride
+            ? {
+                force_override: true,
+                active_reference_count: deleteActiveRefs.length,
+                affected_locations: deleteActiveRefs.map((r) => ({
+                  entity_type: r.entity_type,
+                  entity_label: r.entity_label,
+                  page_or_location: r.page_or_location,
+                  field_name: r.field_name,
+                })),
+              }
+            : {}),
+        },
       });
       notify(
         'success',
@@ -827,6 +1064,7 @@ export function ContentMediaManager() {
       );
       bulkDeleteConfirm.clear();
       setBulkDeleteConfirm(null);
+      setDeleteActiveRefs([]);
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Bulk delete failed.');
@@ -1106,7 +1344,7 @@ export function ContentMediaManager() {
       sortable: true,
       isRowHeader: true,
       render: (r) => (
-        <div className="flex items-center gap-2.5 max-w-[215px] min-w-0">
+        <div className="flex items-center gap-2.5 max-w-[180px] min-w-0">
           {r.cover_image_url && (
             <img
               src={r.cover_image_url}
@@ -1127,53 +1365,86 @@ export function ContentMediaManager() {
       ),
     },
     {
-      key: 'category',
-      label: 'Category',
-      sortable: true,
-      render: (r) => <AdminStatusPill label={r.category || 'Events'} tone="slate" />,
-    },
-    {
       key: 'media_count',
-      label: 'Media Items',
-      numeric: true,
-      align: 'right',
+      label: 'Photos & Status',
+      sortable: true,
+      className: 'px-2.5',
       sortValue: (r) => albumMediaCount(r.id),
+      exportValue: (r) =>
+        `${albumMediaCount(r.id)} photos (${r.is_published ? 'Published' : 'Draft'})`,
       render: (r) => (
-        <span className="tabular-nums text-xs font-medium text-slate-700">
-          {formatNumber(albumMediaCount(r.id))} photos
-        </span>
+        <div className="space-y-1">
+          <AdminStatusPill
+            label={r.is_published ? 'Published' : 'Draft'}
+            tone={r.is_published ? 'emerald' : 'slate'}
+            dot
+          />
+          <p className="tabular-nums text-[11px] font-medium text-slate-600">
+            {formatNumber(albumMediaCount(r.id))} photos · {r.category || 'Events'}
+          </p>
+        </div>
       ),
     },
     {
-      key: 'is_published',
-      label: 'Status',
+      key: 'usage',
+      label: 'Frontend Usage',
       sortable: true,
-      exportValue: (r) => (r.is_published ? 'Published' : 'Draft'),
-      render: (r) => (
-        <AdminStatusPill
-          label={r.is_published ? 'Published' : 'Draft'}
-          tone={r.is_published ? 'emerald' : 'slate'}
-          dot
-        />
-      ),
+      className: 'px-2.5',
+      sortValue: (r) => getAlbumExternalRefs(r).length,
+      exportValue: (r) => {
+        const n = getAlbumExternalRefs(r).length;
+        return n > 0 ? `In Use (${n})` : 'Unused';
+      },
+      render: (r) => {
+        const refs = getAlbumExternalRefs(r);
+        return (
+          <button
+            type="button"
+            onClick={() =>
+              setUsageInspect({
+                title: r.title,
+                subtitle: `Gallery album (${formatNumber(albumMediaCount(r.id))} photos)`,
+                thumbnailUrl: r.cover_image_url,
+                refs,
+              })
+            }
+            className={`inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+              refs.length > 0
+                ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span className="tabular-nums">
+              {refs.length > 0
+                ? `In Use · ${formatNumber(refs.length)} ${refs.length === 1 ? 'place' : 'places'}`
+                : 'Unused'}
+            </span>
+          </button>
+        );
+      },
     },
     {
       key: 'event_date',
       label: 'Event Date',
       sortable: true,
       numeric: true,
-      render: (r) => <span className="text-xs text-slate-600">{formatDate(r.event_date)}</span>,
+      className: 'px-2.5',
+      render: (r) => (
+        <span className="text-xs text-slate-600 whitespace-nowrap">{formatDate(r.event_date)}</span>
+      ),
     },
     {
       key: 'actions',
       label: 'Actions',
       align: 'right',
+      className: 'px-2.5',
       render: (r) => (
-        <div className="inline-flex items-center gap-1.5">
+        <div className="inline-flex items-center gap-1 whitespace-nowrap">
           <button
             type="button"
             onClick={() => setPhotosAlbum(r)}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <ImageIcon className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
             Photos
@@ -1195,7 +1466,7 @@ export function ContentMediaManager() {
               });
               setAlbumOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
             Edit
@@ -1203,9 +1474,7 @@ export function ContentMediaManager() {
           {canManageMedia && (
             <button
               type="button"
-              onClick={() =>
-                setDeleteConfirm({ table: 'gallery_albums', id: r.id, label: r.title })
-              }
+              onClick={() => requestSingleDelete('gallery_albums', r.id, r.title)}
               aria-label={`Delete album ${r.title}`}
               className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
             >
@@ -1274,12 +1543,12 @@ export function ContentMediaManager() {
           variant: 'danger',
           icon: <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />,
           onClick: (selected, clear) =>
-            setBulkDeleteConfirm({
-              table: 'gallery_albums',
-              ids: selected.map((r) => r.id),
-              entityLabel: 'gallery album',
-              clear,
-            }),
+            requestBulkDelete(
+              'gallery_albums',
+              selected.map((r) => r.id),
+              'gallery album',
+              clear
+            ),
         },
       ]
     : [];
@@ -1292,7 +1561,7 @@ export function ContentMediaManager() {
       isRowHeader: true,
       exportValue: (r) => r.title || r.alt_text || r.image_url,
       render: (r) => (
-        <div className="flex items-center gap-2.5 max-w-[220px] min-w-0">
+        <div className="flex items-center gap-2.5 max-w-[195px] min-w-0">
           <img
             src={r.image_url}
             alt={r.alt_text || r.title || 'Gallery media'}
@@ -1307,7 +1576,11 @@ export function ContentMediaManager() {
             <p className="font-semibold text-slate-900 truncate" title={r.title ?? ''}>
               {r.title || 'Untitled Photo'}
             </p>
-            <p className="text-xs text-slate-600 truncate">{r.alt_text || r.caption || '—'}</p>
+            <p className="text-xs text-slate-600 truncate">
+              {(r.tags ?? []).length > 0
+                ? (r.tags ?? []).slice(0, 3).join(' · ')
+                : r.alt_text || r.caption || '—'}
+            </p>
           </div>
         </div>
       ),
@@ -1316,11 +1589,12 @@ export function ContentMediaManager() {
       key: 'album_id',
       label: 'Album',
       sortable: true,
+      className: 'px-2.5',
       sortValue: (r) => albumTitleMap.get(r.album_id) ?? '',
       exportValue: (r) => albumTitleMap.get(r.album_id) ?? r.album_id,
       render: (r) => (
         <span
-          className="text-xs font-medium text-slate-700 block max-w-[150px] truncate"
+          className="text-xs font-medium text-slate-700 block max-w-[130px] truncate"
           title={albumTitleMap.get(r.album_id) ?? 'Album'}
         >
           {albumTitleMap.get(r.album_id) ?? 'Album'}
@@ -1328,30 +1602,50 @@ export function ContentMediaManager() {
       ),
     },
     {
-      key: 'tags',
-      label: 'Tags',
-      exportValue: (r) => (r.tags ?? []).join('; '),
-      render: (r) =>
-        (r.tags ?? []).length > 0 ? (
-          <div className="flex flex-wrap gap-1 max-w-[180px]">
-            {(r.tags ?? []).slice(0, 3).map((tag) => (
-              <span
-                key={tag}
-                className="px-2 py-0.5 text-[11px] font-medium rounded bg-slate-100 text-slate-700"
-              >
-                {tag}
-              </span>
-            ))}
-          </div>
-        ) : (
-          <span className="text-xs text-slate-600">—</span>
-        ),
+      key: 'usage',
+      label: 'Frontend Usage',
+      sortable: true,
+      className: 'px-2.5',
+      sortValue: (r) => getMediaExternalRefs(r).length,
+      exportValue: (r) => {
+        const n = getMediaExternalRefs(r).length;
+        return n > 0 ? `In Use (${n})` : 'Unused';
+      },
+      render: (r) => {
+        const refs = getMediaExternalRefs(r);
+        return (
+          <button
+            type="button"
+            onClick={() =>
+              setUsageInspect({
+                title: r.title || 'Gallery Photo',
+                subtitle: albumTitleMap.get(r.album_id) ?? 'Gallery Media',
+                thumbnailUrl: r.image_url,
+                refs,
+              })
+            }
+            className={`inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+              refs.length > 0
+                ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span className="tabular-nums">
+              {refs.length > 0
+                ? `In Use · ${formatNumber(refs.length)} ${refs.length === 1 ? 'place' : 'places'}`
+                : 'Unused'}
+            </span>
+          </button>
+        );
+      },
     },
     {
       key: 'is_featured',
       label: 'Featured',
       sortable: true,
       align: 'center',
+      className: 'px-2',
       exportValue: (r) => (r.is_featured ? 'Yes' : 'No'),
       render: (r) => (
         <button
@@ -1379,14 +1673,18 @@ export function ContentMediaManager() {
       label: 'Added',
       sortable: true,
       numeric: true,
-      render: (r) => <span className="text-xs text-slate-600">{formatDate(r.created_at)}</span>,
+      className: 'px-2.5',
+      render: (r) => (
+        <span className="text-xs text-slate-600 whitespace-nowrap">{formatDate(r.created_at)}</span>
+      ),
     },
     {
       key: 'actions',
       label: 'Actions',
       align: 'right',
+      className: 'px-2.5',
       render: (r) => (
-        <div className="inline-flex items-center gap-1.5">
+        <div className="inline-flex items-center gap-1 whitespace-nowrap">
           <a
             href={r.image_url}
             target="_blank"
@@ -1400,11 +1698,7 @@ export function ContentMediaManager() {
             <button
               type="button"
               onClick={() =>
-                setDeleteConfirm({
-                  table: 'gallery_media',
-                  id: r.id,
-                  label: r.title || 'Gallery photo',
-                })
+                requestSingleDelete('gallery_media', r.id, r.title || 'Gallery photo')
               }
               aria-label={`Delete photo ${r.title || r.id}`}
               className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
@@ -1466,12 +1760,12 @@ export function ContentMediaManager() {
           variant: 'danger',
           icon: <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />,
           onClick: (selected, clear) =>
-            setBulkDeleteConfirm({
-              table: 'gallery_media',
-              ids: selected.map((r) => r.id),
-              entityLabel: 'media item',
-              clear,
-            }),
+            requestBulkDelete(
+              'gallery_media',
+              selected.map((r) => r.id),
+              'media item',
+              clear
+            ),
         },
       ]
     : [];
@@ -2166,6 +2460,20 @@ export function ContentMediaManager() {
               searchAccessor={(r) =>
                 `${r.title} ${r.location ?? ''} ${r.category ?? ''} ${r.description ?? ''}`
               }
+              filters={[
+                {
+                  key: 'usage',
+                  label: 'Frontend Usage',
+                  options: [
+                    { value: 'in_use', label: 'In Use on Frontend' },
+                    { value: 'unused', label: 'Unused' },
+                  ],
+                  predicate: (r, v) =>
+                    v === 'in_use'
+                      ? getAlbumExternalRefs(r).length > 0
+                      : getAlbumExternalRefs(r).length === 0,
+                },
+              ]}
               dateAccessor={(r) => r.event_date || r.created_at}
               dateFilterLabel="Event Date"
               csvFilename="tsl-gallery-albums.csv"
@@ -2250,6 +2558,18 @@ export function ContentMediaManager() {
                     ],
                     predicate: (r, v) => (v === 'yes' ? r.is_featured : !r.is_featured),
                   },
+                  {
+                    key: 'usage',
+                    label: 'Frontend Usage',
+                    options: [
+                      { value: 'in_use', label: 'In Use on Frontend' },
+                      { value: 'unused', label: 'Unused' },
+                    ],
+                    predicate: (r, v) =>
+                      v === 'in_use'
+                        ? getMediaExternalRefs(r).length > 0
+                        : getMediaExternalRefs(r).length === 0,
+                  },
                 ]}
                 dateAccessor={(r) => r.created_at}
                 dateFilterLabel="Added"
@@ -2285,72 +2605,98 @@ export function ContentMediaManager() {
                   />
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                    {filteredGridMedia.map((photo) => (
-                      <article
-                        key={photo.id}
-                        className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
-                      >
-                        <img
-                          src={photo.image_url}
-                          alt={photo.alt_text || photo.title || 'Gallery photo'}
-                          width={320}
-                          height={200}
-                          loading="lazy"
-                          className={`w-full h-44 bg-slate-100 ${
-                            isFlyerMedia(photo) ? 'object-contain p-2' : 'object-cover'
-                          }`}
-                        />
-                        <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
-                          <div>
-                            <p className="text-xs font-semibold text-slate-900 truncate">
-                              {photo.title || 'Untitled Photo'}
-                            </p>
-                            <p className="text-[11px] text-[#0C6460] font-medium truncate mt-0.5">
-                              {albumTitleMap.get(photo.album_id) ?? 'Album'}
-                            </p>
-                            <p className="text-xs text-slate-600 line-clamp-2 mt-1">
-                              {photo.alt_text || photo.caption || 'No description'}
-                            </p>
-                          </div>
-                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                            <button
-                              type="button"
-                              disabled={!canManageMedia}
-                              onClick={() => void toggleMediaFeatured(photo)}
-                              className={`inline-flex items-center gap-1 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors ${
-                                photo.is_featured
-                                  ? 'text-[#92400E] bg-amber-50 border-amber-200'
-                                  : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
-                              }`}
-                            >
-                              <Star
-                                className="w-3.5 h-3.5"
-                                strokeWidth={1.75}
-                                fill={photo.is_featured ? 'currentColor' : 'none'}
-                                aria-hidden="true"
-                              />
-                              {photo.is_featured ? 'Featured' : 'Feature'}
-                            </button>
-                            {canManageMedia && (
+                    {filteredGridMedia.map((photo) => {
+                      const photoRefs = getMediaExternalRefs(photo);
+                      return (
+                        <article
+                          key={photo.id}
+                          className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
+                        >
+                          <img
+                            src={photo.image_url}
+                            alt={photo.alt_text || photo.title || 'Gallery photo'}
+                            width={320}
+                            height={200}
+                            loading="lazy"
+                            className={`w-full h-44 bg-slate-100 ${
+                              isFlyerMedia(photo) ? 'object-contain p-2' : 'object-cover'
+                            }`}
+                          />
+                          <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
+                            <div>
+                              <p className="text-xs font-semibold text-slate-900 truncate">
+                                {photo.title || 'Untitled Photo'}
+                              </p>
+                              <p className="text-[11px] text-[#0C6460] font-medium truncate mt-0.5">
+                                {albumTitleMap.get(photo.album_id) ?? 'Album'}
+                              </p>
+                              <p className="text-xs text-slate-600 line-clamp-2 mt-1">
+                                {photo.alt_text || photo.caption || 'No description'}
+                              </p>
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setDeleteConfirm({
-                                    table: 'gallery_media',
-                                    id: photo.id,
-                                    label: photo.title || 'Gallery photo',
+                                  setUsageInspect({
+                                    title: photo.title || 'Gallery Photo',
+                                    subtitle: albumTitleMap.get(photo.album_id) ?? 'Gallery Media',
+                                    thumbnailUrl: photo.image_url,
+                                    refs: photoRefs,
                                   })
                                 }
-                                aria-label={`Remove ${photo.title || 'photo'}`}
-                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg"
+                                className={`mt-2 inline-flex items-center gap-1 min-h-[44px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                  photoRefs.length > 0
+                                    ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                }`}
                               >
-                                <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                <span className="tabular-nums">
+                                  {photoRefs.length > 0
+                                    ? `In Use · ${formatNumber(photoRefs.length)} ${photoRefs.length === 1 ? 'place' : 'places'}`
+                                    : 'Unused'}
+                                </span>
                               </button>
-                            )}
+                            </div>
+                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                              <button
+                                type="button"
+                                disabled={!canManageMedia}
+                                onClick={() => void toggleMediaFeatured(photo)}
+                                className={`inline-flex items-center gap-1 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors ${
+                                  photo.is_featured
+                                    ? 'text-[#92400E] bg-amber-50 border-amber-200'
+                                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+                                }`}
+                              >
+                                <Star
+                                  className="w-3.5 h-3.5"
+                                  strokeWidth={1.75}
+                                  fill={photo.is_featured ? 'currentColor' : 'none'}
+                                  aria-hidden="true"
+                                />
+                                {photo.is_featured ? 'Featured' : 'Feature'}
+                              </button>
+                              {canManageMedia && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    requestSingleDelete(
+                                      'gallery_media',
+                                      photo.id,
+                                      photo.title || 'Gallery photo'
+                                    )
+                                  }
+                                  aria-label={`Remove ${photo.title || 'photo'}`}
+                                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                                >
+                                  <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      </article>
-                    ))}
+                        </article>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2900,67 +3246,93 @@ export function ContentMediaManager() {
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
             {mediaItems
               .filter((m) => m.album_id === photosAlbum?.id)
-              .map((photo) => (
-                <div
-                  key={photo.id}
-                  className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
-                >
-                  <img
-                    src={photo.image_url}
-                    alt={photo.alt_text || photo.title || 'Gallery image'}
-                    width={320}
-                    height={200}
-                    loading="lazy"
-                    className={`w-full h-40 bg-slate-100 ${
-                      isFlyerMedia(photo) ? 'object-contain p-1.5' : 'object-cover'
-                    }`}
-                  />
-                  <div className="p-3 flex-1 flex flex-col justify-between gap-2">
-                    <div>
-                      <p className="text-xs font-semibold text-slate-900 truncate">
-                        {photo.title || 'Untitled Photo'}
-                      </p>
-                      <p className="text-xs text-slate-600 line-clamp-2">
-                        {photo.alt_text || photo.caption}
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                      <button
-                        type="button"
-                        disabled={!canManageMedia}
-                        onClick={() => void toggleMediaFeatured(photo)}
-                        className={`inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold rounded ${
-                          photo.is_featured ? 'text-[#B45309]' : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <Star
-                          className="w-3.5 h-3.5"
-                          strokeWidth={1.75}
-                          fill={photo.is_featured ? 'currentColor' : 'none'}
-                          aria-hidden="true"
-                        />
-                        {photo.is_featured ? 'Featured' : 'Feature'}
-                      </button>
-                      {canManageMedia && (
+              .map((photo) => {
+                const photoRefs = getMediaExternalRefs(photo);
+                return (
+                  <div
+                    key={photo.id}
+                    className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
+                  >
+                    <img
+                      src={photo.image_url}
+                      alt={photo.alt_text || photo.title || 'Gallery image'}
+                      width={320}
+                      height={200}
+                      loading="lazy"
+                      className={`w-full h-40 bg-slate-100 ${
+                        isFlyerMedia(photo) ? 'object-contain p-1.5' : 'object-cover'
+                      }`}
+                    />
+                    <div className="p-3 flex-1 flex flex-col justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-slate-900 truncate">
+                          {photo.title || 'Untitled Photo'}
+                        </p>
+                        <p className="text-xs text-slate-600 line-clamp-2">
+                          {photo.alt_text || photo.caption}
+                        </p>
                         <button
                           type="button"
                           onClick={() =>
-                            setDeleteConfirm({
-                              table: 'gallery_media',
-                              id: photo.id,
-                              label: photo.title || 'Gallery photo',
+                            setUsageInspect({
+                              title: photo.title || 'Gallery Photo',
+                              subtitle: photosAlbum?.title ?? 'Gallery Album',
+                              thumbnailUrl: photo.image_url,
+                              refs: photoRefs,
                             })
                           }
-                          className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-red-700 hover:underline"
+                          className={`mt-2 inline-flex items-center gap-1 min-h-[44px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                            photoRefs.length > 0
+                              ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          Remove
+                          <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                          <span className="tabular-nums">
+                            {photoRefs.length > 0
+                              ? `In Use · ${formatNumber(photoRefs.length)} ${photoRefs.length === 1 ? 'place' : 'places'}`
+                              : 'Unused'}
+                          </span>
                         </button>
-                      )}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                        <button
+                          type="button"
+                          disabled={!canManageMedia}
+                          onClick={() => void toggleMediaFeatured(photo)}
+                          className={`inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold rounded ${
+                            photo.is_featured ? 'text-[#B45309]' : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Star
+                            className="w-3.5 h-3.5"
+                            strokeWidth={1.75}
+                            fill={photo.is_featured ? 'currentColor' : 'none'}
+                            aria-hidden="true"
+                          />
+                          {photo.is_featured ? 'Featured' : 'Feature'}
+                        </button>
+                        {canManageMedia && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              requestSingleDelete(
+                                'gallery_media',
+                                photo.id,
+                                photo.title || 'Gallery photo'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-red-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700 rounded"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            Remove
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
           </div>
         </div>
       </AdminDialog>
@@ -3594,25 +3966,359 @@ export function ContentMediaManager() {
         </form>
       </AdminDialog>
 
+      {/* CHECK FRONTEND USAGE MODAL */}
+      <AdminDialog
+        open={Boolean(usageInspect)}
+        onClose={() => setUsageInspect(null)}
+        title="Frontend Media Usage Inspector"
+        description={usageInspect ? `${usageInspect.title} · ${usageInspect.subtitle}` : undefined}
+        size="md"
+        footer={
+          <button
+            type="button"
+            onClick={() => setUsageInspect(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            Close
+          </button>
+        }
+      >
+        {usageInspect && (
+          <div className="space-y-4">
+            <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+              {usageInspect.thumbnailUrl && (
+                <img
+                  src={usageInspect.thumbnailUrl}
+                  alt=""
+                  width={64}
+                  height={48}
+                  className="w-16 h-12 rounded-lg object-cover border border-slate-200 shrink-0 bg-white"
+                />
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold text-slate-900 truncate">
+                  {usageInspect.title}
+                </p>
+                <div className="mt-1">
+                  <AdminStatusPill
+                    label={
+                      usageInspect.refs.length > 0
+                        ? `In Use · ${formatNumber(usageInspect.refs.length)} active frontend ${usageInspect.refs.length === 1 ? 'reference' : 'references'}`
+                        : 'Unused — Safe to Delete'
+                    }
+                    tone={usageInspect.refs.length > 0 ? 'amber' : 'emerald'}
+                    dot
+                  />
+                </div>
+              </div>
+            </div>
+
+            {usageInspect.refs.length === 0 ? (
+              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 leading-relaxed">
+                No active references to this asset were found across Site Settings, CMS Page Sections, Services, TSL Academy, Events, News, Ad Campaigns, Badges, Certificates, or other Gallery records.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <p className="text-xs font-semibold text-slate-700">
+                  Active Frontend Locations (replace asset here before deleting):
+                </p>
+                <ul role="list" className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {usageInspect.refs.map((ref, idx) => (
+                    <li
+                      key={`${ref.entity_type}-${ref.entity_id}-${ref.field_name}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-white border border-slate-200"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <AdminStatusPill label={formatRefEntityType(ref.entity_type)} tone="teal" />
+                          <span className="text-xs font-semibold text-slate-900 truncate">
+                            {ref.entity_label}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-1">
+                          Location: <span className="font-medium text-slate-800">{ref.page_or_location}</span> · Field:{' '}
+                          <code className="font-mono text-slate-800" translate="no">
+                            {ref.field_name}
+                          </code>
+                        </p>
+                      </div>
+                      <Link
+                        to={ref.admin_route || '/admin'}
+                        onClick={() => setUsageInspect(null)}
+                        className="inline-flex items-center gap-1 min-h-[44px] px-3 py-1.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Open Editor
+                        <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </AdminDialog>
+
       <ConfirmDialog
         open={Boolean(deleteConfirm)}
-        onClose={() => setDeleteConfirm(null)}
+        onClose={() => {
+          setDeleteConfirm(null);
+          setDeleteActiveRefs([]);
+        }}
         onConfirm={handleConfirmDelete}
         busy={busy}
+        confirmDisabled={
+          deleteConfirm?.table === 'gallery_media' || deleteConfirm?.table === 'gallery_albums'
+            ? isMediaDeleteBlocked
+            : false
+        }
         title="Confirm Deletion"
         message={`Permanently delete “${deleteConfirm?.label}”? This action cannot be undone.`}
-        confirmLabel="Delete Permanently"
-      />
+        confirmLabel={
+          (deleteConfirm?.table === 'gallery_media' ||
+            deleteConfirm?.table === 'gallery_albums') &&
+          deleteActiveRefs.length > 0
+            ? 'Force Delete Anyway'
+            : 'Delete Permanently'
+        }
+      >
+        {(deleteConfirm?.table === 'gallery_media' ||
+          deleteConfirm?.table === 'gallery_albums') && (
+          <div className="space-y-3">
+            {checkingDeleteRefs ? (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700">
+                Checking live frontend references across all website tables…
+              </div>
+            ) : deleteActiveRefs.length > 0 ? (
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle
+                      className="w-4 h-4 text-amber-800 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <div className="text-xs text-amber-950">
+                      <p className="font-bold">
+                        Protected Asset — In Use in {formatNumber(deleteActiveRefs.length)} Live Frontend{' '}
+                        {deleteActiveRefs.length === 1 ? 'Location' : 'Locations'}
+                      </p>
+                      <p className="mt-0.5 leading-relaxed">
+                        Deleting this asset will break live website imagery in the locations below. Replace the image in each editor first.
+                      </p>
+                    </div>
+                  </div>
+                  <ul role="list" className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                    {deleteActiveRefs.map((ref, idx) => (
+                      <li
+                        key={`${ref.entity_type}-${ref.entity_id}-${ref.field_name}-${idx}`}
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white border border-amber-200 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">
+                            {ref.entity_label}{' '}
+                            <span className="font-normal text-slate-600">
+                              ({ref.page_or_location})
+                            </span>
+                          </p>
+                          <p className="font-mono text-slate-600 truncate" translate="no">
+                            {ref.entity_type}.{ref.field_name}
+                          </p>
+                        </div>
+                        <Link
+                          to={ref.admin_route || '/admin'}
+                          onClick={() => setDeleteConfirm(null)}
+                          className="inline-flex items-center min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] hover:underline shrink-0"
+                        >
+                          Replace
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                {isSuperAdmin ? (
+                  <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-red-900">
+                      <ShieldAlert className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>Super Admin Emergency Override</span>
+                    </div>
+                    <label className="flex items-start gap-2.5 min-h-[44px] text-xs font-medium text-red-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={forceDeleteAck}
+                        onChange={(e) => setForceDeleteAck(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-red-700 shrink-0"
+                      />
+                      <span>
+                        I understand deleting this will break {formatNumber(deleteActiveRefs.length)}{' '}
+                        live frontend {deleteActiveRefs.length === 1 ? 'reference' : 'references'}
+                      </span>
+                    </label>
+                    <div>
+                      <label
+                        htmlFor={`${fid}-force-single`}
+                        className="block text-[11px] font-semibold text-red-900 mb-1"
+                      >
+                        Type <code className="font-mono">FORCE DELETE</code> to confirm override:
+                      </label>
+                      <input
+                        id={`${fid}-force-single`}
+                        type="text"
+                        spellCheck={false}
+                        autoComplete="off"
+                        value={forceDeletePhrase}
+                        onChange={(e) => setForceDeletePhrase(e.target.value)}
+                        placeholder="FORCE DELETE"
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-mono bg-white border border-red-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl p-3">
+                    Deletion is blocked until all active frontend references are replaced. Contact a Super Administrator if an emergency override is required.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900">
+                Verified: 0 active frontend references found. Safe to remove permanently.
+              </div>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={Boolean(bulkDeleteConfirm)}
-        onClose={() => setBulkDeleteConfirm(null)}
+        onClose={() => {
+          setBulkDeleteConfirm(null);
+          setDeleteActiveRefs([]);
+        }}
         onConfirm={handleConfirmBulkDelete}
         busy={busy}
+        confirmDisabled={
+          bulkDeleteConfirm?.table === 'gallery_media' ||
+          bulkDeleteConfirm?.table === 'gallery_albums'
+            ? isMediaDeleteBlocked
+            : false
+        }
         title="Confirm Bulk Deletion"
         message={`Permanently delete ${bulkDeleteConfirm?.ids.length ?? 0} selected ${bulkDeleteConfirm?.entityLabel ?? 'record'}(s)? This action cannot be undone.`}
-        confirmLabel="Delete Selected"
-      />
+        confirmLabel={
+          (bulkDeleteConfirm?.table === 'gallery_media' ||
+            bulkDeleteConfirm?.table === 'gallery_albums') &&
+          deleteActiveRefs.length > 0
+            ? 'Force Delete Selected'
+            : 'Delete Selected'
+        }
+      >
+        {(bulkDeleteConfirm?.table === 'gallery_media' ||
+          bulkDeleteConfirm?.table === 'gallery_albums') && (
+          <div className="space-y-3">
+            {checkingDeleteRefs ? (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700">
+                Checking live frontend references for selected items…
+              </div>
+            ) : deleteActiveRefs.length > 0 ? (
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle
+                      className="w-4 h-4 text-amber-800 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <div className="text-xs text-amber-950">
+                      <p className="font-bold">
+                        Protected Selection — {formatNumber(deleteActiveRefs.length)} Active Frontend{' '}
+                        {deleteActiveRefs.length === 1 ? 'Reference' : 'References'} Found
+                      </p>
+                      <p className="mt-0.5 leading-relaxed">
+                        One or more selected assets are currently displayed on live pages. Update those pages first before bulk deleting.
+                      </p>
+                    </div>
+                  </div>
+                  <ul role="list" className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                    {deleteActiveRefs.map((ref, idx) => (
+                      <li
+                        key={`${ref.entity_type}-${ref.entity_id}-${ref.field_name}-${idx}`}
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white border border-amber-200 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">
+                            {ref.entity_label}{' '}
+                            <span className="font-normal text-slate-600">
+                              ({ref.page_or_location})
+                            </span>
+                          </p>
+                          <p className="font-mono text-slate-600 truncate" translate="no">
+                            {ref.entity_type}.{ref.field_name}
+                          </p>
+                        </div>
+                        <Link
+                          to={ref.admin_route || '/admin'}
+                          onClick={() => setBulkDeleteConfirm(null)}
+                          className="inline-flex items-center min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] hover:underline shrink-0"
+                        >
+                          Replace
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                {isSuperAdmin ? (
+                  <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-red-900">
+                      <ShieldAlert className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>Super Admin Emergency Override</span>
+                    </div>
+                    <label className="flex items-start gap-2.5 min-h-[44px] text-xs font-medium text-red-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={forceDeleteAck}
+                        onChange={(e) => setForceDeleteAck(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-red-700 shrink-0"
+                      />
+                      <span>
+                        I understand deleting this will break {formatNumber(deleteActiveRefs.length)}{' '}
+                        live frontend {deleteActiveRefs.length === 1 ? 'reference' : 'references'}
+                      </span>
+                    </label>
+                    <div>
+                      <label
+                        htmlFor={`${fid}-force-bulk`}
+                        className="block text-[11px] font-semibold text-red-900 mb-1"
+                      >
+                        Type <code className="font-mono">FORCE DELETE</code> to confirm bulk override:
+                      </label>
+                      <input
+                        id={`${fid}-force-bulk`}
+                        type="text"
+                        spellCheck={false}
+                        autoComplete="off"
+                        value={forceDeletePhrase}
+                        onChange={(e) => setForceDeletePhrase(e.target.value)}
+                        placeholder="FORCE DELETE"
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-mono bg-white border border-red-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl p-3">
+                    Bulk deletion is blocked until active frontend references are replaced. Contact a Super Administrator for emergency override.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900">
+                Verified: 0 active frontend references found across the selected items. Safe to delete.
+              </div>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

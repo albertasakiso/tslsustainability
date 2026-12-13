@@ -592,7 +592,7 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
     );
   };
 
-  // 1. Top Announcement Bar
+  // 1. Fixed Bottom Announcement Bar (zero-CLS non-layout-shifting overlay)
   if (placement === 'announcement_bar') {
     return (
       <>
@@ -600,7 +600,7 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
           role="region"
           aria-label="Featured announcement"
           data-theme="dark"
-          className={`no-print ${theme.bar}`}
+          className={`no-print fixed inset-x-0 bottom-0 z-30 border-t border-white/15 shadow-[var(--shadow-lg)] ${theme.bar}`}
         >
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs sm:px-6 sm:text-sm lg:px-8">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5">

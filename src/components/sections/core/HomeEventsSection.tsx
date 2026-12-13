@@ -264,30 +264,30 @@ export function HomeEventsSection({
                     </div>
                   </div>
 
-                  <dl className="mt-4 space-y-1.5 text-xs text-slate-600">
-                    <div className="flex items-start gap-2">
-                      <dt className="visually-hidden">Dates</dt>
+                  <ul role="list" className="mt-4 space-y-1.5 text-xs text-slate-600">
+                    <li className="flex items-start gap-2">
                       <Calendar
                         className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0C6460]"
                         strokeWidth={1.75}
                         aria-hidden="true"
                       />
-                      <dd className="min-w-0 tabular-nums">
+                      <span className="visually-hidden">Dates: </span>
+                      <span className="min-w-0 tabular-nums">
                         {formatDateRange(ev.start_date, ev.end_date)}
-                      </dd>
-                    </div>
+                      </span>
+                    </li>
                     {ev.location_name ? (
-                      <div className="flex items-start gap-2">
-                        <dt className="visually-hidden">Venue</dt>
+                      <li className="flex items-start gap-2">
                         <MapPin
                           className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0C6460]"
                           strokeWidth={1.75}
                           aria-hidden="true"
                         />
-                        <dd className="min-w-0">{ev.location_name}</dd>
-                      </div>
+                        <span className="visually-hidden">Venue: </span>
+                        <span className="min-w-0">{ev.location_name}</span>
+                      </li>
                     ) : null}
-                  </dl>
+                  </ul>
                 </Card>
               );
             })}

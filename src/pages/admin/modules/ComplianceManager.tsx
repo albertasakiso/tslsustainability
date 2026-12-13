@@ -9,10 +9,13 @@ import {
   Download,
   ExternalLink,
   Mail,
+  MailX,
+  MessageSquareOff,
   RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { AccessibilityFeedbackStatus, TableRow } from '../../../lib/database.types';
@@ -38,8 +41,22 @@ import {
 
 type FeedbackRow = TableRow<'accessibility_feedback'>;
 type ConsentRow = TableRow<'cookie_consents'>;
+type OptOutLogRow = TableRow<'opt_out_logs'>;
 type StaffRow = Pick<TableRow<'user_profiles'>, 'id' | 'full_name' | 'email' | 'role'>;
-type ComplianceTab = 'accessibility' | 'consents';
+type ComplianceTab = 'accessibility' | 'consents' | 'opt-outs';
+
+const OPT_OUT_SOURCE_LABELS: Record<OptOutLogRow['source'], string> = {
+  one_click_header: 'RFC 8058 One-Click',
+  signed_link: 'Signed Link',
+  self_service_form: 'Self-Service Form',
+  admin: 'Admin Action',
+};
+
+const OPT_OUT_CHANNEL_META: Record<OptOutLogRow['channel'], { label: string; tone: AdminTone }> = {
+  email: { label: 'Email', tone: 'teal' },
+  sms: { label: 'SMS', tone: 'sky' },
+  both: { label: 'Email & SMS', tone: 'amber' },
+};
 
 const FEEDBACK_STATUS_META: Record<
   AccessibilityFeedbackStatus,
@@ -77,16 +94,19 @@ export function ComplianceManager() {
   const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
-  const activeTab: ComplianceTab = rawTab === 'consents' ? 'consents' : 'accessibility';
+  const activeTab: ComplianceTab =
+    rawTab === 'consents' ? 'consents' : rawTab === 'opt-outs' ? 'opt-outs' : 'accessibility';
 
   const canManageAccessibility = isSuperAdmin || hasPermission('accessibility.manage');
   const canDeleteFeedback = isSuperAdmin || actor.role === 'admin';
+  const canViewOptOuts = isSuperAdmin || actor.role === 'admin';
   const fid = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [feedbackRows, setFeedbackRows] = useState<FeedbackRow[]>([]);
   const [consentRows, setConsentRows] = useState<ConsentRow[]>([]);
+  const [optOutRows, setOptOutRows] = useState<OptOutLogRow[]>([]);
   const [staff, setStaff] = useState<StaffRow[]>([]);
 
   // Accessibility triage modal
@@ -107,7 +127,7 @@ export function ComplianceManager() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [fbRes, ccRes, staffRes] = await Promise.all([
+      const [fbRes, ccRes, optRes, staffRes] = await Promise.all([
         supabase
           .from('accessibility_feedback')
           .select('*')
@@ -117,6 +137,13 @@ export function ComplianceManager() {
           .select('*')
           .order('created_at', { ascending: false })
           .limit(2000),
+        canViewOptOuts
+          ? supabase
+              .from('opt_out_logs')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(2000)
+          : Promise.resolve({ data: [] as OptOutLogRow[], error: null }),
         supabase
           .from('user_profiles')
           .select('id, full_name, email, role')
@@ -131,13 +158,16 @@ export function ComplianceManager() {
       if (ccRes.error) notify('error', `Cookie consent ledger: ${ccRes.error.message}`);
       else setConsentRows(ccRes.data ?? []);
 
+      if (optRes.error) notify('error', `Opt-out ledger: ${optRes.error.message}`);
+      else setOptOutRows(optRes.data ?? []);
+
       if (!staffRes.error) setStaff(staffRes.data ?? []);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to load compliance records.');
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [canViewOptOuts, notify]);
 
   useEffect(() => {
     void loadData();
@@ -152,15 +182,21 @@ export function ComplianceManager() {
   const tabItems: { key: ComplianceTab; label: string; count: number; icon: typeof Accessibility }[] = [
     {
       key: 'accessibility',
-      label: 'Accessibility Feedback Inbox',
+      label: 'Accessibility Feedback',
       count: feedbackRows.length,
       icon: Accessibility,
     },
     {
       key: 'consents',
-      label: 'Act 843 Cookie Consent Ledger',
+      label: 'Act 843 Cookie Consents',
       count: consentRows.length,
       icon: Cookie,
+    },
+    {
+      key: 'opt-outs',
+      label: 'Email & SMS Opt-Outs',
+      count: optOutRows.length,
+      icon: MailX,
     },
   ];
 
@@ -380,6 +416,39 @@ export function ComplianceManager() {
     notify('success', `Exported ${formatNumber(consentRows.length)} consent records.`);
   };
 
+  const handleExportOptOutCsv = async () => {
+    const headers = [
+      'Opt-Out Record ID',
+      'Action',
+      'Channel',
+      'Source',
+      'Identifier Hash (SHA-256)',
+      'Contact ID',
+      'Recorded At (ISO)',
+    ];
+    const matrix = optOutRows.map((r) => [
+      r.id,
+      r.action === 'opt_out' ? 'Opt Out' : 'Opt In',
+      OPT_OUT_CHANNEL_META[r.channel]?.label ?? r.channel,
+      OPT_OUT_SOURCE_LABELS[r.source] ?? r.source,
+      r.identifier_hash,
+      r.contact_id ?? '',
+      r.created_at,
+    ]);
+    exportToCsv(
+      `tsl-email-sms-opt-outs-${new Date().toISOString().slice(0, 10)}.csv`,
+      headers,
+      matrix
+    );
+    await logAudit(actor, {
+      action: 'opt_out_logs.export_csv',
+      entityType: 'opt_out_logs',
+      summary: `Exported ${optOutRows.length} Email & SMS opt-out compliance record(s) to CSV`,
+      metadata: { record_count: optOutRows.length },
+    });
+    notify('success', `Exported ${formatNumber(optOutRows.length)} opt-out records.`);
+  };
+
   // Computed KPI aggregates — strictly from real Supabase rows
   const feedbackStats = useMemo(() => {
     let newCount = 0;
@@ -415,6 +484,94 @@ export function ComplianceManager() {
       policyVersions: Array.from(versions).sort().reverse(),
     };
   }, [consentRows]);
+
+  const optOutStats = useMemo(() => {
+    let emailOptOuts = 0;
+    let smsOptOuts = 0;
+    let optIns = 0;
+    let oneClickCount = 0;
+    for (const r of optOutRows) {
+      if (r.action === 'opt_out') {
+        if (r.channel === 'email' || r.channel === 'both') emailOptOuts += 1;
+        if (r.channel === 'sms' || r.channel === 'both') smsOptOuts += 1;
+      } else {
+        optIns += 1;
+      }
+      if (r.source === 'one_click_header' || r.source === 'signed_link') oneClickCount += 1;
+    }
+    return {
+      total: optOutRows.length,
+      emailOptOuts,
+      smsOptOuts,
+      optIns,
+      oneClickCount,
+    };
+  }, [optOutRows]);
+
+  const optOutColumns: TableColumn<OptOutLogRow>[] = [
+    {
+      key: 'identifier_hash',
+      label: 'Identifier Hash (SHA-256)',
+      sortable: true,
+      isRowHeader: true,
+      exportValue: (r) => r.identifier_hash,
+      render: (r) => (
+        <span
+          className="font-mono text-xs font-semibold text-slate-900 block max-w-[185px] truncate"
+          title={r.identifier_hash}
+          translate="no"
+        >
+          {r.identifier_hash.slice(0, 16)}…
+        </span>
+      ),
+    },
+    {
+      key: 'action',
+      label: 'Preference Action',
+      sortable: true,
+      exportValue: (r) => (r.action === 'opt_out' ? 'Opt Out' : 'Opt In'),
+      render: (r) => (
+        <AdminStatusPill
+          label={r.action === 'opt_out' ? 'Opted Out' : 'Opted In'}
+          tone={r.action === 'opt_out' ? 'rose' : 'emerald'}
+          dot
+        />
+      ),
+    },
+    {
+      key: 'channel',
+      label: 'Channel',
+      sortable: true,
+      exportValue: (r) => OPT_OUT_CHANNEL_META[r.channel]?.label ?? r.channel,
+      render: (r) => {
+        const meta = OPT_OUT_CHANNEL_META[r.channel] ?? { label: r.channel, tone: 'slate' as AdminTone };
+        return <AdminStatusPill label={meta.label} tone={meta.tone} />;
+      },
+    },
+    {
+      key: 'source',
+      label: 'Source',
+      sortable: true,
+      exportValue: (r) => OPT_OUT_SOURCE_LABELS[r.source] ?? r.source,
+      render: (r) => (
+        <span className="text-xs font-medium text-slate-700 whitespace-nowrap">
+          {OPT_OUT_SOURCE_LABELS[r.source] ?? r.source}
+        </span>
+      ),
+    },
+    {
+      key: 'created_at',
+      label: 'Recorded',
+      sortable: true,
+      numeric: true,
+      exportValue: (r) => formatDate(r.created_at, true),
+      render: (r) => (
+        <span className="text-xs text-slate-600 whitespace-nowrap">
+          {formatDate(r.created_at, true)}
+        </span>
+      ),
+    },
+  ];
 
   const staffNameMap = useMemo(() => new Map(staff.map((s) => [s.id, s.full_name])), [staff]);
 
@@ -913,6 +1070,129 @@ export function ComplianceManager() {
               emptyDescription="Visitor consent choices submitted from the public cookie preference dialog will appear here."
             />
           </AdminSectionCard>
+        </div>
+      )}
+
+      {/* TAB 3: EMAIL & SMS OPT-OUT LEDGER */}
+      {activeTab === 'opt-outs' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-opt-outs`} className="space-y-5">
+          {!canViewOptOuts ? (
+            <AdminSectionCard
+              title="Administrator Access Required"
+              description="The Email & SMS Opt-Out Ledger is restricted to Administrators and Super Administrators."
+              icon={<MailX className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              <p className="text-sm text-slate-700">
+                Contact a Super Administrator if you need to audit communication preference and RFC 8058 opt-out logs.
+              </p>
+            </AdminSectionCard>
+          ) : (
+            <>
+              <AdminKpiGrid columns={4} ariaLabel="Email and SMS opt-out metrics">
+                <AdminKpiCard
+                  label="Total Opt-Out Events"
+                  value={formatNumber(optOutStats.total)}
+                  hint={`${formatNumber(optOutStats.oneClickCount)} via one-click / signed link`}
+                  icon={<MailX className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  tone="teal"
+                  loading={loading}
+                />
+                <AdminKpiCard
+                  label="Email Opt-Outs"
+                  value={formatNumber(optOutStats.emailOptOuts)}
+                  hint="RFC 8058 & self-service"
+                  icon={<Mail className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  tone="amber"
+                  loading={loading}
+                />
+                <AdminKpiCard
+                  label="SMS Opt-Outs"
+                  value={formatNumber(optOutStats.smsOptOuts)}
+                  hint="Unsubscribed from SMS"
+                  icon={<MessageSquareOff className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  tone="sky"
+                  loading={loading}
+                />
+                <AdminKpiCard
+                  label="Opt-In Restorations"
+                  value={formatNumber(optOutStats.optIns)}
+                  hint="Explicit re-subscriptions"
+                  icon={<UserCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  tone="emerald"
+                  loading={loading}
+                />
+              </AdminKpiGrid>
+
+              <AdminSectionCard
+                title="Email & SMS Opt-Out Compliance Ledger"
+                description="Pseudonymous, append-only audit record of RFC 8058 one-click email unsubscribes, signed preference links, self-service SMS/email opt-outs, and admin preference changes."
+                icon={<MailX className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                actions={
+                  <button
+                    type="button"
+                    disabled={optOutRows.length === 0}
+                    onClick={() => void handleExportOptOutCsv()}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Export Opt-Out CSV
+                  </button>
+                }
+              >
+                <AdminDataTable
+                  caption="Email and SMS Opt-Out Compliance Ledger"
+                  data={optOutRows}
+                  columns={optOutColumns}
+                  getRowId={(r) => r.id}
+                  loading={loading}
+                  enableSelection={false}
+                  searchPlaceholder="Search SHA-256 identifier hash, channel, source…"
+                  searchAccessor={(r) =>
+                    `${r.identifier_hash} ${r.channel} ${r.action} ${r.source} ${OPT_OUT_SOURCE_LABELS[r.source] ?? ''}`
+                  }
+                  filters={[
+                    {
+                      key: 'channel',
+                      label: 'Channel',
+                      options: [
+                        { value: 'email', label: 'Email' },
+                        { value: 'sms', label: 'SMS' },
+                        { value: 'both', label: 'Email & SMS' },
+                      ],
+                      predicate: (r, v) => r.channel === v,
+                    },
+                    {
+                      key: 'action',
+                      label: 'Action',
+                      options: [
+                        { value: 'opt_out', label: 'Opted Out' },
+                        { value: 'opt_in', label: 'Opted In' },
+                      ],
+                      predicate: (r, v) => r.action === v,
+                    },
+                    {
+                      key: 'source',
+                      label: 'Source',
+                      options: [
+                        { value: 'one_click_header', label: 'RFC 8058 One-Click' },
+                        { value: 'signed_link', label: 'Signed Link' },
+                        { value: 'self_service_form', label: 'Self-Service Form' },
+                        { value: 'admin', label: 'Admin Action' },
+                      ],
+                      predicate: (r, v) => r.source === v,
+                    },
+                  ]}
+                  dateAccessor={(r) => r.created_at}
+                  dateFilterLabel="Recorded"
+                  defaultSortKey="created_at"
+                  defaultSortDir="desc"
+                  csvFilename="tsl-email-sms-opt-outs.csv"
+                  emptyTitle="No opt-out or preference events recorded yet"
+                  emptyDescription="One-click unsubscribe requests and self-service preference updates from /unsubscribe will appear here automatically."
+                />
+              </AdminSectionCard>
+            </>
+          )}
         </div>
       )}
 

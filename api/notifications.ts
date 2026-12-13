@@ -13,6 +13,7 @@ import {
   resolveCaptchaRuntime,
 } from './_lib/antiAbuse';
 import { buildIcsCalendar } from './_lib/ics';
+import { createUnsubscribeToken } from './_lib/unsubscribeToken';
 import {
   applyCors,
   asStringRecord,
@@ -101,6 +102,11 @@ const saveAntiAbuseSettingsSchema = z.object({
   internal_alert_recipients: z.array(z.string().trim().email()).max(50).optional(),
 });
 
+const sendFeaturePhonePassSmsSchema = z.object({
+  action: z.literal('send_feature_phone_pass_sms'),
+  attendee_id: z.string().uuid(),
+});
+
 const notificationRequestSchema = z.discriminatedUnion('action', [
   sendConfirmationSchema,
   sendCalendarInviteSchema,
@@ -109,6 +115,7 @@ const notificationRequestSchema = z.discriminatedUnion('action', [
   saveProviderSchema,
   getAntiAbuseStatusSchema,
   saveAntiAbuseSettingsSchema,
+  sendFeaturePhonePassSmsSchema,
 ]);
 
 const ANTI_ABUSE_ADMIN_ROLES = ['super_admin', 'admin'] as const;
@@ -213,6 +220,7 @@ function buildMimeMessage(options: {
   html?: string;
   messageId: string;
   calendar?: CalendarAttachment;
+  listUnsubscribeUrl?: string;
 }): string {
   const safeFromName = sanitizeHeaderValue(options.fromName).replace(/"/g, '');
   const toHeader = options.toName
@@ -226,6 +234,12 @@ function buildMimeMessage(options: {
     `Subject: ${encodeSubjectHeader(options.subject)}`,
     `Message-ID: ${options.messageId}`,
     `Date: ${new Date().toUTCString()}`,
+    ...(options.listUnsubscribeUrl
+      ? [
+          `List-Unsubscribe: <${sanitizeHeaderValue(options.listUnsubscribeUrl)}>`,
+          'List-Unsubscribe-Post: List-Unsubscribe=One-Click',
+        ]
+      : []),
     'MIME-Version: 1.0',
   ];
 
@@ -314,6 +328,7 @@ async function executeSmtpOnce(options: {
   text?: string;
   html?: string;
   calendar?: CalendarAttachment;
+  listUnsubscribeUrl?: string;
   verifyOnly?: boolean;
   connectHost?: string;
 }): Promise<{ ok: boolean; message: string; messageId?: string; retryable?: boolean }> {
@@ -504,6 +519,7 @@ async function executeSmtpOnce(options: {
           html: options.html,
           messageId: msgId,
           calendar: options.calendar,
+          listUnsubscribeUrl: options.listUnsubscribeUrl,
         });
 
         // Dot-stuff lines beginning with '.' per RFC 5321 §4.5.2
@@ -572,6 +588,7 @@ async function dispatchEmail(
     html: string;
     text: string;
     calendar?: CalendarAttachment;
+    listUnsubscribeUrl?: string;
   }
 ): Promise<DispatchOutcome> {
   const pub = asStringRecord(provider.public_config);
@@ -611,6 +628,14 @@ async function dispatchEmail(
           subject: params.subject,
           htmlContent: params.html,
           textContent: params.text,
+          ...(params.listUnsubscribeUrl
+            ? {
+                headers: {
+                  'List-Unsubscribe': `<${params.listUnsubscribeUrl}>`,
+                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+                },
+              }
+            : {}),
           ...(params.calendar
             ? {
                 attachment: [
@@ -665,6 +690,7 @@ async function dispatchEmail(
         text: params.text,
         html: params.html,
         calendar: params.calendar,
+        listUnsubscribeUrl: params.listUnsubscribeUrl,
       });
 
       return {
@@ -713,6 +739,14 @@ async function dispatchEmail(
         subject: params.subject,
         html: params.html,
         text: params.text,
+        ...(params.listUnsubscribeUrl
+          ? {
+              headers: {
+                'List-Unsubscribe': `<${params.listUnsubscribeUrl}>`,
+                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+              },
+            }
+          : {}),
         ...(params.calendar
           ? {
               attachments: [
@@ -783,6 +817,7 @@ async function dispatchEmail(
       text: params.text,
       html: params.html,
       calendar: params.calendar,
+      listUnsubscribeUrl: params.listUnsubscribeUrl,
     });
 
     return {
@@ -1708,6 +1743,7 @@ async function handleSendCampaign(
     })
     .eq('id', campaign.id);
 
+  const siteUrl = getSiteUrl();
   let deliveredCount = 0;
   let failedCount = 0;
 
@@ -1717,8 +1753,17 @@ async function handleSendCampaign(
       organization: contact.organization || '',
       event_title: eventTitle,
     };
-    const renderedText = renderTemplate(campaign.body_template, vars);
-    const renderedHtml = `<div style="font-family:Inter,Arial,sans-serif;line-height:1.6;color:#0f172a">${escapeHtml(renderedText).replace(/\n/g, '<br/>')}</div>`;
+    const unsubToken = createUnsubscribeToken({
+      email: contact.email,
+      phone: contact.phone,
+      contactId: contact.id,
+    });
+    const oneClickApiUrl = `${siteUrl}/api/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+    const unsubscribePageUrl = `${siteUrl}/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+
+    const baseText = renderTemplate(campaign.body_template, vars);
+    const renderedText = `${baseText}\n\n---\nManage your TSL Sustainability email or SMS preferences or opt out in one click:\n${unsubscribePageUrl}`;
+    const renderedHtml = `<div style="font-family:Inter,Arial,sans-serif;line-height:1.6;color:#0f172a">${escapeHtml(baseText).replace(/\n/g, '<br/>')}<hr style="border:0;border-top:1px solid #e2e8f0;margin:24px 0 14px" /><p style="font-size:12px;color:#475569;margin:0">You are receiving this briefing from TSL Sustainability &amp; TSL Academy. <a href="${escapeHtml(unsubscribePageUrl)}" style="color:#0C6460;text-decoration:underline">Unsubscribe or manage preferences in one click</a>.</p></div>`;
 
     let outcome: DispatchOutcome;
     if (!emailProvider) {
@@ -1750,6 +1795,7 @@ async function handleSendCampaign(
           subject: campaign.subject || campaign.title,
           html: renderedHtml,
           text: renderedText,
+          listUnsubscribeUrl: oneClickApiUrl,
         });
       }
     }
@@ -1775,7 +1821,11 @@ async function handleSendCampaign(
       organization: contact.organization || '',
       event_title: eventTitle,
     };
-    const renderedText = renderTemplate(campaign.body_template, vars);
+    const baseSms = renderTemplate(campaign.body_template, vars).trim();
+    const smsOptOutNote = 'Opt out: tslsustainability.com/unsubscribe or reply STOP';
+    const renderedText = baseSms.toLowerCase().includes('unsubscribe')
+      ? baseSms
+      : `${baseSms} ${smsOptOutNote}`;
 
     const outcome: DispatchOutcome = smsProvider
       ? await dispatchSms(smsProvider, {
@@ -2059,6 +2109,102 @@ async function handleSaveAntiAbuseSettings(
   });
 }
 
+async function handleSendFeaturePhonePassSms(
+  req: VercelRequest,
+  payload: z.infer<typeof sendFeaturePhonePassSmsSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAdminRequest(req, MARKETING_ROLES);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: attendee, error } = await supabase
+    .from('registration_attendees')
+    .select(
+      'id, full_name, phone, ticket_qr_code, checkin_pin, event_id, registration_id, event_registrations(registration_code, primary_contact_phone, sms_opt_in), events(title, start_date, location_name, delivery_mode)'
+    )
+    .eq('id', payload.attendee_id)
+    .maybeSingle();
+
+  if (error || !attendee) {
+    sendJson(res, 404, { ok: false, error: 'Attendee pass record not found.' });
+    return;
+  }
+
+  const regInfo = Array.isArray(attendee.event_registrations)
+    ? attendee.event_registrations[0]
+    : attendee.event_registrations;
+  const evInfo = Array.isArray(attendee.events) ? attendee.events[0] : attendee.events;
+
+  const recipientPhone = (attendee.phone || regInfo?.primary_contact_phone || '').trim();
+  if (!recipientPhone) {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'This delegate does not have a telephone number on record.',
+    });
+    return;
+  }
+
+  const dateText = evInfo?.start_date
+    ? new Date(evInfo.start_date).toLocaleDateString('en-GB', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'Africa/Accra',
+      })
+    : 'Scheduled Date';
+  const venue = evInfo?.location_name || (evInfo?.delivery_mode === 'virtual' ? 'Online' : 'Accra');
+  const regCode = regInfo?.registration_code || attendee.ticket_qr_code;
+  const passText = `TSL Pass: ${evInfo?.title || 'TSL Academy Event'} | ${dateText} | ${venue} | Code: ${regCode} | Check-In PIN: ${attendee.checkin_pin}. Present this 6-digit PIN at registration desk.`;
+
+  const smsProvider = await getDefaultProvider('sms');
+  if (!smsProvider) {
+    sendJson(res, 200, {
+      ok: false,
+      not_configured: true,
+      attendee_id: attendee.id,
+      checkin_pin: attendee.checkin_pin,
+      phone: recipientPhone,
+      pass_text: passText,
+      error: 'No active SMS provider configured in System Configuration.',
+    });
+    return;
+  }
+
+  const outcome = await dispatchSms(smsProvider, {
+    to: recipientPhone,
+    message: passText,
+  });
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'attendee.send_feature_phone_pass_sms',
+    entityType: 'registration_attendees',
+    entityId: attendee.id,
+    summary: `Feature-phone SMS pass for ${attendee.full_name} (PIN ${attendee.checkin_pin}): ${outcome.status}`,
+    metadata: {
+      provider_key: outcome.providerKey,
+      status: outcome.status,
+      not_configured: Boolean(outcome.notConfigured),
+    },
+  });
+
+  sendJson(res, outcome.ok || outcome.notConfigured ? 200 : 502, {
+    ok: outcome.ok,
+    not_configured: Boolean(outcome.notConfigured),
+    attendee_id: attendee.id,
+    checkin_pin: attendee.checkin_pin,
+    phone: recipientPhone,
+    pass_text: passText,
+    delivery: outcome,
+    ...(outcome.error ? { error: outcome.error } : {}),
+  });
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -2098,6 +2244,9 @@ export default async function handler(
         return;
       case 'save_anti_abuse_settings':
         await handleSaveAntiAbuseSettings(req, parsed.data, res);
+        return;
+      case 'send_feature_phone_pass_sms':
+        await handleSendFeaturePhonePassSms(req, parsed.data, res);
         return;
     }
   } catch (err) {

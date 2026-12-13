@@ -139,7 +139,7 @@ export default async function handler(
     }
   }
 
-  lines.push(`Host: ${hostname}`);
+  lines.push(`# Canonical Host: ${hostname}`);
   lines.push(`Sitemap: ${siteUrl}/sitemap.xml`);
   lines.push('');
 
