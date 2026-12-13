@@ -127,6 +127,12 @@ export function VenueCheckInPage() {
       const res = await fetch(`/api/venue-checkin${qs}`, {
         headers: { Accept: 'application/json' },
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Venue check-in API returned an unexpected response. Confirm serverless functions are deployed and active.'
+        );
+      }
       const json = (await res.json()) as {
         ok?: boolean;
         events?: LiveVenueEvent[];
@@ -214,6 +220,13 @@ export function VenueCheckInPage() {
           company_website_url: honeypot,
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setFormError(
+          'Venue check-in API is unreachable on this deployment. Please alert the front desk.'
+        );
+        return;
+      }
       const json = (await res.json()) as {
         ok?: boolean;
         error?: string;
@@ -284,6 +297,13 @@ export function VenueCheckInPage() {
           company_website_url: honeypot,
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setFormError(
+          'Venue check-in API is unreachable on this deployment. Please alert the front desk.'
+        );
+        return;
+      }
       const json = (await res.json()) as {
         ok?: boolean;
         error?: string;

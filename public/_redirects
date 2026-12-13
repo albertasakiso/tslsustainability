@@ -1,13 +1,3 @@
-# Public AI / Agent Discovery, Sitemap & Serverless API Rewrites (Netlify Functions Adapter)
-/robots.txt              /.netlify/functions/api/robots.txt              200!
-/llms.txt                /.netlify/functions/api/llms.txt                200!
-/llms-full.txt           /.netlify/functions/api/llms-full.txt           200!
-/sitemap.xml             /.netlify/functions/api/sitemap.xml             200!
-/calendar.ics            /.netlify/functions/api/calendar.ics            200!
-/.well-known/mcp.json    /.netlify/functions/api/.well-known/mcp.json    200!
-/.well-known/agent.json  /.netlify/functions/api/.well-known/agent.json  200!
-/.well-known/ucp.json    /.netlify/functions/api/.well-known/ucp.json    200!
-/api/*                   /.netlify/functions/api/api/:splat              200!
-
-# SPA Client Route Fallback
-/*                       /index.html                                     200
+# API & AI discovery routes are handled natively by Netlify Functions v2 (netlify/functions/api.ts config.path).
+# SPA Client Route Fallback (must remain last and non-forced)
+/*    /index.html    200

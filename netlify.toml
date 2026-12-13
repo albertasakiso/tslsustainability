@@ -11,62 +11,12 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
-# Public AI / Agent Discovery, Opt-Out & Sitemap Endpoints -> Netlify Functions Adapter (preserves all query params)
-[[redirects]]
-  from = "/robots.txt"
-  to = "/.netlify/functions/api/robots.txt"
-  status = 200
-  force = true
+# Note: API endpoints (/api/*) and discovery endpoints (/robots.txt, /llms.txt,
+# /llms-full.txt, /sitemap.xml, /calendar.ics, /.well-known/*) are routed natively
+# by Netlify Functions v2 `export const config = { path: [...] }` in netlify/functions/api.ts.
+# Never add force=true redirects pointing to /.netlify/functions/api when config.path is set.
 
-[[redirects]]
-  from = "/llms.txt"
-  to = "/.netlify/functions/api/llms.txt"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/llms-full.txt"
-  to = "/.netlify/functions/api/llms-full.txt"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/sitemap.xml"
-  to = "/.netlify/functions/api/sitemap.xml"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/calendar.ics"
-  to = "/.netlify/functions/api/calendar.ics"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/.well-known/mcp.json"
-  to = "/.netlify/functions/api/.well-known/mcp.json"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/.well-known/agent.json"
-  to = "/.netlify/functions/api/.well-known/agent.json"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/.well-known/ucp.json"
-  to = "/.netlify/functions/api/.well-known/ucp.json"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/api/*"
-  to = "/.netlify/functions/api/api/:splat"
-  status = 200
-  force = true
-
-# SPA fallback for all client-side routes
+# SPA fallback for all client-side routes (must remain last and non-forced)
 [[redirects]]
   from = "/*"
   to = "/index.html"
