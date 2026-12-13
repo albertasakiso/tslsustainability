@@ -3,8 +3,10 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   Award,
+  Download,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   Printer,
   QrCode,
   Search,
@@ -20,9 +22,14 @@ import {
 } from '../../components/ui';
 import {
   CertificateRenderer,
-  triggerCertificatePrint,
+  type CertificateData,
   type CertificateTemplateConfig,
 } from '../../components/shared/CertificateRenderer';
+import {
+  downloadCertificateImage300Dpi,
+  downloadCertificatePdf,
+  printCertificateExact,
+} from '../../lib/certificateExport';
 import { CertificateQrScannerDialog } from '../../components/sections/engage/CertificateQrScannerDialog';
 import {
   CertificateVerificationCard,
@@ -59,6 +66,8 @@ export function VerifyCertificatePage() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
   const [showCertPreview, setShowCertPreview] = useState(true);
+  const [certExportBusy, setCertExportBusy] = useState<'print' | 'pdf' | 'png' | null>(null);
+  const [certExportNotice, setCertExportNotice] = useState<string | null>(null);
   const certElementId = `tsl-verified-cert-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   const resolvedCertTemplate = useMemo<CertificateTemplateConfig>(() => {
@@ -201,6 +210,62 @@ export function VerifyCertificatePage() {
   }
 
   const primaryEmail = settings.primary_email || 'info@tslsustainability.com';
+
+  const verifiedCertData = useMemo<CertificateData | null>(() => {
+    if (!record) return null;
+    const origin =
+      typeof window !== 'undefined' && window.location.origin
+        ? window.location.origin
+        : 'https://tslsustainability.com';
+    return {
+      certificate_code: record.certificate_code,
+      recipient_name: record.recipient_name,
+      organization: record.organization,
+      program_title: record.program_title,
+      event_title: record.event_title,
+      completion_date: record.completion_date,
+      issue_date: record.issue_date,
+      cpd_credits:
+        record.rendered_metadata &&
+        typeof record.rendered_metadata === 'object' &&
+        typeof (record.rendered_metadata as Record<string, unknown>).cpd_credits === 'string'
+          ? String((record.rendered_metadata as Record<string, unknown>).cpd_credits)
+          : null,
+      verify_url: `${origin}/verify/${encodeURIComponent(record.certificate_code)}`,
+    };
+  }, [record]);
+
+  async function handleVerifiedCertExport(mode: 'print' | 'pdf' | 'png') {
+    if (!verifiedCertData || certExportBusy) return;
+    setCertExportBusy(mode);
+    setCertExportNotice(null);
+    try {
+      const opts = {
+        orgName: settings.org_name || 'TSL Sustainability & TSL Academy',
+        orgLogoUrl: settings.logo_url,
+        filenameBase: `TSL-Certificate-${verifiedCertData.certificate_code}`,
+      };
+      if (mode === 'print') {
+        await printCertificateExact(resolvedCertTemplate, verifiedCertData, opts);
+      } else if (mode === 'pdf') {
+        const file = await downloadCertificatePdf(resolvedCertTemplate, verifiedCertData, opts);
+        setCertExportNotice(`Downloaded high-resolution A4 PDF (${file}).`);
+      } else {
+        const res = await downloadCertificateImage300Dpi(
+          resolvedCertTemplate,
+          verifiedCertData,
+          opts
+        );
+        setCertExportNotice(
+          `Downloaded ${res.dpi} DPI HD PNG (${res.filename} · ${res.width}×${res.height}px).`
+        );
+      }
+    } catch {
+      setCertExportNotice('Unable to generate certificate export. Please try again.');
+    } finally {
+      setCertExportBusy(null);
+    }
+  }
 
   return (
     <>
@@ -426,68 +491,70 @@ export function VerifyCertificatePage() {
                           )
                         }
                       >
-                        {showCertPreview ? 'Hide Preview' : 'Preview Certificate'}
+                        {showCertPreview ? 'Hide Preview' : 'Preview'}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        data-cta="verify_print_official_certificate"
+                        loading={certExportBusy === 'print'}
+                        loadingText="Preparing…"
+                        disabled={certExportBusy !== null && certExportBusy !== 'print'}
+                        onClick={() => void handleVerifiedCertExport('print')}
+                        iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                      >
+                        Print
                       </Button>
 
                       <Button
                         type="button"
                         variant="primary"
                         size="sm"
-                        data-cta="verify_print_official_certificate"
-                        onClick={() => {
-                          if (!showCertPreview) {
-                            setShowCertPreview(true);
-                            window.setTimeout(
-                              () =>
-                                triggerCertificatePrint(
-                                  certElementId,
-                                  resolvedCertTemplate.orientation === 'portrait'
-                                    ? 'portrait'
-                                    : 'landscape'
-                                ),
-                              120
-                            );
-                          } else {
-                            triggerCertificatePrint(
-                              certElementId,
-                              resolvedCertTemplate.orientation === 'portrait'
-                                ? 'portrait'
-                                : 'landscape'
-                            );
-                          }
-                        }}
-                        iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                        data-cta="verify_download_certificate_pdf"
+                        loading={certExportBusy === 'pdf'}
+                        loadingText="Building PDF…"
+                        disabled={certExportBusy !== null && certExportBusy !== 'pdf'}
+                        onClick={() => void handleVerifiedCertExport('pdf')}
+                        iconLeft={<Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
                       >
-                        Print Official Certificate
+                        Download PDF
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        data-cta="verify_download_certificate_300dpi_png"
+                        loading={certExportBusy === 'png'}
+                        loadingText="Rendering 300 DPI…"
+                        disabled={certExportBusy !== null && certExportBusy !== 'png'}
+                        onClick={() => void handleVerifiedCertExport('png')}
+                        iconLeft={<ImageIcon className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                      >
+                        HD 300 DPI Image
                       </Button>
                     </div>
                   </div>
 
-                  {showCertPreview ? (
+                  {certExportNotice ? (
+                    <p
+                      role="status"
+                      className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-950"
+                    >
+                      {certExportNotice}
+                    </p>
+                  ) : null}
+
+                  {showCertPreview && verifiedCertData ? (
                     <div className="mt-5 overflow-x-auto rounded-2xl bg-slate-100/90 p-3 sm:p-5">
                       <CertificateRenderer
                         elementId={certElementId}
                         template={resolvedCertTemplate}
                         orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
                         orgLogoUrl={settings.logo_url}
-                        data={{
-                          certificate_code: record.certificate_code,
-                          recipient_name: record.recipient_name,
-                          organization: record.organization,
-                          program_title: record.program_title,
-                          event_title: record.event_title,
-                          completion_date: record.completion_date,
-                          issue_date: record.issue_date,
-                          cpd_credits:
-                            record.rendered_metadata &&
-                            typeof record.rendered_metadata === 'object' &&
-                            typeof (record.rendered_metadata as Record<string, unknown>)
-                              .cpd_credits === 'string'
-                              ? String(
-                                  (record.rendered_metadata as Record<string, unknown>).cpd_credits
-                                )
-                              : null,
-                        }}
+                        data={verifiedCertData}
                       />
                     </div>
                   ) : null}

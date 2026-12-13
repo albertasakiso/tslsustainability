@@ -9,8 +9,6 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import QRCode from 'qrcode';
-import { jsPDF } from 'jspdf';
 import {
   Award,
   Check,
@@ -20,6 +18,7 @@ import {
   Download,
   Edit3,
   FileBadge2,
+  Image as ImageIcon,
   PenTool,
   Plus,
   Printer,
@@ -53,12 +52,16 @@ import { formatDate, formatNumber, generateCode, logAudit } from '../../../compo
 import {
   CERTIFICATE_LAYOUT_PRESETS,
   CertificateRenderer,
-  renderCertificateBody,
-  triggerCertificatePrint,
+  type CertificateData,
   type CertificateLayoutStyle,
   type CertificateSignatory,
   type CertificateTemplateConfig,
 } from '../../../components/shared/CertificateRenderer';
+import {
+  downloadCertificateImage300Dpi,
+  downloadCertificatePdf,
+  printCertificateExact,
+} from '../../../lib/certificateExport';
 
 type CertTemplateRow = TableRow<'certificate_templates'>;
 type IssuedCertRow = TableRow<'issued_certificates'>;
@@ -306,58 +309,6 @@ function rowToRendererConfig(row: CertTemplateRow): CertificateTemplateConfig {
   };
 }
 
-interface LoadedPdfImage {
-  dataUrl: string;
-  width: number;
-  height: number;
-}
-
-async function loadImageForPdf(url: string | null | undefined): Promise<LoadedPdfImage | null> {
-  const trimmed = (url ?? '').trim();
-  if (!trimmed || typeof window === 'undefined' || typeof document === 'undefined') {
-    return null;
-  }
-  return new Promise((resolve) => {
-    const img = new Image();
-    let settled = false;
-    const finish = (result: LoadedPdfImage | null) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      resolve(result);
-    };
-    const timer = window.setTimeout(() => finish(null), 4000);
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      try {
-        const natW = img.naturalWidth || img.width;
-        const natH = img.naturalHeight || img.height;
-        if (!natW || !natH) {
-          finish(null);
-          return;
-        }
-        const maxDim = 600;
-        const scale = Math.min(1, maxDim / Math.max(natW, natH));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(natW * scale));
-        canvas.height = Math.max(1, Math.round(natH * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          finish(null);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/png');
-        finish({ dataUrl, width: canvas.width, height: canvas.height });
-      } catch {
-        finish(null);
-      }
-    };
-    img.onerror = () => finish(null);
-    img.src = trimmed;
-  });
-}
-
 export function CertificatesManager() {
   const { settings } = useCms();
   const { actor, hasPermission, notify } = useAdmin();
@@ -407,10 +358,7 @@ export function CertificatesManager() {
     clearSelection?: () => void;
   } | null>(null);
   const [mutatingStatus, setMutatingStatus] = useState(false);
-  const [printCert, setPrintCert] = useState<{
-    cert: IssuedCertRow;
-    template: CertTemplateRow;
-  } | null>(null);
+  const [exportBusyKey, setExportBusyKey] = useState<string | null>(null);
 
   const mapRowToForm = useCallback((tpl: CertTemplateRow): TemplateFormState => {
     const layoutKey =
@@ -931,216 +879,89 @@ export function CertificatesManager() {
     }
   };
 
-  // --- PDF Download via jsPDF (honors digital signatures vs manual wet-ink space) ---
-  const handleDownloadPdf = async (cert: IssuedCertRow) => {
-    const tpl =
-      templates.find((t) => t.id === cert.template_id) ??
-      templates.find((t) => t.is_default) ??
-      templates[0];
-    const orientation = tpl?.orientation === 'portrait' ? 'portrait' : 'landscape';
-    const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
-    const w = doc.internal.pageSize.getWidth();
-    const h = doc.internal.pageSize.getHeight();
-    const primary = tpl?.primary_color || '#024526';
-    const secondary = tpl?.secondary_color || '#0C6460';
-    const accent = tpl?.accent_color || '#B45309';
-
-    doc.setFillColor('#FFFFFF');
-    doc.rect(0, 0, w, h, 'F');
-
-    if (tpl?.show_border !== false) {
-      doc.setDrawColor(primary);
-      doc.setLineWidth(2.4);
-      doc.rect(9, 9, w - 18, h - 18);
-      doc.setDrawColor(accent);
-      doc.setLineWidth(0.9);
-      doc.rect(13.5, 13.5, w - 27, h - 27);
-    }
-
-    const [primaryLogo, partnerLogo] = await Promise.all([
-      loadImageForPdf(tpl?.logo_url || settings.logo_url),
-      loadImageForPdf(tpl?.partner_logo_url),
-    ]);
-
-    let cursorY = orientation === 'portrait' ? 30 : 25;
-    const fitLogo = (img: LoadedPdfImage, maxW: number, maxH: number) => {
-      const ratio = Math.min(maxW / img.width, maxH / img.height);
-      return { lw: img.width * ratio, lh: img.height * ratio };
-    };
-
-    if (primaryLogo && partnerLogo) {
-      const pDim = fitLogo(primaryLogo, 44, 14);
-      const sDim = fitLogo(partnerLogo, 44, 14);
-      const gap = 10;
-      const startX = (w - (pDim.lw + gap + sDim.lw)) / 2;
-      doc.addImage(primaryLogo.dataUrl, 'PNG', startX, cursorY - 6, pDim.lw, pDim.lh);
-      doc.addImage(partnerLogo.dataUrl, 'PNG', startX + pDim.lw + gap, cursorY - 6, sDim.lw, sDim.lh);
-      cursorY += Math.max(pDim.lh, sDim.lh) + 8;
-    } else if (primaryLogo) {
-      const pDim = fitLogo(primaryLogo, 50, 15);
-      doc.addImage(primaryLogo.dataUrl, 'PNG', (w - pDim.lw) / 2, cursorY - 6, pDim.lw, pDim.lh);
-      cursorY += pDim.lh + 8;
-    } else {
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(secondary);
-      doc.text('TSL SUSTAINABILITY ACADEMY', w / 2, cursorY + 2, { align: 'center' });
-      cursorY += 12;
-    }
-
-    const maxTextWidth = w - (orientation === 'portrait' ? 46 : 56);
-    const titleFontSize = orientation === 'portrait' ? 23 : 27;
-    doc.setFont('times', 'bold');
-    doc.setFontSize(titleFontSize);
-    doc.setTextColor(primary);
-    const titleLines = doc.splitTextToSize(
-      tpl?.title_text || 'Certificate of Executive Completion',
-      maxTextWidth
-    ) as string[];
-    cursorY += 4;
-    doc.text(titleLines, w / 2, cursorY, { align: 'center' });
-    cursorY += titleLines.length * (titleFontSize * 0.42) + 2;
-
-    if (tpl?.subtitle_text) {
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10.5);
-      doc.setTextColor(secondary);
-      const subtitleLines = doc.splitTextToSize(tpl.subtitle_text, maxTextWidth) as string[];
-      doc.text(subtitleLines, w / 2, cursorY, { align: 'center' });
-      cursorY += subtitleLines.length * 5 + 3;
-    }
-
-    if (tpl?.cpd_hours_label) {
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(9.5);
-      doc.setTextColor(accent);
-      doc.text(tpl.cpd_hours_label.toUpperCase(), w / 2, cursorY, { align: 'center' });
-      cursorY += 6;
-    }
-
-    doc.setDrawColor(accent);
-    doc.setLineWidth(0.8);
-    doc.line(w / 2 - 36, cursorY, w / 2 + 36, cursorY);
-    cursorY += orientation === 'portrait' ? 15 : 12;
-
-    const nameFontSize = orientation === 'portrait' ? 25 : 29;
-    doc.setFont('times', 'bold');
-    doc.setFontSize(nameFontSize);
-    doc.setTextColor('#0F172A');
-    const nameLines = doc.splitTextToSize(cert.recipient_name, maxTextWidth) as string[];
-    doc.text(nameLines, w / 2, cursorY, { align: 'center' });
-    cursorY += nameLines.length * (nameFontSize * 0.42) + 2;
-
-    if (cert.organization) {
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(11.5);
-      doc.setTextColor(secondary);
-      const orgLines = doc.splitTextToSize(cert.organization, maxTextWidth) as string[];
-      doc.text(orgLines, w / 2, cursorY, { align: 'center' });
-      cursorY += orgLines.length * 5.5 + 6;
-    } else {
-      cursorY += 5;
-    }
-
-    const bodyText = renderCertificateBody(tpl?.body_template || DEFAULT_BODY, {
-      certificate_code: cert.certificate_code,
-      recipient_name: cert.recipient_name,
-      organization: cert.organization,
-      program_title: cert.program_title,
-      completion_date: cert.completion_date,
-      issue_date: cert.issue_date,
-      cpd_credits: tpl?.cpd_hours_label,
-    });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(11.5);
-    doc.setTextColor('#1E293B');
-    const wrappedBody = doc.splitTextToSize(bodyText, w - (orientation === 'portrait' ? 52 : 68));
-    doc.text(wrappedBody, w / 2, cursorY, { align: 'center' });
-
-    // Signatories (supports Digital transparent images OR clean wet-ink space)
-    const sigs = tpl ? parseSignatoriesDraft(tpl.signatories) : [];
-    const enableDigital = tpl?.enable_digital_signatures !== false;
-    const showQr = tpl?.show_qr !== false && tpl?.show_qr_verification !== false;
-    const sigY = h - (orientation === 'portrait' ? 54 : 42);
-
-    if (sigs.length > 0) {
-      const loadedSigImages = await Promise.all(
-        sigs.map((sig) =>
-          enableDigital && sig.signing_mode === 'digital' && sig.signature_url
-            ? loadImageForPdf(sig.signature_url)
-            : Promise.resolve(null)
-        )
-      );
-
-      const sigLeft = 24;
-      const sigRight = showQr ? w - 52 : w - 24;
-      const span = (sigRight - sigLeft) / sigs.length;
-      const maxSigWidth = Math.max(36, span - 8);
-
-      sigs.forEach((sig, i) => {
-        const cx = sigLeft + span * i + span / 2;
-        const lineHalf = Math.min(28, maxSigWidth / 2);
-        const sigImg = loadedSigImages[i];
-        if (sigImg) {
-          const fitted = fitLogo(sigImg, 34, 13);
-          doc.addImage(sigImg.dataUrl, 'PNG', cx - fitted.lw / 2, sigY - fitted.lh - 1.5, fitted.lw, fitted.lh);
-        }
-        doc.setDrawColor(secondary);
-        doc.setLineWidth(0.45);
-        doc.line(cx - lineHalf, sigY, cx + lineHalf, sigY);
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(9.5);
-        doc.setTextColor('#0F172A');
-        const sigNameLines = doc.splitTextToSize(sig.name, maxSigWidth) as string[];
-        doc.text(sigNameLines, cx, sigY + 5, { align: 'center' });
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8);
-        doc.setTextColor('#475569');
-        const roleText = [sig.title, sig.organization].filter(Boolean).join(', ');
-        const sigRoleLines = doc.splitTextToSize(roleText, maxSigWidth) as string[];
-        doc.text(sigRoleLines, cx, sigY + 5 + sigNameLines.length * 4.2, { align: 'center' });
-      });
-    }
-
-    const origin =
-      typeof window !== 'undefined' && window.location.origin
-        ? window.location.origin
-        : 'https://tslsustainability.com';
-    const verifyUrl = `${origin}/verify/${cert.certificate_code}`;
-    if (showQr) {
-      try {
-        const qrImg = await QRCode.toDataURL(verifyUrl, { width: 160, margin: 1 });
-        doc.addImage(qrImg, 'PNG', w - 42, h - 48, 22, 22);
-      } catch {
-        // Skip QR if generation fails
-      }
-    }
-
-    doc.setFont('courier', 'normal');
-    doc.setFontSize(8);
-    doc.setTextColor('#475569');
-    doc.text(`ID: ${cert.certificate_code} · Verify: ${verifyUrl}`, 18, h - 17);
-
-    doc.save(`${cert.certificate_code}.pdf`);
-    notify('success', `Downloaded ${cert.certificate_code}.pdf.`);
-  };
-
-  const handlePrintCertificate = (cert: IssuedCertRow) => {
+  const buildIssuedExportPayload = (
+    cert: IssuedCertRow
+  ): { tplConfig: CertificateTemplateConfig; certData: CertificateData } | null => {
     const tpl =
       templates.find((t) => t.id === cert.template_id) ??
       templates.find((t) => t.is_default) ??
       templates[0];
     if (!tpl) {
-      notify('error', 'No certificate template available for printing.');
-      return;
+      notify('error', 'No certificate template available for export.');
+      return null;
     }
-    setPrintCert({ cert, template: tpl });
-    setTimeout(() => {
-      triggerCertificatePrint(
-        'tsl-admin-issued-cert-print',
-        tpl.orientation === 'portrait' ? 'portrait' : 'landscape'
+    const origin =
+      typeof window !== 'undefined' && window.location.origin
+        ? window.location.origin
+        : 'https://tslsustainability.com';
+    return {
+      tplConfig: rowToRendererConfig(tpl),
+      certData: {
+        certificate_code: cert.certificate_code,
+        recipient_name: cert.recipient_name,
+        organization: cert.organization,
+        program_title: cert.program_title,
+        completion_date: cert.completion_date,
+        issue_date: cert.issue_date,
+        cpd_credits: tpl.cpd_hours_label,
+        verify_url: `${origin}/verify/${encodeURIComponent(cert.certificate_code)}`,
+      },
+    };
+  };
+
+  const runCertificateExport = async (
+    busyKey: string,
+    mode: 'print' | 'pdf' | 'png',
+    tplConfig: CertificateTemplateConfig,
+    certData: CertificateData
+  ) => {
+    if (exportBusyKey) return;
+    setExportBusyKey(busyKey);
+    try {
+      const opts = {
+        orgName: settings.org_name || 'TSL Sustainability & TSL Academy',
+        orgLogoUrl: settings.logo_url,
+        filenameBase: `TSL-Certificate-${certData.certificate_code}`,
+      };
+      if (mode === 'print') {
+        await printCertificateExact(tplConfig, certData, opts);
+      } else if (mode === 'pdf') {
+        const file = await downloadCertificatePdf(tplConfig, certData, opts);
+        notify('success', `Downloaded high-resolution A4 PDF (${file}).`);
+      } else {
+        const res = await downloadCertificateImage300Dpi(tplConfig, certData, opts);
+        notify(
+          'success',
+          `Downloaded ${res.dpi} DPI HD image (${res.filename} · ${res.width}×${res.height}px).`
+        );
+      }
+    } catch (err) {
+      notify(
+        'error',
+        err instanceof Error ? err.message : 'Unable to export certificate right now.'
       );
-    }, 180);
+    } finally {
+      setExportBusyKey(null);
+    }
+  };
+
+  // --- Pixel-Identical 300 DPI PDF, HD PNG & Print Exports ---
+  const handleDownloadPdf = async (cert: IssuedCertRow) => {
+    const payload = buildIssuedExportPayload(cert);
+    if (!payload) return;
+    await runCertificateExport(`pdf:${cert.id}`, 'pdf', payload.tplConfig, payload.certData);
+  };
+
+  const handleDownloadImage300Dpi = async (cert: IssuedCertRow) => {
+    const payload = buildIssuedExportPayload(cert);
+    if (!payload) return;
+    await runCertificateExport(`png:${cert.id}`, 'png', payload.tplConfig, payload.certData);
+  };
+
+  const handlePrintCertificate = async (cert: IssuedCertRow) => {
+    const payload = buildIssuedExportPayload(cert);
+    if (!payload) return;
+    await runCertificateExport(`print:${cert.id}`, 'print', payload.tplConfig, payload.certData);
   };
 
   const handleCopyVerifyUrl = async (cert: IssuedCertRow) => {
@@ -1355,18 +1176,33 @@ export function CertificatesManager() {
         <div className="inline-flex items-center justify-end gap-1">
           <button
             type="button"
+            disabled={exportBusyKey !== null}
             onClick={() => void handleDownloadPdf(r)}
             aria-label={`Download PDF for ${r.certificate_code}`}
-            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            title="Download High-Resolution A4 PDF"
+            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            PDF
+            {exportBusyKey === `pdf:${r.id}` ? '…' : 'PDF'}
           </button>
           <button
             type="button"
-            onClick={() => handlePrintCertificate(r)}
+            disabled={exportBusyKey !== null}
+            onClick={() => void handleDownloadImage300Dpi(r)}
+            aria-label={`Download 300 DPI PNG image for ${r.certificate_code}`}
+            title="Download HD 300 DPI PNG Image"
+            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-[#024526] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            <ImageIcon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            {exportBusyKey === `png:${r.id}` ? '…' : '300 DPI'}
+          </button>
+          <button
+            type="button"
+            disabled={exportBusyKey !== null}
+            onClick={() => void handlePrintCertificate(r)}
             aria-label={`Print certificate ${r.certificate_code}`}
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            title="Print Exact Preview"
+            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -2318,16 +2154,56 @@ export function CertificatesManager() {
                     : 'Manual Wet-Ink Signing mode active — clean signing lines preserved.'
                 }
                 actions={
-                  <button
-                    type="button"
-                    onClick={() =>
-                      triggerCertificatePrint('tsl-cert-designer-live-preview', form.orientation)
-                    }
-                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
-                  >
-                    <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Print Test Sheet
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={exportBusyKey !== null}
+                      onClick={() =>
+                        void runCertificateExport(
+                          'preview:print',
+                          'print',
+                          previewTemplateConfig,
+                          samplePreviewData
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {exportBusyKey === 'preview:print' ? 'Preparing…' : 'Print'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exportBusyKey !== null}
+                      onClick={() =>
+                        void runCertificateExport(
+                          'preview:pdf',
+                          'pdf',
+                          previewTemplateConfig,
+                          samplePreviewData
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {exportBusyKey === 'preview:pdf' ? 'Building PDF…' : 'Download PDF'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exportBusyKey !== null}
+                      onClick={() =>
+                        void runCertificateExport(
+                          'preview:png',
+                          'png',
+                          previewTemplateConfig,
+                          samplePreviewData
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-[#024526] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <ImageIcon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {exportBusyKey === 'preview:png' ? 'Rendering 300 DPI…' : 'HD 300 DPI Image'}
+                    </button>
+                  </div>
                 }
               >
                 <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col items-center justify-center">
@@ -2397,27 +2273,6 @@ export function CertificatesManager() {
           </div>
         )}
       </div>
-
-      {/* PRINT-ONLY CERTIFICATE RENDERER FOR ISSUED CERTIFICATES */}
-      {printCert && (
-        <div className="hidden print:block">
-          <CertificateRenderer
-            elementId="tsl-admin-issued-cert-print"
-            template={rowToRendererConfig(printCert.template)}
-            data={{
-              certificate_code: printCert.cert.certificate_code,
-              recipient_name: printCert.cert.recipient_name,
-              organization: printCert.cert.organization,
-              program_title: printCert.cert.program_title,
-              completion_date: printCert.cert.completion_date,
-              issue_date: printCert.cert.issue_date,
-              cpd_credits: printCert.template.cpd_hours_label,
-            }}
-            orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
-            orgLogoUrl={settings.logo_url}
-          />
-        </div>
-      )}
 
       {/* ISSUE CERTIFICATES MODAL */}
       <AdminDialog

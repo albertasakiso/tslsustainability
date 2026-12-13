@@ -26,12 +26,18 @@ import {
   ScanLine,
   Search,
   UserCheck,
+  UserPlus,
   Volume2,
   VolumeX,
   X,
   XCircle,
 } from 'lucide-react';
-import { supabase } from '../../../lib/supabase';
+import { supabase, subscribeToTableChanges } from '../../../lib/supabase';
+import {
+  DeskWalkInModal,
+  VenueEntranceQrModal,
+  type DeskWalkInCreatedAttendee,
+} from '../../../components/admin/VenueEntranceQrModal';
 import { useCms } from '../../../context/CmsContext';
 import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
 import type {
@@ -386,6 +392,8 @@ export function AttendanceKioskPage() {
     attendee: KioskAttendee;
     qrDataUrl: string;
   } | null>(null);
+  const [venueQrOpen, setVenueQrOpen] = useState(false);
+  const [walkInOpen, setWalkInOpen] = useState(false);
 
   const handheldInputRef = useRef<HTMLInputElement | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
@@ -547,7 +555,11 @@ export function AttendanceKioskPage() {
         const nowIso = new Date().toISOString();
         const { error: printErr } = await supabase
           .from('registration_attendees')
-          .update({ badge_printed: true, badge_printed_at: nowIso })
+          .update({
+            badge_printed: true,
+            badge_printed_at: nowIso,
+            badge_print_requested: false,
+          })
           .eq('id', att.id);
         if (printErr) {
           showNotice(
@@ -558,7 +570,14 @@ export function AttendanceKioskPage() {
         }
         setAttendees((prev) =>
           prev.map((row) =>
-            row.id === att.id ? { ...row, badge_printed: true, badge_printed_at: nowIso } : row
+            row.id === att.id
+              ? {
+                  ...row,
+                  badge_printed: true,
+                  badge_printed_at: nowIso,
+                  badge_print_requested: false,
+                }
+              : row
           )
         );
         await logAudit(actor, {
@@ -889,6 +908,66 @@ export function AttendanceKioskPage() {
     }
   };
 
+  // Subscribe to Supabase Realtime so phone self-check-ins push into the Badge Print Queue live
+  useEffect(() => {
+    const unsub = subscribeToTableChanges(
+      'tsl-kiosk-live-arrivals',
+      ['attendance_logs', 'registration_attendees'],
+      (payload) => {
+        if (payload.eventType === 'INSERT') {
+          playKioskChime('success', soundMuted);
+        }
+        void loadData();
+      }
+    );
+    return unsub;
+  }, [loadData, soundMuted]);
+
+  const badgePrintQueue = useMemo(() => {
+    return scopedAttendees
+      .filter((a) => a.checked_in && !a.badge_printed && a.registration_status !== 'cancelled')
+      .sort((a, b) => {
+        if (a.badge_print_requested !== b.badge_print_requested) {
+          return a.badge_print_requested ? -1 : 1;
+        }
+        const tA = new Date(a.badge_print_requested_at || a.checked_in_at || a.created_at).getTime();
+        const tB = new Date(b.badge_print_requested_at || b.checked_in_at || b.created_at).getTime();
+        return tB - tA;
+      });
+  }, [scopedAttendees]);
+
+  const handleDeskWalkInCreated = useCallback(
+    async (created: DeskWalkInCreatedAttendee, printNow: boolean) => {
+      await loadData();
+      const kioskRow: KioskAttendee = {
+        ...created,
+        dietary_requirements: null,
+        badge_print_requested: true,
+        badge_print_requested_at: created.checked_in_at,
+        checkin_source: 'feature_phone',
+        certificate_issued: false,
+        certificate_code: null,
+        created_at: created.checked_in_at || new Date().toISOString(),
+        payment_status: 'pending',
+        registration_status: 'confirmed',
+        phone_digits: normalizeDigits(created.phone),
+      };
+      playKioskChime('success', soundMuted);
+      setArrivalCard({
+        status: 'checked_in',
+        headline: `Desk Check-In Recorded — ${created.full_name}`,
+        subline: `${created.organization || created.event_title} · PIN ${created.checkin_pin} · Feature-Phone / Walk-In`,
+        attendee: kioskRow,
+        sessionLabel: effectiveSessionLabel,
+        recordedAt: created.checked_in_at ?? undefined,
+      });
+      if (printNow) {
+        await printSingleTag(kioskRow);
+      }
+    },
+    [effectiveSessionLabel, loadData, printSingleTag, soundMuted]
+  );
+
   // Filtered Delegate List for Feature-Phone Manual Check-In Station
   const filteredStationAttendees = useMemo(() => {
     const q = stationSearch.trim().toLowerCase();
@@ -1033,6 +1112,26 @@ export function AttendanceKioskPage() {
 
               <button
                 type="button"
+                onClick={() => setVenueQrOpen(true)}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-bold rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-200"
+              >
+                <QrCode className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
+                <span>Venue Entrance QR</span>
+              </button>
+
+              {canCheckIn && (
+                <button
+                  type="button"
+                  onClick={() => setWalkInOpen(true)}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 border border-emerald-400/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+                >
+                  <UserPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  <span className="hidden md:inline">Feature-Phone / Walk-In</span>
+                </button>
+              )}
+
+              <button
+                type="button"
                 onClick={() => void loadData()}
                 aria-label="Refresh attendance roster"
                 title="Refresh roster"
@@ -1157,6 +1256,71 @@ export function AttendanceKioskPage() {
               </span>
             </div>
           </div>
+        )}
+
+        {/* LIVE SELF-CHECK-IN & BADGE PRINT QUEUE */}
+        {badgePrintQueue.length > 0 && (
+          <section
+            aria-label="Live Badge Print Queue"
+            className="px-4 sm:px-6 pt-4"
+          >
+            <div className="rounded-2xl border border-amber-400/60 bg-slate-900 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-amber-400/20 text-amber-300">
+                    <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                      Live Badge Print Queue
+                      <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-400 text-slate-950 tabular-nums">
+                        {badgePrintQueue.length} waiting
+                      </span>
+                    </h2>
+                    <p className="text-xs text-slate-300">
+                      Participants who signed in via Venue Entrance QR or desk entry awaiting physical name badge printing.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+                {badgePrintQueue.slice(0, 6).map((att) => (
+                  <div
+                    key={att.id}
+                    className="rounded-xl bg-slate-950/90 border border-slate-700/80 p-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <p className="text-sm font-bold text-white truncate">{att.full_name}</p>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-950 text-emerald-300 border border-emerald-700/70">
+                          {att.checkin_source === 'self_qr_walkin'
+                            ? 'Venue QR Walk-In'
+                            : att.checkin_source === 'self_qr'
+                              ? 'Venue QR'
+                              : att.checkin_source === 'feature_phone'
+                                ? 'Feature Phone'
+                                : att.attendee_role || 'Delegate'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 truncate mt-0.5">
+                        {[att.organization, `PIN ${att.checkin_pin}`].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canCheckIn}
+                      onClick={() => void printSingleTag(att)}
+                      className="shrink-0 inline-flex items-center gap-1.5 min-h-[42px] px-3 py-1.5 text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-200"
+                    >
+                      <Printer className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
+                      Print Tag
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
         )}
 
         {/* HIGH-VISIBILITY ARRIVAL CONFIRMATION CARD */}
@@ -1661,7 +1825,7 @@ export function AttendanceKioskPage() {
               full_name: printTarget.attendee.full_name,
               organization: printTarget.attendee.organization,
               job_title: printTarget.attendee.job_title,
-              role: 'delegate',
+              role: printTarget.attendee.attendee_role || 'delegate',
               ticket_qr_code: printTarget.attendee.ticket_qr_code,
               checkin_pin: printTarget.attendee.checkin_pin,
               email: printTarget.attendee.email,
@@ -1680,6 +1844,23 @@ export function AttendanceKioskPage() {
           printOnly
         />
       )}
+      <VenueEntranceQrModal
+        open={venueQrOpen}
+        onClose={() => setVenueQrOpen(false)}
+        events={events}
+        selectedEventId={selectedEventId}
+        orgName={brandName}
+        orgLogoUrl={brandLogoUrl}
+      />
+
+      <DeskWalkInModal
+        open={walkInOpen}
+        onClose={() => setWalkInOpen(false)}
+        events={events}
+        selectedEventId={selectedEventId}
+        sessionLabel={effectiveSessionLabel}
+        onCheckedIn={(created, printNow) => void handleDeskWalkInCreated(created, printNow)}
+      />
     </div>
   );
 }

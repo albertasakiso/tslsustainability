@@ -30,12 +30,17 @@ import {
   ScanLine,
   Search,
   UserCheck,
+  UserPlus,
   Users,
   Volume2,
   VolumeX,
   XCircle,
 } from 'lucide-react';
-import { supabase } from '../../../lib/supabase';
+import { supabase, subscribeToTableChanges } from '../../../lib/supabase';
+import {
+  DeskWalkInModal,
+  VenueEntranceQrModal,
+} from '../../../components/admin/VenueEntranceQrModal';
 import { useCms } from '../../../context/CmsContext';
 import type { PaymentStatus, RegistrationStatus, TableRow } from '../../../lib/database.types';
 import {
@@ -1169,7 +1174,11 @@ export function AttendancePassManager() {
     const ids = printAttendees.map((a) => a.id);
     const { error: printErr } = await supabase
       .from('registration_attendees')
-      .update({ badge_printed: true, badge_printed_at: nowIso })
+      .update({
+        badge_printed: true,
+        badge_printed_at: nowIso,
+        badge_print_requested: false,
+      })
       .in('id', ids);
     if (printErr) {
       notify(
@@ -1422,8 +1431,22 @@ export function AttendancePassManager() {
             tone={l.action === 'check_in' ? 'emerald' : 'amber'}
           />
           <AdminStatusPill
-            label={l.method === 'qr_scan' ? 'QR Scan' : 'Manual / PIN'}
-            tone={l.method === 'qr_scan' ? 'teal' : 'slate'}
+            label={
+              l.method === 'self_qr_walkin'
+                ? 'Venue QR Walk-In'
+                : l.method === 'self_qr'
+                  ? 'Venue Entrance QR'
+                  : l.method === 'qr_scan'
+                    ? 'QR Scan'
+                    : 'Manual / PIN'
+            }
+            tone={
+              l.method === 'self_qr' || l.method === 'self_qr_walkin'
+                ? 'sky'
+                : l.method === 'qr_scan'
+                  ? 'teal'
+                  : 'slate'
+            }
           />
         </div>
       ),
@@ -1459,6 +1482,36 @@ export function AttendancePassManager() {
         ),
     },
   ];
+
+  const [venueQrOpen, setVenueQrOpen] = useState(false);
+  const [walkInOpen, setWalkInOpen] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeToTableChanges(
+      'tsl-attendance-mgr-live',
+      ['attendance_logs', 'registration_attendees'],
+      () => {
+        void loadData({ silent: true });
+      }
+    );
+    return unsub;
+  }, [loadData]);
+
+  const queuedForBadgePrint = useMemo(
+    () =>
+      scopedAttendees
+        .filter((a) => a.checked_in && !a.badge_printed && a.registration_status !== 'cancelled')
+        .sort((a, b) => {
+          if (a.badge_print_requested !== b.badge_print_requested) {
+            return a.badge_print_requested ? -1 : 1;
+          }
+          return (
+            new Date(b.badge_print_requested_at || b.checked_in_at || b.created_at).getTime() -
+            new Date(a.badge_print_requested_at || a.checked_in_at || a.created_at).getTime()
+          );
+        }),
+    [scopedAttendees]
+  );
 
   const selectedEventObj = selectedEventId ? eventMap.get(selectedEventId) : null;
   const kioskHref = selectedEventId ? `/admin/kiosk/${selectedEventId}` : '/admin/kiosk';
@@ -1498,6 +1551,24 @@ export function AttendancePassManager() {
             <>
               <button
                 type="button"
+                onClick={() => setVenueQrOpen(true)}
+                className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-[#024526] bg-amber-100 border border-amber-300 hover:bg-amber-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                Venue Entrance QR
+              </button>
+              {canCheckIn && (
+                <button
+                  type="button"
+                  onClick={() => setWalkInOpen(true)}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <UserPlus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Feature-Phone / Walk-In
+                </button>
+              )}
+              <button
+                type="button"
                 onClick={() => void loadData()}
                 className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
@@ -1516,6 +1587,58 @@ export function AttendancePassManager() {
             </>
           }
         />
+
+        {/* LIVE INCOMING VENUE QR BADGE PRINT QUEUE */}
+        {queuedForBadgePrint.length > 0 && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-amber-200/80 text-amber-950">
+                  <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                </span>
+                <div>
+                  <p className="text-sm font-bold text-amber-950">
+                    {queuedForBadgePrint.length} Checked-In Participant
+                    {queuedForBadgePrint.length === 1 ? '' : 's'} Awaiting Physical Name Badge Print
+                  </p>
+                  <p className="text-xs text-amber-900">
+                    Updates live when participants scan the Venue Entrance QR on their phone or check in at the desk.
+                  </p>
+                </div>
+              </div>
+              {canCheckIn && (
+                <button
+                  type="button"
+                  onClick={() => void openBatchPrintTags(queuedForBadgePrint)}
+                  className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors"
+                >
+                  <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Print All Queued Tags ({queuedForBadgePrint.length})
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {queuedForBadgePrint.slice(0, 8).map((att) => (
+                <div
+                  key={att.id}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-amber-200 text-xs"
+                >
+                  <span className="font-semibold text-slate-900">{att.full_name}</span>
+                  <span className="text-slate-500 font-mono">PIN {att.checkin_pin}</span>
+                  {canCheckIn && (
+                    <button
+                      type="button"
+                      onClick={() => void openBatchPrintTags([att])}
+                      className="text-[#0C6460] font-bold hover:underline"
+                    >
+                      Print
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Event & Session Context Bar */}
         <AdminSectionCard padding="sm">
@@ -2320,7 +2443,7 @@ export function AttendancePassManager() {
             full_name: att.full_name,
             organization: att.organization,
             job_title: att.job_title,
-            role: previewRole,
+            role: att.attendee_role || previewRole,
             ticket_qr_code: att.ticket_qr_code,
             checkin_pin: att.checkin_pin,
             email: att.email,
@@ -2557,7 +2680,7 @@ export function AttendancePassManager() {
                   full_name: att.full_name,
                   organization: att.organization,
                   job_title: att.job_title,
-                  role: previewRole,
+                  role: att.attendee_role || previewRole,
                   ticket_qr_code: att.ticket_qr_code,
                   checkin_pin: att.checkin_pin,
                 }}
@@ -2603,6 +2726,42 @@ export function AttendancePassManager() {
         title="Mark Unprinted Tags as Printed"
         message={`Mark all ${formatNumber(unprintedAttendees.length)} unprinted delegate tags in the current event view as printed?`}
         confirmLabel="Mark as Printed"
+      />
+      <VenueEntranceQrModal
+        open={venueQrOpen}
+        onClose={() => setVenueQrOpen(false)}
+        events={events}
+        selectedEventId={selectedEventId}
+        orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+        orgLogoUrl={settings.logo_url}
+      />
+
+      <DeskWalkInModal
+        open={walkInOpen}
+        onClose={() => setWalkInOpen(false)}
+        events={events}
+        selectedEventId={selectedEventId}
+        sessionLabel={effectiveSessionLabel}
+        onCheckedIn={(created, printNow) => {
+          void loadData({ silent: true }).then(() => {
+            if (printNow) {
+              const row: EnrichedAttendee = {
+                ...created,
+                dietary_requirements: null,
+                badge_print_requested: true,
+                badge_print_requested_at: created.checked_in_at,
+                checkin_source: 'feature_phone',
+                certificate_issued: false,
+                certificate_code: null,
+                created_at: created.checked_in_at || new Date().toISOString(),
+                payment_status: 'pending',
+                registration_status: 'confirmed',
+                phone_digits: normalizeDigits(created.phone),
+              };
+              void openBatchPrintTags([row]);
+            }
+          });
+        }}
       />
     </div>
   );

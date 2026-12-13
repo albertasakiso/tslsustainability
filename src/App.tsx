@@ -56,6 +56,9 @@ const VerifyCertificatePage = lazy(() =>
 const UnsubscribePage = lazy(() =>
   import('./pages/public/UnsubscribePage').then((m) => ({ default: m.UnsubscribePage }))
 );
+const VenueCheckInPage = lazy(() =>
+  import('./pages/public/VenueCheckInPage').then((m) => ({ default: m.VenueCheckInPage }))
+);
 const PrivacyPolicyPage = lazy(() =>
   import('./pages/public/PrivacyPolicyPage').then((m) => ({ default: m.PrivacyPolicyPage }))
 );
@@ -132,6 +135,24 @@ export function App() {
                 <Suspense fallback={<AdminLoadingFallback />}>
                   <AdminRouter />
                 </Suspense>
+              }
+            />
+
+            {/* Standalone Mobile-First Venue Entrance Self-Check-In Portal */}
+            <Route
+              path="/checkin"
+              element={
+                <LazyPublic>
+                  <VenueCheckInPage />
+                </LazyPublic>
+              }
+            />
+            <Route
+              path="/checkin/:slug"
+              element={
+                <LazyPublic>
+                  <VenueCheckInPage />
+                </LazyPublic>
               }
             />
 

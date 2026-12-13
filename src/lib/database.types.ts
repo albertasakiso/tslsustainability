@@ -723,6 +723,10 @@ export interface Database {
           checkin_pin: string;
           badge_printed: boolean;
           badge_printed_at: string | null;
+          badge_print_requested: boolean;
+          badge_print_requested_at: string | null;
+          attendee_role: 'delegate' | 'speaker' | 'vip' | 'sponsor' | 'faculty' | 'staff' | 'media';
+          checkin_source: 'staff' | 'self_qr' | 'self_qr_walkin' | 'feature_phone';
           checked_in: boolean;
           checked_in_at: string | null;
           certificate_issued: boolean;
@@ -743,6 +747,10 @@ export interface Database {
           checkin_pin?: string;
           badge_printed?: boolean;
           badge_printed_at?: string | null;
+          badge_print_requested?: boolean;
+          badge_print_requested_at?: string | null;
+          attendee_role?: 'delegate' | 'speaker' | 'vip' | 'sponsor' | 'faculty' | 'staff' | 'media';
+          checkin_source?: 'staff' | 'self_qr' | 'self_qr_walkin' | 'feature_phone';
           checked_in?: boolean;
           checked_in_at?: string | null;
           certificate_issued?: boolean;
@@ -759,7 +767,7 @@ export interface Database {
           attendee_id: string;
           session_label: string;
           action: 'check_in' | 'check_out';
-          method: 'qr_scan' | 'manual';
+          method: 'qr_scan' | 'manual' | 'self_qr' | 'self_qr_walkin';
           scanned_by: string | null;
           notes: string | null;
           recorded_at: string;
@@ -770,7 +778,7 @@ export interface Database {
           attendee_id: string;
           session_label?: string;
           action?: 'check_in' | 'check_out';
-          method?: 'qr_scan' | 'manual';
+          method?: 'qr_scan' | 'manual' | 'self_qr' | 'self_qr_walkin';
           scanned_by?: string | null;
           notes?: string | null;
           recorded_at?: string;

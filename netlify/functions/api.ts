@@ -17,6 +17,7 @@ import sitemapHandler from '../../api/sitemap';
 import telemetryHandler from '../../api/telemetry';
 import ucpHandler from '../../api/ucp';
 import unsubscribeHandler from '../../api/unsubscribe';
+import venueCheckinHandler from '../../api/venue-checkin';
 
 type ApiHandler = (req: VercelRequest, res: VercelResponse) => unknown | Promise<unknown>;
 
@@ -39,6 +40,7 @@ const API_HANDLERS: Record<string, ApiHandler> = {
   telemetry: telemetryHandler,
   ucp: ucpHandler,
   unsubscribe: unsubscribeHandler,
+  'venue-checkin': venueCheckinHandler,
 };
 
 const STATIC_ROUTE_MAP: Record<string, { name: string; extraQuery?: Record<string, string> }> = {
