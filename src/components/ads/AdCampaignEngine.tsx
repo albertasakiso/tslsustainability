@@ -453,6 +453,7 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
   const [modalOpen, setModalOpen] = useState(false);
   const [callbackAd, setCallbackAd] = useState<AdCampaignRow | null>(null);
   const modalRef = useRef<HTMLDialogElement>(null);
+  const announcementBarRef = useRef<HTMLDivElement>(null);
   const modalHeadingId = useId();
 
   useEffect(() => subscribeConsent((next) => setConsentState(next)), []);
@@ -496,6 +497,37 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
       return () => window.clearTimeout(timer);
     }
   }, [activeAd?.id, placement, consentState.decided]);
+
+  // Publish live rendered height of fixed bottom announcement bar so floating controls never overlap it
+  useEffect(() => {
+    if (placement !== 'announcement_bar') return;
+    const root = document.documentElement;
+    if (!activeAd) {
+      root.style.setProperty('--tsl-bottom-bar-height', '0px');
+      return;
+    }
+    const el = announcementBarRef.current;
+    if (!el) {
+      root.style.setProperty('--tsl-bottom-bar-height', '0px');
+      return;
+    }
+    const syncHeight = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      root.style.setProperty('--tsl-bottom-bar-height', `${h}px`);
+    };
+    syncHeight();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncHeight);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', syncHeight, { passive: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', syncHeight);
+      root.style.setProperty('--tsl-bottom-bar-height', '0px');
+    };
+  }, [placement, activeAd]);
 
   // Track impression only when visible AND analytics consent has been granted
   useEffect(() => {
@@ -592,34 +624,39 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
     );
   };
 
-  // 1. Fixed Bottom Announcement Bar (zero-CLS non-layout-shifting overlay)
+  // 1. Fixed Bottom Announcement Bar (zero-CLS non-layout-shifting overlay, compact on mobile)
   if (placement === 'announcement_bar') {
     return (
       <>
         <div
+          ref={announcementBarRef}
           role="region"
           aria-label="Featured announcement"
           data-theme="dark"
           className={`no-print fixed inset-x-0 bottom-0 z-30 border-t border-white/15 shadow-[var(--shadow-lg)] ${theme.bar}`}
         >
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs sm:px-6 sm:text-sm lg:px-8">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-3 py-2 text-xs sm:flex-wrap sm:gap-3 sm:px-6 sm:py-2.5 sm:text-sm lg:px-8">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
               {activeAd.badge_text ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/30 px-2.5 py-0.5 text-[11px] font-bold tracking-wide text-white uppercase">
+                <span className="hidden shrink-0 items-center gap-1 rounded-full bg-black/30 px-2.5 py-0.5 text-[11px] font-bold tracking-wide text-white uppercase sm:inline-flex">
                   <Megaphone className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                   {activeAd.badge_text}
                 </span>
               ) : null}
-              <p className="min-w-0 break-words font-semibold text-white">{activeAd.headline}</p>
+              <p className="min-w-0 line-clamp-2 break-words font-semibold text-white sm:line-clamp-none">
+                {activeAd.headline}
+              </p>
               {activeAd.subheadline ? (
                 <span className="hidden text-emerald-100/90 md:inline">
                   — {activeAd.subheadline}
                 </span>
               ) : null}
-              <CountdownPills deadlineIso={activeAd.countdown_end} dark />
+              <span className="hidden sm:inline-flex">
+                <CountdownPills deadlineIso={activeAd.countdown_end} dark />
+              </span>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               {renderPrimaryCta(true)}
               <button
                 type="button"
@@ -627,7 +664,7 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
                   trackAd(activeAd.id, 'click');
                   setCallbackAd(activeAd);
                 }}
-                className="hidden min-h-11 items-center gap-1.5 rounded-lg border border-white/30 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/15 sm:inline-flex"
+                className="hidden min-h-11 items-center gap-1.5 rounded-lg border border-white/30 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/15 md:inline-flex"
               >
                 <PhoneCall className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                 Callback
@@ -636,7 +673,7 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
                 type="button"
                 onClick={() => dismissAd(activeAd.id)}
                 aria-label="Dismiss announcement bar"
-                className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-white/80 transition-colors hover:bg-white/15 hover:text-white"
+                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-white/85 transition-colors hover:bg-white/15 hover:text-white"
               >
                 <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
               </button>
@@ -799,7 +836,8 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
       <>
         <aside
           aria-label="Promotional campaign card"
-          className="no-print fixed right-4 bottom-4 z-[var(--z-floating)] w-[min(21.5rem,calc(100vw-2rem))] max-w-sm overflow-hidden rounded-2xl border border-[#0C6460]/30 bg-white shadow-[var(--shadow-lg)]"
+          style={{ bottom: 'calc(var(--tsl-bottom-bar-height, 0px) + 4.25rem)' }}
+          className="no-print fixed right-4 z-[var(--z-floating)] w-[min(21.5rem,calc(100vw-2rem))] max-w-sm overflow-hidden rounded-2xl border border-[#0C6460]/30 bg-white shadow-[var(--shadow-lg)]"
         >
           <div className="flex items-center justify-between gap-2 bg-[#024526] px-4 py-2.5 text-white">
             <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold tracking-wider text-amber-200 uppercase">

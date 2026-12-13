@@ -73,8 +73,13 @@ export function AccessibilityPanel() {
         onClick={() => setOpen(true)}
         aria-label="Open accessibility display settings"
         aria-haspopup="dialog"
-        className={`no-print fixed left-4 z-[var(--z-floating)] inline-flex h-11 items-center gap-2 rounded-full border border-slate-300 bg-white px-3.5 text-xs font-semibold text-[#024526] shadow-[var(--shadow-md)] transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] ${
-          consentDecided ? 'bottom-4' : 'bottom-40 sm:bottom-28 lg:bottom-24'
+        style={
+          consentDecided
+            ? { bottom: 'calc(var(--tsl-bottom-bar-height, 0px) + 1rem)' }
+            : undefined
+        }
+        className={`no-print fixed left-4 z-[var(--z-floating)] inline-flex h-11 items-center gap-2 rounded-full border border-slate-300 bg-white px-3.5 text-xs font-semibold text-[#024526] shadow-[var(--shadow-md)] transition-[background-color,border-color,bottom] duration-200 hover:border-[#0C6460] hover:bg-[#EFFDFC] ${
+          consentDecided ? '' : 'bottom-44 sm:bottom-32 lg:bottom-28'
         }`}
       >
         <Accessibility className="h-5 w-5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
@@ -98,9 +103,9 @@ export function AccessibilityPanel() {
               <p className="text-xs font-semibold tracking-[0.12em] text-emerald-200 uppercase">
                 WCAG 2.2 AA Display Controls
               </p>
-              <h1 id={headingId} className="mt-1 text-lg font-bold">
+              <h2 id={headingId} className="mt-1 text-lg font-bold">
                 Accessibility Settings
-              </h1>
+              </h2>
             </div>
             <button
               type="button"

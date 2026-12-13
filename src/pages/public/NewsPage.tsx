@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowRight, Calendar, Clock, Search, User } from 'lucide-react';
+import { ArrowRight, Calendar, Clock, User } from 'lucide-react';
 import { estimateReadingTimeMinutes } from '../../components/sections/programs/markdownProse';
 import {
   Badge,
@@ -8,25 +8,60 @@ import {
   Card,
   CardSkeleton,
   EmptyState,
+  ListControlsBar,
   MediaFrame,
   PageHero,
   Pagination,
   Section,
   Tabs,
+  Tag,
+  type ListActiveChip,
+  type ListFilterConfig,
+  type ListSortOption,
   type TabItem,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
-import { formatDate } from '../../lib/format';
+import { prefersReducedMotion } from '../../lib/a11y';
+import { formatDate, formatNumber } from '../../lib/format';
 import { usePageSeo } from '../../lib/seo';
 
-const PAGE_SIZE = 6;
+type NewsSortKey = 'newest' | 'oldest' | 'title_asc';
+
+const NEWS_PAGE_SIZES = [6, 12, 24];
+const DEFAULT_NEWS_PAGE_SIZE = 6;
+
+const NEWS_SORT_OPTIONS: ListSortOption[] = [
+  { value: 'newest', label: 'Newest First' },
+  { value: 'oldest', label: 'Oldest First' },
+  { value: 'title_asc', label: 'Title A–Z' },
+];
+
+function parseNewsPageSize(raw: string | null): number {
+  const n = Number(raw);
+  return NEWS_PAGE_SIZES.includes(n) ? n : DEFAULT_NEWS_PAGE_SIZE;
+}
+
+function parseNewsSort(raw: string | null): NewsSortKey {
+  if (raw === 'oldest' || raw === 'title_asc') return raw;
+  return 'newest';
+}
+
+function getPublishedTimestamp(publishedAt: string | null, createdAt: string): number {
+  const value = publishedAt || createdAt;
+  const ts = Date.parse(value);
+  return Number.isFinite(ts) ? ts : 0;
+}
 
 export function NewsPage() {
   const { articles, loading } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
+  const resultsTopRef = useRef<HTMLDivElement>(null);
 
   const selectedCategory = searchParams.get('category') || 'all';
+  const selectedTag = searchParams.get('tag') || 'all';
   const query = searchParams.get('q') || '';
+  const sort = parseNewsSort(searchParams.get('sort'));
+  const pageSize = parseNewsPageSize(searchParams.get('per_page'));
   const rawPage = Number(searchParams.get('page') || '1');
   const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
 
@@ -40,36 +75,82 @@ export function NewsPage() {
     return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
   }, [articles]);
 
-  const filtered = useMemo(() => {
+  const topicTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const art of articles) {
+      for (const t of art.tags ?? []) {
+        const clean = t.trim();
+        if (clean) set.add(clean);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [articles]);
+
+  const activeCategory =
+    selectedCategory === 'all' || categories.some((c) => c.name === selectedCategory)
+      ? selectedCategory
+      : 'all';
+
+  const activeTag =
+    selectedTag === 'all' || topicTags.includes(selectedTag) ? selectedTag : 'all';
+
+  const filteredAndSorted = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return articles.filter((a) => {
-      if (selectedCategory !== 'all' && a.category !== selectedCategory) return false;
+    const matched = articles.filter((a) => {
+      if (activeCategory !== 'all' && a.category !== activeCategory) return false;
+      if (activeTag !== 'all' && !(a.tags ?? []).some((t) => t.trim() === activeTag)) {
+        return false;
+      }
       if (!needle) return true;
       return `${a.title} ${a.excerpt ?? ''} ${a.category ?? ''} ${a.author_name ?? ''} ${(a.tags ?? []).join(' ')}`
         .toLowerCase()
         .includes(needle);
     });
-  }, [articles, selectedCategory, query]);
 
-  const showFeaturedSpotlight =
-    selectedCategory === 'all' && !query.trim() && currentPage === 1 && filtered.length > 0;
+    const copy = [...matched];
+    if (sort === 'newest') {
+      copy.sort(
+        (a, b) =>
+          getPublishedTimestamp(b.published_at, b.created_at) -
+          getPublishedTimestamp(a.published_at, a.created_at)
+      );
+    } else if (sort === 'oldest') {
+      copy.sort(
+        (a, b) =>
+          getPublishedTimestamp(a.published_at, a.created_at) -
+          getPublishedTimestamp(b.published_at, b.created_at)
+      );
+    } else if (sort === 'title_asc') {
+      copy.sort((a, b) => a.title.localeCompare(b.title));
+    }
+    return copy;
+  }, [articles, activeCategory, activeTag, query, sort]);
 
-  const featuredArticle = useMemo(() => {
-    if (!showFeaturedSpotlight) return null;
-    return filtered.find((a) => a.is_featured) ?? filtered[0] ?? null;
-  }, [showFeaturedSpotlight, filtered]);
+  const isUnfilteredDefaultBrowse =
+    activeCategory === 'all' &&
+    activeTag === 'all' &&
+    !query.trim() &&
+    sort === 'newest' &&
+    filteredAndSorted.length > 0;
+
+  const spotlightCandidate = useMemo(() => {
+    if (!isUnfilteredDefaultBrowse) return null;
+    return filteredAndSorted.find((a) => a.is_featured) ?? filteredAndSorted[0] ?? null;
+  }, [isUnfilteredDefaultBrowse, filteredAndSorted]);
 
   const listArticles = useMemo(() => {
-    if (!featuredArticle) return filtered;
-    return filtered.filter((a) => a.id !== featuredArticle.id);
-  }, [filtered, featuredArticle]);
+    if (!spotlightCandidate) return filteredAndSorted;
+    return filteredAndSorted.filter((a) => a.id !== spotlightCandidate.id);
+  }, [filteredAndSorted, spotlightCandidate]);
 
-  const totalPages = Math.max(1, Math.ceil(listArticles.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(listArticles.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
+  const featuredArticle = safePage === 1 ? spotlightCandidate : null;
+
   const paginatedArticles = useMemo(() => {
-    const start = (safePage - 1) * PAGE_SIZE;
-    return listArticles.slice(start, start + PAGE_SIZE);
-  }, [listArticles, safePage]);
+    const start = (safePage - 1) * pageSize;
+    return listArticles.slice(start, start + pageSize);
+  }, [listArticles, safePage, pageSize]);
 
   usePageSeo({
     title: 'Insights, News & Technical Memos',
@@ -79,12 +160,36 @@ export function NewsPage() {
     image: featuredArticle?.cover_image_url || undefined,
   });
 
-  function updateParams(nextCategory: string, nextQ = query, nextPage = 1) {
+  function updateParams(next: {
+    category?: string;
+    tag?: string;
+    q?: string;
+    sort?: NewsSortKey;
+    page?: number;
+    perPage?: number;
+  }) {
+    const nextCategory = next.category ?? activeCategory;
+    const nextTag = next.tag ?? activeTag;
+    const nextQ = next.q ?? query;
+    const nextSort = next.sort ?? sort;
+    const nextPerPage = next.perPage ?? pageSize;
+    const nextPage = next.page ?? 1;
+
     const p = new URLSearchParams();
     if (nextCategory !== 'all') p.set('category', nextCategory);
+    if (nextTag !== 'all') p.set('tag', nextTag);
     if (nextQ.trim()) p.set('q', nextQ.trim());
+    if (nextSort !== 'newest') p.set('sort', nextSort);
     if (nextPage > 1) p.set('page', String(nextPage));
+    if (nextPerPage !== DEFAULT_NEWS_PAGE_SIZE) p.set('per_page', String(nextPerPage));
     setSearchParams(p, { replace: true });
+  }
+
+  function scrollToResultsTop() {
+    resultsTopRef.current?.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'start',
+    });
   }
 
   const categoryTabs: TabItem[] = [
@@ -96,6 +201,69 @@ export function NewsPage() {
     })),
   ];
 
+  const filterConfigs = useMemo<ListFilterConfig[]>(
+    () => [
+      {
+        key: 'tag',
+        label: 'Topic Tag',
+        value: activeTag,
+        options: [
+          { value: 'all', label: 'All Topics' },
+          ...topicTags.map((t) => ({ value: t, label: t })),
+        ],
+        onChange: (nextTag) => updateParams({ tag: nextTag, page: 1 }),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTag, topicTags, activeCategory, query, sort, pageSize]
+  );
+
+  const activeChips = useMemo<ListActiveChip[]>(() => {
+    const chips: ListActiveChip[] = [];
+    if (activeCategory !== 'all') {
+      chips.push({
+        key: 'category',
+        label: `Category: ${activeCategory}`,
+        onRemove: () => updateParams({ category: 'all', page: 1 }),
+      });
+    }
+    if (activeTag !== 'all') {
+      chips.push({
+        key: 'tag',
+        label: `Topic: ${activeTag}`,
+        onRemove: () => updateParams({ tag: 'all', page: 1 }),
+      });
+    }
+    if (query.trim()) {
+      chips.push({
+        key: 'q',
+        label: `Search: “${query.trim()}”`,
+        onRemove: () => updateParams({ q: '', page: 1 }),
+      });
+    }
+    if (sort !== 'newest') {
+      const sortLabel = NEWS_SORT_OPTIONS.find((opt) => opt.value === sort)?.label ?? sort;
+      chips.push({
+        key: 'sort',
+        label: `Sorted: ${sortLabel}`,
+        onRemove: () => updateParams({ sort: 'newest', page: 1 }),
+      });
+    }
+    return chips;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCategory, activeTag, query, sort, pageSize]);
+
+  const summaryText =
+    filteredAndSorted.length === 0
+      ? `0 matching publications out of ${formatNumber(articles.length)} published ${
+          articles.length === 1 ? 'article' : 'articles'
+        }.`
+      : `${formatNumber(filteredAndSorted.length)} ${
+          filteredAndSorted.length === 1 ? 'publication' : 'publications'
+        }${activeCategory !== 'all' ? ` in ${activeCategory}` : ''}${
+          activeTag !== 'all' ? ` tagged “${activeTag}”` : ''
+        }${query.trim() ? ` matching “${query.trim()}”` : ''}.`;
+
   return (
     <>
       <PageHero
@@ -106,59 +274,48 @@ export function NewsPage() {
       />
 
       <Section tone="plain" padding="md" container="default">
-        {/* Category Tabs & Search Synced to URL */}
-        <search className="rounded-2xl border border-slate-200 bg-white p-4 shadow-[var(--shadow-xs)] sm:p-5">
-          <form onSubmit={(e) => e.preventDefault()} className="space-y-4">
+        {/* Category Tabs + Unified Search, Topic Tag & Sort Controls */}
+        <div ref={resultsTopRef} className="scroll-mt-24 space-y-4">
+          <div className="rounded-2xl border border-slate-200 bg-white px-4 pt-3.5 pb-2 shadow-[var(--shadow-xs)] sm:px-5">
+            <p className="mb-1.5 text-[11px] font-semibold tracking-[0.12em] text-slate-600 uppercase">
+              Publication Category
+            </p>
             <Tabs
               items={categoryTabs}
-              value={selectedCategory}
-              onChange={(nextCat) => updateParams(nextCat, query, 1)}
+              value={activeCategory}
+              onChange={(nextCat) => updateParams({ category: nextCat, page: 1 })}
               ariaLabel="Filter insights by category"
               tabsOnly
             />
+          </div>
 
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <p className="text-xs font-medium text-slate-600 tabular-nums">
-                {filtered.length} {filtered.length === 1 ? 'publication' : 'publications'}
-                {selectedCategory !== 'all' ? ` in ${selectedCategory}` : ''}
-                {query.trim() ? ` matching “${query.trim()}”` : ''}
-              </p>
+          <ListControlsBar
+            ariaLabel="Search, filter, and sort insights and technical memos"
+            searchLabel="Search Publications"
+            searchPlaceholder="Search IFRS, ICAG, Scope 1, ISSA 5000, author…"
+            searchValue={query}
+            onSearchChange={(nextQ) => updateParams({ q: nextQ, page: 1 })}
+            filters={filterConfigs}
+            sortLabel="Sort by"
+            sortValue={sort}
+            sortOptions={NEWS_SORT_OPTIONS}
+            onSortChange={(nextSort) => updateParams({ sort: parseNewsSort(nextSort), page: 1 })}
+            activeChips={activeChips}
+            onClearAll={() => setSearchParams({}, { replace: true })}
+            summaryText={summaryText}
+          />
+        </div>
 
-              <div className="relative w-full sm:w-80">
-                <label htmlFor="insights-search" className="visually-hidden">
-                  Search insights and technical memos
-                </label>
-                <Search
-                  className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-500"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <input
-                  id="insights-search"
-                  name="q"
-                  type="search"
-                  autoComplete="off"
-                  enterKeyHint="search"
-                  value={query}
-                  onChange={(e) => updateParams(selectedCategory, e.target.value, 1)}
-                  placeholder="Search IFRS, ICAG, Scope 1, ISSA 5000…"
-                  className="w-full rounded-xl border border-slate-300 bg-white py-2.5 pr-3.5 pl-10 text-sm text-slate-900"
-                />
-              </div>
-            </div>
-          </form>
-        </search>
-
-        <div className="mt-10" aria-live="polite">
+        <div className="mt-8">
           {!featuredArticle ? (
             <h2 className="visually-hidden">Published Insights &amp; Technical Memos</h2>
           ) : null}
           {loading && articles.length === 0 ? (
             <CardSkeleton count={4} />
-          ) : filtered.length === 0 ? (
+          ) : filteredAndSorted.length === 0 ? (
             <EmptyState
               title="No publications matched your filter"
-              description="Reset the category or search filter to read all published TSL Sustainability technical memos and summit coverage."
+              description="Reset the category, topic tag, or search keyword to read all published TSL Sustainability technical memos and summit coverage."
               actionLabel="View All Insights"
               onAction={() => setSearchParams({}, { replace: true })}
             />
@@ -296,7 +453,7 @@ export function NewsPage() {
                               {article.category ? (
                                 <Badge label={article.category} tone="teal" />
                               ) : null}
-                              <span className="inline-flex items-center gap-1 text-xs text-slate-500 tabular-nums">
+                              <span className="inline-flex items-center gap-1 text-xs text-slate-600 tabular-nums">
                                 <Clock className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                                 {minutes} min read
                               </span>
@@ -327,7 +484,7 @@ export function NewsPage() {
                           }
                         >
                           {article.published_at ? (
-                            <p className="inline-flex items-center gap-1.5 text-xs text-slate-500 tabular-nums">
+                            <p className="inline-flex items-center gap-1.5 text-xs text-slate-600 tabular-nums">
                               <Calendar className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                               {formatDate(article.published_at)}
                             </p>
@@ -347,6 +504,20 @@ export function NewsPage() {
                               {article.excerpt}
                             </p>
                           ) : null}
+
+                          {article.tags && article.tags.length > 0 ? (
+                            <ul
+                              role="list"
+                              aria-label="Article topics"
+                              className="mt-3.5 flex flex-wrap gap-1.5"
+                            >
+                              {article.tags.slice(0, 3).map((tag) => (
+                                <li key={tag}>
+                                  <Tag label={tag} tone="slate" />
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
                         </Card>
                       );
                     })}
@@ -356,10 +527,17 @@ export function NewsPage() {
                     page={safePage}
                     totalPages={totalPages}
                     totalItems={listArticles.length}
-                    pageSize={PAGE_SIZE}
+                    pageSize={pageSize}
+                    pageSizeOptions={NEWS_PAGE_SIZES}
+                    itemLabel={listArticles.length === 1 ? 'article' : 'articles'}
+                    alwaysShowSummary
                     onPageChange={(nextPage) => {
-                      updateParams(selectedCategory, query, nextPage);
-                      window.scrollTo({ top: 0, behavior: 'auto' });
+                      updateParams({ page: nextPage });
+                      scrollToResultsTop();
+                    }}
+                    onPageSizeChange={(nextSize) => {
+                      updateParams({ perPage: nextSize, page: 1 });
+                      scrollToResultsTop();
                     }}
                   />
                 </div>

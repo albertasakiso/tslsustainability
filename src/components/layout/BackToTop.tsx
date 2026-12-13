@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp } from 'lucide-react';
 import { prefersReducedMotion } from '../../lib/a11y';
+import { getConsent, subscribeConsent } from '../../lib/consent';
 
 /**
  * Scroll-position-aware BackToTop button following Modern Web Guidance:
  * - Appears via IntersectionObserver on a top sentinel (safe across Chrome, Firefox, Safari)
  * - Smooth scrolls unless `prefers-reduced-motion` or Accessibility Panel reduced motion is enabled
  * - Manages focus safely if hidden while focused (`focusout` / `scrollToTop` moves focus to #main-content)
+ * - Dynamically clears any active fixed bottom announcement bar or cookie consent banner
  */
 export function BackToTop() {
   const [visible, setVisible] = useState(false);
+  const [consentDecided, setConsentDecided] = useState(() => getConsent().decided);
   const buttonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => subscribeConsent((next) => setConsentDecided(next.decided)), []);
 
   useEffect(() => {
     const sentinel = document.getElementById('tsl-scroll-sentinel');
@@ -60,7 +65,14 @@ export function BackToTop() {
       aria-label="Back to top"
       aria-hidden={!visible}
       tabIndex={visible ? 0 : -1}
-      className={`tsl-back-to-top no-print fixed right-4 bottom-20 z-[var(--z-floating)] inline-flex h-11 w-11 items-center justify-center rounded-full border border-slate-300 bg-white text-[#024526] shadow-[var(--shadow-md)] transition-[opacity,background-color,color] motion-safe:transition-[opacity,transform,background-color,color] duration-200 hover:border-[#0C6460] hover:bg-[#0C6460] hover:text-white ${
+      style={
+        consentDecided
+          ? { bottom: 'calc(var(--tsl-bottom-bar-height, 0px) + 1rem)' }
+          : undefined
+      }
+      className={`tsl-back-to-top no-print fixed right-4 z-[var(--z-floating)] inline-flex h-11 w-11 items-center justify-center rounded-full border border-slate-300 bg-white text-[#024526] shadow-[var(--shadow-md)] transition-[opacity,background-color,color,bottom] motion-safe:transition-[opacity,transform,background-color,color,bottom] duration-200 hover:border-[#0C6460] hover:bg-[#0C6460] hover:text-white ${
+        consentDecided ? '' : 'bottom-44 sm:bottom-32 lg:bottom-28'
+      } ${
         visible
           ? 'pointer-events-auto translate-y-0 opacity-100'
           : 'pointer-events-none opacity-0 motion-safe:translate-y-3'

@@ -1,13 +1,6 @@
-import { useCallback, useId, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import {
-  ArrowRight,
-  Briefcase,
-  Clock,
-  MapPin,
-  Search,
-  X,
-} from 'lucide-react';
+import { ArrowRight, Briefcase, Clock, MapPin } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -15,31 +8,71 @@ import {
   CardSkeleton,
   CtaBand,
   EmptyState,
+  ListControlsBar,
   PageHero,
+  Pagination,
   Section,
   SectionHeader,
+  type ListActiveChip,
 } from '../../components/ui';
 import { CareerApplicationDialog } from '../../components/sections/engage/CareerApplicationDialog';
 import { CareerRoleDrawer } from '../../components/sections/engage/CareerRoleDrawer';
 import { CareersPracticeSection } from '../../components/sections/engage/CareersPracticeSection';
 import { mapEmploymentTypeToSchema } from '../../components/sections/engage/engageUtils';
 import { useCms, type CareerOpeningRow } from '../../context/CmsContext';
+import { prefersReducedMotion } from '../../lib/a11y';
 import { formatDate, formatNumber } from '../../lib/format';
 import { TSL_DEFAULT_LOGO_URL, TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { usePageSeo } from '../../lib/seo';
+
+const CAREER_PAGE_SIZE_OPTIONS = [8, 12, 24] as const;
+const DEFAULT_CAREER_PAGE_SIZE = 8;
+
+type CareerSortKey = 'department' | 'title_asc' | 'deadline_asc' | 'newest';
+
+const CAREER_SORT_OPTIONS: { value: CareerSortKey; label: string }[] = [
+  { value: 'department', label: 'Department A–Z' },
+  { value: 'title_asc', label: 'Role Title A–Z' },
+  { value: 'deadline_asc', label: 'Closing Soonest' },
+  { value: 'newest', label: 'Recently Posted' },
+];
+
+function extractRequirementsText(raw: CareerOpeningRow['requirements']): string {
+  if (!raw) return '';
+  if (Array.isArray(raw)) {
+    return raw.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join(' ');
+  }
+  if (typeof raw === 'string') return raw;
+  return JSON.stringify(raw);
+}
+
+function parseCareerSort(raw: string | null): CareerSortKey {
+  if (raw === 'title_asc' || raw === 'deadline_asc' || raw === 'newest') return raw;
+  return 'department';
+}
+
+function parseCareerPageSize(raw: string | null): number {
+  const n = Number(raw);
+  return (CAREER_PAGE_SIZE_OPTIONS as readonly number[]).includes(n) ? n : DEFAULT_CAREER_PAGE_SIZE;
+}
+
+function parsePositivePage(raw: string | null): number {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? n : 1;
+}
 
 export function CareersPage() {
   const { careers, settings, loading } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const [applyingRole, setApplyingRole] = useState<CareerOpeningRow | null>(null);
-
-  const searchId = useId();
-  const deptSelectId = useId();
-  const typeSelectId = useId();
+  const resultsTopRef = useRef<HTMLDivElement>(null);
 
   const selectedDept = searchParams.get('department') || 'all';
   const selectedType = searchParams.get('type') || 'all';
   const query = searchParams.get('q') || '';
+  const sortBy = parseCareerSort(searchParams.get('sort'));
+  const pageSize = parseCareerPageSize(searchParams.get('per_page'));
+  const rawPage = parsePositivePage(searchParams.get('page'));
   const activeRoleSlug = searchParams.get('role') || '';
 
   const departmentCounts = useMemo(() => {
@@ -66,22 +99,70 @@ export function CareersPage() {
       if (selectedDept !== 'all' && dept !== selectedDept) return false;
       if (selectedType !== 'all' && role.employment_type !== selectedType) return false;
       if (!needle) return true;
-      return `${role.title} ${dept} ${role.summary ?? ''} ${role.description ?? ''} ${role.location ?? ''} ${role.employment_type ?? ''}`
+      const reqText = extractRequirementsText(role.requirements);
+      return `${role.title} ${dept} ${role.summary ?? ''} ${role.description ?? ''} ${role.location ?? ''} ${role.employment_type ?? ''} ${reqText}`
         .toLowerCase()
         .includes(needle);
     });
   }, [careers, selectedDept, selectedType, query]);
 
+  const sorted = useMemo(() => {
+    const list = [...filtered];
+    list.sort((a, b) => {
+      if (sortBy === 'title_asc') {
+        return a.title.localeCompare(b.title);
+      }
+      if (sortBy === 'deadline_asc') {
+        const aTime = a.deadline ? Date.parse(a.deadline) : Number.POSITIVE_INFINITY;
+        const bTime = b.deadline ? Date.parse(b.deadline) : Number.POSITIVE_INFINITY;
+        const aVal = Number.isNaN(aTime) ? Number.POSITIVE_INFINITY : aTime;
+        const bVal = Number.isNaN(bTime) ? Number.POSITIVE_INFINITY : bTime;
+        if (aVal !== bVal) return aVal - bVal;
+        return a.title.localeCompare(b.title);
+      }
+      if (sortBy === 'newest') {
+        const aTime = a.created_at ? Date.parse(a.created_at) : 0;
+        const bTime = b.created_at ? Date.parse(b.created_at) : 0;
+        if (aTime !== bTime) return bTime - aTime;
+        return a.title.localeCompare(b.title);
+      }
+      const deptCmp = (a.department || 'General').localeCompare(b.department || 'General');
+      if (deptCmp !== 0) return deptCmp;
+      return a.title.localeCompare(b.title);
+    });
+    return list;
+  }, [filtered, sortBy]);
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
+  const safePage = Math.min(rawPage, totalPages);
+
+  const paginatedRoles = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return sorted.slice(start, start + pageSize);
+  }, [sorted, safePage, pageSize]);
+
   const groupedByDepartment = useMemo(() => {
     const map = new Map<string, CareerOpeningRow[]>();
-    for (const role of filtered) {
+    for (const role of paginatedRoles) {
       const dept = role.department || 'General';
       const existing = map.get(dept);
       if (existing) existing.push(role);
       else map.set(dept, [role]);
     }
-    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  }, [filtered]);
+    const entries = Array.from(map.entries());
+    if (sortBy === 'department') {
+      entries.sort((a, b) => a[0].localeCompare(b[0]));
+    }
+    return entries;
+  }, [paginatedRoles, sortBy]);
+
+  const matchedDepartmentCount = useMemo(() => {
+    const set = new Set<string>();
+    for (const role of sorted) {
+      set.add(role.department || 'General');
+    }
+    return set.size;
+  }, [sorted]);
 
   const drawerRole = useMemo(
     () => (activeRoleSlug ? careers.find((r) => r.slug === activeRoleSlug) ?? null : null),
@@ -99,6 +180,83 @@ export function CareersPage() {
     },
     [searchParams, setSearchParams]
   );
+
+  const scrollToResultsTop = useCallback(() => {
+    const el = resultsTopRef.current;
+    if (!el) return;
+    el.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  }, []);
+
+  const handlePageChange = useCallback(
+    (nextPage: number) => {
+      updateParams({ page: nextPage <= 1 ? null : String(nextPage) }, false);
+      scrollToResultsTop();
+    },
+    [updateParams, scrollToResultsTop]
+  );
+
+  const handlePageSizeChange = useCallback(
+    (nextSize: number) => {
+      updateParams(
+        {
+          per_page: nextSize === DEFAULT_CAREER_PAGE_SIZE ? null : String(nextSize),
+          page: null,
+        },
+        true
+      );
+    },
+    [updateParams]
+  );
+
+  const clearAllFilters = useCallback(() => {
+    updateParams(
+      {
+        q: null,
+        department: null,
+        type: null,
+        sort: null,
+        page: null,
+      },
+      true
+    );
+  }, [updateParams]);
+
+  const activeChips = useMemo<ListActiveChip[]>(() => {
+    const chips: ListActiveChip[] = [];
+    if (query.trim()) {
+      chips.push({
+        key: 'q',
+        label: `Search: “${query.trim()}”`,
+        onRemove: () => updateParams({ q: null, page: null }),
+      });
+    }
+    if (selectedDept !== 'all') {
+      chips.push({
+        key: 'department',
+        label: `Department: ${selectedDept}`,
+        onRemove: () => updateParams({ department: null, page: null }),
+      });
+    }
+    if (selectedType !== 'all') {
+      chips.push({
+        key: 'type',
+        label: `Type: ${selectedType}`,
+        onRemove: () => updateParams({ type: null, page: null }),
+      });
+    }
+    if (sortBy !== 'department') {
+      const sortLabel = CAREER_SORT_OPTIONS.find((opt) => opt.value === sortBy)?.label ?? sortBy;
+      chips.push({
+        key: 'sort',
+        label: `Sorted: ${sortLabel}`,
+        onRemove: () => updateParams({ sort: null, page: null }),
+      });
+    }
+    return chips;
+  }, [query, selectedDept, selectedType, sortBy, updateParams]);
 
   const jobPostingJsonLd = useMemo(() => {
     if (careers.length === 0) return undefined;
@@ -141,12 +299,17 @@ export function CareersPage() {
     jsonLd: jobPostingJsonLd,
   });
 
-  const hasActiveFilters = Boolean(query.trim() || selectedDept !== 'all' || selectedType !== 'all');
-
   const openPositionsSummary =
     careers.length > 0
       ? `Explore ${formatNumber(careers.length)} published positions across ESG advisory, TSL Academy, research, events, commercial development, operations, and early careers in Accra (Hybrid).`
       : 'Explore published advisory, research, executive education, operational, graduate, and internship roles anchored at our Accra office on a hybrid schedule.';
+
+  const startIdx = sorted.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const endIdx = Math.min(safePage * pageSize, sorted.length);
+  const summaryText =
+    sorted.length === 0
+      ? `No matching roles out of ${formatNumber(careers.length)} published positions`
+      : `Showing ${formatNumber(startIdx)}–${formatNumber(endIdx)} of ${formatNumber(sorted.length)} open ${sorted.length === 1 ? 'position' : 'positions'} across ${formatNumber(matchedDepartmentCount)} ${matchedDepartmentCount === 1 ? 'department' : 'departments'}`;
 
   return (
     <>
@@ -175,162 +338,111 @@ export function CareersPage() {
 
       {/* Open Positions Directory Grouped by Department */}
       <Section id="open-positions" tone="plain" padding="md" container="default">
-        <SectionHeader
-          eyebrow="Published Openings"
-          title="Open Positions by Department"
-          lede="Filter positions by department, employment type, or keyword. Select any role to review the full specification or submit your application."
-          className="mb-6"
-        />
-
-        {/* Search & Filter Toolbar */}
-        <search className="rounded-2xl border border-slate-200 bg-white p-4 shadow-[var(--shadow-xs)] sm:p-5">
-          <form onSubmit={(e) => e.preventDefault()} className="space-y-4">
-            <div className="grid gap-3 md:grid-cols-12">
-              <div className="relative md:col-span-5">
-                <label htmlFor={searchId} className="visually-hidden">
-                  Search open career positions
-                </label>
-                <Search
-                  className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-500"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <input
-                  id={searchId}
-                  name="q"
-                  type="search"
-                  autoComplete="off"
-                  enterKeyHint="search"
-                  value={query}
-                  onChange={(e) => updateParams({ q: e.target.value || null })}
-                  placeholder="Search ESG analyst, GHG, finance, intern…"
-                  className="w-full rounded-xl border border-slate-300 bg-white py-2.5 pr-11 pl-10 text-sm text-slate-900 placeholder:text-slate-500"
-                />
-                {query ? (
-                  <button
-                    type="button"
-                    onClick={() => updateParams({ q: null })}
-                    aria-label="Clear role search"
-                    className="absolute top-1/2 right-0.5 inline-flex h-11 w-11 -translate-y-1/2 touch-manipulation items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                  </button>
-                ) : null}
-              </div>
-
-              <div className="md:col-span-4">
-                <label htmlFor={deptSelectId} className="visually-hidden">
-                  Filter by department
-                </label>
-                <select
-                  id={deptSelectId}
-                  name="department"
-                  value={selectedDept}
-                  onChange={(e) => updateParams({ department: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900"
-                >
-                  <option value="all">
-                    All Departments ({formatNumber(careers.length)})
-                  </option>
-                  {departmentCounts.map(([dept, count]) => (
-                    <option key={dept} value={dept}>
-                      {dept} ({formatNumber(count)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="md:col-span-3">
-                <label htmlFor={typeSelectId} className="visually-hidden">
-                  Filter by employment type
-                </label>
-                <select
-                  id={typeSelectId}
-                  name="type"
-                  value={selectedType}
-                  onChange={(e) => updateParams({ type: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900"
-                >
-                  <option value="all">All Employment Types</option>
-                  {employmentTypes.map((t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Quick Department Filter Chips */}
-            {departmentCounts.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
-                <button
-                  type="button"
-                  aria-pressed={selectedDept === 'all'}
-                  onClick={() => updateParams({ department: null })}
-                  className={`inline-flex min-h-11 touch-manipulation items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition-colors ${
-                    selectedDept === 'all'
-                      ? 'border-[#0C6460] bg-[#0C6460] text-white'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-[#0C6460]/50'
-                  }`}
-                >
-                  <span>All</span>
-                  <span
-                    className={`tabular-nums ${
-                      selectedDept === 'all' ? 'text-emerald-100' : 'text-slate-600'
-                    }`}
-                  >
-                    {formatNumber(careers.length)}
-                  </span>
-                </button>
-                {departmentCounts.map(([dept, count]) => {
-                  const active = selectedDept === dept;
-                  return (
-                    <button
-                      key={dept}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => updateParams({ department: active ? null : dept })}
-                      className={`inline-flex min-h-11 touch-manipulation items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition-colors ${
-                        active
-                          ? 'border-[#0C6460] bg-[#0C6460] text-white'
-                          : 'border-slate-200 bg-white text-slate-700 hover:border-[#0C6460]/50 hover:text-[#0C6460]'
-                      }`}
-                    >
-                      <span>{dept}</span>
-                      <span
-                        className={`tabular-nums ${active ? 'text-emerald-100' : 'text-slate-600'}`}
-                      >
-                        {formatNumber(count)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </form>
-        </search>
-
-        {/* Result Count & Clear Action */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs font-semibold text-slate-600 tabular-nums" role="status" aria-live="polite">
-            Showing {formatNumber(filtered.length)} of {formatNumber(careers.length)} open{' '}
-            {careers.length === 1 ? 'position' : 'positions'} across{' '}
-            {formatNumber(groupedByDepartment.length)}{' '}
-            {groupedByDepartment.length === 1 ? 'department' : 'departments'}
-          </p>
-          {hasActiveFilters ? (
-            <button
-              type="button"
-              onClick={() => setSearchParams({}, { replace: true })}
-              className="inline-flex min-h-11 touch-manipulation items-center px-2 text-xs font-semibold text-[#0C6460] underline-offset-4 hover:text-[#024526] hover:underline"
-            >
-              Clear all filters
-            </button>
-          ) : null}
+        <div ref={resultsTopRef} className="scroll-mt-24">
+          <SectionHeader
+            eyebrow="Published Openings"
+            title="Open Positions by Department"
+            lede="Filter positions by department, employment type, keyword, or sort order. Select any role to review the full specification or submit your application."
+            className="mb-6"
+          />
         </div>
 
-        {/* Grouped Department Sections */}
+        {/* Shared Search, Multi-Facet Filters & Sorting Bar */}
+        <ListControlsBar
+          ariaLabel="Filter and sort open career positions"
+          searchValue={query}
+          onSearchChange={(val) => updateParams({ q: val || null, page: null })}
+          searchPlaceholder="Search ESG analyst, GHG, finance, intern, qualifications…"
+          searchLabel="Search open career positions"
+          filters={[
+            {
+              key: 'department',
+              label: 'Department',
+              value: selectedDept,
+              onChange: (val) => updateParams({ department: val === 'all' ? null : val, page: null }),
+              options: [
+                { value: 'all', label: `All Departments (${formatNumber(careers.length)})` },
+                ...departmentCounts.map(([dept, count]) => ({
+                  value: dept,
+                  label: `${dept} (${formatNumber(count)})`,
+                })),
+              ],
+            },
+            {
+              key: 'type',
+              label: 'Employment Type',
+              value: selectedType,
+              onChange: (val) => updateParams({ type: val === 'all' ? null : val, page: null }),
+              options: [
+                { value: 'all', label: 'All Employment Types' },
+                ...employmentTypes.map((t) => ({ value: t, label: t })),
+              ],
+            },
+          ]}
+          sortValue={sortBy}
+          sortLabel="Sort roles"
+          sortOptions={CAREER_SORT_OPTIONS}
+          onSortChange={(val) =>
+            updateParams({ sort: val === 'department' ? null : val, page: null })
+          }
+          activeChips={activeChips}
+          onClearAll={activeChips.length > 0 ? clearAllFilters : undefined}
+          summaryText={summaryText}
+        />
+
+        {/* Quick Department Filter Pills */}
+        {departmentCounts.length > 0 ? (
+          <div
+            role="group"
+            aria-label="Quick filter by department"
+            className="mt-4 flex flex-wrap items-center gap-2"
+          >
+            <button
+              type="button"
+              aria-pressed={selectedDept === 'all'}
+              onClick={() => updateParams({ department: null, page: null })}
+              className={`inline-flex min-h-11 touch-manipulation items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                selectedDept === 'all'
+                  ? 'border-[#0C6460] bg-[#0C6460] text-white'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-[#0C6460]/50'
+              }`}
+            >
+              <span>All</span>
+              <span
+                className={`tabular-nums ${
+                  selectedDept === 'all' ? 'text-emerald-100' : 'text-slate-600'
+                }`}
+              >
+                {formatNumber(careers.length)}
+              </span>
+            </button>
+            {departmentCounts.map(([dept, count]) => {
+              const active = selectedDept === dept;
+              return (
+                <button
+                  key={dept}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => updateParams({ department: active ? null : dept, page: null })}
+                  className={`inline-flex min-h-11 touch-manipulation items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    active
+                      ? 'border-[#0C6460] bg-[#0C6460] text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-[#0C6460]/50 hover:text-[#0C6460]'
+                  }`}
+                >
+                  <span>{dept}</span>
+                  <span
+                    className={`tabular-nums ${active ? 'text-emerald-100' : 'text-slate-600'}`}
+                  >
+                    {formatNumber(count)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {/* Grouped Department Sections on Current Page Slice */}
         <div className="mt-6">
           {loading && careers.length === 0 ? (
             <CardSkeleton count={6} />
@@ -340,100 +452,119 @@ export function CareersPage() {
               title="No Positions Matched Your Search"
               description="Clear your active filters or search keyword to view all open positions at TSL Sustainability."
               actionLabel="Show All Open Roles"
-              onAction={() => setSearchParams({}, { replace: true })}
+              onAction={clearAllFilters}
             />
           ) : (
-            <div className="space-y-10">
-              {groupedByDepartment.map(([dept, roles]) => (
-                <section key={dept} aria-label={`${dept} department openings`}>
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
-                    <h2 className="text-lg font-bold tracking-tight text-[#024526] sm:text-xl">
-                      {dept}
-                    </h2>
-                    <Badge
-                      tone="teal"
-                      label={`${formatNumber(roles.length)} ${
-                        roles.length === 1 ? 'opening' : 'openings'
-                      }`}
-                    />
-                  </div>
+            <>
+              <div className="space-y-10">
+                {groupedByDepartment.map(([dept, roles]) => (
+                  <section key={dept} aria-label={`${dept} department openings`}>
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                      <h2 className="text-lg font-bold tracking-tight text-[#024526] sm:text-xl">
+                        {dept}
+                      </h2>
+                      <Badge
+                        tone="teal"
+                        label={`${formatNumber(roles.length)} ${
+                          roles.length === 1 ? 'opening' : 'openings'
+                        } on this page`}
+                      />
+                    </div>
 
-                  <div className="grid gap-4 md:grid-cols-2">
-                    {roles.map((role) => (
-                      <article
-                        key={role.id}
-                        className="flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)] transition-colors hover:border-[#0C6460]/45 sm:p-6"
-                      >
-                        <div className="flex flex-wrap items-center gap-2">
-                          {role.employment_type ? (
-                            <Badge label={role.employment_type} tone="slate" />
-                          ) : null}
-                          {role.location ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
-                              <MapPin
-                                className="h-4 w-4 text-[#0C6460]"
-                                strokeWidth={1.75}
-                                aria-hidden="true"
-                              />
-                              {role.location}
-                            </span>
-                          ) : null}
-                        </div>
+                    <div className="grid gap-4 md:grid-cols-2">
+                      {roles.map((role) => (
+                        <article
+                          key={role.id}
+                          className="flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)] transition-colors hover:border-[#0C6460]/45 sm:p-6"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            {role.employment_type ? (
+                              <Badge label={role.employment_type} tone="slate" />
+                            ) : null}
+                            {role.location ? (
+                              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                                <MapPin
+                                  className="h-4 w-4 text-[#0C6460]"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                                {role.location}
+                              </span>
+                            ) : null}
+                          </div>
 
-                        <h3 className="mt-2 text-base font-bold text-slate-900 sm:text-lg">
-                          <button
-                            type="button"
-                            onClick={() => updateParams({ role: role.slug }, false)}
-                            className="inline-flex min-h-11 touch-manipulation items-center text-left transition-colors hover:text-[#0C6460]"
-                          >
-                            {role.title}
-                          </button>
-                        </h3>
+                          <h3 className="mt-2 text-base font-bold text-slate-900 sm:text-lg">
+                            <button
+                              type="button"
+                              onClick={() => updateParams({ role: role.slug }, false)}
+                              className="inline-flex min-h-11 touch-manipulation items-center text-left transition-colors hover:text-[#0C6460]"
+                            >
+                              {role.title}
+                            </button>
+                          </h3>
 
-                        {role.summary ? (
-                          <p className="mt-1.5 line-clamp-3 text-sm leading-relaxed text-slate-600">
-                            {role.summary}
-                          </p>
-                        ) : null}
-
-                        <div className="mt-auto pt-5">
-                          {role.deadline ? (
-                            <p className="mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 tabular-nums">
-                              <Clock
-                                className="h-4 w-4 text-[#0C6460]"
-                                strokeWidth={1.75}
-                                aria-hidden="true"
-                              />
-                              Applications close {formatDate(role.deadline)}
+                          {role.summary ? (
+                            <p className="mt-1.5 line-clamp-3 text-sm leading-relaxed text-slate-600">
+                              {role.summary}
                             </p>
                           ) : null}
 
-                          <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-4">
-                            <Button
-                              variant="secondary"
-                              size="md"
-                              onClick={() => updateParams({ role: role.slug }, false)}
-                            >
-                              Role Specification
-                            </Button>
-                            <Button
-                              variant="primary"
-                              size="md"
-                              onClick={() => setApplyingRole(role)}
-                              iconLeft={
-                                <Briefcase className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                              }
-                            >
-                              Apply Now
-                            </Button>
+                          <div className="mt-auto pt-5">
+                            {role.deadline ? (
+                              <p className="mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 tabular-nums">
+                                <Clock
+                                  className="h-4 w-4 text-[#0C6460]"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                                Applications close {formatDate(role.deadline)}
+                              </p>
+                            ) : null}
+
+                            <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-4">
+                              <Button
+                                variant="secondary"
+                                size="md"
+                                onClick={() => updateParams({ role: role.slug }, false)}
+                              >
+                                Role Specification
+                              </Button>
+                              <Button
+                                variant="primary"
+                                size="md"
+                                onClick={() => setApplyingRole(role)}
+                                iconLeft={
+                                  <Briefcase
+                                    className="h-4 w-4"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                }
+                              >
+                                Apply Now
+                              </Button>
+                            </div>
                           </div>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                </section>
-              ))}
-            </div>
+                        </article>
+                      ))}
+                    </div>
+                  </section>
+                ))}
+              </div>
+
+              <Pagination
+                page={safePage}
+                totalPages={totalPages}
+                totalItems={sorted.length}
+                pageSize={pageSize}
+                pageSizeOptions={[...CAREER_PAGE_SIZE_OPTIONS]}
+                onPageChange={handlePageChange}
+                onPageSizeChange={handlePageSizeChange}
+                itemLabel="roles"
+                alwaysShowSummary
+                className="mt-10"
+              />
+            </>
           )}
         </div>
       </Section>

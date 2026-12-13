@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
@@ -12,7 +12,6 @@ import {
   GraduationCap,
   Landmark,
   MonitorPlay,
-  Search,
   ShieldCheck,
   Users,
 } from 'lucide-react';
@@ -27,20 +26,27 @@ import {
   CardSkeleton,
   EmptyState,
   IconBadge,
+  ListControlsBar,
   MediaFrame,
   PageHero,
+  Pagination,
   Section,
   SectionHeader,
   Tabs,
+  type ListActiveChip,
+  type ListFilterConfig,
+  type ListSortOption,
   type TabItem,
 } from '../../components/ui';
 import { useCms, type AcademyProgramRow, type EventRow } from '../../context/CmsContext';
+import { prefersReducedMotion } from '../../lib/a11y';
 import {
   asRecordArray,
   calculateEventPricing,
   formatCurrency,
   formatDateRange,
   formatDeliveryMode,
+  formatNumber,
 } from '../../lib/format';
 import { usePageSeo } from '../../lib/seo';
 import { WEBMCP_EVENTS, type AcademyFilterArgs } from '../../lib/webmcp';
@@ -48,12 +54,32 @@ import { WEBMCP_EVENTS, type AcademyFilterArgs } from '../../lib/webmcp';
 // Backwards-compatible export for any existing call site
 export const AcademyInquiryModal = AcademyInquiryDialog;
 
+type AcademyModeFilter = 'all' | 'in_person' | 'virtual' | 'hybrid';
+type AcademyFeeFilter = 'all' | 'under_5000' | '5000_plus';
+type AcademySortKey = 'featured' | 'fee_asc' | 'fee_desc' | 'title_asc';
+
+const ACADEMY_PAGE_SIZES = [6, 9, 18];
+const DEFAULT_ACADEMY_PAGE_SIZE = 6;
+
 const DELIVERY_MODES = [
   { id: 'all', label: 'All Delivery Modes' },
   { id: 'in_person', label: 'In-Person (Accra)' },
   { id: 'virtual', label: 'Virtual Live' },
   { id: 'hybrid', label: 'Hybrid' },
 ] as const;
+
+const FEE_BAND_OPTIONS = [
+  { value: 'all', label: 'All Fee Bands' },
+  { value: 'under_5000', label: 'Under GHS 5,000' },
+  { value: '5000_plus', label: 'GHS 5,000 & Above' },
+] as const;
+
+const ACADEMY_SORT_OPTIONS: ListSortOption[] = [
+  { value: 'featured', label: 'Recommended Order' },
+  { value: 'fee_asc', label: 'Fee: Low to High' },
+  { value: 'fee_desc', label: 'Fee: High to Low' },
+  { value: 'title_asc', label: 'Title A–Z' },
+];
 
 const ACADEMY_FORMATS = [
   {
@@ -94,15 +120,77 @@ const ACADEMY_FORMATS = [
   },
 ] as const;
 
+function parseAcademyMode(raw: string | null): AcademyModeFilter {
+  if (raw === 'in_person' || raw === 'virtual' || raw === 'hybrid') return raw;
+  return 'all';
+}
+
+function parseAcademyFee(raw: string | null): AcademyFeeFilter {
+  if (raw === 'under_5000' || raw === '5000_plus') return raw;
+  return 'all';
+}
+
+function parseAcademySort(raw: string | null): AcademySortKey {
+  if (raw === 'fee_asc' || raw === 'fee_desc' || raw === 'title_asc') return raw;
+  return 'featured';
+}
+
+function parseAcademyPageSize(raw: string | null): number {
+  const parsed = Number(raw);
+  return ACADEMY_PAGE_SIZES.includes(parsed) ? parsed : DEFAULT_ACADEMY_PAGE_SIZE;
+}
+
+function extractCurriculumText(curriculum: unknown): string {
+  if (!Array.isArray(curriculum)) return '';
+  return curriculum
+    .map((mod) => {
+      if (typeof mod === 'string') return mod;
+      if (mod && typeof mod === 'object') {
+        const rec = mod as Record<string, unknown>;
+        const parts: string[] = [];
+        if (typeof rec.module === 'string') parts.push(rec.module);
+        if (typeof rec.title === 'string') parts.push(rec.title);
+        if (Array.isArray(rec.topics)) {
+          for (const topic of rec.topics) {
+            if (typeof topic === 'string') parts.push(topic);
+          }
+        }
+        return parts.join(' ');
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join(' ');
+}
+
+function getEffectiveProgramFee(
+  prog: AcademyProgramRow,
+  nextCohort?: EventRow
+): number | null {
+  if (nextCohort) {
+    const quote = calculateEventPricing(nextCohort, 1);
+    if (quote.isEarlyBirdActive) return quote.unitPrice;
+  }
+  return prog.standard_fee !== null && Number.isFinite(Number(prog.standard_fee))
+    ? Number(prog.standard_fee)
+    : null;
+}
+
 export function AcademyPage() {
   const { programs, events, loading, getSection, openEventRegistration } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
+  const resultsTopRef = useRef<HTMLDivElement>(null);
   const [inquiryProgram, setInquiryProgram] = useState<AcademyProgramRow | null>(null);
   const [inquiryOpen, setInquiryOpen] = useState(false);
 
-  const selectedMode = searchParams.get('mode') || 'all';
+  const selectedMode = parseAcademyMode(searchParams.get('mode'));
   const selectedCategory = searchParams.get('category') || 'all';
+  const selectedFee = parseAcademyFee(searchParams.get('fee'));
   const query = searchParams.get('q') || '';
+  const sort = parseAcademySort(searchParams.get('sort'));
+  const pageSize = parseAcademyPageSize(searchParams.get('per_page'));
+  const rawPage = Number(searchParams.get('page') || '1');
+  const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
 
   const hero = getSection('academy', 'hero');
   const reasonsSection = getSection('academy', 'offerings_and_reasons');
@@ -129,8 +217,16 @@ export function AcademyPage() {
     for (const prog of programs) {
       if (prog.category) set.add(prog.category);
     }
-    return Array.from(set);
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [programs]);
+
+  const activeCategory = useMemo(() => {
+    if (selectedCategory === 'all') return 'all';
+    const exact = categories.find((c) => c === selectedCategory);
+    if (exact) return exact;
+    const lower = selectedCategory.toLowerCase();
+    return categories.find((c) => c.toLowerCase() === lower) ?? 'all';
+  }, [selectedCategory, categories]);
 
   const modeCounts = useMemo(() => {
     const counts: Record<string, number> = {
@@ -144,20 +240,6 @@ export function AcademyPage() {
     }
     return counts;
   }, [programs]);
-
-  const filteredPrograms = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return programs.filter((prog) => {
-      const modeOk = selectedMode === 'all' || prog.delivery_mode === selectedMode;
-      if (!modeOk) return false;
-      const catOk = selectedCategory === 'all' || prog.category === selectedCategory;
-      if (!catOk) return false;
-      if (!needle) return true;
-      return `${prog.title} ${prog.subtitle ?? ''} ${prog.code ?? ''} ${prog.category ?? ''} ${prog.summary ?? ''}`
-        .toLowerCase()
-        .includes(needle);
-    });
-  }, [programs, selectedMode, selectedCategory, query]);
 
   // Map each programme to its earliest upcoming open/published event cohort
   const nextCohortByProgram = useMemo(() => {
@@ -174,6 +256,66 @@ export function AcademyPage() {
     return map;
   }, [events]);
 
+  const filteredAndSortedPrograms = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const matched = programs.filter((prog) => {
+      if (selectedMode !== 'all' && prog.delivery_mode !== selectedMode) return false;
+      if (activeCategory !== 'all' && prog.category !== activeCategory) return false;
+
+      if (selectedFee !== 'all') {
+        const fee = getEffectiveProgramFee(prog, nextCohortByProgram.get(prog.id));
+        if (fee === null) return false;
+        if (selectedFee === 'under_5000' && fee >= 5000) return false;
+        if (selectedFee === '5000_plus' && fee < 5000) return false;
+      }
+
+      if (!needle) return true;
+      const haystack = [
+        prog.code ?? '',
+        prog.title,
+        prog.subtitle ?? '',
+        prog.category ?? '',
+        prog.summary ?? '',
+        extractCurriculumText(prog.curriculum),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+
+    if (sort === 'featured') return matched;
+
+    const sorted = [...matched];
+    if (sort === 'fee_asc') {
+      sorted.sort((a, b) => {
+        const feeA = getEffectiveProgramFee(a, nextCohortByProgram.get(a.id));
+        const feeB = getEffectiveProgramFee(b, nextCohortByProgram.get(b.id));
+        const valA = feeA ?? Number.POSITIVE_INFINITY;
+        const valB = feeB ?? Number.POSITIVE_INFINITY;
+        return valA - valB || a.title.localeCompare(b.title);
+      });
+    } else if (sort === 'fee_desc') {
+      sorted.sort((a, b) => {
+        const feeA = getEffectiveProgramFee(a, nextCohortByProgram.get(a.id));
+        const feeB = getEffectiveProgramFee(b, nextCohortByProgram.get(b.id));
+        const valA = feeA ?? Number.NEGATIVE_INFINITY;
+        const valB = feeB ?? Number.NEGATIVE_INFINITY;
+        return valB - valA || a.title.localeCompare(b.title);
+      });
+    } else if (sort === 'title_asc') {
+      sorted.sort((a, b) => a.title.localeCompare(b.title));
+    }
+
+    return sorted;
+  }, [programs, selectedMode, activeCategory, selectedFee, query, sort, nextCohortByProgram]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredAndSortedPrograms.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedPrograms = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredAndSortedPrograms.slice(start, start + pageSize);
+  }, [filteredAndSortedPrograms, safePage, pageSize]);
+
   usePageSeo({
     title: 'TSL Academy — ISSB Training Partner Programmes',
     description:
@@ -183,12 +325,39 @@ export function AcademyPage() {
     image: hero?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/academy/training-1.webp`,
   });
 
-  function updateFilters(nextMode: string, nextCategory = selectedCategory, nextQ = query) {
+  function updateParams(next: {
+    mode?: AcademyModeFilter;
+    category?: string;
+    fee?: AcademyFeeFilter;
+    q?: string;
+    sort?: AcademySortKey;
+    page?: number;
+    perPage?: number;
+  }) {
+    const nextMode = next.mode ?? selectedMode;
+    const nextCategory = next.category ?? activeCategory;
+    const nextFee = next.fee ?? selectedFee;
+    const nextQ = next.q !== undefined ? next.q : query.trim();
+    const nextSort = next.sort ?? sort;
+    const nextPerPage = next.perPage ?? pageSize;
+    const nextPage = next.page ?? 1;
+
     const params = new URLSearchParams();
     if (nextMode !== 'all') params.set('mode', nextMode);
-    if (nextCategory !== 'all') params.set('category', nextCategory);
-    if (nextQ.trim()) params.set('q', nextQ.trim());
+    if (nextCategory && nextCategory !== 'all') params.set('category', nextCategory);
+    if (nextFee !== 'all') params.set('fee', nextFee);
+    if (nextQ.trim().length > 0) params.set('q', nextQ);
+    if (nextSort !== 'featured') params.set('sort', nextSort);
+    if (nextPage > 1) params.set('page', String(nextPage));
+    if (nextPerPage !== DEFAULT_ACADEMY_PAGE_SIZE) params.set('per_page', String(nextPerPage));
     setSearchParams(params, { replace: true });
+  }
+
+  function scrollToResultsTop() {
+    resultsTopRef.current?.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'start',
+    });
   }
 
   const modeTabs: TabItem[] = DELIVERY_MODES.map((mode) => ({
@@ -196,6 +365,90 @@ export function AcademyPage() {
     label: mode.label,
     count: modeCounts[mode.id] ?? 0,
   }));
+
+  const filterConfigs = useMemo<ListFilterConfig[]>(
+    () => [
+      {
+        key: 'category',
+        label: 'Category',
+        value: activeCategory,
+        options: [
+          { value: 'all', label: 'All Subject Areas' },
+          ...categories.map((cat) => ({ value: cat, label: cat })),
+        ],
+        onChange: (nextCategory) => updateParams({ category: nextCategory, page: 1 }),
+      },
+      {
+        key: 'fee',
+        label: 'Fee Band',
+        value: selectedFee,
+        options: FEE_BAND_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label })),
+        onChange: (nextFee) => updateParams({ fee: parseAcademyFee(nextFee), page: 1 }),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeCategory, categories, selectedFee, selectedMode, query, sort, pageSize]
+  );
+
+  const activeChips = useMemo<ListActiveChip[]>(() => {
+    const chips: ListActiveChip[] = [];
+    if (selectedMode !== 'all') {
+      const modeLabel =
+        DELIVERY_MODES.find((m) => m.id === selectedMode)?.label ?? selectedMode;
+      chips.push({
+        key: 'mode',
+        label: `Mode: ${modeLabel}`,
+        onRemove: () => updateParams({ mode: 'all', page: 1 }),
+      });
+    }
+    if (activeCategory !== 'all') {
+      chips.push({
+        key: 'category',
+        label: `Category: ${activeCategory}`,
+        onRemove: () => updateParams({ category: 'all', page: 1 }),
+      });
+    }
+    if (selectedFee !== 'all') {
+      const feeLabel =
+        FEE_BAND_OPTIONS.find((opt) => opt.value === selectedFee)?.label ?? selectedFee;
+      chips.push({
+        key: 'fee',
+        label: `Fee: ${feeLabel}`,
+        onRemove: () => updateParams({ fee: 'all', page: 1 }),
+      });
+    }
+    if (query.trim()) {
+      chips.push({
+        key: 'q',
+        label: `Search: “${query.trim()}”`,
+        onRemove: () => updateParams({ q: '', page: 1 }),
+      });
+    }
+    if (sort !== 'featured') {
+      const sortLabel =
+        ACADEMY_SORT_OPTIONS.find((opt) => opt.value === sort)?.label ?? sort;
+      chips.push({
+        key: 'sort',
+        label: `Sorted: ${sortLabel}`,
+        onRemove: () => updateParams({ sort: 'featured', page: 1 }),
+      });
+    }
+    return chips;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedMode, activeCategory, selectedFee, query, sort, pageSize]);
+
+  const startIdx = filteredAndSortedPrograms.length > 0 ? (safePage - 1) * pageSize + 1 : 0;
+  const endIdx = Math.min(filteredAndSortedPrograms.length, safePage * pageSize);
+  const summaryText =
+    filteredAndSortedPrograms.length === 0
+      ? `0 matching programmes out of ${formatNumber(programs.length)} published ${
+          programs.length === 1 ? 'programme' : 'programmes'
+        }.`
+      : `Showing ${formatNumber(startIdx)}–${formatNumber(endIdx)} of ${formatNumber(
+          filteredAndSortedPrograms.length
+        )} ${filteredAndSortedPrograms.length === 1 ? 'programme' : 'programmes'}${
+          activeCategory !== 'all' ? ` in ${activeCategory}` : ''
+        }${query.trim() ? ` matching “${query.trim()}”` : ''}.`;
 
   const defaultFacts = [
     { label: 'Accreditation', value: 'ISSB Training Partner' },
@@ -304,243 +557,237 @@ export function AcademyPage() {
         </div>
       </Section>
 
-      {/* Course Catalogue with URL-Synced Delivery Mode Tabs */}
+      {/* Course Catalogue with URL-Synced Delivery Mode Tabs, Search, Facets, Sort & Pagination */}
       <Section tone="plain" padding="md" container="default">
         <SectionHeader
           eyebrow="Published Curricula"
           title="TSL Academy Course Catalogue"
-          lede="Filter programmes by delivery format or subject area to review course codes, module syllabi, CPD hours, tuition schedules, and upcoming cohort dates."
+          lede="Filter programmes by delivery format, subject area, or fee band to review course codes, module syllabi, CPD hours, tuition schedules, and upcoming cohort dates."
         />
 
-        <search className="mt-8 rounded-2xl border border-slate-200 bg-white p-4 shadow-[var(--shadow-xs)] sm:p-5">
-          <form onSubmit={(e) => e.preventDefault()} className="space-y-4">
+        <div ref={resultsTopRef} className="mt-8 scroll-mt-24 space-y-4">
+          <div className="rounded-2xl border border-slate-200 bg-white px-4 pt-3.5 pb-2 shadow-[var(--shadow-xs)] sm:px-5">
+            <p className="mb-1.5 text-[11px] font-semibold tracking-[0.12em] text-slate-600 uppercase">
+              Delivery Mode
+            </p>
             <Tabs
               items={modeTabs}
               value={selectedMode}
-              onChange={(nextMode) => updateFilters(nextMode)}
+              onChange={(nextMode) =>
+                updateParams({ mode: parseAcademyMode(nextMode), page: 1 })
+              }
               ariaLabel="Filter academy programmes by delivery mode"
               tabsOnly
             />
+          </div>
 
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="relative flex-1 sm:max-w-md">
-                <label htmlFor="academy-search" className="visually-hidden">
-                  Search TSL Academy courses
-                </label>
-                <Search
-                  className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-500"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <input
-                  id="academy-search"
-                  name="q"
-                  type="search"
-                  autoComplete="off"
-                  enterKeyHint="search"
-                  value={query}
-                  onChange={(e) => updateFilters(selectedMode, selectedCategory, e.target.value)}
-                  placeholder="Search IFRS S1, GHG, ISSA 5000, board…"
-                  className="w-full rounded-xl border border-slate-300 bg-white py-2.5 pr-3.5 pl-10 text-sm text-slate-900"
-                />
-              </div>
+          <ListControlsBar
+            ariaLabel="Search, filter, and sort TSL Academy programmes"
+            searchLabel="Search Courses, Codes & Syllabus Topics"
+            searchPlaceholder="Search TSL-IFRS-101, Scope 1, ISSA 5000, materiality…"
+            searchValue={query}
+            onSearchChange={(nextQ) => updateParams({ q: nextQ, page: 1 })}
+            filters={filterConfigs}
+            sortLabel="Sort by"
+            sortValue={sort}
+            sortOptions={ACADEMY_SORT_OPTIONS}
+            onSortChange={(nextSort) =>
+              updateParams({ sort: parseAcademySort(nextSort), page: 1 })
+            }
+            activeChips={activeChips}
+            onClearAll={() => setSearchParams({}, { replace: true })}
+            summaryText={summaryText}
+          />
+        </div>
 
-              {categories.length > 1 ? (
-                <div className="flex items-center gap-2.5">
-                  <label
-                    htmlFor="academy-category-filter"
-                    className="shrink-0 text-xs font-semibold text-slate-600"
-                  >
-                    Subject Area
-                  </label>
-                  <select
-                    id="academy-category-filter"
-                    name="category"
-                    value={selectedCategory}
-                    onChange={(e) => updateFilters(selectedMode, e.target.value, query)}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 sm:w-56"
-                  >
-                    <option value="all">All Subject Areas</option>
-                    {categories.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : null}
-            </div>
-          </form>
-        </search>
-
-        <div className="mt-8" aria-live="polite">
+        <div className="mt-8">
           {loading && programs.length === 0 ? (
             <CardSkeleton count={6} />
-          ) : filteredPrograms.length === 0 ? (
+          ) : filteredAndSortedPrograms.length === 0 ? (
             <EmptyState
-              title="No programmes matched your filters"
-              description="Reset the delivery mode, subject area, or search query to view all published TSL Academy programmes."
-              actionLabel="Reset Filters"
+              title="No Programmes Matched Your Filters"
+              description="Reset the delivery mode, subject area, fee band, or search query to view all published TSL Academy programmes."
+              actionLabel="Clear All Filters"
               onAction={() => setSearchParams({}, { replace: true })}
             />
           ) : (
-            <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
-              {filteredPrograms.map((prog) => {
-                const nextEvent = nextCohortByProgram.get(prog.id);
-                const eventQuote = nextEvent ? calculateEventPricing(nextEvent, 1) : null;
+            <div className="space-y-8">
+              <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+                {paginatedPrograms.map((prog) => {
+                  const nextEvent = nextCohortByProgram.get(prog.id);
+                  const eventQuote = nextEvent ? calculateEventPricing(nextEvent, 1) : null;
 
-                return (
-                  <Card
-                    key={prog.id}
-                    hoverable
-                    padding="md"
-                    media={
-                      prog.cover_image_url ? (
-                        <MediaFrame
-                          src={prog.cover_image_url}
-                          alt={prog.title}
-                          ratio="16/9"
-                          width={640}
-                          height={360}
-                          className="rounded-none border-0 border-b border-slate-200"
-                        />
-                      ) : null
-                    }
-                    header={
-                      <div className="flex flex-wrap items-center gap-2">
-                        {prog.code ? (
-                          <span
-                            translate="no"
-                            className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-700"
-                          >
-                            {prog.code}
-                          </span>
-                        ) : null}
-                        <Badge
-                          label={formatDeliveryMode(prog.delivery_mode)}
-                          tone={prog.delivery_mode === 'virtual' ? 'teal' : 'emerald'}
-                        />
-                      </div>
-                    }
-                    footer={
-                      <div className="space-y-4">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <div className="min-w-0">
-                            <span className="text-lg font-extrabold text-[#024526] tabular-nums">
-                              {eventQuote && eventQuote.isEarlyBirdActive
-                                ? formatCurrency(eventQuote.unitPrice, eventQuote.currency)
-                                : formatCurrency(prog.standard_fee, prog.currency)}
+                  return (
+                    <Card
+                      key={prog.id}
+                      hoverable
+                      padding="md"
+                      media={
+                        prog.cover_image_url ? (
+                          <MediaFrame
+                            src={prog.cover_image_url}
+                            alt={prog.title}
+                            ratio="16/9"
+                            width={640}
+                            height={360}
+                            className="rounded-none border-0 border-b border-slate-200"
+                          />
+                        ) : null
+                      }
+                      header={
+                        <div className="flex flex-wrap items-center gap-2">
+                          {prog.code ? (
+                            <span
+                              translate="no"
+                              className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-700"
+                            >
+                              {prog.code}
                             </span>
-                            {eventQuote && eventQuote.isEarlyBirdActive ? (
-                              <span className="ml-2 text-xs text-slate-500 line-through tabular-nums">
-                                {formatCurrency(eventQuote.regularPrice, eventQuote.currency)}
+                          ) : null}
+                          <Badge
+                            label={formatDeliveryMode(prog.delivery_mode)}
+                            tone={prog.delivery_mode === 'virtual' ? 'teal' : 'emerald'}
+                          />
+                        </div>
+                      }
+                      footer={
+                        <div className="space-y-4">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="text-lg font-extrabold text-[#024526] tabular-nums">
+                                {eventQuote && eventQuote.isEarlyBirdActive
+                                  ? formatCurrency(eventQuote.unitPrice, eventQuote.currency)
+                                  : formatCurrency(prog.standard_fee, prog.currency)}
                               </span>
-                            ) : null}
-                          </div>
-                          <span className="shrink-0 text-[11px] font-medium text-slate-600">
-                            10% off 3+ delegates
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          {nextEvent ? (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              onClick={() => openEventRegistration(nextEvent)}
-                              className="min-h-11 flex-1"
-                            >
-                              Enrol in Cohort
-                            </Button>
-                          ) : (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              onClick={() => {
-                                setInquiryProgram(prog);
-                                setInquiryOpen(true);
-                              }}
-                              className="min-h-11 flex-1"
-                            >
-                              Enquire / Enrol
-                            </Button>
-                          )}
-                          <ButtonLink
-                            to={`/academy/${prog.slug}`}
-                            variant="secondary"
-                            size="sm"
-                            className="min-h-11"
-                          >
-                            Syllabus
-                          </ButtonLink>
-                        </div>
-                      </div>
-                    }
-                  >
-                    <h3 className="text-lg font-bold tracking-tight text-slate-900">
-                      <Link
-                        to={`/academy/${prog.slug}`}
-                        className="transition-colors hover:text-[#0C6460]"
-                      >
-                        {prog.title}
-                      </Link>
-                    </h3>
-
-                    {prog.summary ? (
-                      <p className="mt-2.5 flex-1 text-sm leading-relaxed text-slate-600">
-                        {prog.summary}
-                      </p>
-                    ) : null}
-
-                    <dl className="mt-4 space-y-2 border-t border-slate-100 pt-4 text-xs text-slate-700">
-                      {prog.duration_label ? (
-                        <div className="flex items-start gap-2">
-                          <Clock
-                            className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                          />
-                          <dt className="visually-hidden">Duration</dt>
-                          <dd>{prog.duration_label}</dd>
-                        </div>
-                      ) : null}
-                      {prog.cpd_credits ? (
-                        <div className="flex items-start gap-2">
-                          <Award
-                            className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                          />
-                          <dt className="visually-hidden">Certification</dt>
-                          <dd>{prog.cpd_credits}</dd>
-                        </div>
-                      ) : null}
-                      <div className="flex items-center gap-2">
-                        <Calendar
-                          className="h-4 w-4 shrink-0 text-[#0C6460]"
-                          strokeWidth={1.75}
-                          aria-hidden="true"
-                        />
-                        <dt className="visually-hidden">Next cohort</dt>
-                        <dd className="min-w-0">
-                          {nextEvent ? (
-                            <Link
-                              to={`/events/${nextEvent.slug}`}
-                              className="inline-flex min-h-11 items-center font-semibold text-[#0C6460] hover:text-[#024526] hover:underline"
-                            >
-                              Next cohort: {formatDateRange(nextEvent.start_date, nextEvent.end_date)}
-                            </Link>
-                          ) : (
-                            <span className="inline-flex min-h-11 items-center text-slate-600">
-                              Available for scheduled &amp; in-house cohorts
+                              {eventQuote && eventQuote.isEarlyBirdActive ? (
+                                <span className="ml-2 text-xs text-slate-600 line-through tabular-nums">
+                                  {formatCurrency(eventQuote.regularPrice, eventQuote.currency)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <span className="shrink-0 text-[11px] font-medium text-slate-600">
+                              10% off 3+ delegates
                             </span>
-                          )}
-                        </dd>
-                      </div>
-                    </dl>
-                  </Card>
-                );
-              })}
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            {nextEvent ? (
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                onClick={() => openEventRegistration(nextEvent)}
+                                className="min-h-11 flex-1"
+                              >
+                                Enrol in Cohort
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                onClick={() => {
+                                  setInquiryProgram(prog);
+                                  setInquiryOpen(true);
+                                }}
+                                className="min-h-11 flex-1"
+                              >
+                                Enquire / Enrol
+                              </Button>
+                            )}
+                            <ButtonLink
+                              to={`/academy/${prog.slug}`}
+                              variant="secondary"
+                              size="sm"
+                              className="min-h-11"
+                            >
+                              Syllabus
+                            </ButtonLink>
+                          </div>
+                        </div>
+                      }
+                    >
+                      <h3 className="text-lg font-bold tracking-tight text-slate-900">
+                        <Link
+                          to={`/academy/${prog.slug}`}
+                          className="transition-colors hover:text-[#0C6460]"
+                        >
+                          {prog.title}
+                        </Link>
+                      </h3>
+
+                      {prog.summary ? (
+                        <p className="mt-2.5 flex-1 text-sm leading-relaxed text-slate-600">
+                          {prog.summary}
+                        </p>
+                      ) : null}
+
+                      <dl className="mt-4 space-y-2 border-t border-slate-100 pt-4 text-xs text-slate-700">
+                        {prog.duration_label ? (
+                          <div className="flex items-start gap-2">
+                            <Clock
+                              className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <dt className="visually-hidden">Duration</dt>
+                            <dd>{prog.duration_label}</dd>
+                          </div>
+                        ) : null}
+                        {prog.cpd_credits ? (
+                          <div className="flex items-start gap-2">
+                            <Award
+                              className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <dt className="visually-hidden">Certification</dt>
+                            <dd>{prog.cpd_credits}</dd>
+                          </div>
+                        ) : null}
+                        <div className="flex items-center gap-2">
+                          <Calendar
+                            className="h-4 w-4 shrink-0 text-[#0C6460]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <dt className="visually-hidden">Next cohort</dt>
+                          <dd className="min-w-0">
+                            {nextEvent ? (
+                              <Link
+                                to={`/events/${nextEvent.slug}`}
+                                className="inline-flex min-h-11 items-center font-semibold text-[#0C6460] hover:text-[#024526] hover:underline"
+                              >
+                                Next cohort: {formatDateRange(nextEvent.start_date, nextEvent.end_date)}
+                              </Link>
+                            ) : (
+                              <span className="inline-flex min-h-11 items-center text-slate-600">
+                                Available for scheduled &amp; in-house cohorts
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+                    </Card>
+                  );
+                })}
+              </div>
+
+              <Pagination
+                page={safePage}
+                totalPages={totalPages}
+                totalItems={filteredAndSortedPrograms.length}
+                pageSize={pageSize}
+                pageSizeOptions={ACADEMY_PAGE_SIZES}
+                itemLabel="programmes"
+                alwaysShowSummary
+                onPageChange={(nextPage) => {
+                  updateParams({ page: nextPage });
+                  scrollToResultsTop();
+                }}
+                onPageSizeChange={(nextSize) => {
+                  updateParams({ perPage: nextSize, page: 1 });
+                  scrollToResultsTop();
+                }}
+              />
             </div>
           )}
         </div>
