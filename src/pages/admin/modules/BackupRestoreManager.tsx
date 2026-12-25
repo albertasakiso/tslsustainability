@@ -53,7 +53,7 @@ type HistorySortOption = 'created_desc' | 'created_asc' | 'rows_desc' | 'size_de
 type OffsiteProviderKey = 'r2' | 's3' | 's3_compatible';
 type OffsiteScheduleKey = 'weekly' | 'manual';
 
-const DEFAULT_SCHEMA_VERSION = '020';
+const DEFAULT_SCHEMA_VERSION = '021';
 const EXPECTED_ALLOWLIST_TABLES = 38;
 const MIN_PASSPHRASE_LENGTH = 8;
 

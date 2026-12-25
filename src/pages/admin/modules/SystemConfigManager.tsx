@@ -4,21 +4,30 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Ban,
   Bell,
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   CreditCard,
   ExternalLink,
   Eye,
   EyeOff,
+  FileCheck2,
+  Fingerprint,
+  Globe,
+  Info,
   KeyRound,
   Loader2,
+  Lock,
   Mail,
   MessageSquare,
   Play,
+  Power,
   RefreshCw,
   Save,
   Scale,
@@ -26,12 +35,37 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
-  Power,
+  Sliders,
+  Trash2,
   Users,
+  Webhook,
   Wrench,
+  XCircle,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
-import type { TableRow } from '../../../lib/database.types';
+import type {
+  AuditLogCategory,
+  AuditLogSeverity,
+  TableRow,
+} from '../../../lib/database.types';
+import {
+  DEFAULT_PAYMENT_SMS_SECURITY_SETTINGS,
+  PAYMENT_WEBHOOK_PATHS,
+  PAYMENT_WEBHOOK_REQUIRED_EVENTS,
+  PAYSTACK_OFFICIAL_WEBHOOK_IPS,
+  isValidTurnstileSecretKey,
+  isValidTurnstileSiteKey,
+  maskPhoneNumber,
+  normalizePaymentSmsSecuritySettings,
+  validatePaymentKeyParity,
+  validateSmsProviderConfig,
+  type AuditChainVerificationResult,
+  type PaymentSmsSecuritySettings,
+  type PaymentWebhookProviderKey,
+  type ProviderDiagnosticCheck,
+  type ProviderDiagnosticReport,
+  type TurnstileEnforcementMode,
+} from '../../../lib/paymentSecurity';
 import { writeCachedSiteSettings } from '../../../context/CmsContext';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type TableColumn } from '../../../components/admin/AdminDataTable';
@@ -62,7 +96,58 @@ type SiteSettingsRow = TableRow<'site_settings'>;
 type AuditLogRow = TableRow<'audit_logs'>;
 type AntiAbuseSettingsRow = TableRow<'email_anti_abuse_settings'>;
 type AntiAbuseLogRow = TableRow<'email_anti_abuse_logs'>;
+type PaymentFraudEventRow = TableRow<'payment_fraud_events'>;
+type PaymentWebhookEventRow = TableRow<'payment_webhook_events'>;
+type SmsDispatchLogRow = TableRow<'sms_dispatch_logs'>;
 type SystemTab = 'payments' | 'email' | 'anti-abuse' | 'sms' | 'alerts' | 'maintenance' | 'audit';
+type AuditSubView = 'chain' | 'fraud_webhooks' | 'sms_ledger';
+
+interface MaskedSecretMeta {
+  masked?: string | null;
+  preview?: string | null;
+  encrypted?: boolean;
+  source?: string;
+}
+
+interface EncryptedSummaryState {
+  payment_encrypted: number;
+  payment_plaintext: number;
+  notification_encrypted: number;
+  notification_plaintext: number;
+}
+
+type PaymentSecurityStatusPayload = {
+  ok: boolean;
+  settings?: Partial<PaymentSmsSecuritySettings>;
+  masked_payment_secrets?: Record<string, Record<string, string | MaskedSecretMeta | null>>;
+  masked_notification_secrets?: Record<string, Record<string, string | MaskedSecretMeta | null>>;
+  encrypted_summary?: Partial<EncryptedSummaryState>;
+  today_sms_count?: number;
+  today_sms_blocked_count?: number;
+  fraud_events?: PaymentFraudEventRow[];
+  webhook_events?: PaymentWebhookEventRow[];
+  sms_logs?: SmsDispatchLogRow[];
+};
+
+interface DiagnosticPanelEntry {
+  report?: ProviderDiagnosticReport;
+  checks?: ProviderDiagnosticCheck[];
+  latency_ms?: number | null;
+  balance?: string | null;
+  tested_at?: string;
+  message?: string;
+  kind: 'diagnostic' | 'sandbox_probe' | 'webhook_self_test';
+  ok?: boolean;
+}
+
+type TurnstileReadinessResult = {
+  ok: boolean;
+  tested_at: string;
+  captcha_mode_active?: string;
+  turnstile_enforcement_mode?: string;
+  checks: ProviderDiagnosticCheck[];
+  message: string;
+};
 
 type OpsAlertEventKey =
   | 'payment_challenge_created'
@@ -115,7 +200,11 @@ interface OpsAlertTestSummary {
   };
 }
 
-const INTERNAL_VAULT_PROVIDER_KEYS = new Set<string>(['backup_s3', 'ops_alerts']);
+const INTERNAL_VAULT_PROVIDER_KEYS = new Set<string>([
+  'backup_s3',
+  'ops_alerts',
+  'turnstile_security',
+]);
 
 const DEFAULT_OPS_ALERT_CONFIG: OpsAlertConfigState = {
   enabled: false,
@@ -268,7 +357,135 @@ type AntiAbuseStatusPayload = {
   captcha_mode: 'turnstile' | 'svg_math';
   today_outbound_email_count: number;
   daily_outbound_email_cap: number;
+  turnstile_enforcement_mode?: TurnstileEnforcementMode;
+  turnstile_secret_source?: 'env' | 'vault' | 'none';
+  turnstile_secret_masked?: string | null;
+  turnstile_site_key_valid?: boolean;
+  turnstile_ready_after_transfer?: boolean;
 };
+
+const DEFAULT_ENCRYPTED_SUMMARY: EncryptedSummaryState = {
+  payment_encrypted: 0,
+  payment_plaintext: 0,
+  notification_encrypted: 0,
+  notification_plaintext: 0,
+};
+
+function isWebhookProviderKey(key: string): key is PaymentWebhookProviderKey {
+  return key === 'paystack' || key === 'stripe' || key === 'flutterwave' || key === 'hubtel';
+}
+
+function extractMaskedSecret(
+  map: Record<string, Record<string, string | MaskedSecretMeta | null>>,
+  providerKey: string,
+  fieldKey: string
+): { masked: string | null; encrypted: boolean } {
+  const prov = map[providerKey];
+  if (!prov) return { masked: null, encrypted: false };
+  const raw =
+    prov[fieldKey] ??
+    (providerKey === 'flutterwave' && fieldKey === 'webhook_hash'
+      ? prov.webhook_secret_hash ?? prov.webhook_secret
+      : undefined);
+  if (typeof raw === 'string' && raw.trim()) {
+    return { masked: raw.trim(), encrypted: true };
+  }
+  if (raw && typeof raw === 'object') {
+    const text = (raw.masked ?? raw.preview ?? '').toString().trim();
+    return {
+      masked: text || null,
+      encrypted: typeof raw.encrypted === 'boolean' ? raw.encrypted : Boolean(text),
+    };
+  }
+  return { masked: null, encrypted: false };
+}
+
+function formatBalanceDisplay(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return `${formatNumber(raw)} credits`;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.trim();
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    const amount = rec.balance ?? rec.credit ?? rec.credits ?? rec.amount ?? rec.sms_balance;
+    const currency = typeof rec.currency === 'string' && rec.currency.trim() ? rec.currency.trim() : '';
+    if (typeof amount === 'number' && Number.isFinite(amount)) {
+      return currency ? `${currency} ${formatNumber(amount)}` : `${formatNumber(amount)} credits`;
+    }
+    if (typeof amount === 'string' && amount.trim()) {
+      return currency ? `${currency} ${amount.trim()}` : amount.trim();
+    }
+  }
+  return null;
+}
+
+function getAuditSeverityMeta(sev?: AuditLogSeverity | string | null): {
+  label: string;
+  tone: AdminTone;
+} {
+  const key = (sev || 'info').toLowerCase();
+  if (key === 'critical') return { label: 'Critical', tone: 'rose' };
+  if (key === 'high') return { label: 'High', tone: 'rose' };
+  if (key === 'warning') return { label: 'Warning', tone: 'amber' };
+  return { label: 'Info', tone: 'slate' };
+}
+
+const DB_AUDIT_CATEGORY_META: Record<AuditLogCategory, { label: string; tone: AdminTone }> = {
+  auth: { label: 'Authentication', tone: 'sky' },
+  payment: { label: 'Payment', tone: 'teal' },
+  sms: { label: 'SMS', tone: 'sky' },
+  email: { label: 'Email', tone: 'emerald' },
+  fraud: { label: 'Fraud Guard', tone: 'rose' },
+  security: { label: 'Security', tone: 'amber' },
+  config: { label: 'Configuration', tone: 'teal' },
+  admin: { label: 'Admin', tone: 'forest' },
+  cms: { label: 'CMS & Catalog', tone: 'emerald' },
+  events: { label: 'Events & Certs', tone: 'sky' },
+  compliance: { label: 'Compliance', tone: 'slate' },
+  system: { label: 'System', tone: 'slate' },
+};
+
+function getAuditRowCategoryMeta(row: AuditLogRow): {
+  key: string;
+  label: string;
+  tone: AdminTone;
+} {
+  const dbCat = row.category;
+  if (dbCat && DB_AUDIT_CATEGORY_META[dbCat]) {
+    return { key: dbCat, ...DB_AUDIT_CATEGORY_META[dbCat] };
+  }
+  const fallback = classifyAuditAction(row);
+  return { key: fallback.key, label: fallback.label, tone: fallback.tone };
+}
+
+function getSmsStatusMeta(status: string): { label: string; tone: AdminTone } {
+  const k = (status || '').toLowerCase();
+  if (k === 'sent') return { label: 'Sent', tone: 'emerald' };
+  if (k === 'blocked') return { label: 'Blocked', tone: 'rose' };
+  if (k === 'failed') return { label: 'Failed', tone: 'amber' };
+  if (k === 'test') return { label: 'Test', tone: 'sky' };
+  return { label: status || 'Unknown', tone: 'slate' };
+}
+
+function getWebhookStatusMeta(status: string): { label: string; tone: AdminTone } {
+  const k = (status || '').toLowerCase();
+  if (k === 'processed') return { label: 'Processed', tone: 'emerald' };
+  if (k === 'failed') return { label: 'Failed', tone: 'rose' };
+  if (k === 'ignored') return { label: 'Ignored', tone: 'amber' };
+  if (k === 'received') return { label: 'Received', tone: 'sky' };
+  return { label: status || 'Unknown', tone: 'slate' };
+}
+
+function formatEventSlug(raw: string): string {
+  return (raw || '')
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
 
 interface CronExecutionSummary {
   executedAt: string;
@@ -389,7 +606,7 @@ function parseCronExecutionSummary(data: Record<string, unknown>): CronExecution
 
 const ANTI_ABUSE_EVENT_META: Record<string, { label: string; tone: AdminTone }> = {
   master_switch_blocked: { label: 'Master Switch Blocked', tone: 'rose' },
-  unverified_reply_blocked: { label: 'Unverified Reply Blocked', tone: 'amber' },
+  unverified_reply_blocked: { label: 'Unconfirmed Reply Blocked', tone: 'amber' },
   daily_cap_blocked: { label: 'Daily Cap Blocked', tone: 'rose' },
   fail_closed_blocked: { label: 'Fail-Closed Blocked', tone: 'rose' },
   captcha_failed: { label: 'CAPTCHA Failed', tone: 'rose' },
@@ -600,7 +817,21 @@ export function SystemConfigManager() {
   const canEditPayments = canManageFinance || canManageSettings;
   const canEditNotifs = canManageMarketing || canManageSettings;
   const canManageAntiAbuse = isSuperAdmin || actor.role === 'admin';
+  const canManageSecurityControls = canManageAntiAbuse;
   const canViewAudit = isSuperAdmin || hasPermission('audit.view');
+  const canViewSecurityStatus =
+    canEditPayments || canEditNotifs || canManageAntiAbuse || canViewAudit;
+
+  const rawSubTab = searchParams.get('subtab');
+  const auditSubView: AuditSubView =
+    rawSubTab === 'fraud_webhooks' || rawSubTab === 'sms_ledger' ? rawSubTab : 'chain';
+
+  const setAuditSubView = (sub: AuditSubView) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'audit');
+    next.set('subtab', sub);
+    setSearchParams(next, { replace: true });
+  };
 
   const fid = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -612,8 +843,52 @@ export function SystemConfigManager() {
   const [settingsRow, setSettingsRow] = useState<SiteSettingsRow | null>(null);
   const [settingsLoadError, setSettingsLoadError] = useState(false);
   const [audits, setAudits] = useState<AuditLogRow[]>([]);
-  const [inspectAudit, setInspectAudit] = useState<AuditLogRow | null>(null);
+  const [selectedAudit, setSelectedAudit] = useState<AuditLogRow | null>(null);
   const [copiedFeed, setCopiedFeed] = useState(false);
+  const [copiedWebhookKey, setCopiedWebhookKey] = useState<string | null>(null);
+
+  // Payment, SMS Anti-Pumping, Encrypted Vault & Forensic Ledgers state (Migration 021)
+  const [paySmsSec, setPaySmsSec] = useState<PaymentSmsSecuritySettings>(
+    DEFAULT_PAYMENT_SMS_SECURITY_SETTINGS
+  );
+  const [blockedDomainsDraft, setBlockedDomainsDraft] = useState('');
+  const [smsPrefixesDraft, setSmsPrefixesDraft] = useState('233');
+  const [maskedPaySecrets, setMaskedPaySecrets] = useState<
+    Record<string, Record<string, string | MaskedSecretMeta | null>>
+  >({});
+  const [maskedNotifSecrets, setMaskedNotifSecrets] = useState<
+    Record<string, Record<string, string | MaskedSecretMeta | null>>
+  >({});
+  const [encryptedSummary, setEncryptedSummary] = useState<EncryptedSummaryState>(
+    DEFAULT_ENCRYPTED_SUMMARY
+  );
+  const [todaySmsCount, setTodaySmsCount] = useState(0);
+  const [todaySmsBlockedCount, setTodaySmsBlockedCount] = useState(0);
+  const [fraudEvents, setFraudEvents] = useState<PaymentFraudEventRow[]>([]);
+  const [webhookEvents, setWebhookEvents] = useState<PaymentWebhookEventRow[]>([]);
+  const [smsLogs, setSmsLogs] = useState<SmsDispatchLogRow[]>([]);
+  const [savingPaySecurity, setSavingPaySecurity] = useState(false);
+  const [savingSmsSecurity, setSavingSmsSecurity] = useState(false);
+  const [rotatingSecrets, setRotatingSecrets] = useState(false);
+  const [confirmPayKillSwitchTarget, setConfirmPayKillSwitchTarget] = useState<boolean | null>(
+    null
+  );
+  const [confirmSmsKillSwitchTarget, setConfirmSmsKillSwitchTarget] = useState<boolean | null>(
+    null
+  );
+  const [payDiagnostics, setPayDiagnostics] = useState<Record<string, DiagnosticPanelEntry>>({});
+  const [notifDiagnostics, setNotifDiagnostics] = useState<Record<string, DiagnosticPanelEntry>>(
+    {}
+  );
+  const [checkingAuditChain, setCheckingAuditChain] = useState(false);
+  const [auditChainResult, setAuditChainResult] = useState<AuditChainVerificationResult | null>(
+    null
+  );
+  const [selectedFraudEvent, setSelectedFraudEvent] = useState<PaymentFraudEventRow | null>(null);
+  const [selectedWebhookEvent, setSelectedWebhookEvent] = useState<PaymentWebhookEventRow | null>(
+    null
+  );
+  const [selectedSmsLog, setSelectedSmsLog] = useState<SmsDispatchLogRow | null>(null);
 
   // Provider draft edits
   const [payPublicDrafts, setPayPublicDrafts] = useState<Record<string, Record<string, string>>>({});
@@ -687,11 +962,20 @@ export function SystemConfigManager() {
   // Email Security & Anti-Abuse state
   const [antiAbuseStatus, setAntiAbuseStatus] = useState<AntiAbuseStatusPayload | null>(null);
   const [antiAbuseLogs, setAntiAbuseLogs] = useState<AntiAbuseLogRow[]>([]);
-  const [inspectAntiAbuseLog, setInspectAntiAbuseLog] = useState<AntiAbuseLogRow | null>(null);
+  const [selectedAntiAbuseLog, setSelectedAntiAbuseLog] = useState<AntiAbuseLogRow | null>(null);
   const [aaOutboundEnabled, setAaOutboundEnabled] = useState(true);
   const [aaDisableUnverifiedReplies, setAaDisableUnverifiedReplies] = useState(true);
   const [aaRequireCaptcha, setAaRequireCaptcha] = useState(true);
   const [aaTurnstileSiteKey, setAaTurnstileSiteKey] = useState('');
+  const [aaTurnstileMode, setAaTurnstileMode] =
+    useState<TurnstileEnforcementMode>('auto_when_configured');
+  const [aaTurnstileSecretDraft, setAaTurnstileSecretDraft] = useState('');
+  const [showTurnstileSecret, setShowTurnstileSecret] = useState(false);
+  const [clearTurnstileSecretPending, setClearTurnstileSecretPending] = useState(false);
+  const [testingTurnstile, setTestingTurnstile] = useState(false);
+  const [turnstileReadinessResult, setTurnstileReadinessResult] =
+    useState<TurnstileReadinessResult | null>(null);
+  const [turnstileGuideOpen, setTurnstileGuideOpen] = useState(false);
   const [aaRateLimitMax, setAaRateLimitMax] = useState(5);
   const [aaRateLimitWindowMin, setAaRateLimitWindowMin] = useState(15);
   const [aaMinFillMs, setAaMinFillMs] = useState(2500);
@@ -707,6 +991,9 @@ export function SystemConfigManager() {
     setAaDisableUnverifiedReplies(s.disable_unverified_external_replies);
     setAaRequireCaptcha(s.require_captcha_public_forms);
     setAaTurnstileSiteKey(s.turnstile_site_key ?? '');
+    if (status.turnstile_enforcement_mode) {
+      setAaTurnstileMode(status.turnstile_enforcement_mode);
+    }
     setAaRateLimitMax(s.rate_limit_max_submissions);
     setAaRateLimitWindowMin(s.rate_limit_window_minutes);
     setAaMinFillMs(s.min_form_fill_ms);
@@ -714,49 +1001,76 @@ export function SystemConfigManager() {
     setAaAlertRecipientsText((s.internal_alert_recipients ?? []).join('\n'));
   }, []);
 
+  const hydratePaySmsSecurity = useCallback((rawSettings: unknown) => {
+    const normalized = normalizePaymentSmsSecuritySettings(rawSettings);
+    setPaySmsSec(normalized);
+    setBlockedDomainsDraft(normalized.blocked_email_domains.join('\n'));
+    setSmsPrefixesDraft(normalized.sms_allowed_country_prefixes.join(', '));
+    return normalized;
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [payRes, notifRes, secRes, setRes, audRes, aaApiRes, aaLogsRes, alertApiRes] =
-      await Promise.all([
-        fetchAdminPaymentProviders(),
-        fetchAdminNotificationProviders(),
-        supabase.rpc('admin_get_provider_secret_status'),
-        supabase.from('site_settings').select('*').limit(1).maybeSingle(),
-        canViewAudit
-          ? supabase
-              .from('audit_logs')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(500)
-          : Promise.resolve({ data: [] as AuditLogRow[], error: null }),
-        canManageAntiAbuse
-          ? callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
-              action: 'get_anti_abuse_status',
-            })
-          : Promise.resolve({
-              ok: false as const,
-              error: 'restricted',
-              status: 403,
-              data: undefined,
-            }),
-        canManageAntiAbuse
-          ? supabase
-              .from('email_anti_abuse_logs')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(500)
-          : Promise.resolve({ data: [] as AntiAbuseLogRow[], error: null }),
-        canViewSettings
-          ? callAdminApi<Record<string, unknown>>('/api/monitoring', {
-              action: 'get_alert_config',
-            })
-          : Promise.resolve({
-              ok: false as const,
-              error: 'restricted',
-              status: 403,
-              data: undefined,
-            }),
-      ]);
+    const [
+      payRes,
+      notifRes,
+      secRes,
+      setRes,
+      audRes,
+      aaApiRes,
+      aaLogsRes,
+      alertApiRes,
+      paySecApiRes,
+    ] = await Promise.all([
+      fetchAdminPaymentProviders(),
+      fetchAdminNotificationProviders(),
+      supabase.rpc('admin_get_provider_secret_status'),
+      supabase.from('site_settings').select('*').limit(1).maybeSingle(),
+      canViewAudit
+        ? supabase
+            .from('audit_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(500)
+        : Promise.resolve({ data: [] as AuditLogRow[], error: null }),
+      canManageAntiAbuse
+        ? callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
+            action: 'get_anti_abuse_status',
+          })
+        : Promise.resolve({
+            ok: false as const,
+            error: 'restricted',
+            status: 403,
+            data: undefined,
+          }),
+      canManageAntiAbuse
+        ? supabase
+            .from('email_anti_abuse_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(500)
+        : Promise.resolve({ data: [] as AntiAbuseLogRow[], error: null }),
+      canViewSettings
+        ? callAdminApi<Record<string, unknown>>('/api/monitoring', {
+            action: 'get_alert_config',
+          })
+        : Promise.resolve({
+            ok: false as const,
+            error: 'restricted',
+            status: 403,
+            data: undefined,
+          }),
+      canViewSecurityStatus
+        ? callAdminApi<PaymentSecurityStatusPayload>('/api/payments', {
+            action: 'get_security_status',
+          })
+        : Promise.resolve({
+            ok: false as const,
+            error: 'restricted',
+            status: 403,
+            data: undefined,
+          }),
+    ]);
 
     if (payRes.error) notify('error', `Payment providers: ${payRes.error}`);
     if (notifRes.error) notify('error', `Notification providers: ${notifRes.error}`);
@@ -881,8 +1195,76 @@ export function SystemConfigManager() {
     } else {
       setAudits([]);
     }
+
+    if (canViewSecurityStatus) {
+      if (paySecApiRes.ok && paySecApiRes.data) {
+        const d = paySecApiRes.data;
+        const normalizedSec = hydratePaySmsSecurity(d.settings);
+        if (!aaApiRes.data?.turnstile_enforcement_mode) {
+          setAaTurnstileMode(normalizedSec.turnstile_enforcement_mode);
+        }
+        setMaskedPaySecrets(d.masked_payment_secrets ?? {});
+        setMaskedNotifSecrets(d.masked_notification_secrets ?? {});
+        setEncryptedSummary({
+          payment_encrypted: Number(d.encrypted_summary?.payment_encrypted ?? 0),
+          payment_plaintext: Number(d.encrypted_summary?.payment_plaintext ?? 0),
+          notification_encrypted: Number(d.encrypted_summary?.notification_encrypted ?? 0),
+          notification_plaintext: Number(d.encrypted_summary?.notification_plaintext ?? 0),
+        });
+        setTodaySmsCount(Number(d.today_sms_count ?? 0));
+        setTodaySmsBlockedCount(Number(d.today_sms_blocked_count ?? 0));
+        setFraudEvents(Array.isArray(d.fraud_events) ? d.fraud_events : []);
+        setWebhookEvents(Array.isArray(d.webhook_events) ? d.webhook_events : []);
+        setSmsLogs(Array.isArray(d.sms_logs) ? d.sms_logs : []);
+      } else {
+        // Graceful RLS direct fallback when standalone Vite preview runs without serverless middleware
+        const [secTblRes, fraudTblRes, webhookTblRes, smsTblRes] = await Promise.all([
+          supabase.from('payment_sms_security_settings').select('*').eq('id', 1).maybeSingle(),
+          supabase
+            .from('payment_fraud_events')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200),
+          supabase
+            .from('payment_webhook_events')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200),
+          supabase
+            .from('sms_dispatch_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200),
+        ]);
+        if (secTblRes.data) {
+          const normalizedSec = hydratePaySmsSecurity(secTblRes.data);
+          if (!aaApiRes.data?.turnstile_enforcement_mode) {
+            setAaTurnstileMode(normalizedSec.turnstile_enforcement_mode);
+          }
+        }
+        if (!fraudTblRes.error && fraudTblRes.data) setFraudEvents(fraudTblRes.data);
+        if (!webhookTblRes.error && webhookTblRes.data) setWebhookEvents(webhookTblRes.data);
+        if (!smsTblRes.error && smsTblRes.data) {
+          setSmsLogs(smsTblRes.data);
+          const todayIso = new Date().toISOString().slice(0, 10);
+          const todayRows = smsTblRes.data.filter((r) => r.created_at.startsWith(todayIso));
+          setTodaySmsCount(
+            todayRows.filter((r) => r.status === 'sent' || r.status === 'test').length
+          );
+          setTodaySmsBlockedCount(todayRows.filter((r) => r.status === 'blocked').length);
+        }
+      }
+    }
     setLoading(false);
-  }, [canManageAntiAbuse, canViewAudit, canViewSettings, hydrateAntiAbuseState, notify]);
+  }, [
+    canManageAntiAbuse,
+    canViewAudit,
+    canViewSecurityStatus,
+    canViewSettings,
+    hydrateAntiAbuseState,
+    hydratePaySmsSecurity,
+    notify,
+  ]);
 
   useEffect(() => {
     void loadAll();
@@ -966,25 +1348,395 @@ export function SystemConfigManager() {
     }
   };
 
-  const testPaymentProvider = async (provider: AdminPaymentProviderViewRow) => {
+  const testPaymentProvider = async (
+    provider: AdminPaymentProviderViewRow,
+    runSandboxProbe = false
+  ) => {
     if (!canEditPayments) {
       notify('error', 'Your account does not have permission to test payment providers.');
       return;
     }
-    setBusyKey(`pay-test-${provider.provider_key}`);
+    const key = provider.provider_key;
+    setBusyKey(runSandboxProbe ? `pay-probe-${key}` : `pay-test-${key}`);
     try {
-      const res = await callAdminApi<{ status?: string; message?: string }>('/api/payments', {
+      const res = await callAdminApi<{
+        status?: string;
+        message?: string;
+        tested_at?: string;
+        latency_ms?: number;
+        report?: ProviderDiagnosticReport;
+      }>('/api/payments', {
         action: 'test_provider',
-        provider_key: provider.provider_key,
+        provider_key: key,
+        ...(runSandboxProbe ? { run_sandbox_probe: true } : {}),
       });
+
+      if (res.data) {
+        setPayDiagnostics((prev) => ({
+          ...prev,
+          [key]: {
+            kind: runSandboxProbe ? 'sandbox_probe' : 'diagnostic',
+            ok: res.ok && res.data?.status === 'passed',
+            report: res.data?.report,
+            checks: res.data?.report?.checks,
+            latency_ms: typeof res.data?.latency_ms === 'number' ? res.data.latency_ms : null,
+            tested_at: res.data?.tested_at ?? new Date().toISOString(),
+            message: res.data?.message || res.error,
+          },
+        }));
+      }
+
       if (res.ok) {
-        notify('success', res.data?.message || `${provider.display_name} connection passed.`);
+        notify(
+          'success',
+          res.data?.message ||
+            `${provider.display_name} ${runSandboxProbe ? 'sandbox probe' : 'diagnostics'} passed.`
+        );
       } else {
-        notify('error', res.data?.message || res.error || 'Provider connection test failed.');
+        notify('error', res.data?.message || res.error || 'Provider diagnostic check failed.');
       }
       await loadAll();
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const simulateWebhookSelfTest = async (provider: AdminPaymentProviderViewRow) => {
+    if (!canEditPayments) {
+      notify('error', 'Your account does not have permission to run webhook self-tests.');
+      return;
+    }
+    const key = provider.provider_key;
+    setBusyKey(`pay-webhook-${key}`);
+    try {
+      const res = await callAdminApi<{
+        ok?: boolean;
+        tested_at?: string;
+        valid_signature_accepted?: boolean;
+        tampered_signature_rejected?: boolean;
+        replay_timestamp_rejected?: boolean;
+        checks?: ProviderDiagnosticCheck[];
+        message?: string;
+      }>('/api/payments', {
+        action: 'simulate_webhook_test',
+        provider_key: key,
+      });
+
+      const derivedChecks: ProviderDiagnosticCheck[] =
+        Array.isArray(res.data?.checks) && res.data.checks.length > 0
+          ? res.data.checks
+          : res.data
+            ? [
+                {
+                  key: 'valid_sig',
+                  label: 'Valid HMAC / Signature Accepted',
+                  status: res.data.valid_signature_accepted ? 'pass' : 'fail',
+                  message: res.data.valid_signature_accepted
+                    ? 'Authentic signed webhook payload passed cryptographic validation.'
+                    : 'Signed webhook payload was not accepted.',
+                },
+                {
+                  key: 'tampered_sig',
+                  label: 'Tampered Signature Rejected',
+                  status: res.data.tampered_signature_rejected ? 'pass' : 'fail',
+                  message: res.data.tampered_signature_rejected
+                    ? 'Altered signature was cleanly rejected before processing.'
+                    : 'Tampered signature rejection did not pass.',
+                },
+                ...(typeof res.data.replay_timestamp_rejected === 'boolean'
+                  ? [
+                      {
+                        key: 'replay_ts',
+                        label: 'Stale Timestamp Replay Rejected',
+                        status: (res.data.replay_timestamp_rejected ? 'pass' : 'fail') as
+                          | 'pass'
+                          | 'fail',
+                        message: res.data.replay_timestamp_rejected
+                          ? 'Expired webhook timestamp outside tolerance window was rejected.'
+                          : 'Replay timestamp guard did not trigger.',
+                      },
+                    ]
+                  : []),
+              ]
+            : [];
+
+      setPayDiagnostics((prev) => ({
+        ...prev,
+        [key]: {
+          kind: 'webhook_self_test',
+          ok: Boolean(res.ok && res.data?.ok !== false),
+          checks: derivedChecks,
+          tested_at: res.data?.tested_at ?? new Date().toISOString(),
+          message: res.data?.message || res.error || 'Webhook signature self-test completed.',
+        },
+      }));
+
+      if (res.ok && res.data?.ok !== false) {
+        notify(
+          'success',
+          res.data?.message || `${provider.display_name} webhook signature self-test passed.`
+        );
+      } else {
+        notify(
+          'error',
+          res.data?.message || res.error || `${provider.display_name} webhook self-test failed.`
+        );
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRotateEncryptSecrets = async () => {
+    if (!canManageSecurityControls) {
+      notify('error', 'Administrator permission is required to encrypt stored vault secrets.');
+      return;
+    }
+    setRotatingSecrets(true);
+    try {
+      const res = await callAdminApi<{
+        ok?: boolean;
+        payment_keys_encrypted?: number;
+        notification_keys_encrypted?: number;
+        message?: string;
+      }>('/api/payments', {
+        action: 'rotate_encrypt_secrets',
+      });
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to encrypt legacy provider secrets.');
+        return;
+      }
+      const pCount = Number(res.data?.payment_keys_encrypted ?? 0);
+      const nCount = Number(res.data?.notification_keys_encrypted ?? 0);
+      notify(
+        'success',
+        res.data?.message ||
+          `AES-256-GCM encryption applied (${formatNumber(pCount)} payment key(s), ${formatNumber(nCount)} notification key(s)).`
+      );
+      await loadAll();
+    } finally {
+      setRotatingSecrets(false);
+    }
+  };
+
+  const commitPayKillSwitchToggle = async () => {
+    if (confirmPayKillSwitchTarget === null || !canManageSecurityControls) return;
+    setSavingPaySecurity(true);
+    try {
+      const res = await callAdminApi<{ ok?: boolean; settings?: PaymentSmsSecuritySettings }>(
+        '/api/payments',
+        {
+          action: 'save_security_settings',
+          settings: { payments_kill_switch: confirmPayKillSwitchTarget },
+        }
+      );
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to update emergency online payments switch.');
+        return;
+      }
+      if (res.data?.settings) {
+        hydratePaySmsSecurity(res.data.settings);
+      } else {
+        setPaySmsSec((prev) => ({ ...prev, payments_kill_switch: confirmPayKillSwitchTarget }));
+      }
+      notify(
+        'success',
+        confirmPayKillSwitchTarget
+          ? 'Emergency online payments kill switch PAUSED online gateways. Bank Transfer and Corporate Invoice remain available.'
+          : 'Online payment gateways RESUMED for live checkout.'
+      );
+      setConfirmPayKillSwitchTarget(null);
+      await loadAll();
+    } finally {
+      setSavingPaySecurity(false);
+    }
+  };
+
+  const handleSavePaymentSecurity = async () => {
+    if (!canManageAntiAbuse) {
+      notify(
+        'error',
+        'Only Super Administrators and Administrators can update payment anti-fraud controls.'
+      );
+      return;
+    }
+    const domains = Array.from(
+      new Set(
+        blockedDomainsDraft
+          .split(/[\r\n,]+/)
+          .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
+          .filter(Boolean)
+      )
+    );
+    const badDomain = domains.find((d) => !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(d));
+    if (badDomain) {
+      notify('error', `Invalid email domain entry: “${badDomain}”. Use format like tempmail.com.`);
+      return;
+    }
+
+    setSavingPaySecurity(true);
+    try {
+      const normalized = normalizePaymentSmsSecuritySettings({
+        ...paySmsSec,
+        blocked_email_domains: domains,
+      });
+      const res = await callAdminApi<{ ok?: boolean; settings?: PaymentSmsSecuritySettings }>(
+        '/api/payments',
+        {
+          action: 'save_security_settings',
+          settings: {
+            enforce_key_mode_parity: normalized.enforce_key_mode_parity,
+            require_webhook_secret_for_live: normalized.require_webhook_secret_for_live,
+            paystack_double_verify_webhook: normalized.paystack_double_verify_webhook,
+            paystack_verify_source_ip: normalized.paystack_verify_source_ip,
+            max_initiations_per_ip_15m: normalized.max_initiations_per_ip_15m,
+            max_initiations_per_registration_hour: normalized.max_initiations_per_registration_hour,
+            max_verify_attempts_per_ip_15m: normalized.max_verify_attempts_per_ip_15m,
+            high_value_alert_threshold_ghs: normalized.high_value_alert_threshold_ghs,
+            high_value_alert_threshold_usd: normalized.high_value_alert_threshold_usd,
+            blocked_email_domains: normalized.blocked_email_domains,
+          },
+        }
+      );
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to save payment anti-fraud controls.');
+        return;
+      }
+      if (res.data?.settings) {
+        hydratePaySmsSecurity(res.data.settings);
+      } else {
+        hydratePaySmsSecurity(normalized);
+      }
+      notify('success', 'Payment anti-fraud and velocity controls saved live.');
+      await loadAll();
+    } finally {
+      setSavingPaySecurity(false);
+    }
+  };
+
+  const commitSmsKillSwitchToggle = async () => {
+    if (confirmSmsKillSwitchTarget === null || !canManageSecurityControls) return;
+    setSavingSmsSecurity(true);
+    try {
+      const res = await callAdminApi<{ ok?: boolean; settings?: PaymentSmsSecuritySettings }>(
+        '/api/payments',
+        {
+          action: 'save_security_settings',
+          settings: { outbound_sms_enabled: confirmSmsKillSwitchTarget },
+        }
+      );
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to update master outbound SMS switch.');
+        return;
+      }
+      if (res.data?.settings) {
+        hydratePaySmsSecurity(res.data.settings);
+      } else {
+        setPaySmsSec((prev) => ({ ...prev, outbound_sms_enabled: confirmSmsKillSwitchTarget }));
+      }
+      notify(
+        'success',
+        confirmSmsKillSwitchTarget
+          ? 'Master outbound SMS switch RESUMED. Permitted SMS gateways are active.'
+          : 'Master outbound SMS switch PAUSED. All outbound SMS dispatches are blocked.'
+      );
+      setConfirmSmsKillSwitchTarget(null);
+      await loadAll();
+    } finally {
+      setSavingSmsSecurity(false);
+    }
+  };
+
+  const handleSaveSmsSecurity = async () => {
+    if (!canManageSecurityControls) {
+      notify('error', 'Administrator permission is required to update SMS anti-pumping controls.');
+      return;
+    }
+    const rawParts = smsPrefixesDraft
+      .split(/[\s,;]+/)
+      .map((s) => s.trim().replace(/^\+/, ''))
+      .filter(Boolean);
+    const badPrefix = rawParts.find((p) => !/^\d{1,4}$/.test(p));
+    if (badPrefix) {
+      notify(
+        'error',
+        `Invalid country calling prefix “${badPrefix}”. Use 1–4 digits without “+” (for example 233, 234).`
+      );
+      return;
+    }
+    const prefixes = Array.from(new Set(rawParts));
+    if (prefixes.length === 0) {
+      notify('error', 'Provide at least one allowed country calling code prefix (for example 233).');
+      return;
+    }
+
+    setSavingSmsSecurity(true);
+    try {
+      const normalized = normalizePaymentSmsSecuritySettings({
+        ...paySmsSec,
+        sms_allowed_country_prefixes: prefixes,
+      });
+      const res = await callAdminApi<{ ok?: boolean; settings?: PaymentSmsSecuritySettings }>(
+        '/api/payments',
+        {
+          action: 'save_security_settings',
+          settings: {
+            sms_allowed_country_prefixes: normalized.sms_allowed_country_prefixes,
+            daily_outbound_sms_cap: normalized.daily_outbound_sms_cap,
+            sms_max_per_recipient_hour: normalized.sms_max_per_recipient_hour,
+            sms_max_segments_per_message: normalized.sms_max_segments_per_message,
+            sms_block_unpaid_external: normalized.sms_block_unpaid_external,
+          },
+        }
+      );
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to save SMS anti-pumping controls.');
+        return;
+      }
+      if (res.data?.settings) {
+        hydratePaySmsSecurity(res.data.settings);
+      } else {
+        hydratePaySmsSecurity(normalized);
+      }
+      notify('success', 'SMS anti-pumping and toll-fraud guardrails saved live.');
+      await loadAll();
+    } finally {
+      setSavingSmsSecurity(false);
+    }
+  };
+
+  const handleVerifyAuditChain = async () => {
+    if (!canViewAudit) {
+      notify('error', 'Your account does not have permission to check the audit chain.');
+      return;
+    }
+    setCheckingAuditChain(true);
+    try {
+      const res = await callAdminApi<{
+        ok?: boolean;
+        verification?: AuditChainVerificationResult;
+      }>('/api/payments', {
+        action: 'verify_audit_chain',
+      });
+      if (!res.ok || !res.data?.verification) {
+        notify('error', res.error || 'Unable to run SHA-256 audit chain check.');
+        return;
+      }
+      const v = res.data.verification;
+      setAuditChainResult(v);
+      if (v.intact) {
+        notify(
+          'success',
+          `Audit chain intact — ${formatNumber(v.total_checked)} / ${formatNumber(v.total_checked)} records confirmed via SHA-256.`
+        );
+      } else {
+        notify(
+          'error',
+          v.reason || `Audit chain discrepancy detected at sequence #${v.broken_seq ?? '?'}.`
+        );
+      }
+    } finally {
+      setCheckingAuditChain(false);
     }
   };
 
@@ -1065,11 +1817,35 @@ export function SystemConfigManager() {
     const recipient = (testRecipients[key] ?? '').trim();
     setBusyKey(`notif-test-${key}`);
     try {
-      const res = await callAdminApi<{ status?: string; message?: string }>('/api/notifications', {
+      const res = await callAdminApi<{
+        status?: string;
+        message?: string;
+        tested_at?: string;
+        latency_ms?: number;
+        balance?: unknown;
+        report?: ProviderDiagnosticReport;
+      }>('/api/notifications', {
         action: 'test_provider',
         provider_key: key,
         ...(recipient ? { test_recipient: recipient } : {}),
       });
+
+      if (res.data) {
+        setNotifDiagnostics((prev) => ({
+          ...prev,
+          [key]: {
+            kind: 'diagnostic',
+            ok: res.ok && res.data?.status === 'passed',
+            report: res.data?.report,
+            checks: res.data?.report?.checks,
+            latency_ms: typeof res.data?.latency_ms === 'number' ? res.data.latency_ms : null,
+            balance: formatBalanceDisplay(res.data?.balance),
+            tested_at: res.data?.tested_at ?? new Date().toISOString(),
+            message: res.data?.message || res.error,
+          },
+        }));
+      }
+
       if (res.ok) {
         notify('success', res.data?.message || `${provider.display_name} connection passed.`);
       } else {
@@ -1162,13 +1938,36 @@ export function SystemConfigManager() {
       )
     );
 
+    const cleanSiteKey = aaTurnstileSiteKey.trim();
+    if (cleanSiteKey && !isValidTurnstileSiteKey(cleanSiteKey)) {
+      notify(
+        'error',
+        'Cloudflare Turnstile Site Key format is invalid (expected prefix 0x4... or 1x0/2x0/3x0 test key).'
+      );
+      return;
+    }
+    const cleanSecretDraft = aaTurnstileSecretDraft.trim();
+    if (cleanSecretDraft && !isValidTurnstileSecretKey(cleanSecretDraft)) {
+      notify(
+        'error',
+        'Cloudflare Turnstile Secret Key format is invalid (expected prefix 0x4... or 1x0/2x0/3x0 test key).'
+      );
+      return;
+    }
+
     setSavingAntiAbuse(true);
     try {
       const apiRes = await callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
         action: 'save_anti_abuse_settings',
         disable_unverified_external_replies: aaDisableUnverifiedReplies,
         require_captcha_public_forms: aaRequireCaptcha,
-        turnstile_site_key: aaTurnstileSiteKey.trim() || null,
+        turnstile_site_key: cleanSiteKey || null,
+        turnstile_enforcement_mode: aaTurnstileMode,
+        ...(cleanSecretDraft
+          ? { turnstile_secret_key: cleanSecretDraft }
+          : clearTurnstileSecretPending
+            ? { turnstile_secret_key: '' }
+            : {}),
         rate_limit_max_submissions: maxSub,
         rate_limit_window_minutes: winMin,
         min_form_fill_ms: minFill,
@@ -1181,12 +1980,47 @@ export function SystemConfigManager() {
       if (apiRes.data?.settings) {
         hydrateAntiAbuseState(apiRes.data);
       }
-      notify('success', 'Email security and anti-abuse policy saved live.');
+      setAaTurnstileSecretDraft('');
+      setShowTurnstileSecret(false);
+      setClearTurnstileSecretPending(false);
+      notify('success', 'Email security, anti-abuse, and Turnstile staging policy saved live.');
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to save anti-abuse policy.');
     } finally {
       setSavingAntiAbuse(false);
+    }
+  };
+
+  const handleTestTurnstileReadiness = async () => {
+    if (!canManageAntiAbuse) {
+      notify('error', 'Administrator permission is required to test Turnstile readiness.');
+      return;
+    }
+    setTestingTurnstile(true);
+    try {
+      const res = await callAdminApi<TurnstileReadinessResult>('/api/notifications', {
+        action: 'test_turnstile_readiness',
+      });
+      if (!res.data) {
+        notify('error', res.error || 'Unable to check Turnstile readiness.');
+        return;
+      }
+      setTurnstileReadinessResult({
+        ok: Boolean(res.ok && res.data.ok !== false),
+        tested_at: res.data.tested_at ?? new Date().toISOString(),
+        captcha_mode_active: res.data.captcha_mode_active,
+        turnstile_enforcement_mode: res.data.turnstile_enforcement_mode,
+        checks: Array.isArray(res.data.checks) ? res.data.checks : [],
+        message: res.data.message || res.error || 'Turnstile readiness check finished.',
+      });
+      if (res.ok && res.data.ok !== false) {
+        notify('success', res.data.message || 'Turnstile readiness check passed.');
+      } else {
+        notify('info', res.data.message || 'Turnstile readiness report updated below.');
+      }
+    } finally {
+      setTestingTurnstile(false);
     }
   };
 
@@ -1403,6 +2237,20 @@ export function SystemConfigManager() {
     }
   };
 
+  const copyWebhookUrl = async (providerKey: PaymentWebhookProviderKey) => {
+    const fullUrl = `${siteOrigin}${PAYMENT_WEBHOOK_PATHS[providerKey]}`;
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedWebhookKey(providerKey);
+      notify('success', `Copied ${providerKey} production webhook endpoint URL.`);
+      setTimeout(() => {
+        setCopiedWebhookKey((curr) => (curr === providerKey ? null : curr));
+      }, 2500);
+    } catch {
+      notify('error', 'Unable to copy webhook URL to clipboard. Copy the URL directly.');
+    }
+  };
+
   const summaryKpis = useMemo(() => {
     const defPay = paymentProviders.find((p) => p.is_default && p.is_active) ??
       paymentProviders.find((p) => p.is_default);
@@ -1515,7 +2363,7 @@ export function SystemConfigManager() {
       render: (l) => (
         <button
           type="button"
-          onClick={() => setInspectAntiAbuseLog(l)}
+          onClick={() => setSelectedAntiAbuseLog(l)}
           aria-label={`View security log ${l.event_type}`}
           className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
         >
@@ -1548,6 +2396,41 @@ export function SystemConfigManager() {
 
   const auditColumns: TableColumn<AuditLogRow>[] = [
     {
+      key: 'seq_id',
+      label: '#Seq',
+      sortable: true,
+      numeric: true,
+      sortValue: (l) => Number(l.seq_id ?? 0),
+      exportValue: (l) => (l.seq_id ? String(l.seq_id) : ''),
+      render: (l) => (
+        <span className="font-mono text-xs font-semibold text-slate-700 tabular-nums whitespace-nowrap">
+          {l.seq_id ? `#${l.seq_id}` : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'category',
+      label: 'Category',
+      sortable: true,
+      sortValue: (l) => getAuditRowCategoryMeta(l).label,
+      exportValue: (l) => getAuditRowCategoryMeta(l).label,
+      render: (l) => {
+        const cat = getAuditRowCategoryMeta(l);
+        return <AdminStatusPill label={cat.label} tone={cat.tone} />;
+      },
+    },
+    {
+      key: 'severity',
+      label: 'Severity',
+      sortable: true,
+      sortValue: (l) => l.severity ?? 'info',
+      exportValue: (l) => getAuditSeverityMeta(l.severity).label,
+      render: (l) => {
+        const sev = getAuditSeverityMeta(l.severity);
+        return <AdminStatusPill label={sev.label} tone={sev.tone} dot />;
+      },
+    },
+    {
       key: 'action',
       label: 'Action',
       sortable: true,
@@ -1561,17 +2444,6 @@ export function SystemConfigManager() {
           {l.action}
         </span>
       ),
-    },
-    {
-      key: 'category',
-      label: 'Category',
-      sortable: true,
-      sortValue: (l) => classifyAuditAction(l).label,
-      exportValue: (l) => classifyAuditAction(l).label,
-      render: (l) => {
-        const cat = classifyAuditAction(l);
-        return <AdminStatusPill label={cat.label} tone={cat.tone} />;
-      },
     },
     {
       key: 'entity_type',
@@ -1590,7 +2462,7 @@ export function SystemConfigManager() {
       key: 'summary',
       label: 'Summary',
       render: (l) => (
-        <span className="text-xs text-slate-800 block max-w-[195px] truncate" title={l.summary ?? ''}>
+        <span className="text-xs text-slate-800 block max-w-[185px] truncate" title={l.summary ?? ''}>
           {l.summary || '—'}
         </span>
       ),
@@ -1601,10 +2473,23 @@ export function SystemConfigManager() {
       sortable: true,
       render: (l) => (
         <span
-          className="text-xs text-slate-600 block max-w-[140px] truncate"
+          className="text-xs text-slate-600 block max-w-[135px] truncate"
           title={l.actor_email || 'System'}
         >
           {l.actor_email || 'System'}
+        </span>
+      ),
+    },
+    {
+      key: 'ip_hash',
+      label: 'IP Hash',
+      render: (l) => (
+        <span
+          className="font-mono text-xs text-slate-600 whitespace-nowrap"
+          title={l.ip_hash ?? 'Unavailable'}
+          translate="no"
+        >
+          {l.ip_hash ? `${l.ip_hash.slice(0, 10)}…` : '—'}
         </span>
       ),
     },
@@ -1630,8 +2515,313 @@ export function SystemConfigManager() {
       render: (l) => (
         <button
           type="button"
-          onClick={() => setInspectAudit(l)}
+          onClick={() => setSelectedAudit(l)}
           aria-label={`View audit entry ${l.action}`}
+          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      ),
+    },
+  ];
+
+  const fraudEventColumns: TableColumn<PaymentFraudEventRow>[] = [
+    {
+      key: 'severity',
+      label: 'Severity',
+      sortable: true,
+      exportValue: (e) => getAuditSeverityMeta(e.severity).label,
+      render: (e) => {
+        const sev = getAuditSeverityMeta(e.severity);
+        return <AdminStatusPill label={sev.label} tone={sev.tone} dot />;
+      },
+    },
+    {
+      key: 'event_type',
+      label: 'Security Event',
+      sortable: true,
+      isRowHeader: true,
+      exportValue: (e) => formatEventSlug(e.event_type),
+      render: (e) => (
+        <div className="min-w-0 max-w-[180px]">
+          <p className="text-xs font-semibold text-slate-900 truncate" title={e.event_type}>
+            {formatEventSlug(e.event_type)}
+          </p>
+          <p className="font-mono text-[11px] text-slate-600 truncate" translate="no">
+            {e.event_type}
+          </p>
+        </div>
+      ),
+    },
+    {
+      key: 'provider_key',
+      label: 'Provider',
+      sortable: true,
+      render: (e) => (
+        <span className="font-mono text-xs text-slate-700 capitalize" translate="no">
+          {e.provider_key || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'reference',
+      label: 'Reference',
+      sortable: true,
+      render: (e) => (
+        <span
+          className="font-mono text-xs text-slate-800 block max-w-[140px] truncate"
+          title={e.reference ?? ''}
+          translate="no"
+        >
+          {e.reference || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'risk_score',
+      label: 'Risk',
+      sortable: true,
+      numeric: true,
+      render: (e) => (
+        <AdminStatusPill
+          label={String(e.risk_score)}
+          tone={e.risk_score >= 70 ? 'rose' : e.risk_score >= 40 ? 'amber' : 'slate'}
+        />
+      ),
+    },
+    {
+      key: 'ip_hash',
+      label: 'IP Hash',
+      render: (e) => (
+        <span
+          className="font-mono text-xs text-slate-600 whitespace-nowrap"
+          title={e.ip_hash ?? 'Unavailable'}
+          translate="no"
+        >
+          {e.ip_hash ? `${e.ip_hash.slice(0, 10)}…` : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'created_at',
+      label: 'Recorded',
+      sortable: true,
+      numeric: true,
+      exportValue: (e) => formatDate(e.created_at, true),
+      render: (e) => (
+        <span className="text-xs text-slate-600 whitespace-nowrap" title={formatDate(e.created_at, true)}>
+          {formatDate(e.created_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Details',
+      align: 'right',
+      render: (e) => (
+        <button
+          type="button"
+          onClick={() => setSelectedFraudEvent(e)}
+          aria-label={`View fraud event ${e.event_type}`}
+          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      ),
+    },
+  ];
+
+  const webhookEventColumns: TableColumn<PaymentWebhookEventRow>[] = [
+    {
+      key: 'provider',
+      label: 'Gateway',
+      sortable: true,
+      isRowHeader: true,
+      render: (w) => (
+        <span className="font-mono text-xs font-semibold text-slate-900 capitalize" translate="no">
+          {w.provider}
+        </span>
+      ),
+    },
+    {
+      key: 'event_type',
+      label: 'Webhook Event',
+      sortable: true,
+      render: (w) => (
+        <span
+          className="font-mono text-xs text-slate-800 block max-w-[165px] truncate"
+          title={w.event_type}
+          translate="no"
+        >
+          {w.event_type}
+        </span>
+      ),
+    },
+    {
+      key: 'reference',
+      label: 'Reference',
+      sortable: true,
+      render: (w) => (
+        <span
+          className="font-mono text-xs text-slate-700 block max-w-[140px] truncate"
+          title={w.reference ?? ''}
+          translate="no"
+        >
+          {w.reference || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'signature_valid',
+      label: 'Signature',
+      sortable: true,
+      exportValue: (w) => (w.signature_valid ? 'Valid' : 'Invalid'),
+      render: (w) => (
+        <AdminStatusPill
+          label={w.signature_valid ? 'Valid' : 'Invalid'}
+          tone={w.signature_valid ? 'emerald' : 'rose'}
+          dot
+        />
+      ),
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      sortable: true,
+      exportValue: (w) => getWebhookStatusMeta(w.status).label,
+      render: (w) => {
+        const st = getWebhookStatusMeta(w.status);
+        return <AdminStatusPill label={st.label} tone={st.tone} />;
+      },
+    },
+    {
+      key: 'created_at',
+      label: 'Received',
+      sortable: true,
+      numeric: true,
+      exportValue: (w) => formatDate(w.created_at, true),
+      render: (w) => (
+        <span className="text-xs text-slate-600 whitespace-nowrap" title={formatDate(w.created_at, true)}>
+          {formatDate(w.created_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Details',
+      align: 'right',
+      render: (w) => (
+        <button
+          type="button"
+          onClick={() => setSelectedWebhookEvent(w)}
+          aria-label={`View webhook event ${w.event_type}`}
+          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      ),
+    },
+  ];
+
+  const smsLogColumns: TableColumn<SmsDispatchLogRow>[] = [
+    {
+      key: 'status',
+      label: 'Status',
+      sortable: true,
+      exportValue: (s) => getSmsStatusMeta(s.status).label,
+      render: (s) => {
+        const st = getSmsStatusMeta(s.status);
+        return <AdminStatusPill label={st.label} tone={st.tone} dot />;
+      },
+    },
+    {
+      key: 'provider_key',
+      label: 'Provider',
+      sortable: true,
+      isRowHeader: true,
+      render: (s) => (
+        <span className="font-mono text-xs font-semibold text-slate-900" translate="no">
+          {s.provider_key}
+        </span>
+      ),
+    },
+    {
+      key: 'recipient_phone_masked',
+      label: 'Recipient (Masked)',
+      sortable: true,
+      exportValue: (s) => s.recipient_phone_masked || maskPhoneNumber(''),
+      render: (s) => (
+        <span className="font-mono text-xs text-slate-800 whitespace-nowrap" translate="no">
+          {s.recipient_phone_masked || maskPhoneNumber('')}
+        </span>
+      ),
+    },
+    {
+      key: 'country_prefix',
+      label: 'Prefix',
+      sortable: true,
+      render: (s) => (
+        <span className="font-mono text-xs text-slate-600" translate="no">
+          {s.country_prefix ? `+${s.country_prefix}` : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'context',
+      label: 'Context',
+      sortable: true,
+      render: (s) => (
+        <span className="text-xs text-slate-700 block max-w-[140px] truncate" title={s.context}>
+          {formatEventSlug(s.context)}
+        </span>
+      ),
+    },
+    {
+      key: 'segments',
+      label: 'Segments',
+      sortable: true,
+      numeric: true,
+      exportValue: (s) => `${s.segments} (${s.encoding})`,
+      render: (s) => (
+        <span className="text-xs text-slate-700 tabular-nums whitespace-nowrap">
+          {s.segments} · <span className="font-mono text-[11px]">{s.encoding}</span>
+        </span>
+      ),
+    },
+    {
+      key: 'block_code',
+      label: 'Block / Reason',
+      render: (s) => (
+        <span
+          className="font-mono text-xs text-slate-600 block max-w-[145px] truncate"
+          title={s.block_code || s.error_message || ''}
+          translate="no"
+        >
+          {s.block_code || s.error_message || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'created_at',
+      label: 'Timestamp',
+      sortable: true,
+      numeric: true,
+      exportValue: (s) => formatDate(s.created_at, true),
+      render: (s) => (
+        <span className="text-xs text-slate-600 whitespace-nowrap" title={formatDate(s.created_at, true)}>
+          {formatDate(s.created_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Details',
+      align: 'right',
+      render: (s) => (
+        <button
+          type="button"
+          onClick={() => setSelectedSmsLog(s)}
+          aria-label={`View SMS dispatch log ${s.provider_key}`}
           className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
         >
           <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -1678,6 +2868,118 @@ export function SystemConfigManager() {
     );
   };
 
+  const renderDiagnosticChecksPanel = (entry: DiagnosticPanelEntry | undefined) => {
+    if (!entry) return null;
+    const checks = entry.report?.checks ?? entry.checks ?? [];
+    const kindLabel =
+      entry.kind === 'webhook_self_test'
+        ? 'Webhook Signature Self-Test'
+        : entry.kind === 'sandbox_probe'
+          ? 'Sandbox Checkout Probe'
+          : 'Live Provider Diagnostics';
+
+    return (
+      <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold text-slate-900">{kindLabel}</span>
+            <AdminStatusPill
+              label={entry.ok ? 'Passed' : 'Action Needed'}
+              tone={entry.ok ? 'emerald' : 'amber'}
+              dot
+            />
+            {typeof entry.report?.score === 'number' && (
+              <AdminStatusPill
+                label={`Score ${entry.report.score}/100`}
+                tone={
+                  entry.report.score >= 85
+                    ? 'emerald'
+                    : entry.report.score >= 60
+                      ? 'amber'
+                      : 'rose'
+                }
+              />
+            )}
+            {typeof entry.latency_ms === 'number' && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded-md bg-white border border-slate-200 text-slate-700 tabular-nums">
+                <Clock className="w-3 h-3 text-slate-500" strokeWidth={1.75} aria-hidden="true" />
+                {formatNumber(entry.latency_ms)} ms
+              </span>
+            )}
+            {entry.balance && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 tabular-nums">
+                Live Credit Balance: {entry.balance}
+              </span>
+            )}
+          </div>
+          {entry.tested_at && (
+            <span className="text-[11px] text-slate-600 tabular-nums">
+              {formatDate(entry.tested_at, true)}
+            </span>
+          )}
+        </div>
+
+        {entry.message && <p className="text-xs text-slate-700 leading-relaxed">{entry.message}</p>}
+
+        {checks.length > 0 && (
+          <ul className="space-y-2">
+            {checks.map((chk) => {
+              const toneCls =
+                chk.status === 'pass'
+                  ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                  : chk.status === 'fail'
+                    ? 'bg-red-50/90 border-red-200 text-red-950'
+                    : chk.status === 'warn'
+                      ? 'bg-amber-50/90 border-amber-200 text-amber-950'
+                      : 'bg-sky-50/80 border-sky-200 text-sky-950';
+              return (
+                <li
+                  key={`${chk.key}-${chk.label}`}
+                  className={`flex items-start gap-2.5 px-3 py-2 rounded-lg border text-xs ${toneCls}`}
+                >
+                  {chk.status === 'pass' ? (
+                    <CheckCircle2
+                      className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : chk.status === 'fail' ? (
+                    <XCircle
+                      className="w-4 h-4 shrink-0 mt-0.5 text-red-700"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : chk.status === 'warn' ? (
+                    <AlertTriangle
+                      className="w-4 h-4 shrink-0 mt-0.5 text-amber-700"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Info
+                      className="w-4 h-4 shrink-0 mt-0.5 text-sky-700"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="font-semibold break-words">{chk.label}</p>
+                    <p className="opacity-90 leading-snug break-words">{chk.message}</p>
+                    {chk.recommendation && (
+                      <p className="text-[11px] font-medium opacity-85 pt-0.5 break-words">
+                        Recommended action: {chk.recommendation}
+                      </p>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    );
+  };
+
   const renderNotifCards = (channel: 'sms' | 'email') => {
     const list = notifProviders.filter(
       (p) => p.channel === channel && !INTERNAL_VAULT_PROVIDER_KEYS.has(p.provider_key)
@@ -1699,6 +3001,11 @@ export function SystemConfigManager() {
           const configuredSecrets = secretStatusMap[`notification:${key}`] ?? [];
           const secretFields = NOTIF_SECRET_FIELDS[key] ?? [];
           const hasTestRecipient = Boolean((testRecipients[key] ?? '').trim());
+          const smsValidation =
+            channel === 'sms'
+              ? validateSmsProviderConfig(key, meta.sender_address_or_id, pub, secDraft)
+              : null;
+          const diagEntry = notifDiagnostics[key];
 
           return (
             <AdminSectionCard
@@ -1814,6 +3121,41 @@ export function SystemConfigManager() {
               }
             >
               <div className="space-y-5">
+                {/* Live SMS Validation Alerts */}
+                {smsValidation && (smsValidation.errors.length > 0 || smsValidation.warnings.length > 0) && (
+                  <div className="space-y-2">
+                    {smsValidation.errors.length > 0 && (
+                      <div
+                        role="alert"
+                        className="p-3 rounded-lg border border-red-200 bg-red-50 text-red-950 text-xs space-y-1"
+                      >
+                        <p className="font-semibold flex items-center gap-1.5">
+                          <XCircle className="w-4 h-4 shrink-0 text-red-700" strokeWidth={1.75} aria-hidden="true" />
+                          Configuration Errors Detected
+                        </p>
+                        <ul className="list-disc pl-5 space-y-0.5">
+                          {smsValidation.errors.map((errMsg) => (
+                            <li key={errMsg}>{errMsg}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {smsValidation.warnings.length > 0 && (
+                      <div className="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-950 text-xs space-y-1">
+                        <p className="font-semibold flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" strokeWidth={1.75} aria-hidden="true" />
+                          Configuration Notices
+                        </p>
+                        <ul className="list-disc pl-5 space-y-0.5">
+                          {smsValidation.warnings.map((warnMsg) => (
+                            <li key={warnMsg}>{warnMsg}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Credential Status Summary Strip */}
                 {secretFields.length > 0 && (
                   <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
@@ -1822,13 +3164,29 @@ export function SystemConfigManager() {
                     </span>
                     {secretFields.map((sf) => {
                       const isSet = configuredSecrets.includes(sf.key);
+                      const maskInfo = extractMaskedSecret(maskedNotifSecrets, key, sf.key);
                       return (
-                        <AdminStatusPill
-                          key={sf.key}
-                          label={`${sf.key}: ${isSet ? 'Configured' : 'Not set'}`}
-                          tone={isSet ? 'emerald' : 'slate'}
-                          dot
-                        />
+                        <div key={sf.key} className="inline-flex flex-wrap items-center gap-1.5">
+                          <AdminStatusPill
+                            label={`${sf.key}: ${isSet ? 'Configured' : 'Not set'}`}
+                            tone={isSet ? 'emerald' : 'slate'}
+                            dot
+                          />
+                          {maskInfo.masked && (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded bg-white border border-slate-200 text-slate-700"
+                              translate="no"
+                            >
+                              {maskInfo.masked}
+                              {maskInfo.encrypted && (
+                                <span className="inline-flex items-center gap-0.5 text-[10px] font-sans font-bold text-[#0C6460]">
+                                  <Lock className="w-2.5 h-2.5" strokeWidth={2} aria-hidden="true" />
+                                  AES-256-GCM
+                                </span>
+                              )}
+                            </span>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -2151,9 +3509,10 @@ export function SystemConfigManager() {
                   {/* Write-only Secret Inputs */}
                   {secretFields.map((sf) => {
                     const isSet = configuredSecrets.includes(sf.key);
+                    const maskInfo = extractMaskedSecret(maskedNotifSecrets, key, sf.key);
                     return (
                       <div key={sf.key}>
-                        <div className="flex items-center justify-between gap-2 mb-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                           <label
                             htmlFor={`${fid}-${key}-${sf.key}`}
                             className="text-xs font-semibold text-slate-700 flex items-center gap-1"
@@ -2165,11 +3524,21 @@ export function SystemConfigManager() {
                             />
                             <span>{sf.label}</span>
                           </label>
-                          <AdminStatusPill
-                            label={isSet ? 'Configured' : 'Not set'}
-                            tone={isSet ? 'emerald' : 'slate'}
-                            dot
-                          />
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {maskInfo.masked && (
+                              <span
+                                className="px-2 py-0.5 text-[11px] font-mono rounded bg-slate-100 text-slate-700 border border-slate-200"
+                                translate="no"
+                              >
+                                {maskInfo.masked}
+                              </span>
+                            )}
+                            <AdminStatusPill
+                              label={isSet ? 'Configured' : 'Not set'}
+                              tone={isSet ? 'emerald' : 'slate'}
+                              dot
+                            />
+                          </div>
                         </div>
                         <input
                           id={`${fid}-${key}-${sf.key}`}
@@ -2199,6 +3568,7 @@ export function SystemConfigManager() {
                   prov.last_tested_at,
                   prov.last_test_message
                 )}
+                {renderDiagnosticChecksPanel(diagEntry)}
               </div>
             </AdminSectionCard>
           );
@@ -2234,14 +3604,20 @@ export function SystemConfigManager() {
       <AdminKpiGrid columns={4} ariaLabel="System provider status metrics">
         <AdminKpiCard
           label="Default Payment Gateway"
-          value={summaryKpis.defPay?.display_name ?? 'None'}
+          value={
+            paySmsSec.payments_kill_switch
+              ? 'Paused'
+              : (summaryKpis.defPay?.display_name ?? 'None')
+          }
           hint={
-            summaryKpis.defPay
-              ? `Mode: ${summaryKpis.defPay.mode.toUpperCase()} · ${formatNumber(summaryKpis.activePayCount)} active`
-              : 'Activate a payment gateway'
+            paySmsSec.payments_kill_switch
+              ? 'Online gateways paused · Bank Transfer active'
+              : summaryKpis.defPay
+                ? `Mode: ${summaryKpis.defPay.mode.toUpperCase()} · ${formatNumber(summaryKpis.activePayCount)} active`
+                : 'Activate a payment gateway'
           }
           icon={<CreditCard className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-          tone="teal"
+          tone={paySmsSec.payments_kill_switch ? 'amber' : 'teal'}
           loading={loading}
         />
         <AdminKpiCard
@@ -2262,16 +3638,24 @@ export function SystemConfigManager() {
         />
         <AdminKpiCard
           label="Default SMS Provider"
-          value={summaryKpis.defSms?.display_name ?? 'None'}
-          hint={`${formatNumber(summaryKpis.activeSmsCount)} active gateway(s)`}
+          value={
+            !paySmsSec.outbound_sms_enabled
+              ? 'Paused'
+              : (summaryKpis.defSms?.display_name ?? 'None')
+          }
+          hint={
+            !paySmsSec.outbound_sms_enabled
+              ? 'Master SMS kill switch engaged'
+              : `${formatNumber(summaryKpis.activeSmsCount)} active · ${formatNumber(todaySmsCount)}/${formatNumber(paySmsSec.daily_outbound_sms_cap)} today`
+          }
           icon={<MessageSquare className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-          tone="sky"
+          tone={!paySmsSec.outbound_sms_enabled ? 'amber' : 'sky'}
           loading={loading}
         />
         <AdminKpiCard
           label="Public Site State"
           value={settingsRow?.maintenance_mode ? 'Maintenance' : 'Operational'}
-          hint={`${formatNumber(audits.length)} audit log records loaded`}
+          hint={`${formatNumber(audits.length)} audit chain records loaded`}
           icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           tone={settingsRow?.maintenance_mode ? 'amber' : 'forest'}
           loading={loading}
@@ -2308,7 +3692,17 @@ export function SystemConfigManager() {
             >
               <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
               <span>{t.label}</span>
+              {t.key === 'payments' && paySmsSec.payments_kill_switch && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-red-100 text-red-800 border border-red-200">
+                  Paused
+                </span>
+              )}
               {t.key === 'anti-abuse' && canManageAntiAbuse && !aaOutboundEnabled && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-red-100 text-red-800 border border-red-200">
+                  Paused
+                </span>
+              )}
+              {t.key === 'sms' && !paySmsSec.outbound_sms_enabled && (
                 <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-red-100 text-red-800 border border-red-200">
                   Paused
                 </span>
@@ -2325,7 +3719,134 @@ export function SystemConfigManager() {
 
       {/* TAB 1: PAYMENT PROVIDERS */}
       {activeTab === 'payments' && (
-        <div role="tabpanel" aria-labelledby={`${fid}-tab-payments`} className="space-y-5">
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-payments`} className="space-y-6">
+          {/* Vault Encryption Coverage & Emergency Online Payments Kill Switch Banner */}
+          {(() => {
+            const onlineActive = !paySmsSec.payments_kill_switch;
+            const totalPlaintext =
+              encryptedSummary.payment_plaintext + encryptedSummary.notification_plaintext;
+            const totalEncrypted =
+              encryptedSummary.payment_encrypted + encryptedSummary.notification_encrypted;
+
+            return (
+              <div
+                role="region"
+                aria-label="Payment Vault Encryption and Emergency Payments Kill Switch"
+                className={`rounded-2xl border-2 p-5 sm:p-6 space-y-4 ${
+                  onlineActive
+                    ? 'border-emerald-300 bg-emerald-50/70'
+                    : 'border-red-400 bg-red-50'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <span
+                      className={`inline-flex items-center justify-center w-11 h-11 rounded-xl shrink-0 ${
+                        onlineActive ? 'bg-emerald-700 text-white' : 'bg-red-700 text-white'
+                      }`}
+                    >
+                      {onlineActive ? (
+                        <ShieldCheck className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2
+                          className={`text-base font-bold tracking-tight ${
+                            onlineActive ? 'text-emerald-950' : 'text-red-950'
+                          }`}
+                        >
+                          {onlineActive
+                            ? 'ONLINE PAYMENT GATEWAYS ACTIVE'
+                            : 'ONLINE PAYMENTS PAUSED — BANK TRANSFER / INVOICE ONLY'}
+                        </h2>
+                        <AdminStatusPill
+                          label={onlineActive ? 'Checkout Live' : 'Emergency Kill Switch Engaged'}
+                          tone={onlineActive ? 'emerald' : 'rose'}
+                          dot
+                        />
+                      </div>
+                      <p
+                        className={`text-xs mt-1 leading-relaxed ${
+                          onlineActive ? 'text-emerald-900' : 'text-red-900'
+                        }`}
+                      >
+                        {onlineActive
+                          ? 'Active online gateways (Paystack, Stripe, Hubtel, Flutterwave) accept delegate checkout sessions under configured velocity and webhook guards. Pausing online gateways immediately blocks card and mobile-money checkout while keeping Bank Transfer and Corporate Invoice workflows open.'
+                          : 'All card and mobile-money checkout initiations through Paystack, Stripe, Hubtel, and Flutterwave are paused at the server boundary. Bank Transfer and Corporate Invoice registrations remain fully available.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {canManageSecurityControls && (
+                    <button
+                      type="button"
+                      disabled={savingPaySecurity}
+                      onClick={() => setConfirmPayKillSwitchTarget(onlineActive)}
+                      className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-lg shrink-0 transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
+                        onlineActive
+                          ? 'bg-red-700 hover:bg-red-800 text-white focus-visible:ring-red-700'
+                          : 'bg-[#0C6460] hover:bg-[#094F4C] text-white focus-visible:ring-[#0C6460]'
+                      }`}
+                    >
+                      <Power className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {onlineActive ? 'Pause Online Payments' : 'Resume Online Payments'}
+                    </button>
+                  )}
+                </div>
+
+                {/* AES-256-GCM Secret Vault Coverage Strip */}
+                <div className="pt-3 border-t border-slate-900/10 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-800">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+                      <Lock className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                      AES-256-GCM Secret Vault:
+                    </span>
+                    <AdminStatusPill
+                      label={`Payment Keys: ${formatNumber(encryptedSummary.payment_encrypted)} encrypted${encryptedSummary.payment_plaintext > 0 ? ` · ${formatNumber(encryptedSummary.payment_plaintext)} legacy` : ''}`}
+                      tone={encryptedSummary.payment_plaintext > 0 ? 'amber' : 'emerald'}
+                      dot
+                    />
+                    <AdminStatusPill
+                      label={`Notification Keys: ${formatNumber(encryptedSummary.notification_encrypted)} encrypted${encryptedSummary.notification_plaintext > 0 ? ` · ${formatNumber(encryptedSummary.notification_plaintext)} legacy` : ''}`}
+                      tone={encryptedSummary.notification_plaintext > 0 ? 'amber' : 'emerald'}
+                      dot
+                    />
+                    {totalPlaintext === 0 && totalEncrypted > 0 && (
+                      <span className="text-[11px] font-medium text-emerald-900">
+                        All stored provider secrets are encrypted at rest.
+                      </span>
+                    )}
+                  </div>
+
+                  {totalPlaintext > 0 && canManageSecurityControls && (
+                    <button
+                      type="button"
+                      disabled={rotatingSecrets}
+                      onClick={() => void handleRotateEncryptSecrets()}
+                      className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg shrink-0 transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                    >
+                      {rotatingSecrets ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 motion-safe:animate-spin"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Lock className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                      {rotatingSecrets
+                        ? 'Encrypting Legacy Secrets…'
+                        : `Encrypt Legacy Secrets (AES-256-GCM) (${formatNumber(totalPlaintext)})`}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Direct link banner to Finance Desk Policy Configuration */}
           <div className="rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC]/70 p-4 sm:p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
             <div className="flex items-start gap-3 min-w-0">
@@ -2366,6 +3887,25 @@ export function SystemConfigManager() {
               const secFields = PAYMENT_SECRET_FIELDS[key] ?? [];
               const configuredSecrets = secretStatusMap[`payment:${key}`] ?? [];
               const canEditPay = canEditPayments;
+              const normalizedSecDraft =
+                key === 'flutterwave' && secDraft.webhook_hash
+                  ? { ...secDraft, webhook_secret_hash: secDraft.webhook_hash }
+                  : secDraft;
+              const normalizedConfigured =
+                key === 'flutterwave' && configuredSecrets.includes('webhook_hash')
+                  ? [...configuredSecrets, 'webhook_secret_hash']
+                  : configuredSecrets;
+              const keyParity = validatePaymentKeyParity(
+                key,
+                meta.mode,
+                pub,
+                normalizedSecDraft,
+                normalizedConfigured
+              );
+              const webhookKey = isWebhookProviderKey(key) ? key : null;
+              const webhookUrl = webhookKey ? `${siteOrigin}${PAYMENT_WEBHOOK_PATHS[webhookKey]}` : null;
+              const requiredEvents = webhookKey ? PAYMENT_WEBHOOK_REQUIRED_EVENTS[webhookKey] : [];
+              const diagEntry = payDiagnostics[key];
 
               return (
                 <AdminSectionCard
@@ -2438,17 +3978,68 @@ export function SystemConfigManager() {
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          disabled={!canEditPay || busyKey === `pay-test-${key}`}
-                          onClick={() => void testPaymentProvider(prov)}
-                          className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          disabled={!canEditPay || busyKey !== null}
+                          onClick={() => void testPaymentProvider(prov, false)}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                         >
-                          <Activity className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          {busyKey === `pay-test-${key}` ? 'Testing…' : 'Test Connection'}
+                          {busyKey === `pay-test-${key}` ? (
+                            <Loader2
+                              className="w-3.5 h-3.5 motion-safe:animate-spin"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Activity className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                          {busyKey === `pay-test-${key}` ? 'Running…' : 'Run Full Diagnostics'}
                         </button>
+
+                        {meta.mode === 'sandbox' && key !== 'bank_transfer' && (
+                          <button
+                            type="button"
+                            disabled={!canEditPay || busyKey !== null}
+                            onClick={() => void testPaymentProvider(prov, true)}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            {busyKey === `pay-probe-${key}` ? (
+                              <Loader2
+                                className="w-3.5 h-3.5 motion-safe:animate-spin"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            {busyKey === `pay-probe-${key}` ? 'Probing…' : 'Sandbox Probe'}
+                          </button>
+                        )}
+
+                        {key !== 'bank_transfer' && (
+                          <button
+                            type="button"
+                            disabled={!canEditPay || busyKey !== null}
+                            onClick={() => void simulateWebhookSelfTest(prov)}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            {busyKey === `pay-webhook-${key}` ? (
+                              <Loader2
+                                className="w-3.5 h-3.5 motion-safe:animate-spin"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Webhook className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            {busyKey === `pay-webhook-${key}`
+                              ? 'Testing…'
+                              : 'Webhook Signature Self-Test'}
+                          </button>
+                        )}
+
                         {canEditPay && (
                           <button
                             type="button"
-                            disabled={busyKey === `pay-save-${key}`}
+                            disabled={busyKey !== null}
                             onClick={() => void savePaymentProvider(prov)}
                             className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                           >
@@ -2461,6 +4052,50 @@ export function SystemConfigManager() {
                   }
                 >
                   <div className="space-y-5">
+                    {/* Live Key Format & Environment Mode Parity Check */}
+                    {(keyParity.errors.length > 0 || keyParity.warnings.length > 0) && (
+                      <div className="space-y-2">
+                        {keyParity.errors.length > 0 && (
+                          <div
+                            role="alert"
+                            className="p-3 rounded-lg border border-red-200 bg-red-50 text-red-950 text-xs space-y-1"
+                          >
+                            <p className="font-semibold flex items-center gap-1.5">
+                              <XCircle
+                                className="w-4 h-4 shrink-0 text-red-700"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                              Key &amp; Mode Parity Error ({meta.mode.toUpperCase()})
+                            </p>
+                            <ul className="list-disc pl-5 space-y-0.5">
+                              {keyParity.errors.map((errMsg) => (
+                                <li key={errMsg}>{errMsg}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {keyParity.warnings.length > 0 && (
+                          <div className="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-950 text-xs space-y-1">
+                            <p className="font-semibold flex items-center gap-1.5">
+                              <AlertTriangle
+                                className="w-4 h-4 shrink-0 text-amber-700"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                              Gateway Readiness Notices
+                            </p>
+                            <ul className="list-disc pl-5 space-y-0.5">
+                              {keyParity.warnings.map((warnMsg) => (
+                                <li key={warnMsg}>{warnMsg}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Server Key Status & Masked AES-256-GCM Previews */}
                     {secFields.length > 0 && (
                       <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
                         <span className="text-xs font-semibold text-slate-700 mr-1">
@@ -2468,15 +4103,105 @@ export function SystemConfigManager() {
                         </span>
                         {secFields.map((sf) => {
                           const isSet = configuredSecrets.includes(sf.key);
+                          const maskInfo = extractMaskedSecret(maskedPaySecrets, key, sf.key);
                           return (
-                            <AdminStatusPill
-                              key={sf.key}
-                              label={`${sf.key}: ${isSet ? 'Configured' : 'Not set'}`}
-                              tone={isSet ? 'emerald' : 'slate'}
-                              dot
-                            />
+                            <div key={sf.key} className="inline-flex flex-wrap items-center gap-1.5">
+                              <AdminStatusPill
+                                label={`${sf.key}: ${isSet ? 'Configured' : 'Not set'}`}
+                                tone={isSet ? 'emerald' : 'slate'}
+                                dot
+                              />
+                              {maskInfo.masked && (
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded bg-white border border-slate-200 text-slate-700"
+                                  translate="no"
+                                >
+                                  {maskInfo.masked}
+                                  {maskInfo.encrypted && (
+                                    <span className="inline-flex items-center gap-0.5 text-[10px] font-sans font-bold text-[#0C6460]">
+                                      <Lock className="w-2.5 h-2.5" strokeWidth={2} aria-hidden="true" />
+                                      AES-256-GCM
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
                           );
                         })}
+                      </div>
+                    )}
+
+                    {/* Production Webhook Endpoint URL & Required Gateway Events */}
+                    {webhookKey && webhookUrl && (
+                      <div className="p-3.5 rounded-xl bg-slate-50/90 border border-slate-200 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                            <Webhook
+                              className="w-3.5 h-3.5 text-[#0C6460]"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            Production Webhook Endpoint URL
+                          </span>
+                          <span className="text-[11px] text-slate-600">
+                            Paste into your {prov.display_name} dashboard webhook settings
+                          </span>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <code
+                            className="min-w-0 flex-1 px-3 py-2.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-[#0C6460] truncate"
+                            title={webhookUrl}
+                            translate="no"
+                          >
+                            {webhookUrl}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => void copyWebhookUrl(webhookKey)}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            {copiedWebhookKey === webhookKey ? (
+                              <Check
+                                className="w-3.5 h-3.5 text-emerald-700"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            {copiedWebhookKey === webhookKey ? 'Copied URL' : 'Copy Webhook URL'}
+                          </button>
+                        </div>
+
+                        {requiredEvents.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <span className="text-[11px] font-semibold text-slate-600 mr-1">
+                              Required events:
+                            </span>
+                            {requiredEvents.map((ev) => (
+                              <code
+                                key={ev}
+                                className="px-2 py-0.5 text-[11px] font-mono rounded bg-white border border-slate-200 text-slate-700"
+                                translate="no"
+                              >
+                                {ev}
+                              </code>
+                            ))}
+                          </div>
+                        )}
+
+                        {webhookKey === 'paystack' && (
+                          <p className="text-[11px] text-slate-600 pt-1 border-t border-slate-200/80 leading-relaxed">
+                            <span className="font-semibold text-slate-800">
+                              Official Paystack Webhook IPs:
+                            </span>{' '}
+                            <code className="font-mono text-slate-800" translate="no">
+                              {PAYSTACK_OFFICIAL_WEBHOOK_IPS.join(', ')}
+                            </code>
+                            . Enable the IP allowlist toggle in the Anti-Fraud Controls card below to enforce source-IP filtering.
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -2508,9 +4233,10 @@ export function SystemConfigManager() {
 
                       {secFields.map((sf) => {
                         const isSet = configuredSecrets.includes(sf.key);
+                        const maskInfo = extractMaskedSecret(maskedPaySecrets, key, sf.key);
                         return (
                           <div key={sf.key}>
-                            <div className="flex items-center justify-between gap-2 mb-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                               <label
                                 htmlFor={`${fid}-${key}-${sf.key}`}
                                 className="text-xs font-semibold text-slate-700 flex items-center gap-1"
@@ -2522,11 +4248,21 @@ export function SystemConfigManager() {
                                 />
                                 <span>{sf.label}</span>
                               </label>
-                              <AdminStatusPill
-                                label={isSet ? 'Configured' : 'Not set'}
-                                tone={isSet ? 'emerald' : 'slate'}
-                                dot
-                              />
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {maskInfo.masked && (
+                                  <span
+                                    className="px-2 py-0.5 text-[11px] font-mono rounded bg-slate-100 text-slate-700 border border-slate-200"
+                                    translate="no"
+                                  >
+                                    {maskInfo.masked}
+                                  </span>
+                                )}
+                                <AdminStatusPill
+                                  label={isSet ? 'Configured' : 'Not set'}
+                                  tone={isSet ? 'emerald' : 'slate'}
+                                  dot
+                                />
+                              </div>
                             </div>
                             <input
                               id={`${fid}-${key}-${sf.key}`}
@@ -2556,11 +4292,430 @@ export function SystemConfigManager() {
                       prov.last_tested_at,
                       prov.last_test_message
                     )}
+                    {renderDiagnosticChecksPanel(diagEntry)}
                   </div>
                 </AdminSectionCard>
               );
             })
           )}
+
+          {/* Payment Anti-Fraud & Velocity Controls Card */}
+          <AdminSectionCard
+            title="Payment Anti-Fraud & Velocity Controls"
+            description="Server-enforced webhook validation, key-mode parity guards, initiation rate limits, and high-value payment alerts across all payment gateways."
+            icon={<Sliders className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              !canManageAntiAbuse ? (
+                <AdminStatusPill label="Read-Only (Admin Required)" tone="slate" />
+              ) : (
+                <AdminStatusPill label="Server-Enforced" tone="teal" dot />
+              )
+            }
+            footer={
+              <>
+                <span className="text-xs text-slate-600 tabular-nums">
+                  {paySmsSec.updated_at
+                    ? `Last updated: ${formatDate(paySmsSec.updated_at, true)}`
+                    : 'Live policy defaults'}
+                </span>
+                {canManageAntiAbuse && (
+                  <button
+                    type="button"
+                    disabled={savingPaySecurity}
+                    onClick={() => void handleSavePaymentSecurity()}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {savingPaySecurity ? 'Saving Fraud Controls…' : 'Save Fraud Controls'}
+                  </button>
+                )}
+              </>
+            }
+          >
+            <div className="space-y-5">
+              {/* 4 Policy Guardrail Toggles */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <label className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManageAntiAbuse}
+                    checked={paySmsSec.enforce_key_mode_parity}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        enforce_key_mode_parity: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 mt-1 accent-[#0C6460] shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Enforce Key &amp; Environment Mode Parity
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      Blocks saving or running live checkouts if test keys are loaded in live mode, or if keys from another gateway are pasted into the wrong field.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManageAntiAbuse}
+                    checked={paySmsSec.require_webhook_secret_for_live}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        require_webhook_secret_for_live: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 mt-1 accent-[#0C6460] shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Require Webhook Secret for Live Mode
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      Requires a configured signing secret before switching gateways into live mode so forged webhook callbacks cannot mark registrations paid.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManageAntiAbuse}
+                    checked={paySmsSec.paystack_double_verify_webhook}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        paystack_double_verify_webhook: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 mt-1 accent-[#0C6460] shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Double-Check Paystack Webhooks via API
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      Re-queries Paystack’s transaction API after HMAC validation to confirm amount, currency, and settlement status before marking an invoice paid.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManageAntiAbuse}
+                    checked={paySmsSec.paystack_verify_source_ip}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        paystack_verify_source_ip: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 mt-1 accent-[#0C6460] shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Restrict Paystack Webhooks to Official IPs
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      Rejects Paystack webhook deliveries whose originating IP is not in{' '}
+                      <code className="font-mono text-slate-800" translate="no">
+                        {PAYSTACK_OFFICIAL_WEBHOOK_IPS.join(', ')}
+                      </code>
+                      .
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              {/* 5 Numeric Velocity & High-Value Thresholds */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label
+                    htmlFor={`${fid}-pay-max-ip`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Max Payment Initiations / IP (15m)
+                  </label>
+                  <input
+                    id={`${fid}-pay-max-ip`}
+                    type="number"
+                    min={1}
+                    max={500}
+                    disabled={!canManageAntiAbuse}
+                    value={paySmsSec.max_initiations_per_ip_15m}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        max_initiations_per_ip_15m: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-pay-max-reg`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Max Attempts / Registration (1h)
+                  </label>
+                  <input
+                    id={`${fid}-pay-max-reg`}
+                    type="number"
+                    min={1}
+                    max={100}
+                    disabled={!canManageAntiAbuse}
+                    value={paySmsSec.max_initiations_per_registration_hour}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        max_initiations_per_registration_hour: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-pay-max-lookup`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Max Lookup Checks / IP (15m)
+                  </label>
+                  <input
+                    id={`${fid}-pay-max-lookup`}
+                    type="number"
+                    min={1}
+                    max={1000}
+                    disabled={!canManageAntiAbuse}
+                    value={paySmsSec.max_verify_attempts_per_ip_15m}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        max_verify_attempts_per_ip_15m: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-pay-hv-ghs`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    High-Value Alert Threshold (GHS)
+                  </label>
+                  <input
+                    id={`${fid}-pay-hv-ghs`}
+                    type="number"
+                    min={0}
+                    step={100}
+                    disabled={!canManageAntiAbuse}
+                    value={paySmsSec.high_value_alert_threshold_ghs}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        high_value_alert_threshold_ghs: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-pay-hv-usd`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    High-Value Alert Threshold (USD)
+                  </label>
+                  <input
+                    id={`${fid}-pay-hv-usd`}
+                    type="number"
+                    min={0}
+                    step={50}
+                    disabled={!canManageAntiAbuse}
+                    value={paySmsSec.high_value_alert_threshold_usd}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        high_value_alert_threshold_usd: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+              </div>
+
+              {/* Blocked Email Domains */}
+              <div>
+                <label
+                  htmlFor={`${fid}-pay-blocked-domains`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Blocked Disposable / High-Risk Email Domains (one domain per line)
+                </label>
+                <textarea
+                  id={`${fid}-pay-blocked-domains`}
+                  rows={3}
+                  spellCheck={false}
+                  disabled={!canManageAntiAbuse}
+                  value={blockedDomainsDraft}
+                  onChange={(e) => setBlockedDomainsDraft(e.target.value)}
+                  placeholder={'mailinator.com\ntempmail.com'}
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+            </div>
+          </AdminSectionCard>
+
+          {/* Recent Payment Fraud & Webhook Security Events Compact Summary */}
+          <AdminSectionCard
+            title="Recent Payment Fraud & Webhook Security Events"
+            description="Latest velocity blocks, webhook signature checks, amount mismatches, and high-value payment flags recorded across gateways."
+            icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              canViewAudit ? (
+                <button
+                  type="button"
+                  onClick={() => setAuditSubView('fraud_webhooks')}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <span>Open Full Fraud &amp; Webhook Ledger</span>
+                  <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              ) : undefined
+            }
+          >
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                    Fraud &amp; Velocity Events
+                  </p>
+                  <p className="text-xl font-bold text-slate-900 mt-1 tabular-nums">
+                    {formatNumber(fraudEvents.length)}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                    Webhook Deliveries Logged
+                  </p>
+                  <p className="text-xl font-bold text-slate-900 mt-1 tabular-nums">
+                    {formatNumber(webhookEvents.length)}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                    Invalid Signatures / Failed Webhooks
+                  </p>
+                  <p className="text-xl font-bold text-slate-900 mt-1 tabular-nums">
+                    {formatNumber(
+                      webhookEvents.filter((w) => !w.signature_valid || w.status === 'failed')
+                        .length
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {fraudEvents.length === 0 && webhookEvents.length === 0 ? (
+                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-3">
+                  No payment fraud alerts or gateway webhook deliveries have been recorded yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                  {fraudEvents.slice(0, 5).map((ev) => {
+                    const sev = getAuditSeverityMeta(ev.severity);
+                    return (
+                      <div
+                        key={ev.id}
+                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <AdminStatusPill label={sev.label} tone={sev.tone} dot />
+                          <span className="font-semibold text-slate-900">
+                            {formatEventSlug(ev.event_type)}
+                          </span>
+                          {ev.provider_key && (
+                            <span className="font-mono text-slate-600 capitalize" translate="no">
+                              {ev.provider_key}
+                            </span>
+                          )}
+                          {ev.reference && (
+                            <code
+                              className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[11px]"
+                              translate="no"
+                            >
+                              {ev.reference}
+                            </code>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-slate-600 tabular-nums">
+                            {formatDate(ev.created_at, true)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedFraudEvent(ev)}
+                            aria-label={`View fraud event ${ev.event_type}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {fraudEvents.length === 0 &&
+                    webhookEvents.slice(0, 5).map((wh) => {
+                      const st = getWebhookStatusMeta(wh.status);
+                      return (
+                        <div
+                          key={wh.id}
+                          className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <AdminStatusPill
+                              label={wh.signature_valid ? 'Valid Signature' : 'Invalid Signature'}
+                              tone={wh.signature_valid ? 'emerald' : 'rose'}
+                              dot
+                            />
+                            <AdminStatusPill label={st.label} tone={st.tone} />
+                            <span className="font-semibold text-slate-900 capitalize">
+                              {wh.provider}
+                            </span>
+                            <code className="font-mono text-slate-700" translate="no">
+                              {wh.event_type}
+                            </code>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-slate-600 tabular-nums">
+                              {formatDate(wh.created_at, true)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedWebhookEvent(wh)}
+                              aria-label={`View webhook event ${wh.event_type}`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+          </AdminSectionCard>
         </div>
       )}
 
@@ -2787,7 +4942,7 @@ export function SystemConfigManager() {
               {/* Anti-Abuse Policy, CAPTCHA Runtime & Rate-Limit Configuration */}
               <AdminSectionCard
                 title="Public Form Anti-Abuse & CAPTCHA Policy"
-                description="Protect SMTP and email providers from suspension caused by unverified form-bombing bots. Changes take effect immediately on all public submission endpoints."
+                description="Protect SMTP and email providers from suspension caused by unconfirmed form-bombing bots. Changes take effect immediately on all public submission endpoints."
                 icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
                 actions={
                   <AdminStatusPill
@@ -2826,7 +4981,7 @@ export function SystemConfigManager() {
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="text-sm font-semibold text-slate-900">
-                            Disable Automated Replies to Unverified Submitters
+                            Disable Automated Replies to Unconfirmed Submitters
                           </h3>
                           <AdminStatusPill label="Recommended ON" tone="emerald" />
                         </div>
@@ -2842,7 +4997,7 @@ export function SystemConfigManager() {
                           className="w-4 h-4 accent-[#0C6460]"
                         />
                         {aaDisableUnverifiedReplies
-                          ? 'Protected — unverified external replies blocked'
+                          ? 'Protected — unconfirmed external replies blocked'
                           : 'Disabled — external form replies permitted (not recommended)'}
                       </label>
                     </div>
@@ -2859,7 +5014,7 @@ export function SystemConfigManager() {
                           />
                         </div>
                         <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                          Requires human verification on Contact, Academy Enquiry, Callback, Careers, Newsletter, Accessibility, and Event Registration forms alongside honeypot and minimum fill-time checks.
+                          Requires human challenge completion on Contact, Academy Enquiry, Callback, Careers, Newsletter, Accessibility, and Event Registration forms alongside honeypot and minimum fill-time checks.
                         </p>
                       </div>
                       <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
@@ -2876,55 +5031,365 @@ export function SystemConfigManager() {
                     </div>
                   </div>
 
-                  {/* Cloudflare Turnstile & Runtime Mode Status */}
-                  <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-800">
-                        CAPTCHA Provider &amp; Runtime Mode
-                      </span>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <AdminStatusPill
-                          label={
-                            antiAbuseStatus?.turnstile_secret_configured
-                              ? 'TURNSTILE_SECRET_KEY: Configured'
-                              : 'TURNSTILE_SECRET_KEY: Not set'
-                          }
-                          tone={antiAbuseStatus?.turnstile_secret_configured ? 'emerald' : 'slate'}
-                          dot
-                        />
-                        <AdminStatusPill
-                          label={
-                            antiAbuseStatus?.captcha_mode === 'turnstile'
-                              ? 'Runtime: Cloudflare Turnstile'
-                              : 'Runtime: Server SVG Arithmetic Challenge'
-                          }
-                          tone={antiAbuseStatus?.captcha_mode === 'turnstile' ? 'emerald' : 'teal'}
-                          dot
-                        />
-                      </div>
-                    </div>
+                  {/* Cloudflare Turnstile (Post-Domain-Transfer Ready) Control Card */}
+                  {(() => {
+                    const secretSource =
+                      antiAbuseStatus?.turnstile_secret_source ??
+                      (antiAbuseStatus?.turnstile_secret_configured ? 'env' : 'none');
+                    const secretSourceLabel =
+                      secretSource === 'env'
+                        ? 'Env Var'
+                        : secretSource === 'vault'
+                          ? 'Encrypted Vault'
+                          : 'Not Set';
+                    const siteKeyTrimmed = aaTurnstileSiteKey.trim();
+                    const siteKeyValid = siteKeyTrimmed
+                      ? isValidTurnstileSiteKey(siteKeyTrimmed)
+                      : false;
+                    const secretDraftTrimmed = aaTurnstileSecretDraft.trim();
+                    const secretDraftValid = secretDraftTrimmed
+                      ? isValidTurnstileSecretKey(secretDraftTrimmed)
+                      : true;
+                    const readyAfterTransfer = Boolean(
+                      antiAbuseStatus?.turnstile_ready_after_transfer ??
+                        (siteKeyValid &&
+                          (secretSource !== 'none' || Boolean(secretDraftTrimmed && secretDraftValid)))
+                    );
 
-                    <div>
-                      <label
-                        htmlFor={`${fid}-turnstile-key`}
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Cloudflare Turnstile Site Key (optional public key)
-                      </label>
-                      <input
-                        id={`${fid}-turnstile-key`}
-                        type="text"
-                        spellCheck={false}
-                        value={aaTurnstileSiteKey}
-                        onChange={(e) => setAaTurnstileSiteKey(e.target.value)}
-                        placeholder="0x4AAAAAAA… (leave blank to use server SVG arithmetic fallback)"
-                        className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      />
-                      <p className="text-[11px] text-slate-600 mt-1">
-                        Cloudflare Turnstile activates automatically once both this Site Key and server environment variable <code className="font-mono text-slate-800">TURNSTILE_SECRET_KEY</code> are set. Otherwise, single-use server-issued cryptographic SVG arithmetic challenges protect every form automatically.
-                      </p>
-                    </div>
-                  </div>
+                    return (
+                      <div className="p-4 sm:p-5 rounded-xl border border-[#0C6460]/25 bg-white space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                          <div>
+                            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                              <Globe
+                                className="w-4 h-4 text-[#0C6460] shrink-0"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                              Cloudflare Turnstile (Post-Domain-Transfer Ready)
+                            </h3>
+                            <p className="text-xs text-slate-600 mt-0.5">
+                              Stage your Cloudflare Turnstile keys now in the AES-256-GCM Admin Vault and keep public forms on the server SVG arithmetic challenge until DNS transfer finishes.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={testingTurnstile}
+                            onClick={() => void handleTestTurnstileReadiness()}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg shrink-0 transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            {testingTurnstile ? (
+                              <Loader2
+                                className="w-3.5 h-3.5 motion-safe:animate-spin"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Activity className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            {testingTurnstile ? 'Checking…' : 'Test Turnstile Readiness'}
+                          </button>
+                        </div>
+
+                        {/* Status Pills Strip */}
+                        <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                          <AdminStatusPill
+                            label={`Active Now: ${
+                              antiAbuseStatus?.captcha_mode === 'turnstile'
+                                ? 'Cloudflare Turnstile'
+                                : 'Server SVG Arithmetic Challenge'
+                            }`}
+                            tone={antiAbuseStatus?.captcha_mode === 'turnstile' ? 'emerald' : 'teal'}
+                            dot
+                          />
+                          <AdminStatusPill
+                            label={`Secret Source: ${secretSourceLabel}`}
+                            tone={
+                              secretSource === 'env'
+                                ? 'emerald'
+                                : secretSource === 'vault'
+                                  ? 'teal'
+                                  : 'slate'
+                            }
+                            dot
+                          />
+                          <AdminStatusPill
+                            label={`Enforcement: ${
+                              aaTurnstileMode === 'deferred_svg_only'
+                                ? 'Hold on SVG'
+                                : 'Auto When Configured'
+                            }`}
+                            tone={aaTurnstileMode === 'deferred_svg_only' ? 'amber' : 'emerald'}
+                          />
+                          <AdminStatusPill
+                            label={`Ready After Transfer: ${readyAfterTransfer ? 'Ready' : 'Keys Needed'}`}
+                            tone={readyAfterTransfer ? 'emerald' : 'slate'}
+                            dot
+                          />
+                        </div>
+
+                        {/* Enforcement Mode Radio Group */}
+                        <fieldset className="space-y-2">
+                          <legend className="text-xs font-semibold text-slate-700">
+                            Turnstile Enforcement Mode
+                          </legend>
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                            <label
+                              className={`p-3.5 rounded-xl border cursor-pointer flex items-start gap-2.5 transition-colors ${
+                                aaTurnstileMode === 'deferred_svg_only'
+                                  ? 'border-[#0C6460] bg-[#EFFDFC]/70'
+                                  : 'border-slate-200 bg-slate-50/50 hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name={`${fid}-turnstile-mode`}
+                                value="deferred_svg_only"
+                                checked={aaTurnstileMode === 'deferred_svg_only'}
+                                onChange={() => setAaTurnstileMode('deferred_svg_only')}
+                                className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900">
+                                  Hold on SVG Challenge Until Domain Transfer Completes
+                                </p>
+                                <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                                  Recommended while DNS transfer is pending. Keys can be stored safely now without triggering Turnstile hostname mismatches.
+                                </p>
+                              </div>
+                            </label>
+
+                            <label
+                              className={`p-3.5 rounded-xl border cursor-pointer flex items-start gap-2.5 transition-colors ${
+                                aaTurnstileMode === 'auto_when_configured'
+                                  ? 'border-[#0C6460] bg-[#EFFDFC]/70'
+                                  : 'border-slate-200 bg-slate-50/50 hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name={`${fid}-turnstile-mode`}
+                                value="auto_when_configured"
+                                checked={aaTurnstileMode === 'auto_when_configured'}
+                                onChange={() => setAaTurnstileMode('auto_when_configured')}
+                                className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900">
+                                  Activate Cloudflare Turnstile Automatically Once Both Keys Are Saved
+                                </p>
+                                <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                                  Enables Turnstile across all public forms immediately with zero redeploy once Site Key and Secret Key are active.
+                                </p>
+                              </div>
+                            </label>
+                          </div>
+                        </fieldset>
+
+                        {/* Site Key & Encrypted Admin Vault Secret Key Inputs */}
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                          <div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                              <label
+                                htmlFor={`${fid}-turnstile-key`}
+                                className="text-xs font-semibold text-slate-700"
+                              >
+                                Cloudflare Turnstile Site Key (public)
+                              </label>
+                              {siteKeyTrimmed && (
+                                <AdminStatusPill
+                                  label={siteKeyValid ? 'Format Valid' : 'Invalid Format'}
+                                  tone={siteKeyValid ? 'emerald' : 'rose'}
+                                />
+                              )}
+                            </div>
+                            <input
+                              id={`${fid}-turnstile-key`}
+                              type="text"
+                              spellCheck={false}
+                              value={aaTurnstileSiteKey}
+                              onChange={(e) => setAaTurnstileSiteKey(e.target.value)}
+                              placeholder="0x4AAAAAAA… (leave blank for SVG fallback)"
+                              className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                            <p className="text-[11px] text-slate-600 mt-1">
+                              Overrides or pairs with hosting env var{' '}
+                              <code className="font-mono text-slate-800" translate="no">
+                                VITE_TURNSTILE_SITE_KEY
+                              </code>
+                              .
+                            </p>
+                          </div>
+
+                          <div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                              <label
+                                htmlFor={`${fid}-turnstile-secret`}
+                                className="text-xs font-semibold text-slate-700 flex items-center gap-1"
+                              >
+                                <Lock
+                                  className="w-3.5 h-3.5 text-[#0C6460] shrink-0"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                                <span>Turnstile Secret Key (Admin Vault)</span>
+                              </label>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {antiAbuseStatus?.turnstile_secret_masked && !clearTurnstileSecretPending && (
+                                  <span
+                                    className="px-2 py-0.5 text-[11px] font-mono rounded bg-slate-100 text-slate-700 border border-slate-200"
+                                    translate="no"
+                                  >
+                                    {antiAbuseStatus.turnstile_secret_masked}
+                                  </span>
+                                )}
+                                {secretDraftTrimmed && !secretDraftValid && (
+                                  <AdminStatusPill label="Invalid Format" tone="rose" />
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id={`${fid}-turnstile-secret`}
+                                type={showTurnstileSecret ? 'text' : 'password'}
+                                autoComplete="new-password"
+                                spellCheck={false}
+                                value={aaTurnstileSecretDraft}
+                                onChange={(e) => {
+                                  setAaTurnstileSecretDraft(e.target.value);
+                                  if (e.target.value.trim()) setClearTurnstileSecretPending(false);
+                                }}
+                                placeholder={
+                                  clearTurnstileSecretPending
+                                    ? 'Vault secret will be cleared on Save…'
+                                    : secretSource !== 'none'
+                                      ? 'Leave blank to keep stored secret…'
+                                      : '0x4AAAAAAA… (encrypted via AES-256-GCM)'
+                                }
+                                className="min-w-0 flex-1 min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowTurnstileSecret((prev) => !prev)}
+                                aria-label={
+                                  showTurnstileSecret
+                                    ? 'Hide Turnstile secret input'
+                                    : 'Show Turnstile secret input'
+                                }
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                {showTurnstileSecret ? (
+                                  <EyeOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                ) : (
+                                  <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                )}
+                              </button>
+                              {secretSource === 'vault' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setClearTurnstileSecretPending((prev) => !prev);
+                                    setAaTurnstileSecretDraft('');
+                                  }}
+                                  aria-label={
+                                    clearTurnstileSecretPending
+                                      ? 'Cancel clearing stored Turnstile secret'
+                                      : 'Clear stored Turnstile secret from vault'
+                                  }
+                                  className={`inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                    clearTurnstileSecretPending
+                                      ? 'bg-red-50 border-red-300 text-red-700'
+                                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1">
+                              Stored write-only with AES-256-GCM encryption. Server env var{' '}
+                              <code className="font-mono text-slate-800" translate="no">
+                                TURNSTILE_SECRET_KEY
+                              </code>{' '}
+                              also works automatically on Vercel or Netlify.
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Turnstile Readiness Diagnostic Result */}
+                        {turnstileReadinessResult &&
+                          renderDiagnosticChecksPanel({
+                            kind: 'diagnostic',
+                            ok: turnstileReadinessResult.ok,
+                            checks: turnstileReadinessResult.checks,
+                            tested_at: turnstileReadinessResult.tested_at,
+                            message: turnstileReadinessResult.message,
+                          })}
+
+                        {/* Collapsible 4-Step Post-Domain-Transfer Activation Checklist */}
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                          <button
+                            type="button"
+                            aria-expanded={turnstileGuideOpen}
+                            onClick={() => setTurnstileGuideOpen((prev) => !prev)}
+                            className="w-full min-h-[44px] px-4 py-2.5 flex items-center justify-between gap-2 text-xs font-semibold text-slate-900 hover:bg-slate-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0C6460]"
+                          >
+                            <span>4-Step Post-Domain-Transfer Turnstile Activation Checklist</span>
+                            {turnstileGuideOpen ? (
+                              <ChevronUp className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                          </button>
+                          {turnstileGuideOpen && (
+                            <ol className="px-4 pb-4 pt-1 space-y-2 text-xs text-slate-700 list-decimal list-inside border-t border-slate-200/80">
+                              <li>
+                                Confirm DNS transfer and SSL provisioning complete for{' '}
+                                <code className="font-mono text-slate-900" translate="no">
+                                  tslsustainability.com
+                                </code>{' '}
+                                and{' '}
+                                <code className="font-mono text-slate-900" translate="no">
+                                  www.tslsustainability.com
+                                </code>
+                                .
+                              </li>
+                              <li>
+                                In Cloudflare Dashboard → Turnstile, create a Managed widget allowlisting both{' '}
+                                <code className="font-mono text-slate-900" translate="no">
+                                  tslsustainability.com
+                                </code>{' '}
+                                and{' '}
+                                <code className="font-mono text-slate-900" translate="no">
+                                  www.tslsustainability.com
+                                </code>
+                                .
+                              </li>
+                              <li>
+                                Save the Site Key and Secret Key directly above into the encrypted Admin Vault (or configure hosting env vars{' '}
+                                <code className="font-mono text-slate-900" translate="no">
+                                  VITE_TURNSTILE_SITE_KEY
+                                </code>{' '}
+                                and{' '}
+                                <code className="font-mono text-slate-900" translate="no">
+                                  TURNSTILE_SECRET_KEY
+                                </code>
+                                ).
+                              </li>
+                              <li>
+                                Switch Enforcement Mode to{' '}
+                                <span className="font-semibold text-slate-900">
+                                  Activate Cloudflare Turnstile Automatically Once Both Keys Are Saved
+                                </span>
+                                , click <span className="font-semibold text-slate-900">Save Anti-Abuse Policy</span>, and run{' '}
+                                <span className="font-semibold text-slate-900">Test Turnstile Readiness</span> — zero code redeploy required.
+                              </li>
+                            </ol>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Rate-Limit, Timing & Daily Cap Numeric Controls */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -3025,7 +5490,7 @@ export function SystemConfigManager() {
               {/* Anti-Abuse & Outbound Email Security Audit Log */}
               <AdminSectionCard
                 title={`Anti-Abuse & Outbound Email Security Log (${formatNumber(antiAbuseLogs.length)})`}
-                description="Read-only server security log recording blocked unverified replies, CAPTCHA failures, rate limits, honeypot hits, kill-switch blocks, and allowed dispatches."
+                description="Read-only server security log recording blocked unconfirmed replies, CAPTCHA failures, rate limits, honeypot hits, kill-switch blocks, and allowed dispatches."
                 icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
               >
                 <AdminDataTable
@@ -3075,10 +5540,331 @@ export function SystemConfigManager() {
         </div>
       )}
 
-      {/* TAB 3: SMS PROVIDERS */}
+      {/* TAB 3: SMS PROVIDERS & ANTI-PUMPING SHIELD */}
       {activeTab === 'sms' && (
-        <div role="tabpanel" aria-labelledby={`${fid}-tab-sms`}>
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-sms`} className="space-y-6">
+          {/* Master SMS Kill Switch & Daily Volume Meter Banner */}
+          {(() => {
+            const smsActive = paySmsSec.outbound_sms_enabled;
+            const effectiveSmsCap = Math.max(1, paySmsSec.daily_outbound_sms_cap);
+            const smsPct = Math.min(100, Math.round((todaySmsCount / effectiveSmsCap) * 100));
+
+            return (
+              <div
+                role="region"
+                aria-label="Master Outbound SMS Kill Switch"
+                className={`rounded-2xl border-2 p-5 sm:p-6 space-y-4 ${
+                  smsActive ? 'border-emerald-300 bg-emerald-50/70' : 'border-red-400 bg-red-50'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <span
+                      className={`inline-flex items-center justify-center w-11 h-11 rounded-xl shrink-0 ${
+                        smsActive ? 'bg-emerald-700 text-white' : 'bg-red-700 text-white'
+                      }`}
+                    >
+                      {smsActive ? (
+                        <ShieldCheck className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2
+                          className={`text-base font-bold tracking-tight ${
+                            smsActive ? 'text-emerald-950' : 'text-red-950'
+                          }`}
+                        >
+                          {smsActive
+                            ? 'OUTBOUND SMS ACTIVE'
+                            : 'PAUSED — ALL OUTBOUND SMS BLOCKED'}
+                        </h2>
+                        <AdminStatusPill
+                          label={smsActive ? 'Anti-Pumping Shield Armed' : 'SMS Kill Switch Engaged'}
+                          tone={smsActive ? 'emerald' : 'rose'}
+                          dot
+                        />
+                        {todaySmsBlockedCount > 0 && (
+                          <AdminStatusPill
+                            label={`${formatNumber(todaySmsBlockedCount)} blocked today`}
+                            tone="amber"
+                          />
+                        )}
+                      </div>
+                      <p
+                        className={`text-xs mt-1 leading-relaxed ${
+                          smsActive ? 'text-emerald-900' : 'text-red-900'
+                        }`}
+                      >
+                        {smsActive
+                          ? 'Permitted SMS deliveries through Arkesel, Hubtel SMS, mNotify, or Twilio are guarded by country prefix allowlists, per-recipient hourly caps, segment limits, and daily volume ceilings.'
+                          : 'Every automated and staff-initiated outbound SMS dispatch is halted at the server boundary to prevent SMS toll-pumping or unexpected credit drain.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {canManageSecurityControls && (
+                    <button
+                      type="button"
+                      disabled={savingSmsSecurity}
+                      onClick={() => setConfirmSmsKillSwitchTarget(!smsActive)}
+                      className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-lg shrink-0 transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
+                        smsActive
+                          ? 'bg-red-700 hover:bg-red-800 text-white focus-visible:ring-red-700'
+                          : 'bg-[#0C6460] hover:bg-[#094F4C] text-white focus-visible:ring-[#0C6460]'
+                      }`}
+                    >
+                      <Power className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      {smsActive ? 'Pause All Outbound SMS' : 'Resume Outbound SMS'}
+                    </button>
+                  )}
+                </div>
+
+                {/* Daily Outbound SMS Cap Meter */}
+                <div className="pt-3 border-t border-slate-900/10 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-slate-800 tabular-nums">
+                    <span>Today’s Outbound SMS Volume vs Daily Cap</span>
+                    <span>
+                      {formatNumber(todaySmsCount)} / {formatNumber(effectiveSmsCap)} ({smsPct}%) ·{' '}
+                      {formatNumber(todaySmsBlockedCount)} blocked
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label="Daily outbound SMS usage"
+                    aria-valuenow={todaySmsCount}
+                    aria-valuemin={0}
+                    aria-valuemax={effectiveSmsCap}
+                    className="w-full h-2.5 rounded-full bg-white/90 border border-slate-200 overflow-hidden"
+                  >
+                    <div
+                      className={`h-full rounded-full transition-[width] ${
+                        smsPct >= 90
+                          ? 'bg-red-600'
+                          : smsPct >= 70
+                            ? 'bg-amber-600'
+                            : 'bg-[#0C6460]'
+                      }`}
+                      style={{ width: `${smsPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* SMS Anti-Pumping & Toll-Fraud Controls Card */}
+          <AdminSectionCard
+            title="SMS Anti-Pumping & Toll-Fraud Controls"
+            description="Restrict outbound SMS destinations to approved calling codes, limit per-number frequency, cap multi-part message segments, and block unpaid external SMS traffic."
+            icon={<Ban className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              !canManageSecurityControls ? (
+                <AdminStatusPill label="Read-Only (Admin Required)" tone="slate" />
+              ) : (
+                <AdminStatusPill label="Toll-Fraud Shield Active" tone="teal" dot />
+              )
+            }
+            footer={
+              <>
+                <span className="text-xs text-slate-600 tabular-nums">
+                  Allowed prefixes:{' '}
+                  <code className="font-mono text-slate-800" translate="no">
+                    {paySmsSec.sms_allowed_country_prefixes.map((p) => `+${p}`).join(', ')}
+                  </code>
+                </span>
+                {canManageSecurityControls && (
+                  <button
+                    type="button"
+                    disabled={savingSmsSecurity}
+                    onClick={() => void handleSaveSmsSecurity()}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {savingSmsSecurity ? 'Saving SMS Guard…' : 'Save SMS Guard'}
+                  </button>
+                )}
+              </>
+            }
+          >
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div>
+                  <label
+                    htmlFor={`${fid}-sms-prefixes`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Allowed Country Prefixes
+                  </label>
+                  <input
+                    id={`${fid}-sms-prefixes`}
+                    type="text"
+                    spellCheck={false}
+                    disabled={!canManageSecurityControls}
+                    value={smsPrefixesDraft}
+                    onChange={(e) => setSmsPrefixesDraft(e.target.value)}
+                    placeholder="233, 234"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                  <p className="text-[11px] text-slate-600 mt-1">
+                    Comma-separated digits without “+” (Ghana local 0XXXXXXXXX maps to 233).
+                  </p>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-sms-daily-cap`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Daily Outbound SMS Cap
+                  </label>
+                  <input
+                    id={`${fid}-sms-daily-cap`}
+                    type="number"
+                    min={1}
+                    max={100000}
+                    disabled={!canManageSecurityControls}
+                    value={paySmsSec.daily_outbound_sms_cap}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        daily_outbound_sms_cap: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-sms-rcpt-hour`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Max SMS / Phone Number (1h)
+                  </label>
+                  <input
+                    id={`${fid}-sms-rcpt-hour`}
+                    type="number"
+                    min={1}
+                    max={50}
+                    disabled={!canManageSecurityControls}
+                    value={paySmsSec.sms_max_per_recipient_hour}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        sms_max_per_recipient_hour: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${fid}-sms-max-seg`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Max Segments / Message (1–10)
+                  </label>
+                  <input
+                    id={`${fid}-sms-max-seg`}
+                    type="number"
+                    min={1}
+                    max={10}
+                    disabled={!canManageSecurityControls}
+                    value={paySmsSec.sms_max_segments_per_message}
+                    onChange={(e) =>
+                      setPaySmsSec((prev) => ({
+                        ...prev,
+                        sms_max_segments_per_message: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+              </div>
+
+              <label className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canManageSecurityControls}
+                  checked={paySmsSec.sms_block_unpaid_external}
+                  onChange={(e) =>
+                    setPaySmsSec((prev) => ({
+                      ...prev,
+                      sms_block_unpaid_external: e.target.checked,
+                    }))
+                  }
+                  className="w-4 h-4 mt-1 accent-[#0C6460] shrink-0"
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900">
+                      Block Unpaid External SMS
+                    </span>
+                    <AdminStatusPill label="Recommended ON" tone="emerald" />
+                  </div>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Blocks automated SMS triggers from unpaid or anonymous public submissions while permitting confirmed paid delegate confirmations, feature-phone passes, and authenticated staff sends.
+                  </p>
+                </div>
+              </label>
+            </div>
+          </AdminSectionCard>
+
+          {/* SMS Gateway Provider Cards */}
           {renderNotifCards('sms')}
+
+          {/* Immutable SMS Dispatch & Block Audit Table */}
+          <AdminSectionCard
+            title={`SMS Dispatch & Anti-Pumping Audit Log (${formatNumber(smsLogs.length)})`}
+            description="Privacy-masked dispatch trail of every sent, blocked, failed, and test SMS across configured gateways."
+            icon={<MessageSquare className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            <AdminDataTable
+              caption="SMS Dispatch and Block Audit Logs"
+              data={smsLogs}
+              columns={smsLogColumns}
+              getRowId={(s) => s.id}
+              loading={loading}
+              enableSelection={false}
+              searchPlaceholder="Search provider, masked phone, context, block code…"
+              searchAccessor={(s) =>
+                `${s.provider_key} ${s.recipient_phone_masked} ${s.country_prefix ?? ''} ${s.context} ${s.status} ${s.block_code ?? ''} ${s.error_message ?? ''}`
+              }
+              filters={[
+                {
+                  key: 'status',
+                  label: 'Status',
+                  options: [
+                    { value: 'sent', label: 'Sent' },
+                    { value: 'blocked', label: 'Blocked' },
+                    { value: 'failed', label: 'Failed' },
+                    { value: 'test', label: 'Test' },
+                  ],
+                  predicate: (s, v) => s.status === v,
+                },
+                {
+                  key: 'provider',
+                  label: 'Provider',
+                  options: Array.from(new Set(smsLogs.map((r) => r.provider_key))).map((p) => ({
+                    value: p,
+                    label: p,
+                  })),
+                  predicate: (s, v) => s.provider_key === v,
+                },
+              ]}
+              dateAccessor={(s) => s.created_at}
+              dateFilterLabel="Dispatched"
+              defaultSortKey="created_at"
+              defaultSortDir="desc"
+              csvFilename="tsl-sms-dispatch-logs.csv"
+              emptyTitle="No SMS dispatch records logged yet"
+              emptyDescription="Sent delegate confirmations, staff test messages, and anti-pumping blocks appear here automatically."
+            />
+          </AdminSectionCard>
         </div>
       )}
 
@@ -4135,108 +6921,726 @@ export function SystemConfigManager() {
               </p>
             </AdminSectionCard>
           ) : (
-            <AdminSectionCard
-              title={`Administrative Audit Logs (${formatNumber(audits.length)})`}
-              description="Filter security events, account governance changes, bulk actions, provider tests, and CMS updates."
-              icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              <AdminDataTable
-                caption="Administrative Audit Logs"
-                data={audits}
-                columns={auditColumns}
-                getRowId={(l) => l.id}
-                loading={loading}
-                enableSelection={false}
-                searchPlaceholder="Search action, entity, actor email, summary…"
-                searchAccessor={(l) =>
-                  `${l.action} ${l.entity_type} ${l.actor_email ?? ''} ${l.summary ?? ''}`
+            <>
+              {/* Cryptographic SHA-256 Audit Chain Integrity Card */}
+              <AdminSectionCard
+                title="Tamper-Evident SHA-256 Audit Chain Integrity"
+                description="Administrative audit rows are append-only and cryptographically linked via SHA-256 hash chaining (prev_hash → entry_hash) so retroactive edits or deletions are detectable."
+                icon={<Fingerprint className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                actions={
+                  <button
+                    type="button"
+                    disabled={checkingAuditChain}
+                    onClick={() => void handleVerifyAuditChain()}
+                    className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    {checkingAuditChain ? (
+                      <Loader2
+                        className="w-4 h-4 motion-safe:animate-spin"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <FileCheck2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                    {checkingAuditChain
+                      ? 'Checking SHA-256 Chain…'
+                      : 'Check Audit Chain Integrity'}
+                  </button>
                 }
-                filters={[
-                  {
-                    key: 'category',
-                    label: 'Action Category',
-                    options: [
-                      { value: 'sign_in', label: 'Sign-In Events' },
-                      { value: 'password_changed', label: 'Password Changes & Resets' },
-                      { value: 'user_invited', label: 'User Invitations & Accounts' },
-                      { value: 'role_changed', label: 'Role & Permission Changes' },
-                      { value: 'bulk_action', label: 'Bulk Actions' },
-                      { value: 'cms', label: 'CMS & Site Settings' },
-                      { value: 'events', label: 'Events & Certificates' },
-                      { value: 'providers', label: 'Payment & Notification Providers' },
-                      { value: 'compliance', label: 'Compliance & Content' },
-                    ],
-                    predicate: (l, v) => classifyAuditAction(l).key === v,
-                  },
-                  {
-                    key: 'entity',
-                    label: 'Entity',
-                    options: Array.from(new Set(audits.map((a) => a.entity_type))).map((e) => ({
-                      value: e,
-                      label: e,
-                    })),
-                    predicate: (l, v) => l.entity_type === v,
-                  },
-                ]}
-                dateAccessor={(l) => l.created_at}
-                dateFilterLabel="Date"
-                defaultSortKey="created_at"
-                defaultSortDir="desc"
-                csvFilename="tsl-audit-logs.csv"
-              />
-            </AdminSectionCard>
+              >
+                {auditChainResult ? (
+                  auditChainResult.intact ? (
+                    <div
+                      role="status"
+                      className="p-4 rounded-xl border border-emerald-300 bg-emerald-50/80 text-emerald-950 space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-sm font-bold flex items-center gap-2">
+                          <ShieldCheck
+                            className="w-5 h-5 text-emerald-700 shrink-0"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Chain Intact — {formatNumber(auditChainResult.total_checked)} /{' '}
+                            {formatNumber(auditChainResult.total_checked)} records confirmed via
+                            SHA-256
+                          </span>
+                        </p>
+                        <AdminStatusPill label="SHA-256 Confirmed" tone="emerald" dot />
+                      </div>
+                      <p className="text-xs text-emerald-900 tabular-nums">
+                        Sequence range:{' '}
+                        <code className="font-mono font-semibold" translate="no">
+                          seq {auditChainResult.first_seq ?? '—'}..{auditChainResult.last_seq ?? '—'}
+                        </code>{' '}
+                        · Checked at {formatDate(auditChainResult.checked_at, true)}
+                      </p>
+                    </div>
+                  ) : (
+                    <div
+                      role="alert"
+                      className="p-4 rounded-xl border-2 border-red-400 bg-red-50 text-red-950 space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-sm font-bold flex items-center gap-2">
+                          <ShieldAlert
+                            className="w-5 h-5 text-red-700 shrink-0"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Audit Chain Tamper Alert Detected</span>
+                        </p>
+                        <AdminStatusPill label="Integrity Break" tone="rose" dot />
+                      </div>
+                      <p className="text-xs text-red-900 leading-relaxed">
+                        {auditChainResult.reason ||
+                          'Hash link mismatch detected across the append-only audit log sequence.'}
+                      </p>
+                      <p className="text-xs font-mono text-red-900 tabular-nums" translate="no">
+                        Broken seq: {auditChainResult.broken_seq ?? '—'} · Record ID:{' '}
+                        {auditChainResult.broken_id ?? '—'} · Checked{' '}
+                        {formatNumber(auditChainResult.total_checked)} record(s) at{' '}
+                        {formatDate(auditChainResult.checked_at, true)}
+                      </p>
+                    </div>
+                  )
+                ) : (
+                  <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-3">
+                    Run an on-demand SHA-256 chain check to recompute and validate every cryptographic link from the earliest sequence record to the latest entry.
+                  </p>
+                )}
+              </AdminSectionCard>
+
+              {/* Forensic Security Center Sub-View Switcher */}
+              <div
+                role="tablist"
+                aria-label="Forensic audit log ledgers"
+                className="flex flex-wrap items-center gap-2 p-1.5 rounded-xl bg-slate-100 border border-slate-200"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={auditSubView === 'chain'}
+                  onClick={() => setAuditSubView('chain')}
+                  className={`inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    auditSubView === 'chain'
+                      ? 'bg-white text-[#0C6460] shadow-sm border border-slate-200'
+                      : 'text-slate-700 hover:text-slate-950 hover:bg-white/60'
+                  }`}
+                >
+                  <Shield className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>System Audit Chain ({formatNumber(audits.length)})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={auditSubView === 'fraud_webhooks'}
+                  onClick={() => setAuditSubView('fraud_webhooks')}
+                  className={`inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    auditSubView === 'fraud_webhooks'
+                      ? 'bg-white text-[#0C6460] shadow-sm border border-slate-200'
+                      : 'text-slate-700 hover:text-slate-950 hover:bg-white/60'
+                  }`}
+                >
+                  <Webhook className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>
+                    Payment Fraud &amp; Webhook Ledger (
+                    {formatNumber(fraudEvents.length + webhookEvents.length)})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={auditSubView === 'sms_ledger'}
+                  onClick={() => setAuditSubView('sms_ledger')}
+                  className={`inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    auditSubView === 'sms_ledger'
+                      ? 'bg-white text-[#0C6460] shadow-sm border border-slate-200'
+                      : 'text-slate-700 hover:text-slate-950 hover:bg-white/60'
+                  }`}
+                >
+                  <MessageSquare
+                    className="w-4 h-4 shrink-0"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span>SMS Dispatch Ledger ({formatNumber(smsLogs.length)})</span>
+                </button>
+              </div>
+
+              {/* SUB-VIEW 1: SYSTEM AUDIT CHAIN */}
+              {auditSubView === 'chain' && (
+                <AdminSectionCard
+                  title={`System Audit Chain (${formatNumber(audits.length)})`}
+                  description="Append-only forensic ledger tracking authentication, payment security, SMS guardrails, RBAC governance, provider diagnostics, and CMS changes."
+                  icon={<Shield className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  <AdminDataTable
+                    caption="Administrative Audit Chain Logs"
+                    data={audits}
+                    columns={auditColumns}
+                    getRowId={(l) => l.id}
+                    loading={loading}
+                    enableSelection={false}
+                    searchPlaceholder="Search action, entity, actor email, IP hash, summary…"
+                    searchAccessor={(l) =>
+                      `${l.seq_id ?? ''} ${l.category ?? ''} ${l.severity ?? ''} ${l.action} ${l.entity_type} ${l.actor_email ?? ''} ${l.ip_hash ?? ''} ${l.summary ?? ''}`
+                    }
+                    filters={[
+                      {
+                        key: 'category',
+                        label: 'Category',
+                        options: [
+                          { value: 'auth', label: 'Authentication' },
+                          { value: 'payment', label: 'Payment' },
+                          { value: 'sms', label: 'SMS' },
+                          { value: 'email', label: 'Email' },
+                          { value: 'fraud', label: 'Fraud Guard' },
+                          { value: 'security', label: 'Security' },
+                          { value: 'config', label: 'Configuration' },
+                          { value: 'admin', label: 'Admin' },
+                          { value: 'cms', label: 'CMS & Catalog' },
+                          { value: 'events', label: 'Events & Certs' },
+                          { value: 'compliance', label: 'Compliance' },
+                          { value: 'system', label: 'System' },
+                        ],
+                        predicate: (l, v) => getAuditRowCategoryMeta(l).key === v,
+                      },
+                      {
+                        key: 'severity',
+                        label: 'Severity',
+                        options: [
+                          { value: 'info', label: 'Info' },
+                          { value: 'warning', label: 'Warning' },
+                          { value: 'high', label: 'High' },
+                          { value: 'critical', label: 'Critical' },
+                        ],
+                        predicate: (l, v) => (l.severity ?? 'info') === v,
+                      },
+                      {
+                        key: 'entity',
+                        label: 'Entity',
+                        options: Array.from(new Set(audits.map((a) => a.entity_type))).map((e) => ({
+                          value: e,
+                          label: e,
+                        })),
+                        predicate: (l, v) => l.entity_type === v,
+                      },
+                    ]}
+                    dateAccessor={(l) => l.created_at}
+                    dateFilterLabel="Date"
+                    defaultSortKey="created_at"
+                    defaultSortDir="desc"
+                    csvFilename="tsl-audit-chain-logs.csv"
+                  />
+                </AdminSectionCard>
+              )}
+
+              {/* SUB-VIEW 2: PAYMENT FRAUD & WEBHOOK LEDGER */}
+              {auditSubView === 'fraud_webhooks' && (
+                <div className="space-y-6">
+                  <AdminSectionCard
+                    title={`Payment Fraud & Velocity Events (${formatNumber(fraudEvents.length)})`}
+                    description="Immutable forensic trail of blocked checkouts, replay attempts, amount/mode mismatches, disposable-domain blocks, and high-value flags."
+                    icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    <AdminDataTable
+                      caption="Payment Fraud and Velocity Security Events"
+                      data={fraudEvents}
+                      columns={fraudEventColumns}
+                      getRowId={(e) => e.id}
+                      loading={loading}
+                      enableSelection={false}
+                      searchPlaceholder="Search event type, provider, reference, IP hash…"
+                      searchAccessor={(e) =>
+                        `${e.event_type} ${e.severity} ${e.provider_key ?? ''} ${e.reference ?? ''} ${e.ip_hash ?? ''}`
+                      }
+                      filters={[
+                        {
+                          key: 'severity',
+                          label: 'Severity',
+                          options: [
+                            { value: 'info', label: 'Info' },
+                            { value: 'warning', label: 'Warning' },
+                            { value: 'high', label: 'High' },
+                            { value: 'critical', label: 'Critical' },
+                          ],
+                          predicate: (e, v) => e.severity === v,
+                        },
+                        {
+                          key: 'provider',
+                          label: 'Provider',
+                          options: Array.from(
+                            new Set(
+                              fraudEvents
+                                .map((e) => e.provider_key)
+                                .filter((p): p is string => Boolean(p))
+                            )
+                          ).map((p) => ({ value: p, label: p })),
+                          predicate: (e, v) => e.provider_key === v,
+                        },
+                      ]}
+                      dateAccessor={(e) => e.created_at}
+                      dateFilterLabel="Recorded"
+                      defaultSortKey="created_at"
+                      defaultSortDir="desc"
+                      csvFilename="tsl-payment-fraud-events.csv"
+                      emptyTitle="No payment fraud events recorded"
+                      emptyDescription="Velocity limit triggers, replay rejections, amount mismatches, and high-value alerts appear here automatically."
+                    />
+                  </AdminSectionCard>
+
+                  <AdminSectionCard
+                    title={`Payment Gateway Webhook Audit (${formatNumber(webhookEvents.length)})`}
+                    description="Complete webhook delivery ledger capturing signature validation outcomes, processing status, references, and raw payloads."
+                    icon={<Webhook className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    <AdminDataTable
+                      caption="Payment Gateway Webhook Events"
+                      data={webhookEvents}
+                      columns={webhookEventColumns}
+                      getRowId={(w) => w.id}
+                      loading={loading}
+                      enableSelection={false}
+                      searchPlaceholder="Search provider, event type, reference, error message…"
+                      searchAccessor={(w) =>
+                        `${w.provider} ${w.event_type} ${w.reference ?? ''} ${w.status} ${w.error_message ?? ''}`
+                      }
+                      filters={[
+                        {
+                          key: 'signature_valid',
+                          label: 'Signature',
+                          options: [
+                            { value: 'valid', label: 'Valid Signature' },
+                            { value: 'invalid', label: 'Invalid Signature' },
+                          ],
+                          predicate: (w, v) => (v === 'valid' ? w.signature_valid : !w.signature_valid),
+                        },
+                        {
+                          key: 'status',
+                          label: 'Status',
+                          options: [
+                            { value: 'processed', label: 'Processed' },
+                            { value: 'received', label: 'Received' },
+                            { value: 'ignored', label: 'Ignored' },
+                            { value: 'failed', label: 'Failed' },
+                          ],
+                          predicate: (w, v) => w.status === v,
+                        },
+                        {
+                          key: 'provider',
+                          label: 'Provider',
+                          options: Array.from(new Set(webhookEvents.map((w) => w.provider))).map(
+                            (p) => ({ value: p, label: p })
+                          ),
+                          predicate: (w, v) => w.provider === v,
+                        },
+                      ]}
+                      dateAccessor={(w) => w.created_at}
+                      dateFilterLabel="Received"
+                      defaultSortKey="created_at"
+                      defaultSortDir="desc"
+                      csvFilename="tsl-payment-webhook-events.csv"
+                      emptyTitle="No gateway webhooks received yet"
+                      emptyDescription="Inbound Paystack, Stripe, Flutterwave, and Hubtel webhook deliveries appear here with signature validation proof."
+                    />
+                  </AdminSectionCard>
+                </div>
+              )}
+
+              {/* SUB-VIEW 3: SMS DISPATCH LEDGER */}
+              {auditSubView === 'sms_ledger' && (
+                <AdminSectionCard
+                  title={`Forensic SMS Dispatch Ledger (${formatNumber(smsLogs.length)})`}
+                  description="Immutable privacy-masked log of every SMS send, anti-pumping block, segment count, and carrier response."
+                  icon={<MessageSquare className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  <AdminDataTable
+                    caption="Forensic SMS Dispatch Ledger"
+                    data={smsLogs}
+                    columns={smsLogColumns}
+                    getRowId={(s) => s.id}
+                    loading={loading}
+                    enableSelection={false}
+                    searchPlaceholder="Search provider, masked phone, prefix, context, block code…"
+                    searchAccessor={(s) =>
+                      `${s.provider_key} ${s.recipient_phone_masked} ${s.country_prefix ?? ''} ${s.context} ${s.status} ${s.block_code ?? ''} ${s.error_message ?? ''}`
+                    }
+                    filters={[
+                      {
+                        key: 'status',
+                        label: 'Status',
+                        options: [
+                          { value: 'sent', label: 'Sent' },
+                          { value: 'blocked', label: 'Blocked' },
+                          { value: 'failed', label: 'Failed' },
+                          { value: 'test', label: 'Test' },
+                        ],
+                        predicate: (s, v) => s.status === v,
+                      },
+                      {
+                        key: 'provider',
+                        label: 'Provider',
+                        options: Array.from(new Set(smsLogs.map((r) => r.provider_key))).map((p) => ({
+                          value: p,
+                          label: p,
+                        })),
+                        predicate: (s, v) => s.provider_key === v,
+                      },
+                    ]}
+                    dateAccessor={(s) => s.created_at}
+                    dateFilterLabel="Dispatched"
+                    defaultSortKey="created_at"
+                    defaultSortDir="desc"
+                    csvFilename="tsl-sms-dispatch-forensic-logs.csv"
+                    emptyTitle="No SMS dispatches logged yet"
+                    emptyDescription="All sent, test, failed, and anti-pumping blocked SMS records appear here."
+                  />
+                </AdminSectionCard>
+              )}
+            </>
           )}
         </div>
       )}
 
-      {/* AUDIT METADATA DETAIL DIALOG */}
+      {/* AUDIT METADATA & CRYPTOGRAPHIC CHAIN DETAIL DIALOG */}
       <AdminDialog
-        open={Boolean(inspectAudit)}
-        onClose={() => setInspectAudit(null)}
-        title={`Audit Event: ${inspectAudit?.action ?? ''}`}
-        description={inspectAudit ? formatDate(inspectAudit.created_at, true) : undefined}
-        size="md"
+        open={Boolean(selectedAudit)}
+        onClose={() => setSelectedAudit(null)}
+        title={`Audit Event: ${selectedAudit?.action ?? ''}`}
+        description={
+          selectedAudit
+            ? `${selectedAudit.seq_id ? `Seq #${selectedAudit.seq_id} · ` : ''}${formatDate(selectedAudit.created_at, true)}`
+            : undefined
+        }
+        size="lg"
         footer={
           <button
             type="button"
-            onClick={() => setInspectAudit(null)}
-            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+            onClick={() => setSelectedAudit(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             Close
           </button>
         }
       >
-        {inspectAudit && (
+        {selectedAudit && (
           <div className="space-y-4 text-sm">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
               <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Sequence &amp; Severity
+                </p>
+                <div className="flex flex-wrap items-center gap-2 mt-1">
+                  <span className="font-mono text-xs font-bold text-slate-900 tabular-nums">
+                    {selectedAudit.seq_id ? `#${selectedAudit.seq_id}` : 'Legacy'}
+                  </span>
+                  <AdminStatusPill
+                    label={getAuditRowCategoryMeta(selectedAudit).label}
+                    tone={getAuditRowCategoryMeta(selectedAudit).tone}
+                  />
+                  <AdminStatusPill
+                    label={getAuditSeverityMeta(selectedAudit.severity).label}
+                    tone={getAuditSeverityMeta(selectedAudit.severity).tone}
+                    dot
+                  />
+                </div>
+              </div>
+              <div>
                 <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">Actor</p>
-                <p className="font-semibold text-slate-900 mt-0.5">
-                  {inspectAudit.actor_email || 'System'}
+                <p className="font-semibold text-slate-900 mt-0.5 break-all">
+                  {selectedAudit.actor_email || 'System'}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
                   Entity
                 </p>
-                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
-                  {inspectAudit.entity_type}
-                  {inspectAudit.entity_id ? ` / ${inspectAudit.entity_id}` : ''}
+                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5 break-all">
+                  {selectedAudit.entity_type}
+                  {selectedAudit.entity_id ? ` / ${selectedAudit.entity_id}` : ''}
                 </p>
               </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Client IP Hash (SHA-256)
+                </p>
+                <p className="font-mono text-xs text-slate-800 break-all mt-0.5" translate="no">
+                  {selectedAudit.ip_hash || '—'}
+                </p>
+              </div>
+              {selectedAudit.user_agent && (
+                <div className="sm:col-span-2">
+                  <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                    User Agent
+                  </p>
+                  <p className="font-mono text-xs text-slate-700 break-all mt-0.5">
+                    {selectedAudit.user_agent}
+                  </p>
+                </div>
+              )}
               <div className="sm:col-span-2">
                 <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
                   Summary
                 </p>
-                <p className="text-slate-800 mt-0.5">{inspectAudit.summary || '—'}</p>
+                <p className="text-slate-800 mt-0.5">{selectedAudit.summary || '—'}</p>
+              </div>
+            </div>
+
+            {(selectedAudit.prev_hash || selectedAudit.entry_hash) && (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                <p className="text-xs font-semibold text-slate-700 uppercase tracking-wide flex items-center gap-1.5">
+                  <Fingerprint className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                  Cryptographic Chain Hashes (SHA-256)
+                </p>
+                <div className="space-y-1.5 text-xs">
+                  <div>
+                    <span className="font-semibold text-slate-600">prev_hash: </span>
+                    <code className="font-mono text-slate-800 break-all" translate="no">
+                      {selectedAudit.prev_hash || 'GENESIS'}
+                    </code>
+                  </div>
+                  <div>
+                    <span className="font-semibold text-slate-600">entry_hash: </span>
+                    <code className="font-mono text-[#0C6460] break-all" translate="no">
+                      {selectedAudit.entry_hash || '—'}
+                    </code>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div>
+              <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
+                Recorded Metadata (Including Before / After Diffs)
+              </p>
+              <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
+                {JSON.stringify(selectedAudit.metadata ?? {}, null, 2)}
+              </pre>
+            </div>
+          </div>
+        )}
+      </AdminDialog>
+
+      {/* PAYMENT FRAUD EVENT DETAIL DIALOG */}
+      <AdminDialog
+        open={Boolean(selectedFraudEvent)}
+        onClose={() => setSelectedFraudEvent(null)}
+        title={`Payment Security Event: ${selectedFraudEvent ? formatEventSlug(selectedFraudEvent.event_type) : ''}`}
+        description={selectedFraudEvent ? formatDate(selectedFraudEvent.created_at, true) : undefined}
+        size="md"
+        footer={
+          <button
+            type="button"
+            onClick={() => setSelectedFraudEvent(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            Close
+          </button>
+        }
+      >
+        {selectedFraudEvent && (
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Severity &amp; Risk Score
+                </p>
+                <div className="flex items-center gap-2 mt-1">
+                  <AdminStatusPill
+                    label={getAuditSeverityMeta(selectedFraudEvent.severity).label}
+                    tone={getAuditSeverityMeta(selectedFraudEvent.severity).tone}
+                    dot
+                  />
+                  <span className="font-mono text-xs font-bold text-slate-900 tabular-nums">
+                    Score {selectedFraudEvent.risk_score}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Provider
+                </p>
+                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5 capitalize">
+                  {selectedFraudEvent.provider_key || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Reference
+                </p>
+                <p className="font-mono text-xs text-slate-800 break-all mt-0.5" translate="no">
+                  {selectedFraudEvent.reference || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Client IP Hash
+                </p>
+                <p className="font-mono text-xs text-slate-800 break-all mt-0.5" translate="no">
+                  {selectedFraudEvent.ip_hash || '—'}
+                </p>
               </div>
             </div>
             <div>
               <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
-                Recorded Metadata
+                Event Details
               </p>
               <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
-                {JSON.stringify(inspectAudit.metadata ?? {}, null, 2)}
+                {JSON.stringify(selectedFraudEvent.details ?? {}, null, 2)}
+              </pre>
+            </div>
+          </div>
+        )}
+      </AdminDialog>
+
+      {/* WEBHOOK EVENT DETAIL DIALOG */}
+      <AdminDialog
+        open={Boolean(selectedWebhookEvent)}
+        onClose={() => setSelectedWebhookEvent(null)}
+        title={`Webhook Delivery: ${selectedWebhookEvent?.provider ?? ''} · ${selectedWebhookEvent?.event_type ?? ''}`}
+        description={
+          selectedWebhookEvent ? formatDate(selectedWebhookEvent.created_at, true) : undefined
+        }
+        size="lg"
+        footer={
+          <button
+            type="button"
+            onClick={() => setSelectedWebhookEvent(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            Close
+          </button>
+        }
+      >
+        {selectedWebhookEvent && (
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Signature &amp; Status
+                </p>
+                <div className="flex flex-wrap items-center gap-2 mt-1">
+                  <AdminStatusPill
+                    label={selectedWebhookEvent.signature_valid ? 'Valid Signature' : 'Invalid Signature'}
+                    tone={selectedWebhookEvent.signature_valid ? 'emerald' : 'rose'}
+                    dot
+                  />
+                  <AdminStatusPill
+                    label={getWebhookStatusMeta(selectedWebhookEvent.status).label}
+                    tone={getWebhookStatusMeta(selectedWebhookEvent.status).tone}
+                  />
+                </div>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Reference
+                </p>
+                <p className="font-mono text-xs text-slate-900 break-all mt-0.5" translate="no">
+                  {selectedWebhookEvent.reference || '—'}
+                </p>
+              </div>
+              {selectedWebhookEvent.error_message && (
+                <div className="sm:col-span-2">
+                  <p className="text-xs font-semibold text-red-700 uppercase tracking-wide">
+                    Error Message
+                  </p>
+                  <p className="text-xs text-red-900 mt-0.5">{selectedWebhookEvent.error_message}</p>
+                </div>
+              )}
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
+                Recorded Webhook Payload
+              </p>
+              <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
+                {JSON.stringify(selectedWebhookEvent.payload ?? {}, null, 2)}
+              </pre>
+            </div>
+          </div>
+        )}
+      </AdminDialog>
+
+      {/* SMS DISPATCH LOG DETAIL DIALOG */}
+      <AdminDialog
+        open={Boolean(selectedSmsLog)}
+        onClose={() => setSelectedSmsLog(null)}
+        title={`SMS Dispatch Record: ${selectedSmsLog?.provider_key ?? ''}`}
+        description={selectedSmsLog ? formatDate(selectedSmsLog.created_at, true) : undefined}
+        size="md"
+        footer={
+          <button
+            type="button"
+            onClick={() => setSelectedSmsLog(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            Close
+          </button>
+        }
+      >
+        {selectedSmsLog && (
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Status &amp; Context
+                </p>
+                <div className="flex flex-wrap items-center gap-2 mt-1">
+                  <AdminStatusPill
+                    label={getSmsStatusMeta(selectedSmsLog.status).label}
+                    tone={getSmsStatusMeta(selectedSmsLog.status).tone}
+                    dot
+                  />
+                  <span className="text-xs font-semibold text-slate-800">
+                    {formatEventSlug(selectedSmsLog.context)}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Masked Recipient
+                </p>
+                <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5" translate="no">
+                  {selectedSmsLog.recipient_phone_masked}
+                  {selectedSmsLog.country_prefix ? ` (+${selectedSmsLog.country_prefix})` : ''}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Segments &amp; Encoding
+                </p>
+                <p className="font-mono text-xs text-slate-800 mt-0.5 tabular-nums">
+                  {selectedSmsLog.segments} segment(s) · {selectedSmsLog.encoding}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                  Provider Message ID
+                </p>
+                <p className="font-mono text-xs text-slate-800 break-all mt-0.5" translate="no">
+                  {selectedSmsLog.provider_message_id || '—'}
+                </p>
+              </div>
+              {(selectedSmsLog.block_code || selectedSmsLog.error_message) && (
+                <div className="sm:col-span-2">
+                  <p className="text-xs font-semibold text-red-700 uppercase tracking-wide">
+                    Block / Error Reason
+                  </p>
+                  <p className="text-xs text-red-900 mt-0.5">
+                    {selectedSmsLog.block_code ? `[${selectedSmsLog.block_code}] ` : ''}
+                    {selectedSmsLog.error_message || ''}
+                  </p>
+                </div>
+              )}
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
+                Metadata
+              </p>
+              <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
+                {JSON.stringify(selectedSmsLog.metadata ?? {}, null, 2)}
               </pre>
             </div>
           </div>
@@ -4245,24 +7649,24 @@ export function SystemConfigManager() {
 
       {/* ANTI-ABUSE LOG DETAIL DIALOG */}
       <AdminDialog
-        open={Boolean(inspectAntiAbuseLog)}
-        onClose={() => setInspectAntiAbuseLog(null)}
-        title={`Security Event: ${inspectAntiAbuseLog ? getAntiAbuseEventMeta(inspectAntiAbuseLog.event_type).label : ''}`}
+        open={Boolean(selectedAntiAbuseLog)}
+        onClose={() => setSelectedAntiAbuseLog(null)}
+        title={`Security Event: ${selectedAntiAbuseLog ? getAntiAbuseEventMeta(selectedAntiAbuseLog.event_type).label : ''}`}
         description={
-          inspectAntiAbuseLog ? formatDate(inspectAntiAbuseLog.created_at, true) : undefined
+          selectedAntiAbuseLog ? formatDate(selectedAntiAbuseLog.created_at, true) : undefined
         }
         size="md"
         footer={
           <button
             type="button"
-            onClick={() => setInspectAntiAbuseLog(null)}
+            onClick={() => setSelectedAntiAbuseLog(null)}
             className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             Close
           </button>
         }
       >
-        {inspectAntiAbuseLog && (
+        {selectedAntiAbuseLog && (
           <div className="space-y-4 text-sm">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
               <div>
@@ -4270,7 +7674,7 @@ export function SystemConfigManager() {
                   Event Key
                 </p>
                 <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
-                  {inspectAntiAbuseLog.event_type}
+                  {selectedAntiAbuseLog.event_type}
                 </p>
               </div>
               <div>
@@ -4278,7 +7682,7 @@ export function SystemConfigManager() {
                   Form / Channel
                 </p>
                 <p className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
-                  {inspectAntiAbuseLog.form_type || '—'}
+                  {selectedAntiAbuseLog.form_type || '—'}
                 </p>
               </div>
               <div>
@@ -4286,7 +7690,7 @@ export function SystemConfigManager() {
                   Recipient Domain
                 </p>
                 <p className="font-mono text-xs text-slate-800 mt-0.5">
-                  {inspectAntiAbuseLog.recipient_domain || '—'}
+                  {selectedAntiAbuseLog.recipient_domain || '—'}
                 </p>
               </div>
               <div>
@@ -4294,7 +7698,7 @@ export function SystemConfigManager() {
                   Provider Key
                 </p>
                 <p className="font-mono text-xs text-slate-800 mt-0.5">
-                  {inspectAntiAbuseLog.provider_key || '—'}
+                  {selectedAntiAbuseLog.provider_key || '—'}
                 </p>
               </div>
               <div className="sm:col-span-2">
@@ -4302,7 +7706,7 @@ export function SystemConfigManager() {
                   Client IP Hash (SHA-256)
                 </p>
                 <p className="font-mono text-xs text-slate-800 break-all mt-0.5">
-                  {inspectAntiAbuseLog.ip_hash || '—'}
+                  {selectedAntiAbuseLog.ip_hash || '—'}
                 </p>
               </div>
             </div>
@@ -4311,12 +7715,56 @@ export function SystemConfigManager() {
                 Recorded Details
               </p>
               <pre className="p-3.5 text-xs font-mono bg-slate-950 text-emerald-100 rounded-xl overflow-x-auto">
-                {JSON.stringify(inspectAntiAbuseLog.details ?? {}, null, 2)}
+                {JSON.stringify(selectedAntiAbuseLog.details ?? {}, null, 2)}
               </pre>
             </div>
           </div>
         )}
       </AdminDialog>
+
+      <ConfirmDialog
+        open={confirmPayKillSwitchTarget !== null}
+        onClose={() => setConfirmPayKillSwitchTarget(null)}
+        onConfirm={commitPayKillSwitchToggle}
+        busy={savingPaySecurity}
+        variant={confirmPayKillSwitchTarget === true ? 'danger' : 'warning'}
+        title={
+          confirmPayKillSwitchTarget === true
+            ? 'Pause Online Payment Gateways'
+            : 'Resume Online Payment Gateways'
+        }
+        message={
+          confirmPayKillSwitchTarget === true
+            ? 'Immediately pause online checkout sessions across Paystack, Stripe, Hubtel, and Flutterwave? Delegates can still complete registrations via Bank Transfer and Corporate Invoice.'
+            : 'Re-enable online card and mobile-money checkout across all active payment gateways?'
+        }
+        confirmLabel={
+          confirmPayKillSwitchTarget === true
+            ? 'Pause Online Payments'
+            : 'Resume Online Payments'
+        }
+      />
+
+      <ConfirmDialog
+        open={confirmSmsKillSwitchTarget !== null}
+        onClose={() => setConfirmSmsKillSwitchTarget(null)}
+        onConfirm={commitSmsKillSwitchToggle}
+        busy={savingSmsSecurity}
+        variant={confirmSmsKillSwitchTarget === false ? 'danger' : 'warning'}
+        title={
+          confirmSmsKillSwitchTarget === false
+            ? 'Pause All Outbound SMS'
+            : 'Resume Outbound SMS Dispatch'
+        }
+        message={
+          confirmSmsKillSwitchTarget === false
+            ? 'Immediately halt every automated and staff-initiated outbound SMS across Arkesel, Hubtel SMS, mNotify, and Twilio to protect credits from toll-pumping?'
+            : 'Re-enable outbound SMS delivery under your configured country prefix allowlist, hourly recipient cap, and daily volume ceiling?'
+        }
+        confirmLabel={
+          confirmSmsKillSwitchTarget === false ? 'Pause All Outbound SMS' : 'Resume Outbound SMS'
+        }
+      />
 
       <ConfirmDialog
         open={confirmKillSwitchTarget !== null}

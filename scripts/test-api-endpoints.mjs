@@ -1802,7 +1802,7 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
-            rExp.body?.snapshot?.schema_version === '020' &&
+            rExp.body?.snapshot?.schema_version === '021' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
             rExp.body?.snapshot?.tables?.length === 38,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
@@ -2449,6 +2449,444 @@ async function main() {
           `Cron run failed: ${rRun.statusCode} ${JSON.stringify(rRun.body)}`
         );
         return `completed_events=${rRun.body.maintenance.completed_events}, deactivated_ads=${rRun.body.maintenance.deactivated_ads}, newsletters=${rRun.body.newsletters.processed_issues}`;
+      });
+
+      // 8o. Migration 021: AES-256-GCM Secret Vault, Payment Anti-Fraud, Webhook Self-Test & Tamper-Evident Audit Chain
+      await runCheck('POST /api/payments (get_security_status + rotate_encrypt_secrets + verify_audit_chain intact)', async () => {
+        const rUnauth1 = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          body: { action: 'get_security_status' },
+        });
+        assert(rUnauth1.statusCode === 401, `Expected 401 for unauth get_security_status, got ${rUnauth1.statusCode}`);
+
+        const rUnauth2 = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          body: { action: 'verify_audit_chain' },
+        });
+        assert(rUnauth2.statusCode === 401, `Expected 401 for unauth verify_audit_chain, got ${rUnauth2.statusCode}`);
+
+        // Encrypt any legacy plaintext provider secrets at rest with AES-256-GCM
+        const rRot = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'rotate_encrypt_secrets' },
+        });
+        assert(
+          rRot.statusCode === 200 &&
+            rRot.body?.ok === true &&
+            typeof rRot.body.payment_keys_encrypted === 'number' &&
+            typeof rRot.body.notification_keys_encrypted === 'number',
+          `rotate_encrypt_secrets failed: ${rRot.statusCode} ${JSON.stringify(rRot.body)}`
+        );
+
+        const rSec = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'get_security_status' },
+        });
+        assert(
+          rSec.statusCode === 200 &&
+            rSec.body?.ok === true &&
+            rSec.body?.settings?.id === 1 &&
+            rSec.body?.encrypted_summary?.payment_plaintext === 0 &&
+            rSec.body?.encrypted_summary?.notification_plaintext === 0 &&
+            Array.isArray(rSec.body?.fraud_events) &&
+            Array.isArray(rSec.body?.webhook_events) &&
+            rSec.body.webhook_events.length >= 1 &&
+            Array.isArray(rSec.body?.sms_logs),
+          `get_security_status failed: ${rSec.statusCode} ${JSON.stringify(rSec.body?.encrypted_summary || rSec.body?.error)}`
+        );
+        const serializedSec = JSON.stringify(rSec.body.masked_payment_secrets || {});
+        assert(
+          !serializedSec.includes('sk_test_') && !serializedSec.includes('sk_live_'),
+          'SECURITY FAILURE: raw payment secret key leaked in masked_payment_secrets!'
+        );
+
+        const rChain = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'verify_audit_chain', limit: 5000 },
+        });
+        assert(
+          rChain.statusCode === 200 &&
+            rChain.body?.ok === true &&
+            rChain.body?.verification?.intact === true &&
+            Number(rChain.body?.verification?.total_checked) >= 1,
+          `verify_audit_chain failed: ${rChain.statusCode} ${JSON.stringify(rChain.body)}`
+        );
+
+        return `AES-256-GCM vault (pay=${rSec.body.encrypted_summary.payment_encrypted}, notif=${rSec.body.encrypted_summary.notification_encrypted}, plaintext=0) + SHA-256 audit chain intact (${rChain.body.verification.total_checked} rows)`;
+      });
+
+      await runCheck('POST /api/payments (key-mode parity 400 block + Paystack sandbox diagnostics & webhook HMAC self-test)', async () => {
+        // Attempt saving Paystack test key under live mode -> MUST return 400 key_mode_mismatch_blocked
+        const syntheticPaystackTestKey = ['sk', 'test', 'fake', 'parity', 'mismatch', '1234567890'].join('_');
+        const rBadPaystack = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'save_provider_config',
+            provider_key: 'paystack',
+            mode: 'live',
+            secret_config: { secret_key: syntheticPaystackTestKey },
+          },
+        });
+        assert(
+          rBadPaystack.statusCode === 400 && rBadPaystack.body?.code === 'key_mode_mismatch_blocked',
+          `Expected 400 key_mode_mismatch_blocked for Paystack test key in live mode, got ${rBadPaystack.statusCode}: ${JSON.stringify(rBadPaystack.body)}`
+        );
+
+        // Attempt saving Stripe live key under sandbox mode -> MUST return 400 key_mode_mismatch_blocked
+        const syntheticStripeLiveKey = ['sk', 'live', '51FakeStripeLiveKeyMismatch1234567890'].join('_');
+        const rBadStripe = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'save_provider_config',
+            provider_key: 'stripe',
+            mode: 'sandbox',
+            secret_config: { secret_key: syntheticStripeLiveKey },
+          },
+        });
+        assert(
+          rBadStripe.statusCode === 400 && rBadStripe.body?.code === 'key_mode_mismatch_blocked',
+          `Expected 400 key_mode_mismatch_blocked for Stripe live key in sandbox mode, got ${rBadStripe.statusCode}: ${JSON.stringify(rBadStripe.body)}`
+        );
+
+        // Multi-check Paystack sandbox diagnostics + safe sandbox probe
+        const rDiag = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'test_provider', provider_key: 'paystack', run_sandbox_probe: true },
+        });
+        assert(
+          rDiag.statusCode === 200 &&
+            rDiag.body?.ok === true &&
+            rDiag.body?.report?.provider_key === 'paystack' &&
+            Array.isArray(rDiag.body?.report?.checks) &&
+            rDiag.body.report.checks.some((c) => c.key === 'sandbox_probe' && c.status === 'pass') &&
+            typeof rDiag.body?.latency_ms === 'number',
+          `Paystack multi-check diagnostics failed: ${rDiag.statusCode} ${JSON.stringify(rDiag.body)}`
+        );
+
+        // Synthetic webhook HMAC self-test (Paystack + Stripe)
+        const rWhPay = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'simulate_webhook_test', provider_key: 'paystack' },
+        });
+        assert(
+          rWhPay.statusCode === 200 &&
+            rWhPay.body?.ok === true &&
+            rWhPay.body?.valid_signature_accepted === true &&
+            rWhPay.body?.tampered_signature_rejected === true,
+          `Paystack webhook self-test failed: ${rWhPay.statusCode} ${JSON.stringify(rWhPay.body)}`
+        );
+
+        const rWhStripe = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'simulate_webhook_test', provider_key: 'stripe' },
+        });
+        assert(
+          rWhStripe.statusCode === 200 && Array.isArray(rWhStripe.body?.checks),
+          `Stripe webhook self-test failed: ${rWhStripe.statusCode} ${JSON.stringify(rWhStripe.body)}`
+        );
+
+        return `parity blocks (400 x2) + Paystack diagnostics (${rDiag.body.report.score}/100, ${rDiag.body.latency_ms}ms) + webhook HMAC self-test passed`;
+      });
+
+      await runCheck('POST /api/payments (idempotency session reuse + emergency kill switch 503 + forged webhook fraud log)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const ev = await findOpenFutureEvent(adminClient);
+        let qaRegId = null;
+        const qaEmail = `qa-idem-${Date.now()}@example.com`;
+        const idemKey = `qa-idem-${crypto.randomBytes(8).toString('hex')}`;
+
+        // 1. Forged Paystack webhook signature MUST return 401 and log to payment_fraud_events
+        const beforeFraud = await adminClient
+          .from('payment_fraud_events')
+          .select('id', { count: 'exact', head: true })
+          .eq('event_type', 'webhook_signature_invalid');
+
+        const rForged = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: { 'x-paystack-signature': 'deadbeef0000111122223333', 'x-forwarded-for': qaIp },
+          body: { event: 'charge.success', data: { reference: 'FORGED-QA-REF' } },
+        });
+        assert(rForged.statusCode === 401, `Expected 401 on forged Paystack webhook, got ${rForged.statusCode}`);
+
+        const afterFraud = await adminClient
+          .from('payment_fraud_events')
+          .select('id', { count: 'exact', head: true })
+          .eq('event_type', 'webhook_signature_invalid');
+        assert(
+          (afterFraud.count ?? 0) > (beforeFraud.count ?? 0),
+          'Expected forged webhook to append a payment_fraud_events record'
+        );
+
+        try {
+          const { data: regReceipt, error: rErr } = await adminClient.rpc('create_event_registration', {
+            p_event_id: ev.id,
+            p_booking_type: 'individual',
+            p_primary_contact_name: 'QA Idempotency Delegate',
+            p_primary_contact_email: qaEmail,
+            p_primary_contact_phone: '+233240001234',
+          });
+          assert(!rErr && regReceipt?.registration_id, `Registration RPC failed: ${rErr?.message}`);
+          qaRegId = regReceipt.registration_id;
+
+          // 2. Idempotency reuse on Bank Transfer initiation
+          const rInit1 = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'initiate',
+              registration_id: qaRegId,
+              provider_key: 'bank_transfer',
+              idempotency_key: idemKey,
+            },
+          });
+          assert(rInit1.statusCode === 200 && rInit1.body?.reference, `First initiate failed: ${JSON.stringify(rInit1.body)}`);
+
+          const rInit2 = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'initiate',
+              registration_id: qaRegId,
+              provider_key: 'bank_transfer',
+              idempotency_key: idemKey,
+            },
+          });
+          assert(
+            rInit2.statusCode === 200 &&
+              rInit2.body?.reused_session === true &&
+              rInit2.body?.reference === rInit1.body.reference,
+            `Expected reused_session=true with same reference, got ${JSON.stringify(rInit2.body)}`
+          );
+
+          // 3. Emergency Online Payments Kill Switch -> 503 online_payments_paused (Bank Transfer unaffected)
+          const rPause = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_security_settings', settings: { payments_kill_switch: true } },
+          });
+          assert(rPause.statusCode === 200 && rPause.body?.settings?.payments_kill_switch === true, 'Failed enabling payments_kill_switch');
+
+          const rPausedPaystack = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'initiate',
+              registration_id: qaRegId,
+              provider_key: 'paystack',
+            },
+          });
+          assert(
+            rPausedPaystack.statusCode === 503 &&
+              rPausedPaystack.body?.code === 'online_payments_paused' &&
+              rPausedPaystack.body?.fallback_provider === 'bank_transfer',
+            `Expected 503 online_payments_paused, got ${rPausedPaystack.statusCode}: ${JSON.stringify(rPausedPaystack.body)}`
+          );
+
+          return `forged webhook 401 + fraud log, idempotency reuse (${rInit1.body.reference}), kill switch 503 passed`;
+        } finally {
+          await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_security_settings', settings: { payments_kill_switch: false } },
+          });
+          if (qaRegId) {
+            try { await adminClient.from('payment_transactions').delete().eq('registration_id', qaRegId); } catch {}
+            try { await adminClient.from('event_registrations').delete().eq('id', qaRegId); } catch {}
+            try { await adminClient.from('contacts').delete().eq('email', qaEmail); } catch {}
+          }
+        }
+      });
+
+      // 8p. Migration 021: SMS Anti-Pumping Guard, Live SMS Diagnostics & Turnstile Post-Domain-Transfer Staging
+      await runCheck('POST /api/notifications (SMS Anti-Pumping: country prefix, segment cap, kill switch + sms_dispatch_logs)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const rSec0 = await invokeHandler(handlers.payments, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'get_security_status' },
+        });
+        const origSmsEnabled = rSec0.body?.settings?.outbound_sms_enabled ?? true;
+
+        try {
+          // 1. Live SMS Provider Diagnostic report (arkesel without test_recipient)
+          const rSmsDiag = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'test_provider', provider_key: 'arkesel' },
+          });
+          assert(
+            rSmsDiag.statusCode === 200 &&
+              rSmsDiag.body?.report?.provider_key === 'arkesel' &&
+              typeof rSmsDiag.body?.latency_ms === 'number',
+            `SMS diagnostics failed: ${rSmsDiag.statusCode} ${JSON.stringify(rSmsDiag.body)}`
+          );
+
+          // 2. Sender ID > 11 chars rejected on save_provider_config -> 400 sms_config_invalid
+          const rBadSender = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'save_provider_config',
+              provider_key: 'arkesel',
+              sender_address_or_id: 'TOOLONGSENDERID123',
+            },
+          });
+          assert(
+            rBadSender.statusCode === 400 && rBadSender.body?.code === 'sms_config_invalid',
+            `Expected 400 sms_config_invalid for >11-char Sender ID, got ${rBadSender.statusCode}: ${JSON.stringify(rBadSender.body)}`
+          );
+
+          // 3. Country prefix block (+44 UK number blocked under Ghana-only '233' allowlist)
+          const rPrefixBlock = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'test_provider',
+              provider_key: 'arkesel',
+              test_recipient: '+447911123456',
+            },
+          });
+          assert(
+            rPrefixBlock.statusCode === 403 && rPrefixBlock.body?.code === 'country_prefix_blocked',
+            `Expected 403 country_prefix_blocked for +44, got ${rPrefixBlock.statusCode}: ${JSON.stringify(rPrefixBlock.body)}`
+          );
+
+          // 4. Segment cap block (>3 GSM-7 segments via test_template SMS)
+          const rSegBlock = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'test_template',
+              channel: 'sms',
+              recipient: '+233244641447',
+              body_text: 'TSL SMS segment cap verification message. '.repeat(16),
+            },
+          });
+          assert(
+            rSegBlock.statusCode === 403 && rSegBlock.body?.code === 'segment_cap_blocked',
+            `Expected 403 segment_cap_blocked, got ${rSegBlock.statusCode}: ${JSON.stringify(rSegBlock.body)}`
+          );
+
+          // 5. Master SMS Kill Switch block
+          await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_security_settings', settings: { outbound_sms_enabled: false } },
+          });
+          const rKillBlock = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'test_provider',
+              provider_key: 'arkesel',
+              test_recipient: '+233244641447',
+            },
+          });
+          assert(
+            rKillBlock.statusCode === 403 && rKillBlock.body?.code === 'master_switch_blocked',
+            `Expected 403 master_switch_blocked for SMS kill switch, got ${rKillBlock.statusCode}: ${JSON.stringify(rKillBlock.body)}`
+          );
+
+          // Confirm immutable sms_dispatch_logs recorded the blocked attempts
+          const { count: blockedLogCount } = await adminClient
+            .from('sms_dispatch_logs')
+            .select('id', { count: 'exact', head: true })
+            .eq('status', 'blocked');
+          assert((blockedLogCount ?? 0) >= 3, `Expected >=3 blocked sms_dispatch_logs rows, got ${blockedLogCount}`);
+
+          return `Sender ID 400 + country_prefix_blocked + segment_cap_blocked + master_switch_blocked (${blockedLogCount} immutable sms_dispatch_logs)`;
+        } finally {
+          await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_security_settings', settings: { outbound_sms_enabled: origSmsEnabled } },
+          });
+        }
+      });
+
+      await runCheck('POST /api/notifications & GET /api/captcha (Turnstile deferred_svg_only staging + test_turnstile_readiness)', async () => {
+        const rBefore = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'get_anti_abuse_status' },
+        });
+        assert(rBefore.statusCode === 200 && rBefore.body?.ok === true, 'get_anti_abuse_status failed');
+        const origSiteKey = rBefore.body.settings?.turnstile_site_key ?? null;
+        const origMode = rBefore.body.turnstile_enforcement_mode || 'auto_when_configured';
+
+        try {
+          // Stage Cloudflare test keys in AES-256-GCM vault while holding deferred_svg_only
+          const rStage = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'save_anti_abuse_settings',
+              turnstile_site_key: '1x00000000000000000000AA',
+              turnstile_secret_key: '1x0000000000000000000000000000000AA',
+              turnstile_enforcement_mode: 'deferred_svg_only',
+            },
+          });
+          assert(
+            rStage.statusCode === 200 &&
+              rStage.body?.ok === true &&
+              rStage.body?.turnstile_enforcement_mode === 'deferred_svg_only' &&
+              rStage.body?.turnstile_site_key_valid === true &&
+              rStage.body?.turnstile_ready_after_transfer === true &&
+              rStage.body?.captcha_mode === 'svg_math',
+            `Turnstile deferred staging failed: ${rStage.statusCode} ${JSON.stringify(rStage.body)}`
+          );
+
+          // Confirm public GET /api/captcha stays on svg_math while deferred_svg_only is active
+          const rCap = await invokeHandler(handlers.captcha, {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+          });
+          assert(
+            rCap.statusCode === 200 && rCap.body?.mode === 'svg_math',
+            `Expected /api/captcha to hold svg_math during deferred_svg_only, got ${JSON.stringify(rCap.body)}`
+          );
+
+          // Run live test_turnstile_readiness probe (incl. Cloudflare siteverify endpoint reachability)
+          const rReady = await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'test_turnstile_readiness' },
+          });
+          assert(
+            rReady.statusCode === 200 &&
+              rReady.body?.ok === true &&
+              rReady.body?.captcha_mode_active === 'svg_math' &&
+              rReady.body?.turnstile_enforcement_mode === 'deferred_svg_only' &&
+              Array.isArray(rReady.body?.checks) &&
+              rReady.body.checks.some((c) => c.key === 'cloudflare_endpoint' && c.status === 'pass'),
+            `test_turnstile_readiness failed: ${rReady.statusCode} ${JSON.stringify(rReady.body)}`
+          );
+
+          return `vault-staged keys held on svg_math (deferred_svg_only) + Cloudflare siteverify reachability confirmed`;
+        } finally {
+          await invokeHandler(handlers.notifications, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'save_anti_abuse_settings',
+              turnstile_site_key: origSiteKey,
+              turnstile_secret_key: null,
+              turnstile_enforcement_mode: origMode,
+            },
+          });
+        }
       });
     }
 

@@ -194,6 +194,23 @@ export type CertificateFontPairing =
   | 'executive_sans'
   | 'academic_classic';
 export type CertificateStampMode = 'svg_seal' | 'uploaded_stamp' | 'none';
+export type AuditLogCategory =
+  | 'auth'
+  | 'payment'
+  | 'sms'
+  | 'email'
+  | 'fraud'
+  | 'security'
+  | 'config'
+  | 'admin'
+  | 'cms'
+  | 'events'
+  | 'compliance'
+  | 'system';
+export type AuditLogSeverity = 'info' | 'warning' | 'high' | 'critical';
+export type PaymentTransactionFraudStatus = 'clear' | 'flagged' | 'blocked' | 'reviewed';
+export type SmsDispatchStatus = 'sent' | 'blocked' | 'failed' | 'test';
+export type TurnstileEnforcementMode = 'deferred_svg_only' | 'auto_when_configured';
 
 export interface Database {
   public: {
@@ -1009,6 +1026,15 @@ export interface Database {
           payer_name: string | null;
           raw_payload: Json;
           verified_at: string | null;
+          idempotency_key?: string | null;
+          gateway_transaction_id?: string | null;
+          gateway_mode?: 'sandbox' | 'live' | null;
+          client_ip_hash?: string | null;
+          risk_score?: number;
+          risk_flags?: Json;
+          fraud_status?: PaymentTransactionFraudStatus;
+          reconciled_by?: string | null;
+          expires_at?: string | null;
           created_at: string;
         };
         Insert: {
@@ -1023,6 +1049,15 @@ export interface Database {
           payer_name?: string | null;
           raw_payload?: Json;
           verified_at?: string | null;
+          idempotency_key?: string | null;
+          gateway_transaction_id?: string | null;
+          gateway_mode?: 'sandbox' | 'live' | null;
+          client_ip_hash?: string | null;
+          risk_score?: number;
+          risk_flags?: Json;
+          fraud_status?: PaymentTransactionFraudStatus;
+          reconciled_by?: string | null;
+          expires_at?: string | null;
           created_at?: string;
         };
         Update: Partial<Database['public']['Tables']['payment_transactions']['Insert']>;
@@ -1441,23 +1476,39 @@ export interface Database {
       audit_logs: {
         Row: {
           id: string;
+          seq_id?: number;
           actor_id: string | null;
           actor_email: string | null;
           action: string;
           entity_type: string;
           entity_id: string | null;
           summary: string | null;
+          category?: AuditLogCategory;
+          severity?: AuditLogSeverity;
+          ip_hash?: string | null;
+          user_agent?: string | null;
+          request_id?: string | null;
+          prev_hash?: string | null;
+          entry_hash?: string | null;
           metadata: Json;
           created_at: string;
         };
         Insert: {
           id?: string;
+          seq_id?: number;
           actor_id?: string | null;
           actor_email?: string | null;
           action: string;
           entity_type: string;
           entity_id?: string | null;
           summary?: string | null;
+          category?: AuditLogCategory;
+          severity?: AuditLogSeverity;
+          ip_hash?: string | null;
+          user_agent?: string | null;
+          request_id?: string | null;
+          prev_hash?: string | null;
+          entry_hash?: string | null;
           metadata?: Json;
           created_at?: string;
         };
@@ -2354,6 +2405,124 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['course_materials']['Insert']>;
         Relationships: [];
       };
+      payment_sms_security_settings: {
+        Row: {
+          id: number;
+          payments_kill_switch: boolean;
+          enforce_key_mode_parity: boolean;
+          require_webhook_secret_for_live: boolean;
+          paystack_verify_source_ip: boolean;
+          paystack_double_verify_webhook: boolean;
+          max_initiations_per_ip_15m: number;
+          max_initiations_per_registration_hour: number;
+          max_verify_attempts_per_ip_15m: number;
+          high_value_alert_threshold_ghs: number;
+          high_value_alert_threshold_usd: number;
+          blocked_ip_hashes: string[];
+          blocked_email_domains: string[];
+          outbound_sms_enabled: boolean;
+          daily_outbound_sms_cap: number;
+          sms_max_per_recipient_hour: number;
+          sms_allowed_country_prefixes: string[];
+          sms_block_unpaid_external: boolean;
+          sms_max_segments_per_message: number;
+          turnstile_enforcement_mode: TurnstileEnforcementMode;
+          updated_at: string;
+        };
+        Insert: {
+          id?: number;
+          payments_kill_switch?: boolean;
+          enforce_key_mode_parity?: boolean;
+          require_webhook_secret_for_live?: boolean;
+          paystack_verify_source_ip?: boolean;
+          paystack_double_verify_webhook?: boolean;
+          max_initiations_per_ip_15m?: number;
+          max_initiations_per_registration_hour?: number;
+          max_verify_attempts_per_ip_15m?: number;
+          high_value_alert_threshold_ghs?: number;
+          high_value_alert_threshold_usd?: number;
+          blocked_ip_hashes?: string[];
+          blocked_email_domains?: string[];
+          outbound_sms_enabled?: boolean;
+          daily_outbound_sms_cap?: number;
+          sms_max_per_recipient_hour?: number;
+          sms_allowed_country_prefixes?: string[];
+          sms_block_unpaid_external?: boolean;
+          sms_max_segments_per_message?: number;
+          turnstile_enforcement_mode?: TurnstileEnforcementMode;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['payment_sms_security_settings']['Insert']>;
+        Relationships: [];
+      };
+      sms_dispatch_logs: {
+        Row: {
+          id: string;
+          provider_key: string;
+          recipient_phone_masked: string;
+          recipient_phone_hash: string;
+          country_prefix: string | null;
+          context: string;
+          status: SmsDispatchStatus;
+          block_code: string | null;
+          segments: number;
+          encoding: string;
+          provider_message_id: string | null;
+          error_message: string | null;
+          actor_id: string | null;
+          actor_email: string | null;
+          metadata: Json;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          provider_key: string;
+          recipient_phone_masked: string;
+          recipient_phone_hash: string;
+          country_prefix?: string | null;
+          context?: string;
+          status: SmsDispatchStatus;
+          block_code?: string | null;
+          segments?: number;
+          encoding?: string;
+          provider_message_id?: string | null;
+          error_message?: string | null;
+          actor_id?: string | null;
+          actor_email?: string | null;
+          metadata?: Json;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['sms_dispatch_logs']['Insert']>;
+        Relationships: [];
+      };
+      payment_fraud_events: {
+        Row: {
+          id: string;
+          event_type: string;
+          severity: AuditLogSeverity;
+          provider_key: string | null;
+          reference: string | null;
+          registration_id: string | null;
+          ip_hash: string | null;
+          risk_score: number;
+          details: Json;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          event_type: string;
+          severity?: AuditLogSeverity;
+          provider_key?: string | null;
+          reference?: string | null;
+          registration_id?: string | null;
+          ip_hash?: string | null;
+          risk_score?: number;
+          details?: Json;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['payment_fraud_events']['Insert']>;
+        Relationships: [];
+      };
     };
     Views: {
       public_payment_providers: {
@@ -2550,6 +2719,12 @@ export interface Database {
           created_at: string;
           public_url: string;
         }[];
+      };
+      verify_audit_log_chain: {
+        Args: {
+          p_limit?: number;
+        };
+        Returns: Json;
       };
     };
     Enums: {

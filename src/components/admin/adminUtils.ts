@@ -1,6 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { supabase } from '../../lib/supabase';
-import type { Json, PaymentProviderKey, UserRole } from '../../lib/database.types';
+import type {
+  AuditLogCategory,
+  AuditLogSeverity,
+  Json,
+  PaymentProviderKey,
+  UserRole,
+} from '../../lib/database.types';
 
 export const ADMIN_ROLES: readonly UserRole[] = [
   'super_admin',
@@ -198,6 +204,8 @@ export async function logAudit(
     entityId?: string | null;
     summary: string;
     metadata?: Record<string, unknown>;
+    category?: AuditLogCategory;
+    severity?: AuditLogSeverity;
   }
 ): Promise<void> {
   try {
@@ -209,6 +217,8 @@ export async function logAudit(
       entity_id: entry.entityId ?? null,
       summary: entry.summary,
       metadata: (entry.metadata ?? {}) as Json,
+      ...(entry.category ? { category: entry.category } : {}),
+      ...(entry.severity ? { severity: entry.severity } : {}),
     });
   } catch {
     // Non-blocking audit logging; primary operation should not fail on telemetry errors

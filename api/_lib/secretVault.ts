@@ -3,9 +3,13 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database, Json } from '../../src/lib/database.types';
 import { asStringRecord, getAdminSupabase } from './supabase';
 
-export type VaultProviderKey = 'backup_s3' | 'ops_alerts';
+export type VaultProviderKey = 'backup_s3' | 'ops_alerts' | 'turnstile_security';
 
 const ENC_PREFIX = 'enc:v1:';
+
+export function isVaultEncrypted(val: string | null | undefined): boolean {
+  return typeof val === 'string' && val.trim().startsWith(ENC_PREFIX);
+}
 
 function deriveVaultKey(): Buffer {
   const seed = (
@@ -55,6 +59,84 @@ export function maskSecretPreview(value: string): string | null {
   if (!clean) return null;
   if (clean.length <= 8) return '••••••••';
   return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+/**
+ * Merges incoming secret fields onto an existing `secret_config` JSON object,
+ * encrypting every non-empty incoming value with AES-256-GCM (`enc:v1:...`),
+ * preserving existing values when omitted or blank, and deleting keys set to `null`.
+ */
+export function encryptSecretConfigMap(
+  existingRaw: unknown,
+  incoming: Record<string, string | null | undefined>
+): Record<string, string> {
+  const merged: Record<string, string> = { ...asStringRecord(existingRaw) };
+  for (const [key, rawVal] of Object.entries(incoming)) {
+    if (rawVal === undefined) continue;
+    if (rawVal === null) {
+      delete merged[key];
+      continue;
+    }
+    const trimmed = rawVal.trim();
+    if (!trimmed) continue;
+    merged[key] = isVaultEncrypted(trimmed) ? trimmed : encryptVaultValue(trimmed);
+  }
+  return merged;
+}
+
+/**
+ * Decrypts all non-empty entries in a `secret_config` JSON object into plaintext
+ * in-memory for server-side API calls only. Supports transparent fallback for
+ * legacy unencrypted entries until rotated.
+ */
+export function decryptSecretConfigMap(raw: unknown): Record<string, string> {
+  const rawMap = asStringRecord(raw);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    const plain = decryptVaultValue(v);
+    if (plain) out[k] = plain;
+  }
+  return out;
+}
+
+/**
+ * Decrypts each secret value in memory and returns ONLY masked previews
+ * (e.g. `sk_t••••0a77`) safe for Admin Configuration UI badges.
+ * NEVER returns raw secret keys.
+ */
+export function getMaskedSecretPreviews(raw: unknown): Record<string, string | null> {
+  const rawMap = asStringRecord(raw);
+  const masked: Record<string, string | null> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (!v || !v.trim()) continue;
+    const plain = decryptVaultValue(v);
+    masked[k] = plain ? maskSecretPreview(plain) : null;
+  }
+  return masked;
+}
+
+/**
+ * Counts how many stored secret entries across provider rows are AES-256-GCM
+ * encrypted (`enc:v1:`) versus legacy plaintext values awaiting rotation.
+ */
+export function countEncryptionStatus(
+  rows: ReadonlyArray<{ secret_config: unknown }>
+): { encrypted: number; plaintext: number } {
+  let encrypted = 0;
+  let plaintext = 0;
+  for (const row of rows) {
+    const rawMap = asStringRecord(row.secret_config);
+    for (const val of Object.values(rawMap)) {
+      const trimmed = (val || '').trim();
+      if (!trimmed) continue;
+      if (isVaultEncrypted(trimmed)) {
+        encrypted += 1;
+      } else {
+        plaintext += 1;
+      }
+    }
+  }
+  return { encrypted, plaintext };
 }
 
 /**
@@ -116,7 +198,9 @@ export async function writeVaultSecrets(
   const displayName =
     providerKey === 'backup_s3'
       ? 'Internal Off-Site S3/R2 Backup Vault'
-      : 'Internal Real-Time Ops Alerting Vault';
+      : providerKey === 'turnstile_security'
+        ? 'Internal Cloudflare Turnstile Secret Vault'
+        : 'Internal Real-Time Ops Alerting Vault';
 
   if (existing?.id) {
     const { error } = await client

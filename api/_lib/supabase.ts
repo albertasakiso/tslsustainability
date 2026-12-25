@@ -1,7 +1,13 @@
+import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { z } from 'zod';
-import type { Database, Json } from '../../src/lib/database.types';
+import type {
+  AuditLogCategory,
+  AuditLogSeverity,
+  Database,
+  Json,
+} from '../../src/lib/database.types';
 
 export const ADMIN_ROLES: readonly string[] = [
   'super_admin',
@@ -562,8 +568,73 @@ export function asStringArray(val: unknown): string[] {
     .filter(Boolean);
 }
 
+const SENSITIVE_AUDIT_KEY_RE =
+  /(secret|password|passphrase|auth_token|api_key|private_key|access_token|smtp_pass|webhook_hash|client_secret)/i;
+
+function sanitizeAuditValue(value: unknown, depth = 0): unknown {
+  if (depth > 4) return '[truncated]';
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((item) => sanitizeAuditValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_AUDIT_KEY_RE.test(k)) {
+        out[k] = '[redacted]';
+      } else {
+        out[k] = sanitizeAuditValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function hashAuditIp(ip: string): string {
+  const secret =
+    process.env.ANTI_ABUSE_HMAC_SECRET ||
+    process.env.SUPABASE_SECRET_KEY ||
+    'tsl-sustainability-anti-abuse-fallback-key';
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`ip:${(ip || 'unknown').trim().toLowerCase()}`)
+    .digest('hex');
+}
+
+function inferAuditCategory(action: string, entityType: string): AuditLogCategory {
+  const a = action.toLowerCase();
+  const e = entityType.toLowerCase();
+  if (a.startsWith('auth.') || e === 'user_profiles') return 'auth';
+  if (a.includes('fraud') || a.includes('replay') || a.includes('mismatch') || a.includes('chargeback')) {
+    return 'fraud';
+  }
+  if (
+    a.startsWith('payment') ||
+    e.startsWith('payment') ||
+    e === 'invoices' ||
+    e === 'credit_notes' ||
+    e === 'invoice_payments'
+  ) {
+    return 'payment';
+  }
+  if (a.includes('sms') || e === 'sms_dispatch_logs') return 'sms';
+  if (a.includes('email') || a.includes('newsletter') || a.includes('campaign')) return 'email';
+  if (a.includes('security') || a.includes('anti_abuse') || a.includes('turnstile') || a.includes('vault')) {
+    return 'security';
+  }
+  if (a.includes('provider') || a.includes('settings') || e === 'site_settings') return 'config';
+  if (e === 'events' || e === 'event_registrations' || e === 'registration_attendees') return 'events';
+  if (e === 'issued_certificates' || e === 'certificate_templates' || e === 'cookie_consents') {
+    return 'compliance';
+  }
+  return 'system';
+}
+
 /**
- * Best-effort audit log writer for administrative API operations.
+ * Best-effort tamper-evident hash-chained audit log writer for administrative
+ * and security API operations (`public.audit_logs` auto-computes `seq_id`,
+ * `prev_hash`, and `entry_hash` via `trg_audit_logs_hash_chain`).
  */
 export async function logAuditEvent(params: {
   actorId?: string | null;
@@ -573,9 +644,61 @@ export async function logAuditEvent(params: {
   entityId?: string | null;
   summary: string;
   metadata?: Record<string, unknown>;
+  req?: VercelRequest;
+  category?: AuditLogCategory;
+  severity?: AuditLogSeverity;
+  ipHash?: string | null;
+  userAgent?: string | null;
+  requestId?: string | null;
+  beforeState?: Record<string, unknown> | null;
+  afterState?: Record<string, unknown> | null;
 }): Promise<void> {
   try {
     const supabase = getAdminSupabase();
+
+    let ipHash = params.ipHash ?? null;
+    let userAgent = params.userAgent ?? null;
+    let requestId = params.requestId ?? null;
+
+    if (params.req) {
+      if (!ipHash) {
+        const clientIp = getClientIp(params.req);
+        if (clientIp && clientIp !== 'unknown') {
+          ipHash = hashAuditIp(clientIp);
+        }
+      }
+      if (!userAgent) {
+        const uaHeader = params.req.headers['user-agent'];
+        const rawUa = Array.isArray(uaHeader) ? uaHeader[0] : uaHeader;
+        if (typeof rawUa === 'string' && rawUa.trim()) {
+          userAgent = rawUa.trim().slice(0, 240);
+        }
+      }
+      if (!requestId) {
+        const reqIdRaw =
+          params.req.headers['x-vercel-id'] ||
+          params.req.headers['x-nf-request-id'] ||
+          params.req.headers['x-request-id'];
+        const rawId = Array.isArray(reqIdRaw) ? reqIdRaw[0] : reqIdRaw;
+        if (typeof rawId === 'string' && rawId.trim()) {
+          requestId = rawId.trim().slice(0, 128);
+        }
+      }
+    } else if (userAgent) {
+      userAgent = userAgent.slice(0, 240);
+    }
+
+    const baseMeta = (sanitizeAuditValue(params.metadata ?? {}) as Record<string, unknown>) || {};
+    if (params.beforeState !== undefined && params.beforeState !== null) {
+      baseMeta.before_state = sanitizeAuditValue(params.beforeState);
+    }
+    if (params.afterState !== undefined && params.afterState !== null) {
+      baseMeta.after_state = sanitizeAuditValue(params.afterState);
+    }
+
+    const category = params.category ?? inferAuditCategory(params.action, params.entityType);
+    const severity: AuditLogSeverity = params.severity ?? 'info';
+
     await supabase.from('audit_logs').insert({
       actor_id: params.actorId ?? null,
       actor_email: params.actorEmail ?? null,
@@ -583,7 +706,12 @@ export async function logAuditEvent(params: {
       entity_type: params.entityType,
       entity_id: params.entityId ?? null,
       summary: params.summary,
-      metadata: (params.metadata ?? {}) as Json,
+      category,
+      severity,
+      ip_hash: ipHash,
+      user_agent: userAgent,
+      request_id: requestId,
+      metadata: baseMeta as Json,
     });
   } catch {
     // Non-fatal: audit log failures must not abort core workflow responses.

@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
   issueSvgMathChallenge,
   loadAntiAbuseSettings,
-  resolveCaptchaRuntime,
+  resolveCaptchaRuntimeAsync,
 } from './_lib/antiAbuse';
 import { applyCors, checkRateLimit, getClientIp, sendJson } from './_lib/supabase';
 
@@ -36,7 +36,7 @@ export default async function handler(
 
   try {
     const { settings } = await loadAntiAbuseSettings();
-    const runtime = resolveCaptchaRuntime(settings);
+    const runtime = await resolveCaptchaRuntimeAsync(settings);
 
     if (runtime.mode === 'turnstile' && runtime.turnstileSiteKey) {
       sendJson(

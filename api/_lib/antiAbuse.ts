@@ -1,8 +1,25 @@
 import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest } from '@vercel/node';
-import type { Database, Json } from '../../src/lib/database.types';
-import { getAdminSupabase, getClientIp } from './supabase';
+import type {
+  AuditLogSeverity,
+  Database,
+  Json,
+  SmsDispatchStatus,
+} from '../../src/lib/database.types';
+import {
+  DEFAULT_PAYMENT_SMS_SECURITY_SETTINGS,
+  extractCountryPrefix,
+  isValidTurnstileSecretKey,
+  isValidTurnstileSiteKey,
+  maskPhoneNumber,
+  normalizePaymentSmsSecuritySettings,
+  type PaymentSmsSecuritySettings,
+  type TurnstileEnforcementMode,
+} from '../../src/lib/paymentSecurity';
+import { dispatchOpsAlert } from './opsAlerts';
+import { maskSecretPreview, readVaultSecrets } from './secretVault';
+import { getAdminSupabase, getClientIp, getSiteUrl, logAuditEvent } from './supabase';
 
 export type AntiAbuseSettings = Database['public']['Tables']['email_anti_abuse_settings']['Row'];
 export type CaptchaMode = 'turnstile' | 'svg_math';
@@ -22,6 +39,45 @@ export interface CaptchaRuntimeInfo {
   turnstileSecretConfigured: boolean;
   turnstileSiteKey: string | null;
 }
+
+export interface CaptchaRuntimeAsyncInfo extends CaptchaRuntimeInfo {
+  turnstileSecretSource: 'env' | 'vault' | 'none';
+  turnstileSecretMasked: string | null;
+  turnstileSecretValue: string;
+  turnstileEnforcementMode: TurnstileEnforcementMode;
+  turnstileSiteKeyValid: boolean;
+  turnstileSecretKeyValid: boolean;
+  turnstileReadyAfterTransfer: boolean;
+}
+
+export type OutboundSmsBlockCode =
+  | 'master_switch_blocked'
+  | 'unpaid_external_blocked'
+  | 'opted_out_blocked'
+  | 'country_prefix_blocked'
+  | 'segment_cap_blocked'
+  | 'recipient_velocity_blocked'
+  | 'daily_cap_blocked'
+  | 'invalid_phone';
+
+export type OutboundSmsGuardResult =
+  | {
+      allowed: true;
+      normalizedDigits: string;
+      countryPrefix: string;
+      segments: number;
+      encoding: 'GSM-7' | 'UCS-2';
+      todayCount: number;
+      dailyCap: number;
+      settings: PaymentSmsSecuritySettings;
+    }
+  | {
+      allowed: false;
+      code: OutboundSmsBlockCode;
+      reason: string;
+      segments: number;
+      encoding: 'GSM-7' | 'UCS-2';
+    };
 
 export interface IssuedSvgMathChallenge {
   challenge_id: string;
@@ -153,6 +209,120 @@ export function resolveCaptchaRuntime(settings: AntiAbuseSettings): CaptchaRunti
   };
 }
 
+const FAIL_CLOSED_PAYMENT_SMS_SETTINGS: PaymentSmsSecuritySettings = {
+  ...DEFAULT_PAYMENT_SMS_SECURITY_SETTINGS,
+  outbound_sms_enabled: false,
+  payments_kill_switch: false,
+  enforce_key_mode_parity: true,
+  require_webhook_secret_for_live: true,
+  blocked_ip_hashes: [],
+  blocked_email_domains: [],
+  sms_allowed_country_prefixes: ['233'],
+};
+
+/**
+ * Loads singleton `public.payment_sms_security_settings` (`id = 1`) with fail-closed
+ * security defaults (`outbound_sms_enabled: false`, strict key-mode parity ON).
+ */
+export async function loadPaymentSmsSecuritySettings(): Promise<{
+  settings: PaymentSmsSecuritySettings;
+  failedClosed: boolean;
+}> {
+  try {
+    const supabase = getAdminSupabase();
+    const { data, error } = await supabase
+      .from('payment_sms_security_settings')
+      .select('*')
+      .eq('id', 1)
+      .maybeSingle();
+
+    if (error || !data) {
+      return {
+        settings: {
+          ...FAIL_CLOSED_PAYMENT_SMS_SETTINGS,
+          blocked_ip_hashes: [],
+          blocked_email_domains: [],
+          sms_allowed_country_prefixes: ['233'],
+        },
+        failedClosed: true,
+      };
+    }
+
+    return {
+      settings: normalizePaymentSmsSecuritySettings(data),
+      failedClosed: false,
+    };
+  } catch {
+    return {
+      settings: {
+        ...FAIL_CLOSED_PAYMENT_SMS_SETTINGS,
+        blocked_ip_hashes: [],
+        blocked_email_domains: [],
+        sms_allowed_country_prefixes: ['233'],
+      },
+      failedClosed: true,
+    };
+  }
+}
+
+/**
+ * Async CAPTCHA runtime resolver supporting BOTH `TURNSTILE_SECRET_KEY` env var
+ * AND AES-256-GCM encrypted Admin Vault (`turnstile_security`), while respecting
+ * `payment_sms_security_settings.turnstile_enforcement_mode` (`deferred_svg_only`
+ * keeps SVG arithmetic active even when Turnstile keys are staged prior to DNS cutover).
+ */
+export async function resolveCaptchaRuntimeAsync(
+  settings: AntiAbuseSettings
+): Promise<CaptchaRuntimeAsyncInfo> {
+  const envSecret = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+  let secretValue = envSecret;
+  let secretSource: 'env' | 'vault' | 'none' = envSecret ? 'env' : 'none';
+
+  const [{ settings: secSettings }, vaultSecrets] = await Promise.all([
+    loadPaymentSmsSecuritySettings(),
+    envSecret ? Promise.resolve({} as Record<string, string>) : readVaultSecrets('turnstile_security').catch(() => ({} as Record<string, string>)),
+  ]);
+
+  if (!secretValue && vaultSecrets.secret_key) {
+    secretValue = vaultSecrets.secret_key.trim();
+    if (secretValue) secretSource = 'vault';
+  }
+
+  const turnstileSiteKey =
+    (
+      process.env.TURNSTILE_SITE_KEY ||
+      process.env.VITE_TURNSTILE_SITE_KEY ||
+      settings.turnstile_site_key ||
+      ''
+    ).trim() || null;
+
+  const turnstileSecretConfigured = Boolean(secretValue);
+  const turnstileSiteKeyValid = Boolean(turnstileSiteKey && isValidTurnstileSiteKey(turnstileSiteKey));
+  const turnstileSecretKeyValid = Boolean(secretValue && isValidTurnstileSecretKey(secretValue));
+  const turnstileEnforcementMode: TurnstileEnforcementMode = secSettings.turnstile_enforcement_mode;
+  const turnstileReadyAfterTransfer = turnstileSiteKeyValid && turnstileSecretKeyValid;
+
+  const mode: CaptchaMode =
+    turnstileEnforcementMode === 'auto_when_configured' &&
+    turnstileSecretConfigured &&
+    Boolean(turnstileSiteKey)
+      ? 'turnstile'
+      : 'svg_math';
+
+  return {
+    mode,
+    turnstileSecretConfigured,
+    turnstileSiteKey,
+    turnstileSecretSource: secretSource,
+    turnstileSecretMasked: secretValue ? maskSecretPreview(secretValue) : null,
+    turnstileSecretValue: secretValue,
+    turnstileEnforcementMode,
+    turnstileSiteKeyValid,
+    turnstileSecretKeyValid,
+    turnstileReadyAfterTransfer,
+  };
+}
+
 export async function logAntiAbuseEvent(params: {
   eventType: string;
   formType?: string | null;
@@ -276,8 +446,12 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-async function verifyTurnstileToken(token: string, ip: string): Promise<boolean> {
-  const secret = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+async function verifyTurnstileToken(
+  token: string,
+  ip: string,
+  secretOverride?: string
+): Promise<boolean> {
+  const secret = (secretOverride || process.env.TURNSTILE_SECRET_KEY || '').trim();
   if (!secret || !token.trim()) return false;
 
   const form = new URLSearchParams();
@@ -362,7 +536,7 @@ export async function verifyPublicFormGuard(
   input: PublicFormGuardInput
 ): Promise<PublicFormGuardResult> {
   const { settings } = await loadAntiAbuseSettings();
-  const runtime = resolveCaptchaRuntime(settings);
+  const runtime = await resolveCaptchaRuntimeAsync(settings);
   const clientIp = getClientIp(req);
   const ipHash = hashClientIp(clientIp);
   const formType = input.form_type;
@@ -441,8 +615,8 @@ export async function verifyPublicFormGuard(
   if (settings.require_captcha_public_forms) {
     if (runtime.mode === 'turnstile') {
       const token = (input.turnstile_token || '').trim();
-      const verified = await verifyTurnstileToken(token, clientIp);
-      if (!verified) {
+      const passed = await verifyTurnstileToken(token, clientIp, runtime.turnstileSecretValue);
+      if (!passed) {
         await logAntiAbuseEvent({
           eventType: 'captcha_failed',
           formType,
@@ -453,7 +627,7 @@ export async function verifyPublicFormGuard(
           ok: false,
           status: 400,
           code: 'captcha_failed',
-          error: 'Security verification failed. Please complete the Cloudflare Turnstile check and try again.',
+          error: 'Security check failed. Please complete the Cloudflare Turnstile check and try again.',
         };
       }
     } else {
@@ -739,4 +913,402 @@ export function extractGuardPayload(
  */
 export function getUntypedAdminSupabase(): SupabaseClient {
   return getAdminSupabase() as unknown as SupabaseClient;
+}
+
+/* ----------------------------------------------------------------------------
+ * SMS Anti-Pumping Guard, Immutable SMS Dispatch Logs & Payment Fraud Ledger
+ * ---------------------------------------------------------------------------- */
+
+const SMS_GSM7_BASIC = new Set(
+  "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+);
+const SMS_GSM7_EXT = new Set('^{}\\[~]|€');
+
+export function computeSmsSegments(text: string): {
+  segments: number;
+  encoding: 'GSM-7' | 'UCS-2';
+} {
+  let isGsm7 = true;
+  let septets = 0;
+  for (const ch of text || '') {
+    if (SMS_GSM7_BASIC.has(ch)) septets += 1;
+    else if (SMS_GSM7_EXT.has(ch)) septets += 2;
+    else {
+      isGsm7 = false;
+      break;
+    }
+  }
+  if (isGsm7) {
+    if (septets === 0) return { segments: 1, encoding: 'GSM-7' };
+    return {
+      segments: septets <= 160 ? 1 : Math.ceil(septets / 153),
+      encoding: 'GSM-7',
+    };
+  }
+  const len = (text || '').length;
+  return {
+    segments: len <= 70 ? 1 : Math.ceil(len / 67),
+    encoding: 'UCS-2',
+  };
+}
+
+export function normalizeSmsPhoneDigits(raw: string, defaultCountryCode = '233'): string {
+  let digits = (raw || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00') && digits.length > 6) {
+    digits = digits.slice(2);
+  } else if (digits.startsWith('0') && digits.length === 10) {
+    digits = `${defaultCountryCode}${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+export async function getTodayOutboundSmsCounts(): Promise<{
+  sentCount: number;
+  blockedCount: number;
+  error: boolean;
+}> {
+  try {
+    const startOfUtcDay = new Date();
+    startOfUtcDay.setUTCHours(0, 0, 0, 0);
+    const iso = startOfUtcDay.toISOString();
+    const supabase = getAdminSupabase();
+
+    const [sentRes, blockedRes] = await Promise.all([
+      supabase
+        .from('sms_dispatch_logs')
+        .select('id', { count: 'exact', head: true })
+        .in('status', ['sent', 'test'])
+        .gte('created_at', iso),
+      supabase
+        .from('sms_dispatch_logs')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'blocked')
+        .gte('created_at', iso),
+    ]);
+
+    if (sentRes.error || blockedRes.error) {
+      return { sentCount: 0, blockedCount: 0, error: true };
+    }
+    return {
+      sentCount: sentRes.count ?? 0,
+      blockedCount: blockedRes.count ?? 0,
+      error: false,
+    };
+  } catch {
+    return { sentCount: 0, blockedCount: 0, error: true };
+  }
+}
+
+export async function recordSmsDispatchLog(params: {
+  providerKey: string;
+  recipientPhone: string;
+  normalizedDigits?: string;
+  countryPrefix?: string | null;
+  context: string;
+  status: SmsDispatchStatus;
+  blockCode?: string | null;
+  segments?: number;
+  encoding?: string;
+  providerMessageId?: string | null;
+  errorMessage?: string | null;
+  actorId?: string | null;
+  actorEmail?: string | null;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    const digits = params.normalizedDigits || normalizeSmsPhoneDigits(params.recipientPhone);
+    const phoneHash = hmacHash('phone', digits || params.recipientPhone.trim());
+    const masked = maskPhoneNumber(params.recipientPhone);
+    const supabase = getAdminSupabase();
+
+    await supabase.from('sms_dispatch_logs').insert({
+      provider_key: params.providerKey || 'none',
+      recipient_phone_masked: masked,
+      recipient_phone_hash: phoneHash,
+      country_prefix: params.countryPrefix ?? null,
+      context: params.context || 'general',
+      status: params.status,
+      block_code: params.blockCode ?? null,
+      segments: Math.max(1, Math.round(params.segments ?? 1)),
+      encoding: params.encoding || 'GSM-7',
+      provider_message_id: params.providerMessageId ?? null,
+      error_message: params.errorMessage ?? null,
+      actor_id: params.actorId ?? null,
+      actor_email: params.actorEmail ?? null,
+      metadata: (params.metadata ?? {}) as Json,
+    });
+  } catch {
+    // Non-fatal so logging never masks a security decision.
+  }
+}
+
+async function isPhoneOptedOutOfSms(normalizedDigits: string): Promise<boolean> {
+  try {
+    const supabase = getAdminSupabase();
+    const candidates = new Set<string>([normalizedDigits, `+${normalizedDigits}`]);
+    if (normalizedDigits.startsWith('233') && normalizedDigits.length === 12) {
+      candidates.add(`0${normalizedDigits.slice(3)}`);
+    }
+    const last9 = normalizedDigits.slice(-9);
+    const { data } = await supabase
+      .from('contacts')
+      .select('phone, sms_opt_in')
+      .eq('sms_opt_in', false)
+      .ilike('phone', `%${last9}`)
+      .limit(20);
+
+    for (const row of data ?? []) {
+      const rowDigits = normalizeSmsPhoneDigits(row.phone || '');
+      if (rowDigits && (rowDigits === normalizedDigits || candidates.has(rowDigits))) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Central fail-closed SMS Anti-Pumping & Toll-Fraud Guard.
+ * Enforces:
+ *  1. Master SMS Kill Switch (`outbound_sms_enabled`, fail-closed)
+ *  2. Unpaid external SMS block (`sms_block_unpaid_external`)
+ *  3. Opt-out check on `contacts.sms_opt_in = false` for non-transactional SMS
+ *  4. Country prefix allowlist (`sms_allowed_country_prefixes`, default Ghana `233`)
+ *  5. Segment cap (`sms_max_segments_per_message`)
+ *  6. Per-recipient hourly velocity cap (`sms_max_per_recipient_hour`)
+ *  7. Daily outbound SMS cap (`daily_outbound_sms_cap`)
+ */
+export async function assertOutboundSmsAllowed(params: {
+  isAdminAction: boolean;
+  isVerifiedPaidTransaction: boolean;
+  recipientPhone: string;
+  providerKey: string;
+  message: string;
+  context: string;
+  actorId?: string | null;
+  actorEmail?: string | null;
+  skipOptOutCheck?: boolean;
+}): Promise<OutboundSmsGuardResult> {
+  const { settings, failedClosed } = await loadPaymentSmsSecuritySettings();
+  const { segments, encoding } = computeSmsSegments(params.message || '');
+  const normalizedDigits = normalizeSmsPhoneDigits(params.recipientPhone);
+
+  const blockAndLog = async (
+    code: OutboundSmsBlockCode,
+    reason: string,
+    countryPrefix: string | null = null
+  ): Promise<OutboundSmsGuardResult> => {
+    await recordSmsDispatchLog({
+      providerKey: params.providerKey,
+      recipientPhone: params.recipientPhone,
+      normalizedDigits,
+      countryPrefix,
+      context: params.context,
+      status: 'blocked',
+      blockCode: code,
+      segments,
+      encoding,
+      errorMessage: reason,
+      actorId: params.actorId ?? null,
+      actorEmail: params.actorEmail ?? null,
+      metadata: {
+        is_admin_action: params.isAdminAction,
+        is_paid_transaction: params.isVerifiedPaidTransaction,
+      },
+    });
+    return { allowed: false, code, reason, segments, encoding };
+  };
+
+  if (!normalizedDigits || normalizedDigits.length < 7) {
+    return blockAndLog('invalid_phone', 'Invalid recipient phone number format.');
+  }
+
+  const prefixCheck = extractCountryPrefix(
+    normalizedDigits,
+    settings.sms_allowed_country_prefixes
+  );
+
+  // 1. Master SMS Kill Switch (fail-closed)
+  if (failedClosed || !settings.outbound_sms_enabled) {
+    return blockAndLog(
+      'master_switch_blocked',
+      failedClosed
+        ? 'Outbound SMS blocked (fail-closed: SMS security settings unavailable).'
+        : 'Outbound SMS dispatch is currently paused via the Admin Master SMS Kill Switch.',
+      prefixCheck.prefix || null
+    );
+  }
+
+  // 2. Unpaid external SMS protection
+  if (
+    settings.sms_block_unpaid_external &&
+    !params.isAdminAction &&
+    !params.isVerifiedPaidTransaction
+  ) {
+    return blockAndLog(
+      'unpaid_external_blocked',
+      'Automated SMS to external recipients requires a confirmed payment or authenticated staff action.',
+      prefixCheck.prefix || null
+    );
+  }
+
+  // 3. Opt-out check for non-transactional messages
+  if (!params.isVerifiedPaidTransaction && !params.skipOptOutCheck) {
+    const optedOut = await isPhoneOptedOutOfSms(normalizedDigits);
+    if (optedOut) {
+      return blockAndLog(
+        'opted_out_blocked',
+        'Recipient has opted out of SMS communications under Act 843.',
+        prefixCheck.prefix || null
+      );
+    }
+  }
+
+  // 4. Country calling code prefix allowlist (anti-SMS pumping / toll fraud)
+  if (!prefixCheck.matched) {
+    return blockAndLog(
+      'country_prefix_blocked',
+      `Destination country prefix (+${prefixCheck.prefix || '?'}) is blocked by SMS Anti-Pumping policy. Allowed prefixes: ${settings.sms_allowed_country_prefixes.map((p) => `+${p}`).join(', ')}.`,
+      prefixCheck.prefix || null
+    );
+  }
+
+  // 5. Message segment ceiling
+  if (segments > settings.sms_max_segments_per_message) {
+    return blockAndLog(
+      'segment_cap_blocked',
+      `SMS requires ${segments} ${encoding} segment(s), exceeding the configured maximum of ${settings.sms_max_segments_per_message} segment(s).`,
+      prefixCheck.prefix
+    );
+  }
+
+  // 6. Per-recipient hourly velocity cap
+  const phoneHash = hmacHash('phone', normalizedDigits);
+  const oneHourAgoIso = new Date(Date.now() - 3600_000).toISOString();
+  try {
+    const supabase = getAdminSupabase();
+    const { count: hourlyCount, error: hrErr } = await supabase
+      .from('sms_dispatch_logs')
+      .select('id', { count: 'exact', head: true })
+      .eq('recipient_phone_hash', phoneHash)
+      .in('status', ['sent', 'test'])
+      .gte('created_at', oneHourAgoIso);
+
+    if (hrErr || (hourlyCount ?? 0) >= settings.sms_max_per_recipient_hour) {
+      return blockAndLog(
+        'recipient_velocity_blocked',
+        hrErr
+          ? 'Outbound SMS blocked (fail-closed: unable to check per-recipient hourly velocity).'
+          : `Per-recipient hourly SMS limit (${settings.sms_max_per_recipient_hour}/hour) reached for this phone number.`,
+        prefixCheck.prefix
+      );
+    }
+  } catch {
+    return blockAndLog(
+      'recipient_velocity_blocked',
+      'Outbound SMS blocked (fail-closed: unable to check per-recipient hourly velocity).',
+      prefixCheck.prefix
+    );
+  }
+
+  // 7. Daily outbound SMS volume cap
+  const todayStats = await getTodayOutboundSmsCounts();
+  if (todayStats.error || todayStats.sentCount >= settings.daily_outbound_sms_cap) {
+    return blockAndLog(
+      'daily_cap_blocked',
+      todayStats.error
+        ? 'Outbound SMS blocked (fail-closed: unable to confirm daily outbound SMS volume).'
+        : `Daily outbound SMS cap (${settings.daily_outbound_sms_cap}) reached.`,
+      prefixCheck.prefix
+    );
+  }
+
+  return {
+    allowed: true,
+    normalizedDigits,
+    countryPrefix: prefixCheck.prefix,
+    segments,
+    encoding,
+    todayCount: todayStats.sentCount,
+    dailyCap: settings.daily_outbound_sms_cap,
+    settings,
+  };
+}
+
+/**
+ * Records an append-only immutable payment fraud / security event in
+ * `public.payment_fraud_events`, mirrors high/critical incidents to the
+ * hash-chained `audit_logs`, and dispatches real-time Ops Alerts on high/critical severity.
+ */
+export async function logPaymentFraudEvent(params: {
+  eventType: string;
+  severity?: AuditLogSeverity;
+  providerKey?: string | null;
+  reference?: string | null;
+  registrationId?: string | null;
+  ipHash?: string | null;
+  riskScore?: number;
+  details?: Record<string, unknown>;
+  req?: VercelRequest;
+  actorId?: string | null;
+  actorEmail?: string | null;
+}): Promise<void> {
+  const severity: AuditLogSeverity = params.severity ?? 'warning';
+  const riskScore = Math.min(100, Math.max(0, Math.round(params.riskScore ?? 0)));
+  const ipHash =
+    params.ipHash ?? (params.req ? hashClientIp(getClientIp(params.req)) : null);
+
+  try {
+    const supabase = getAdminSupabase();
+    await supabase.from('payment_fraud_events').insert({
+      event_type: params.eventType,
+      severity,
+      provider_key: params.providerKey ?? null,
+      reference: params.reference ?? null,
+      registration_id: params.registrationId ?? null,
+      ip_hash: ipHash,
+      risk_score: riskScore,
+      details: (params.details ?? {}) as Json,
+    });
+
+    await logAuditEvent({
+      req: params.req,
+      actorId: params.actorId ?? null,
+      actorEmail: params.actorEmail ?? null,
+      action: `payment.fraud.${params.eventType}`,
+      entityType: 'payment_fraud_events',
+      entityId: params.reference ?? params.registrationId ?? null,
+      summary: `Payment security event [${severity.toUpperCase()}]: ${params.eventType}${params.providerKey ? ` (${params.providerKey})` : ''}${params.reference ? ` ref=${params.reference}` : ''}`,
+      category: 'fraud',
+      severity,
+      ipHash,
+      metadata: {
+        event_type: params.eventType,
+        provider_key: params.providerKey ?? null,
+        reference: params.reference ?? null,
+        risk_score: riskScore,
+        ...(params.details ?? {}),
+      },
+    });
+
+    if (severity === 'high' || severity === 'critical') {
+      await dispatchOpsAlert(supabase, 'webhook_signature_failed', {
+        title: `Payment Security Alert: ${params.eventType.replace(/_/g, ' ')}`,
+        summary: `Severity ${severity.toUpperCase()} payment security event detected${params.providerKey ? ` on ${params.providerKey.toUpperCase()}` : ''}${params.reference ? ` (Ref: ${params.reference})` : ''}.`,
+        severity: severity === 'critical' ? 'critical' : 'warning',
+        fields: {
+          EventType: params.eventType,
+          Provider: (params.providerKey || 'n/a').toUpperCase(),
+          Reference: params.reference || 'n/a',
+          RiskScore: `${riskScore}/100`,
+        },
+        url: `${getSiteUrl()}/admin/settings`,
+      });
+    }
+  } catch {
+    // Non-fatal
+  }
 }

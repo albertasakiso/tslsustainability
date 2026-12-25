@@ -110,13 +110,45 @@ interface RegistrationConfirmation {
   paymentInit?: {
     ok?: boolean;
     configured?: boolean;
+    reused_session?: boolean;
     provider_key?: string;
     reference?: string;
     authorization_url?: string;
     checkout_url?: string;
     message?: string;
+    error_code?: string;
+    http_status?: number;
+    retry_after_seconds?: number;
     bank_details?: Record<string, unknown>;
   };
+}
+
+function generateCheckoutIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `tsl_chk_${crypto.randomUUID()}`;
+  }
+  return `tsl_chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function formatRetryWaitWindow(seconds: number | undefined): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return 'a few minutes';
+  const rounded = Math.ceil(seconds);
+  if (rounded < 60) return `${rounded} second${rounded === 1 ? '' : 's'}`;
+  const mins = Math.ceil(rounded / 60);
+  return `${mins} minute${mins === 1 ? '' : 's'}`;
+}
+
+function resolvePaymentErrorCode(
+  httpStatus: number,
+  rawCode?: string | null
+): 'online_payments_paused' | 'payment_rate_limited' | 'fraud_blocked' | string | undefined {
+  const clean = (rawCode || '').trim().toLowerCase();
+  if (clean === 'online_payments_paused' || httpStatus === 503) return 'online_payments_paused';
+  if (clean === 'payment_rate_limited' || clean === 'rate_limited' || httpStatus === 429) {
+    return 'payment_rate_limited';
+  }
+  if (clean === 'fraud_blocked' || httpStatus === 403) return 'fraud_blocked';
+  return clean || undefined;
 }
 
 interface AppliedPromoState {
@@ -210,6 +242,9 @@ export function EventRegistrationModal({
   const [providers, setProviders] = useState<PublicPaymentProvider[]>(FALLBACK_PROVIDERS);
   const [selectedProvider, setSelectedProvider] = useState<PaymentProviderKey>('paystack');
   const userSelectedProviderRef = useRef(false);
+  const checkoutIdempotencyRef = useRef<Map<string, string>>(new Map());
+  const [switchingToBank, setSwitchingToBank] = useState(false);
+  const [retryingOnlinePayment, setRetryingOnlinePayment] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -328,6 +363,9 @@ export function EventRegistrationModal({
   useEffect(() => {
     if (!event) return;
     userSelectedProviderRef.current = false;
+    checkoutIdempotencyRef.current.clear();
+    setSwitchingToBank(false);
+    setRetryingOnlinePayment(false);
     setStep('details');
     setBookingType('individual');
     setAttendanceMode(event.delivery_mode === 'virtual' ? 'virtual' : 'in_person');
@@ -663,6 +701,214 @@ export function EventRegistrationModal({
     }
   }
 
+  function getOrCreateCheckoutIdempotencyKey(
+    registrationId: string,
+    providerKey: PaymentProviderKey,
+    promoCode?: string | null
+  ): string {
+    const scopeKey = `${registrationId}:${providerKey}:${(promoCode || '').trim().toUpperCase()}`;
+    const existing = checkoutIdempotencyRef.current.get(scopeKey);
+    if (existing) return existing;
+    const fresh = generateCheckoutIdempotencyKey();
+    checkoutIdempotencyRef.current.set(scopeKey, fresh);
+    return fresh;
+  }
+
+  async function initiatePaymentSession(params: {
+    registrationId: string;
+    registrationCode: string;
+    eventSlug: string;
+    providerKey: PaymentProviderKey;
+    promoCode?: string | null;
+    poNumber?: string | null;
+    poDocumentUrl?: string | null;
+    paymentTerms: PaymentTerms;
+  }): Promise<NonNullable<RegistrationConfirmation['paymentInit']>> {
+    const idempotencyKey = getOrCreateCheckoutIdempotencyKey(
+      params.registrationId,
+      params.providerKey,
+      params.promoCode
+    );
+    const financeEmail = settings.primary_email || 'info@tslsustainability.com';
+    const financePhone = settings.support_phone || '+233 244 641 447';
+
+    try {
+      const payRes = await fetch('/api/payments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'initiate',
+          registration_id: params.registrationId,
+          provider_key: params.providerKey,
+          idempotency_key: idempotencyKey,
+          promo_code: params.promoCode || undefined,
+          po_number: params.poNumber || undefined,
+          po_document_url: params.poDocumentUrl || undefined,
+          payment_terms: params.paymentTerms,
+          callback_url: `${window.location.origin}/events/${encodeURIComponent(params.eventSlug)}?payment_callback=1&reg=${encodeURIComponent(params.registrationCode)}`,
+        }),
+      });
+      const payJson = (await payRes.json().catch(() => null)) as
+        | (RegistrationConfirmation['paymentInit'] & {
+            error?: string;
+            code?: string;
+            retry_after_seconds?: number;
+          })
+        | null;
+
+      if (payRes.ok && payJson && payJson.ok !== false) {
+        return {
+          ...payJson,
+          provider_key: payJson.provider_key || params.providerKey,
+          reused_session: Boolean(payJson.reused_session),
+        };
+      }
+
+      const retryHeader = Number(payRes.headers.get('Retry-After'));
+      const retryAfterSeconds =
+        typeof payJson?.retry_after_seconds === 'number' && payJson.retry_after_seconds > 0
+          ? payJson.retry_after_seconds
+          : Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : undefined;
+      const errorCode = resolvePaymentErrorCode(payRes.status, payJson?.code);
+
+      if (errorCode === 'online_payments_paused') {
+        return {
+          ok: false,
+          configured: false,
+          provider_key: params.providerKey,
+          error_code: 'online_payments_paused',
+          http_status: payRes.status,
+          message:
+            payJson?.error ||
+            payJson?.message ||
+            'Online card and Mobile Money checkout is temporarily paused for security maintenance. Your registration is safely recorded — continue with Bank Transfer / Corporate Invoice below.',
+        };
+      }
+
+      if (errorCode === 'payment_rate_limited') {
+        const waitText = formatRetryWaitWindow(retryAfterSeconds);
+        return {
+          ok: false,
+          configured: false,
+          provider_key: params.providerKey,
+          error_code: 'payment_rate_limited',
+          http_status: payRes.status,
+          retry_after_seconds: retryAfterSeconds,
+          message:
+            payJson?.error ||
+            payJson?.message ||
+            `Too many checkout attempts were detected. Please wait ${waitText} before trying online checkout again (avoid rapid retries), or continue via Bank Transfer / Corporate Invoice.`,
+        };
+      }
+
+      if (errorCode === 'fraud_blocked') {
+        return {
+          ok: false,
+          configured: false,
+          provider_key: params.providerKey,
+          error_code: 'fraud_blocked',
+          http_status: payRes.status,
+          message:
+            payJson?.error ||
+            payJson?.message ||
+            `Online checkout could not be completed automatically for registration ${params.registrationCode}. Please contact TSL Finance at ${financeEmail} or ${financePhone} with your registration code for prompt assistance.`,
+        };
+      }
+
+      return {
+        ok: false,
+        configured: false,
+        provider_key: params.providerKey,
+        error_code: errorCode,
+        http_status: payRes.status,
+        message:
+          payJson?.error ||
+          payJson?.message ||
+          `Your registration and proforma invoice are recorded. Use the invoice details below for corporate settlement or contact ${financeEmail}.`,
+      };
+    } catch {
+      return {
+        ok: false,
+        configured: false,
+        provider_key: params.providerKey,
+        error_code: 'network_error',
+        message: `Your registration and proforma invoice are recorded, though online checkout could not be reached. Use the invoice details below for corporate settlement or contact ${financeEmail}.`,
+      };
+    }
+  }
+
+  async function handleSwitchToBankTransfer() {
+    if (!event || !confirmation || switchingToBank) return;
+    setSwitchingToBank(true);
+    setLiveStatus('Switching settlement to Bank Transfer / Corporate Proforma Invoice…');
+    try {
+      const bankInit = await initiatePaymentSession({
+        registrationId: confirmation.registration_id,
+        registrationCode: confirmation.registration_code,
+        eventSlug: event.slug,
+        providerKey: 'bank_transfer',
+        promoCode: appliedPromo?.code || null,
+        poNumber: poNumber.trim() || null,
+        poDocumentUrl,
+        paymentTerms,
+      });
+      setSelectedProvider('bank_transfer');
+      setConfirmation((prev) =>
+        prev
+          ? {
+              ...prev,
+              payment_provider: 'bank_transfer',
+              paymentInit: {
+                ...bankInit,
+                ok: bankInit.ok !== false,
+                provider_key: 'bank_transfer',
+                error_code: undefined,
+                message:
+                  bankInit.message ||
+                  `Your registration (${prev.registration_code}) is set to Bank Transfer / Corporate Proforma Invoice. Save or print Invoice ${prev.invoice_number} below to complete corporate settlement.`,
+              },
+            }
+          : prev
+      );
+      setPrintView('invoice');
+      setLiveStatus('Switched to Bank Transfer / Corporate Proforma Invoice.');
+    } finally {
+      setSwitchingToBank(false);
+    }
+  }
+
+  async function handleRetryOnlineCheckout() {
+    if (!event || !confirmation || retryingOnlinePayment) return;
+    const retryProvider =
+      (confirmation.paymentInit?.provider_key as PaymentProviderKey | undefined) ||
+      selectedProvider;
+    if (retryProvider === 'bank_transfer') return;
+    setRetryingOnlinePayment(true);
+    setLiveStatus('Retrying online payment session…');
+    try {
+      const nextInit = await initiatePaymentSession({
+        registrationId: confirmation.registration_id,
+        registrationCode: confirmation.registration_code,
+        eventSlug: event.slug,
+        providerKey: retryProvider,
+        promoCode: appliedPromo?.code || null,
+        poNumber: null,
+        poDocumentUrl: null,
+        paymentTerms: 'immediate',
+      });
+      setConfirmation((prev) => (prev ? { ...prev, paymentInit: nextInit } : prev));
+      if (nextInit.authorization_url || nextInit.checkout_url) {
+        setLiveStatus('Online checkout session is ready.');
+      } else if (nextInit.message) {
+        setLiveStatus(nextInit.message);
+      }
+    } finally {
+      setRetryingOnlinePayment(false);
+    }
+  }
+
   async function handleFinalizeRegistration() {
     if (!event || submitting) return;
     setErrorMessage(null);
@@ -774,46 +1020,16 @@ export function EventRegistrationModal({
         : 'bank_transfer';
 
       if (requirePayment && Number(regResult.total_amount ?? 0) > 0) {
-        try {
-          const payRes = await fetch('/api/payments', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: 'initiate',
-              registration_id: regResult.registration_id,
-              provider_key: effectiveProvider,
-              promo_code: appliedPromo?.code || undefined,
-              po_number: cleanPoNumber || undefined,
-              po_document_url: isCorporateInvoicePath && poDocumentUrl ? poDocumentUrl : undefined,
-              payment_terms: effectiveTerms,
-              callback_url: `${window.location.origin}/events/${encodeURIComponent(event.slug)}?payment_callback=1&reg=${encodeURIComponent(regResult.registration_code)}`,
-            }),
-          });
-          const payJson = (await payRes.json().catch(() => null)) as
-            | (RegistrationConfirmation['paymentInit'] & { error?: string })
-            | null;
-          if (payRes.ok && payJson) {
-            regResult.paymentInit = payJson;
-          } else {
-            regResult.paymentInit = {
-              ok: false,
-              configured: false,
-              provider_key: effectiveProvider,
-              message:
-                payJson?.error ||
-                payJson?.message ||
-                'Your registration and proforma invoice are recorded. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
-            };
-          }
-        } catch {
-          regResult.paymentInit = {
-            ok: false,
-            configured: false,
-            provider_key: effectiveProvider,
-            message:
-              'Your registration and proforma invoice are recorded, though online checkout could not be reached. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
-          };
-        }
+        regResult.paymentInit = await initiatePaymentSession({
+          registrationId: regResult.registration_id,
+          registrationCode: regResult.registration_code,
+          eventSlug: event.slug,
+          providerKey: effectiveProvider,
+          promoCode: appliedPromo?.code || null,
+          poNumber: cleanPoNumber || null,
+          poDocumentUrl: isCorporateInvoicePath && poDocumentUrl ? poDocumentUrl : null,
+          paymentTerms: effectiveTerms,
+        });
 
         // Explicitly register Corporate PO & Net-15/Net-30 workflow with Finance Desk when a PO Number is supplied
         if (isCorporateInvoicePath && cleanPoNumber.length >= 2) {
@@ -837,8 +1053,8 @@ export function EventRegistrationModal({
         }
       }
 
-      // Security invariant: never trigger automated external emails for unverified unpaid registrations.
-      // Automated receipts + .ics invites dispatch strictly after verified online payment or Admin action.
+      // Security invariant: never trigger automated external emails for unconfirmed unpaid registrations.
+      // Automated receipts + .ics invites dispatch strictly after confirmed online payment or Admin action.
       setConfirmation(regResult);
       setStep('confirmation');
       setStep2ReverifyNeeded(false);
@@ -2204,10 +2420,143 @@ export function EventRegistrationModal({
                   </div>
                 </div>
 
-                {confirmation.paymentInit?.message ? (
-                  <p className="mt-3 rounded-xl border border-emerald-300/60 bg-white/85 px-4 py-2.5 text-xs text-slate-700">
-                    {confirmation.paymentInit.message}
-                  </p>
+                {confirmation.paymentInit?.error_code === 'online_payments_paused' ? (
+                  <div
+                    role="alert"
+                    className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-amber-950">
+                          Online Card &amp; Mobile Money Checkout Temporarily Paused
+                        </p>
+                        <p className="mt-1">
+                          {confirmation.paymentInit.message ||
+                            'Online card and Mobile Money checkout is temporarily paused for security maintenance. Your registration is safely saved — continue immediately via Bank Transfer or Corporate Proforma Invoice.'}
+                        </p>
+                        <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            loading={switchingToBank}
+                            loadingText="Switching…"
+                            onClick={() => void handleSwitchToBankTransfer()}
+                            iconLeft={
+                              <Landmark className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                            }
+                          >
+                            Continue with Bank Transfer / Corporate Invoice
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : confirmation.paymentInit?.error_code === 'payment_rate_limited' ? (
+                  <div
+                    role="alert"
+                    className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-amber-950">
+                          Short Checkout Cooldown Active
+                        </p>
+                        <p className="mt-1">
+                          {confirmation.paymentInit.message ||
+                            `Please wait ${formatRetryWaitWindow(confirmation.paymentInit.retry_after_seconds)} before retrying online checkout. Avoid rapid retries to prevent duplicate payment attempts.`}
+                        </p>
+                        <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            loading={retryingOnlinePayment}
+                            loadingText="Retrying…"
+                            onClick={() => void handleRetryOnlineCheckout()}
+                          >
+                            Retry Online Checkout
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            loading={switchingToBank}
+                            loadingText="Switching…"
+                            onClick={() => void handleSwitchToBankTransfer()}
+                            iconLeft={
+                              <Landmark className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                            }
+                          >
+                            Continue with Bank Transfer / Corporate Invoice
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : confirmation.paymentInit?.error_code === 'fraud_blocked' ? (
+                  <div
+                    role="alert"
+                    className="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs leading-relaxed text-rose-950"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-rose-950">
+                          Manual Finance Desk Assistance Required
+                        </p>
+                        <p className="mt-1">
+                          {confirmation.paymentInit.message ||
+                            `Online checkout could not be processed automatically for registration ${confirmation.registration_code}. Please contact TSL Finance with your registration code so our desk can assist promptly.`}
+                        </p>
+                        <p className="mt-2 font-semibold text-rose-900">
+                          TSL Finance Desk:{' '}
+                          <a
+                            href={`mailto:${settings.primary_email || 'info@tslsustainability.com'}?subject=${encodeURIComponent(`Registration Payment Assistance — ${confirmation.registration_code}`)}`}
+                            className="underline underline-offset-2"
+                          >
+                            {settings.primary_email || 'info@tslsustainability.com'}
+                          </a>{' '}
+                          ·{' '}
+                          <span className="tabular-nums">
+                            {settings.support_phone || '+233 244 641 447'}
+                          </span>{' '}
+                          · Ref: <code className="font-mono">{confirmation.registration_code}</code>
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                ) : confirmation.paymentInit?.message ? (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300/60 bg-white/85 px-4 py-2.5 text-xs text-slate-700">
+                    <p className="min-w-0 flex-1">{confirmation.paymentInit.message}</p>
+                    {confirmation.paymentInit.ok === false &&
+                    confirmation.paymentInit.provider_key !== 'bank_transfer' ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        loading={switchingToBank}
+                        loadingText="Switching…"
+                        onClick={() => void handleSwitchToBankTransfer()}
+                      >
+                        Switch to Bank Transfer
+                      </Button>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
 

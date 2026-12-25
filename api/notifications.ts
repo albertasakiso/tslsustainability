@@ -7,13 +7,29 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type { Database, Json } from '../src/lib/database.types';
 import {
+  isValidTurnstileSecretKey,
+  validateSmsProviderConfig,
+  type ProviderDiagnosticCheck,
+  type ProviderDiagnosticReport,
+} from '../src/lib/paymentSecurity';
+import {
   assertOutboundEmailAllowed,
+  assertOutboundSmsAllowed,
   getTodayOutboundEmailCount,
   loadAntiAbuseSettings,
   logAntiAbuseEvent,
-  resolveCaptchaRuntime,
+  recordSmsDispatchLog,
+  resolveCaptchaRuntimeAsync,
 } from './_lib/antiAbuse';
 import { buildIcsCalendar } from './_lib/ics';
+import {
+  countEncryptionStatus,
+  decryptSecretConfigMap,
+  decryptVaultValue,
+  encryptSecretConfigMap,
+  getMaskedSecretPreviews,
+  writeVaultSecrets,
+} from './_lib/secretVault';
 import {
   ensureInvoiceForRegistration,
   loadInvoiceFinancialRecords,
@@ -126,11 +142,17 @@ const saveAntiAbuseSettingsSchema = z.object({
   disable_unverified_external_replies: z.boolean().optional(),
   require_captcha_public_forms: z.boolean().optional(),
   turnstile_site_key: z.string().trim().max(256).nullable().optional(),
+  turnstile_secret_key: z.string().trim().max(256).nullable().optional(),
+  turnstile_enforcement_mode: z.enum(['deferred_svg_only', 'auto_when_configured']).optional(),
   rate_limit_max_submissions: z.number().int().min(1).max(1000).optional(),
   rate_limit_window_minutes: z.number().int().min(1).max(1440).optional(),
   min_form_fill_ms: z.number().int().min(0).max(60000).optional(),
   daily_outbound_email_cap: z.number().int().min(1).max(100000).optional(),
   internal_alert_recipients: z.array(z.string().trim().email()).max(50).optional(),
+});
+
+const testTurnstileReadinessSchema = z.object({
+  action: z.literal('test_turnstile_readiness'),
 });
 
 const sendFeaturePhonePassSmsSchema = z.object({
@@ -190,6 +212,7 @@ const notificationRequestSchema = z.discriminatedUnion('action', [
   saveProviderSchema,
   getAntiAbuseStatusSchema,
   saveAntiAbuseSettingsSchema,
+  testTurnstileReadinessSchema,
   sendFeaturePhonePassSmsSchema,
   previewTemplateSchema,
   testTemplateSchema,
@@ -237,7 +260,7 @@ function resolveNotifSecret(
   sec: Record<string, string>,
   field: string
 ): string {
-  const dbVal = (sec[field] ?? '').trim();
+  const dbVal = decryptVaultValue(sec[field] ?? '').trim();
   if (dbVal) return dbVal;
   const envMap: Record<string, string | undefined> = {
     'brevo:api_key': process.env.BREVO_API_KEY,
@@ -254,6 +277,24 @@ function resolveNotifSecret(
     'twilio:auth_token': process.env.TWILIO_AUTH_TOKEN,
   };
   return (envMap[`${providerKey}:${field}`] ?? '').trim();
+}
+
+/**
+ * Normalizes typographical punctuation (em/en dashes, curly quotes, ellipsis,
+ * Ghana Cedi symbol) into GSM-7 safe ASCII equivalents so an em-dash in an
+ * event title never accidentally doubles carrier SMS cost via UCS-2 encoding.
+ */
+function sanitizeSmsForGsm7(input: string): string {
+  return (input || '')
+    .replace(/[\u2014\u2013\u2212]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u2022\u00B7]/g, '-')
+    .replace(/\u20B5/g, 'GHS ')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 function normalizePhone(raw: string, countryCode = '233'): string {
@@ -1663,20 +1704,101 @@ export async function sendGuardedSystemEmail(params: {
   };
 }
 
+async function dispatchGuardedSms(
+  provider: ProviderRecord,
+  params: {
+    to: string;
+    message: string;
+    context: string;
+    isAdminAction: boolean;
+    isVerifiedPaidTransaction: boolean;
+    actorId?: string | null;
+    actorEmail?: string | null;
+    skipOptOutCheck?: boolean;
+    logStatusOnSuccess?: 'sent' | 'test';
+  }
+): Promise<DispatchOutcome & { blocked?: boolean; code?: string }> {
+  const gate = await assertOutboundSmsAllowed({
+    isAdminAction: params.isAdminAction,
+    isVerifiedPaidTransaction: params.isVerifiedPaidTransaction,
+    recipientPhone: params.to,
+    providerKey: provider.provider_key,
+    message: params.message,
+    context: params.context,
+    actorId: params.actorId ?? null,
+    actorEmail: params.actorEmail ?? null,
+    skipOptOutCheck: params.skipOptOutCheck,
+  });
+
+  if (!gate.allowed) {
+    return {
+      ok: false,
+      status: 'failed',
+      blocked: true,
+      code: gate.code,
+      providerKey: provider.provider_key,
+      error: gate.reason,
+    };
+  }
+
+  const outcome = await dispatchSms(provider, {
+    to: params.to,
+    message: params.message,
+  });
+
+  await recordSmsDispatchLog({
+    providerKey: provider.provider_key,
+    recipientPhone: params.to,
+    normalizedDigits: gate.normalizedDigits,
+    countryPrefix: gate.countryPrefix,
+    context: params.context,
+    status: outcome.ok ? (params.logStatusOnSuccess ?? 'sent') : 'failed',
+    segments: gate.segments,
+    encoding: gate.encoding,
+    providerMessageId: outcome.messageId ?? null,
+    errorMessage: outcome.error ?? null,
+    actorId: params.actorId ?? null,
+    actorEmail: params.actorEmail ?? null,
+    metadata: {
+      not_configured: Boolean(outcome.notConfigured),
+    },
+  });
+
+  return outcome;
+}
+
 /**
- * Reusable SMS helper for scheduled jobs (`api/cron-jobs.ts`).
+ * Reusable guarded SMS helper for scheduled jobs (`api/cron-jobs.ts`).
  */
 export async function sendSystemSms(params: {
   to: string;
   message: string;
-}): Promise<{ ok: boolean; providerKey?: string; error?: string; notConfigured?: boolean }> {
+  context?: string;
+  isAdminAction?: boolean;
+  isVerifiedPaidTransaction?: boolean;
+}): Promise<{
+  ok: boolean;
+  blocked?: boolean;
+  code?: string;
+  providerKey?: string;
+  error?: string;
+  notConfigured?: boolean;
+}> {
   const smsProvider = await getDefaultProvider('sms');
   if (!smsProvider) {
     return { ok: false, notConfigured: true, error: 'No active SMS provider configured.' };
   }
-  const outcome = await dispatchSms(smsProvider, params);
+  const outcome = await dispatchGuardedSms(smsProvider, {
+    to: params.to,
+    message: params.message,
+    context: params.context || 'system_sms',
+    isAdminAction: params.isAdminAction ?? true,
+    isVerifiedPaidTransaction: params.isVerifiedPaidTransaction ?? false,
+  });
   return {
     ok: outcome.ok,
+    blocked: outcome.blocked,
+    code: outcome.code,
     providerKey: outcome.providerKey,
     error: outcome.error,
     notConfigured: outcome.notConfigured,
@@ -1899,12 +2021,17 @@ export async function dispatchVerifiedPaymentConfirmation(
         );
         const firstPin = primaryPin ? ` PIN: ${primaryPin}.` : '';
         const fallbackSms = `TSL Academy: Paid & confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}).${firstPin}`;
-        const smsText = activeSmsTpl
-          ? renderNotificationTemplate(activeSmsTpl, templateVars).body_text.trim() || fallbackSms
-          : fallbackSms;
-        const smsRes = await dispatchSms(smsProvider, {
+        const smsText = sanitizeSmsForGsm7(
+          activeSmsTpl
+            ? renderNotificationTemplate(activeSmsTpl, templateVars).body_text.trim() || fallbackSms
+            : fallbackSms
+        );
+        const smsRes = await dispatchGuardedSms(smsProvider, {
           to: reg.primary_contact_phone,
           message: smsText,
+          context: `payment_confirmed:${reg.registration_code}`,
+          isAdminAction: false,
+          isVerifiedPaidTransaction: true,
         });
         smsSent = smsRes.ok;
       }
@@ -2211,12 +2338,17 @@ async function handleSendConfirmation(
           amount_paid: amountText,
           unsubscribe_url: `${siteUrl}/unsubscribe`,
         };
-        const smsText = activeSmsTpl
-          ? renderNotificationTemplate(activeSmsTpl, smsVars).body_text
-          : `TSL Academy: Confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}, status: ${reg.payment_status}). Invoice: ${reg.invoice_number || 'N/A'}.`;
-        results.sms = await dispatchSms(smsProvider, {
+        const smsText = sanitizeSmsForGsm7(
+          activeSmsTpl
+            ? renderNotificationTemplate(activeSmsTpl, smsVars).body_text
+            : `TSL Academy: Confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}, status: ${reg.payment_status}). Invoice: ${reg.invoice_number || 'N/A'}.`
+        );
+        results.sms = await dispatchGuardedSms(smsProvider, {
           to: reg.primary_contact_phone,
           message: smsText,
+          context: `send_confirmation:${reg.registration_code}`,
+          isAdminAction,
+          isVerifiedPaidTransaction,
         });
       }
     }
@@ -2349,6 +2481,7 @@ async function handleTestProvider(
     return;
   }
 
+  const startedMs = Date.now();
   const supabase = getAdminSupabase();
   const { data: row, error } = await supabase
     .from('notification_providers')
@@ -2364,8 +2497,39 @@ async function handleTestProvider(
   const provider = row as ProviderRecord;
   const pub = asStringRecord(provider.public_config);
   const sec = asStringRecord(provider.secret_config);
+  const plainSec = decryptSecretConfigMap(provider.secret_config);
+  const checks: ProviderDiagnosticCheck[] = [];
+
+  // 1. Vault Encryption Check
+  const encStats = countEncryptionStatus([{ secret_config: provider.secret_config }]);
+  if (encStats.plaintext > 0) {
+    checks.push({
+      key: 'vault_encryption',
+      label: 'AES-256-GCM Secret Encryption',
+      status: 'warn',
+      message: `${encStats.plaintext} legacy unencrypted credential(s) found (${encStats.encrypted} encrypted).`,
+      recommendation: 'Run "Encrypt Legacy Secrets (AES-256-GCM)" in Payments & Security settings.',
+    });
+  } else if (encStats.encrypted > 0) {
+    checks.push({
+      key: 'vault_encryption',
+      label: 'AES-256-GCM Secret Encryption',
+      status: 'pass',
+      message: `All ${encStats.encrypted} stored credential(s) are protected with AES-256-GCM encryption.`,
+    });
+  } else {
+    checks.push({
+      key: 'vault_encryption',
+      label: 'AES-256-GCM Secret Encryption',
+      status: 'info',
+      message: 'Using server environment variables (no DB secrets stored).',
+    });
+  }
+
   let testStatus: 'passed' | 'not_configured' | 'failed' = 'not_configured';
   let testMessage = '';
+  let balanceSummary: string | null = null;
+  let smsBlockedCode: string | undefined;
 
   try {
     if (provider.channel === 'email') {
@@ -2479,43 +2643,202 @@ async function handleTestProvider(
           testMessage = check.message;
         }
       }
+
+      checks.push({
+        key: 'live_api_auth',
+        label: 'Mail Transport Authentication',
+        status: testStatus === 'passed' ? 'pass' : testStatus === 'not_configured' ? 'warn' : 'fail',
+        message: testMessage,
+      });
     } else {
-      // SMS Provider test
+      // SMS Provider Diagnostic Suite
+      const smsVal = validateSmsProviderConfig(
+        provider.provider_key,
+        provider.sender_address_or_id,
+        provider.public_config as Record<string, unknown>,
+        plainSec
+      );
+      checks.push({
+        key: 'sender_id_config',
+        label: 'Sender ID & Gateway Format Check',
+        status: !smsVal.valid ? 'fail' : smsVal.warnings.length > 0 ? 'warn' : 'pass',
+        message: !smsVal.valid
+          ? smsVal.errors.join(' ')
+          : smsVal.warnings.length > 0
+            ? smsVal.warnings.join(' ')
+            : `Sender ID "${provider.sender_address_or_id || 'configured'}" complies with carrier rules.`,
+      });
+
+      // Live API Authentication & Credit Balance Probe
+      if (provider.provider_key === 'arkesel') {
+        const apiKey = resolveNotifSecret('arkesel', sec, 'api_key');
+        if (!apiKey) {
+          testStatus = 'not_configured';
+          testMessage = 'Missing Arkesel api_key credential.';
+        } else {
+          const resp = await fetch('https://sms.arkesel.com/api/v2/clients/balance-details', {
+            headers: { 'api-key': apiKey },
+          });
+          const body = (await resp.json().catch(() => ({}))) as {
+            status?: string;
+            message?: string;
+            data?: { sms_balance?: string | number; main_balance?: string | number };
+          };
+          if (resp.ok && body.status !== 'error') {
+            const smsBal = body.data?.sms_balance ?? 'N/A';
+            const mainBal = body.data?.main_balance ? ` | Main: ${body.data.main_balance}` : '';
+            balanceSummary = `SMS Credits: ${smsBal}${mainBal}`;
+            testStatus = 'passed';
+            testMessage = `Arkesel API authenticated cleanly (${balanceSummary}).`;
+          } else {
+            testStatus = 'failed';
+            testMessage = body.message || `Arkesel balance check failed (HTTP ${resp.status}).`;
+          }
+        }
+      } else if (provider.provider_key === 'mnotify') {
+        const apiKey = resolveNotifSecret('mnotify', sec, 'api_key');
+        if (!apiKey) {
+          testStatus = 'not_configured';
+          testMessage = 'Missing mNotify api_key credential.';
+        } else {
+          const resp = await fetch(
+            `https://api.mnotify.com/api/balance/sms?key=${encodeURIComponent(apiKey)}`
+          );
+          const body = (await resp.json().catch(() => ({}))) as {
+            status?: string;
+            balance?: string | number;
+            bonus?: string | number;
+            message?: string;
+          };
+          if (resp.ok && (body.status === 'success' || body.balance !== undefined)) {
+            balanceSummary = `SMS Credits: ${body.balance ?? 0}${body.bonus !== undefined ? ` (Bonus: ${body.bonus})` : ''}`;
+            testStatus = 'passed';
+            testMessage = `mNotify API authenticated cleanly (${balanceSummary}).`;
+          } else {
+            testStatus = 'failed';
+            testMessage = body.message || `mNotify balance check failed (HTTP ${resp.status}).`;
+          }
+        }
+      } else if (provider.provider_key === 'twilio') {
+        const sid = resolveNotifSecret('twilio', sec, 'account_sid');
+        const token = resolveNotifSecret('twilio', sec, 'auth_token');
+        if (!sid || !token) {
+          testStatus = 'not_configured';
+          testMessage = 'Missing Twilio account_sid or auth_token credentials.';
+        } else {
+          const base = (pub.api_base_url || 'https://api.twilio.com/2010-04-01').replace(/\/+$/, '');
+          const resp = await fetch(`${base}/Accounts/${encodeURIComponent(sid)}.json`, {
+            headers: {
+              Authorization: `Basic ${Buffer.from(`${sid}:${token}`).toString('base64')}`,
+            },
+          });
+          const body = (await resp.json().catch(() => ({}))) as {
+            status?: string;
+            friendly_name?: string;
+            message?: string;
+          };
+          if (resp.ok) {
+            balanceSummary = `Account: ${body.friendly_name || sid} (${body.status || 'active'})`;
+            testStatus = 'passed';
+            testMessage = `Twilio REST API authenticated cleanly (${balanceSummary}).`;
+          } else {
+            testStatus = 'failed';
+            testMessage = body.message || `Twilio account check failed (HTTP ${resp.status}).`;
+          }
+        }
+      } else if (provider.provider_key === 'hubtel_sms') {
+        const clientId = resolveNotifSecret('hubtel_sms', sec, 'client_id');
+        const clientSecret = resolveNotifSecret('hubtel_sms', sec, 'client_secret');
+        if (!clientId || !clientSecret) {
+          testStatus = 'not_configured';
+          testMessage = 'Missing Hubtel SMS client_id or client_secret credentials.';
+        } else {
+          const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+          const resp = await fetch('https://smsc.hubtel.com/v1/messages?Index=0&Limit=1', {
+            headers: { Authorization: `Basic ${basicAuth}` },
+          });
+          if (resp.status === 401 || resp.status === 403) {
+            testStatus = 'failed';
+            testMessage = `Hubtel SMS rejected credentials (HTTP ${resp.status}).`;
+          } else {
+            testStatus = 'passed';
+            testMessage = `Hubtel SMS endpoint authenticated (HTTP ${resp.status}).`;
+          }
+        }
+      }
+
+      checks.push({
+        key: 'live_api_auth',
+        label: 'Live SMS Gateway Auth & Credit Balance',
+        status: testStatus === 'passed' ? 'pass' : testStatus === 'not_configured' ? 'warn' : 'fail',
+        message: testMessage,
+      });
+
+      // Optional Guarded Live Test SMS Dispatch
       if (payload.test_recipient) {
-        const sent = await dispatchSms(provider, {
+        const sent = await dispatchGuardedSms(provider, {
           to: payload.test_recipient,
           message: `TSL Sustainability SMS test via ${provider.display_name} (${new Date().toISOString().slice(0, 16)}Z).`,
+          context: `test_provider_sms:${provider.provider_key}`,
+          isAdminAction: true,
+          isVerifiedPaidTransaction: false,
+          actorId: auth.user.id,
+          actorEmail: auth.user.email,
+          skipOptOutCheck: true,
+          logStatusOnSuccess: 'test',
         });
-        testStatus = sent.ok ? 'passed' : sent.notConfigured ? 'not_configured' : 'failed';
-        testMessage = sent.ok
-          ? `Test SMS dispatched to ${payload.test_recipient}.`
-          : sent.error || 'SMS test dispatch failed.';
-      } else {
-        const requiredKeyMap: Record<string, string[]> = {
-          arkesel: ['api_key'],
-          hubtel_sms: ['client_id', 'client_secret'],
-          mnotify: ['api_key'],
-          twilio: ['account_sid', 'auth_token'],
-        };
-        const reqKeys = requiredKeyMap[provider.provider_key] ?? ['api_key'];
-        const missing = reqKeys.filter(
-          (k) => !resolveNotifSecret(provider.provider_key, sec, k)
-        );
-        if (missing.length > 0) {
-          testStatus = 'not_configured';
-          testMessage = `Missing SMS credentials for ${provider.display_name}: ${missing.join(', ')}.`;
+        if (sent.blocked) {
+          smsBlockedCode = sent.code;
+          testStatus = 'failed';
+          testMessage = sent.error || 'Test SMS blocked by SMS Anti-Pumping Guard.';
+          checks.push({
+            key: 'live_test_sms',
+            label: 'Guarded Test SMS Dispatch',
+            status: 'fail',
+            message: testMessage,
+          });
         } else {
-          testStatus = 'passed';
-          testMessage = `Credentials present for ${provider.display_name}. Supply a test_recipient phone number to dispatch a live SMS probe.`;
+          testStatus = sent.ok ? 'passed' : sent.notConfigured ? 'not_configured' : 'failed';
+          testMessage = sent.ok
+            ? `Test SMS dispatched to ${payload.test_recipient}${balanceSummary ? ` (${balanceSummary})` : ''}.`
+            : sent.error || 'SMS test dispatch failed.';
+          checks.push({
+            key: 'live_test_sms',
+            label: 'Guarded Test SMS Dispatch',
+            status: sent.ok ? 'pass' : sent.notConfigured ? 'warn' : 'fail',
+            message: testMessage,
+          });
         }
       }
     }
   } catch (err) {
     testStatus = 'failed';
     testMessage = err instanceof Error ? err.message : 'Notification provider test failed.';
+    checks.push({
+      key: 'live_api_auth',
+      label: 'Provider Connectivity Check',
+      status: 'fail',
+      message: testMessage,
+    });
   }
 
+  const latencyMs = Date.now() - startedMs;
   const nowIso = new Date().toISOString();
+  const scoredChecks = checks.filter((c) => c.status !== 'info');
+  const passCount = scoredChecks.filter((c) => c.status === 'pass').length;
+  const score =
+    scoredChecks.length > 0 ? Math.round((passCount / scoredChecks.length) * 100) : 100;
+  const hasFail = checks.some((c) => c.status === 'fail');
+
+  const report: ProviderDiagnosticReport = {
+    provider_group: 'notification',
+    provider_key: provider.provider_key,
+    ready: !hasFail && testStatus === 'passed',
+    score,
+    checked_at: nowIso,
+    checks,
+  };
+
   await supabase
     .from('notification_providers')
     .update({
@@ -2526,27 +2849,37 @@ async function handleTestProvider(
     .eq('id', provider.id);
 
   await logAuditEvent({
+    req,
     actorId: auth.user.id,
     actorEmail: auth.user.email,
     action: 'notification_provider.test',
     entityType: 'notification_providers',
     entityId: provider.id,
-    summary: `Tested ${provider.display_name}: ${testStatus}`,
+    category: provider.channel === 'sms' ? 'sms' : 'email',
+    severity: testStatus === 'failed' ? 'warning' : 'info',
+    summary: `Tested ${provider.display_name}: ${testStatus} (${score}/100, ${latencyMs}ms)`,
     metadata: {
       provider_key: provider.provider_key,
       channel: provider.channel,
       test_status: testStatus,
-      test_message: testMessage,
+      score,
+      latency_ms: latencyMs,
+      balance: balanceSummary,
+      ...(smsBlockedCode ? { blocked_code: smsBlockedCode } : {}),
     },
   });
 
-  sendJson(res, 200, {
-    ok: testStatus === 'passed',
+  sendJson(res, smsBlockedCode ? 403 : 200, {
+    ok: testStatus === 'passed' && !hasFail,
     provider_key: provider.provider_key,
     channel: provider.channel,
     status: testStatus,
     message: testMessage,
     tested_at: nowIso,
+    latency_ms: latencyMs,
+    balance: balanceSummary,
+    ...(smsBlockedCode ? { blocked: true, code: smsBlockedCode } : {}),
+    report,
   });
 }
 
@@ -2839,9 +3172,14 @@ export async function executeMarketingCampaignBatch(
               : `${baseSms} ${smsOptOutNote}`;
 
             const outcome: DispatchOutcome = smsProvider
-              ? await dispatchSms(smsProvider, {
+              ? await dispatchGuardedSms(smsProvider, {
                   to: contact.phone!,
                   message: renderedText,
+                  context: `marketing_campaign:${campaign.id}`,
+                  isAdminAction: true,
+                  isVerifiedPaidTransaction: false,
+                  actorId: options.actorId ?? null,
+                  actorEmail: options.actorEmail ?? null,
                 })
               : {
                   ok: false,
@@ -3071,14 +3409,33 @@ async function handleSaveProviderConfig(
     ...(payload.public_config ?? {}),
   };
 
-  const mergedSecret: Record<string, string> = {
-    ...asStringRecord(existing.secret_config),
-  };
-  if (payload.secret_config) {
-    for (const [k, v] of Object.entries(payload.secret_config)) {
-      if (v.trim() !== '') {
-        mergedSecret[k] = v.trim();
-      }
+  // Encrypt all newly provided non-empty credentials with AES-256-GCM
+  const mergedSecretEncrypted = encryptSecretConfigMap(
+    existing.secret_config,
+    payload.secret_config ?? {}
+  );
+  const mergedSecretPlain = decryptSecretConfigMap(mergedSecretEncrypted);
+
+  if (existing.channel === 'sms') {
+    const targetSenderId =
+      payload.sender_address_or_id !== undefined
+        ? payload.sender_address_or_id
+        : existing.sender_address_or_id;
+    const smsVal = validateSmsProviderConfig(
+      payload.provider_key,
+      targetSenderId,
+      mergedPublic as Record<string, unknown>,
+      mergedSecretPlain
+    );
+    if (!smsVal.valid) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'sms_config_invalid',
+        error: smsVal.errors[0] || 'Invalid SMS provider configuration.',
+        errors: smsVal.errors,
+        warnings: smsVal.warnings,
+      });
+      return;
     }
   }
 
@@ -3092,7 +3449,7 @@ async function handleSaveProviderConfig(
         ? { sender_address_or_id: payload.sender_address_or_id }
         : {}),
       public_config: mergedPublic as Json,
-      secret_config: mergedSecret as Json,
+      secret_config: mergedSecretEncrypted as Json,
     })
     .eq('id', existing.id)
     .select(
@@ -3106,12 +3463,27 @@ async function handleSaveProviderConfig(
   }
 
   await logAuditEvent({
+    req,
     actorId: auth.user.id,
     actorEmail: auth.user.email,
     action: 'notification_provider.update',
     entityType: 'notification_providers',
     entityId: existing.id,
+    category: 'config',
+    severity: 'info',
     summary: `Updated configuration for ${existing.display_name}`,
+    beforeState: {
+      is_active: existing.is_active,
+      is_default: existing.is_default,
+      sender_address_or_id: existing.sender_address_or_id,
+      configured_secret_keys: Object.keys(asStringRecord(existing.secret_config)).sort(),
+    },
+    afterState: {
+      is_active: updated.is_active,
+      is_default: updated.is_default,
+      sender_address_or_id: updated.sender_address_or_id,
+      configured_secret_keys: Object.keys(mergedSecretEncrypted).sort(),
+    },
     metadata: {
       provider_key: payload.provider_key,
       channel: existing.channel,
@@ -3121,7 +3493,11 @@ async function handleSaveProviderConfig(
     },
   });
 
-  sendJson(res, 200, { ok: true, provider: updated });
+  sendJson(res, 200, {
+    ok: true,
+    provider: updated,
+    masked_secrets: getMaskedSecretPreviews(mergedSecretEncrypted),
+  });
 }
 
 async function handleGetAntiAbuseStatus(
@@ -3138,7 +3514,7 @@ async function handleGetAntiAbuseStatus(
     loadAntiAbuseSettings(),
     getTodayOutboundEmailCount(),
   ]);
-  const runtime = resolveCaptchaRuntime(settings);
+  const runtime = await resolveCaptchaRuntimeAsync(settings);
 
   sendJson(res, 200, {
     ok: true,
@@ -3149,6 +3525,11 @@ async function handleGetAntiAbuseStatus(
     captcha_mode: runtime.mode,
     today_outbound_email_count: todayCount,
     daily_outbound_email_cap: settings.daily_outbound_email_cap,
+    turnstile_enforcement_mode: runtime.turnstileEnforcementMode,
+    turnstile_secret_source: runtime.turnstileSecretSource,
+    turnstile_secret_masked: runtime.turnstileSecretMasked,
+    turnstile_site_key_valid: runtime.turnstileSiteKeyValid,
+    turnstile_ready_after_transfer: runtime.turnstileReadyAfterTransfer,
   });
 }
 
@@ -3164,6 +3545,40 @@ async function handleSaveAntiAbuseSettings(
   }
 
   const supabase = getAdminSupabase();
+
+  // Optional encrypted Turnstile secret staging in Admin Vault
+  if (payload.turnstile_secret_key !== undefined) {
+    if (payload.turnstile_secret_key === null || payload.turnstile_secret_key.trim() === '') {
+      await writeVaultSecrets('turnstile_security', { secret_key: null }, supabase);
+    } else {
+      const cleanSecret = payload.turnstile_secret_key.trim();
+      if (!isValidTurnstileSecretKey(cleanSecret)) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'invalid_turnstile_secret_key',
+          error:
+            'Cloudflare Turnstile secret key format is invalid (expected prefix 0x4... or Cloudflare test key).',
+        });
+        return;
+      }
+      await writeVaultSecrets('turnstile_security', { secret_key: cleanSecret }, supabase);
+    }
+  }
+
+  // Optional enforcement mode update (`deferred_svg_only` vs `auto_when_configured`)
+  if (payload.turnstile_enforcement_mode !== undefined) {
+    const { error: modeErr } = await supabase
+      .from('payment_sms_security_settings')
+      .upsert(
+        { id: 1, turnstile_enforcement_mode: payload.turnstile_enforcement_mode },
+        { onConflict: 'id' }
+      );
+    if (modeErr) {
+      sendJson(res, 500, { ok: false, error: modeErr.message });
+      return;
+    }
+  }
+
   const patch: Database['public']['Tables']['email_anti_abuse_settings']['Update'] = {};
   if (payload.outbound_email_enabled !== undefined) {
     patch.outbound_email_enabled = payload.outbound_email_enabled;
@@ -3193,43 +3608,62 @@ async function handleSaveAntiAbuseSettings(
     patch.internal_alert_recipients = payload.internal_alert_recipients;
   }
 
-  const { data: updated, error } = await supabase
-    .from('email_anti_abuse_settings')
-    .update(patch)
-    .eq('id', 1)
-    .select('*')
-    .single();
-
-  if (error || !updated) {
-    sendJson(res, 500, { ok: false, error: error?.message || 'Unable to update anti-abuse settings.' });
-    return;
+  let updated: Database['public']['Tables']['email_anti_abuse_settings']['Row'] | null = null;
+  if (Object.keys(patch).length > 0) {
+    const { data, error } = await supabase
+      .from('email_anti_abuse_settings')
+      .update(patch)
+      .eq('id', 1)
+      .select('*')
+      .single();
+    if (error || !data) {
+      sendJson(res, 500, { ok: false, error: error?.message || 'Unable to update anti-abuse settings.' });
+      return;
+    }
+    updated = data;
+  } else {
+    const loaded = await loadAntiAbuseSettings();
+    updated = loaded.settings;
   }
 
-  const runtime = resolveCaptchaRuntime(updated);
-  const { count: todayCount } = await getTodayOutboundEmailCount();
+  const [runtime, { count: todayCount }] = await Promise.all([
+    resolveCaptchaRuntimeAsync(updated),
+    getTodayOutboundEmailCount(),
+  ]);
+
+  const changedFields = [
+    ...Object.keys(patch),
+    ...(payload.turnstile_enforcement_mode !== undefined ? ['turnstile_enforcement_mode'] : []),
+    ...(payload.turnstile_secret_key !== undefined ? ['turnstile_secret_key'] : []),
+  ];
 
   await Promise.all([
     logAntiAbuseEvent({
       eventType: 'settings_updated',
       details: {
         actor_email: auth.user.email,
-        changed_fields: Object.keys(patch),
+        changed_fields: changedFields,
         outbound_email_enabled: updated.outbound_email_enabled,
         disable_unverified_external_replies: updated.disable_unverified_external_replies,
         require_captcha_public_forms: updated.require_captcha_public_forms,
+        turnstile_enforcement_mode: runtime.turnstileEnforcementMode,
       },
     }),
     logAuditEvent({
+      req,
       actorId: auth.user.id,
       actorEmail: auth.user.email,
       action: 'email_anti_abuse_settings.update',
       entityType: 'email_anti_abuse_settings',
       entityId: '1',
-      summary: `Updated email security & anti-abuse settings (outbound_email_enabled=${updated.outbound_email_enabled}, captcha=${runtime.mode})`,
+      category: 'security',
+      severity: 'high',
+      summary: `Updated email security & Turnstile settings (outbound_email_enabled=${updated.outbound_email_enabled}, captcha=${runtime.mode}, mode=${runtime.turnstileEnforcementMode})`,
       metadata: {
-        changed_fields: Object.keys(patch),
+        changed_fields: changedFields,
         outbound_email_enabled: updated.outbound_email_enabled,
         disable_unverified_external_replies: updated.disable_unverified_external_replies,
+        turnstile_enforcement_mode: runtime.turnstileEnforcementMode,
       },
     }),
   ]);
@@ -3243,6 +3677,154 @@ async function handleSaveAntiAbuseSettings(
     captcha_mode: runtime.mode,
     today_outbound_email_count: todayCount,
     daily_outbound_email_cap: updated.daily_outbound_email_cap,
+    turnstile_enforcement_mode: runtime.turnstileEnforcementMode,
+    turnstile_secret_source: runtime.turnstileSecretSource,
+    turnstile_secret_masked: runtime.turnstileSecretMasked,
+    turnstile_site_key_valid: runtime.turnstileSiteKeyValid,
+    turnstile_ready_after_transfer: runtime.turnstileReadyAfterTransfer,
+  });
+}
+
+async function handleTestTurnstileReadiness(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, ['settings.manage', 'settings.view']);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const { settings } = await loadAntiAbuseSettings();
+  const runtime = await resolveCaptchaRuntimeAsync(settings);
+  const checks: ProviderDiagnosticCheck[] = [];
+
+  // 1. Site Key Format
+  if (!runtime.turnstileSiteKey) {
+    checks.push({
+      key: 'site_key_format',
+      label: 'Turnstile Site Key',
+      status: 'warn',
+      message: 'Turnstile Site Key is not staged yet.',
+      recommendation:
+        'After domain transfer, create a Turnstile widget for tslsustainability.com and paste the 0x4... Site Key.',
+    });
+  } else if (!runtime.turnstileSiteKeyValid) {
+    checks.push({
+      key: 'site_key_format',
+      label: 'Turnstile Site Key',
+      status: 'fail',
+      message: 'Configured Turnstile Site Key does not match Cloudflare format (expected 0x4...).',
+    });
+  } else {
+    checks.push({
+      key: 'site_key_format',
+      label: 'Turnstile Site Key',
+      status: 'pass',
+      message: 'Turnstile Site Key format is valid.',
+    });
+  }
+
+  // 2. Secret Key Storage
+  if (!runtime.turnstileSecretConfigured) {
+    checks.push({
+      key: 'secret_key_storage',
+      label: 'Turnstile Secret Key',
+      status: 'warn',
+      message: 'Turnstile Secret Key is not configured in env or encrypted Admin Vault.',
+      recommendation:
+        'Save the Turnstile Secret Key in the encrypted Admin Vault or set TURNSTILE_SECRET_KEY in Vercel/Netlify.',
+    });
+  } else if (!runtime.turnstileSecretKeyValid) {
+    checks.push({
+      key: 'secret_key_storage',
+      label: 'Turnstile Secret Key',
+      status: 'fail',
+      message: `Turnstile Secret Key (${runtime.turnstileSecretSource}) does not match expected Cloudflare prefix.`,
+    });
+  } else {
+    checks.push({
+      key: 'secret_key_storage',
+      label: 'Turnstile Secret Key',
+      status: 'pass',
+      message: `Turnstile Secret Key stored securely via ${runtime.turnstileSecretSource === 'env' ? 'server environment variable' : 'AES-256-GCM Admin Vault'} (${runtime.turnstileSecretMasked ?? 'configured'}).`,
+    });
+  }
+
+  // 3. Enforcement Mode
+  checks.push({
+    key: 'enforcement_mode',
+    label: 'Activation Enforcement Mode',
+    status: 'info',
+    message:
+      runtime.turnstileEnforcementMode === 'deferred_svg_only'
+        ? 'Holding on Server SVG Arithmetic Challenge until domain transfer completes (deferred_svg_only).'
+        : 'Automatic Turnstile activation enabled once both keys are saved (auto_when_configured).',
+  });
+
+  // 4. Live Cloudflare Siteverify Endpoint Reachability
+  try {
+    const probeForm = new URLSearchParams();
+    probeForm.set('secret', '1x0000000000000000000000000000000AA');
+    probeForm.set('response', 'XXXX.DUMMY.TOKEN.XXXX');
+    const probeResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: probeForm.toString(),
+      signal: AbortSignal.timeout(5000),
+    });
+    const probeJson = (await probeResp.json().catch(() => ({}))) as { success?: boolean };
+    if (probeResp.ok || (probeResp.status === 400 && typeof probeJson.success === 'boolean')) {
+      checks.push({
+        key: 'cloudflare_endpoint',
+        label: 'Cloudflare Siteverify Endpoint Reachability',
+        status: 'pass',
+        message: `https://challenges.cloudflare.com/turnstile/v0/siteverify responded cleanly over TLS (HTTP ${probeResp.status}).`,
+      });
+    } else {
+      checks.push({
+        key: 'cloudflare_endpoint',
+        label: 'Cloudflare Siteverify Endpoint Reachability',
+        status: 'warn',
+        message: `Cloudflare endpoint responded with HTTP ${probeResp.status}.`,
+      });
+    }
+  } catch (err) {
+    checks.push({
+      key: 'cloudflare_endpoint',
+      label: 'Cloudflare Siteverify Endpoint Reachability',
+      status: 'fail',
+      message: err instanceof Error ? err.message : 'Unable to reach Cloudflare siteverify endpoint.',
+    });
+  }
+
+  // 5. Server SVG Arithmetic Fallback
+  checks.push({
+    key: 'svg_fallback',
+    label: 'Built-In Server SVG Arithmetic Fallback',
+    status: 'pass',
+    message:
+      runtime.mode === 'svg_math'
+        ? 'Active now — protecting all public forms with zero third-party DNS dependencies.'
+        : 'Standing by as automatic fallback if Turnstile is later disabled.',
+  });
+
+  const hasFail = checks.some((c) => c.status === 'fail');
+  const testedAt = new Date().toISOString();
+  const message =
+    runtime.mode === 'turnstile'
+      ? 'Cloudflare Turnstile is active and ready.'
+      : runtime.turnstileReadyAfterTransfer
+        ? 'Turnstile keys are staged and valid. Switch enforcement mode to auto_when_configured after DNS transfer completes.'
+        : 'Public forms are actively protected by Server SVG Arithmetic Challenge; stage Cloudflare Turnstile keys whenever ready.';
+
+  sendJson(res, 200, {
+    ok: !hasFail,
+    tested_at: testedAt,
+    captcha_mode_active: runtime.mode,
+    turnstile_enforcement_mode: runtime.turnstileEnforcementMode,
+    checks,
+    message,
   });
 }
 
@@ -3322,6 +3904,7 @@ async function handleSendFeaturePhonePassSms(
           : rendered;
     }
   }
+  passText = sanitizeSmsForGsm7(passText);
 
   const smsProvider = await getDefaultProvider('sms');
   if (!smsProvider) {
@@ -3337,24 +3920,48 @@ async function handleSendFeaturePhonePassSms(
     return;
   }
 
-  const outcome = await dispatchSms(smsProvider, {
+  const outcome = await dispatchGuardedSms(smsProvider, {
     to: recipientPhone,
     message: passText,
+    context: `feature_phone_pass:${attendee.id}`,
+    isAdminAction: true,
+    isVerifiedPaidTransaction: true,
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
   });
 
   await logAuditEvent({
+    req,
     actorId: auth.user.id,
     actorEmail: auth.user.email,
     action: 'attendee.send_feature_phone_pass_sms',
     entityType: 'registration_attendees',
     entityId: attendee.id,
-    summary: `Feature-phone SMS pass for ${attendee.full_name} (PIN ${attendee.checkin_pin}): ${outcome.status}`,
+    category: 'sms',
+    severity: outcome.blocked ? 'warning' : 'info',
+    summary: `Feature-phone SMS pass for ${attendee.full_name} (PIN ${attendee.checkin_pin}): ${outcome.blocked ? `blocked (${outcome.code})` : outcome.status}`,
     metadata: {
       provider_key: outcome.providerKey,
       status: outcome.status,
+      blocked: Boolean(outcome.blocked),
+      blocked_code: outcome.code ?? null,
       not_configured: Boolean(outcome.notConfigured),
     },
   });
+
+  if (outcome.blocked) {
+    sendJson(res, 403, {
+      ok: false,
+      blocked: true,
+      code: outcome.code,
+      attendee_id: attendee.id,
+      checkin_pin: attendee.checkin_pin,
+      phone: recipientPhone,
+      pass_text: passText,
+      error: outcome.error,
+    });
+    return;
+  }
 
   sendJson(res, outcome.ok || outcome.notConfigured ? 200 : 502, {
     ok: outcome.ok,
@@ -3565,20 +4172,49 @@ async function handleTestTemplate(
     return;
   }
 
-  const delivery = await dispatchSms(smsProvider, {
+  const delivery = await dispatchGuardedSms(smsProvider, {
     to: payload.recipient,
     message: rendered.body_text,
+    context: `test_template:${payload.template_id || 'inline'}`,
+    isAdminAction: true,
+    isVerifiedPaidTransaction: false,
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    skipOptOutCheck: true,
+    logStatusOnSuccess: 'test',
   });
 
   await logAuditEvent({
+    req,
     actorId: auth.user.id,
     actorEmail: auth.user.email,
     action: 'notification_template.test_send',
     entityType: 'notification_templates',
     entityId: payload.template_id ?? null,
-    summary: `Sent test SMS template to ${payload.recipient} (${delivery.status})`,
-    metadata: { channel: 'sms', recipient: payload.recipient, provider_key: delivery.providerKey },
+    category: 'sms',
+    severity: delivery.blocked ? 'warning' : 'info',
+    summary: `Sent test SMS template to ${payload.recipient} (${delivery.blocked ? `blocked:${delivery.code}` : delivery.status})`,
+    metadata: {
+      channel: 'sms',
+      recipient: payload.recipient,
+      provider_key: delivery.providerKey,
+      ...(delivery.blocked ? { blocked_code: delivery.code } : {}),
+    },
   });
+
+  if (delivery.blocked) {
+    sendJson(res, 403, {
+      ok: false,
+      blocked: true,
+      code: delivery.code,
+      channel: 'sms',
+      recipient: payload.recipient,
+      body_text: rendered.body_text,
+      sms_metrics: smsMetrics,
+      error: delivery.error,
+    });
+    return;
+  }
 
   sendJson(res, delivery.ok || delivery.notConfigured ? 200 : 502, {
     ok: delivery.ok,
@@ -4010,6 +4646,9 @@ export default async function handler(
         return;
       case 'save_anti_abuse_settings':
         await handleSaveAntiAbuseSettings(req, parsed.data, res);
+        return;
+      case 'test_turnstile_readiness':
+        await handleTestTurnstileReadiness(req, res);
         return;
       case 'send_feature_phone_pass_sms':
         await handleSendFeaturePhonePassSms(req, parsed.data, res);

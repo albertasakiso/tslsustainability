@@ -95,6 +95,9 @@ const EXPECTED_TABLES = [
   'newsletter_issues',
   'alumni_otp_sessions',
   'course_materials',
+  'payment_sms_security_settings',
+  'sms_dispatch_logs',
+  'payment_fraud_events',
 ];
 
 const SERVER_ONLY_TABLES = new Set([
@@ -326,9 +329,12 @@ async function run() {
     const payRes = await client.query(
       'SELECT provider_key, is_active, is_default FROM public.payment_providers ORDER BY provider_key'
     );
-    const notifRes = await client.query(
-      'SELECT channel, provider_key, is_active, is_default FROM public.notification_providers ORDER BY channel, provider_key'
-    );
+    const notifRes = await client.query(`
+      SELECT channel, provider_key, is_active, is_default
+      FROM public.notification_providers
+      WHERE provider_key NOT IN ('backup_s3', 'ops_alerts', 'turnstile_security')
+      ORDER BY channel, provider_key
+    `);
     const badgeRes = await client.query(
       'SELECT name, is_default FROM public.badge_templates WHERE is_default = true'
     );
@@ -2417,6 +2423,223 @@ async function run() {
       m20ChecksOk && m20SnapshotProtected && m20VerifySnapshotOk,
       `checks=${m20ChecksOk}, snapshot_protected=${m20SnapshotProtected}, verify_snapshot=${m20VerifySnapshotOk}`
     );
+
+    // 23. Verify Migration 021: Payment Security, SMS Anti-Pumping Guard, Turnstile Staging & Cryptographic Tamper-Evident Audit Chain
+    const m21SchemaRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'audit_logs'
+           AND column_name IN ('seq_id','category','severity','ip_hash','user_agent','request_id','prev_hash','entry_hash')) AS audit_cols,
+        (SELECT count(*)::int FROM public.audit_logs
+         WHERE seq_id IS NULL OR prev_hash IS NULL OR entry_hash IS NULL) AS audit_unhashed,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'payment_transactions'
+           AND column_name IN ('idempotency_key','gateway_transaction_id','gateway_mode','client_ip_hash','risk_score','risk_flags','fraud_status','reconciled_by','expires_at')) AS pay_tx_cols,
+        (SELECT count(*)::int FROM public.payment_sms_security_settings WHERE id = 1) AS sec_singleton,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'payment_transactions'
+           AND indexname IN (
+             'idx_payment_transactions_provider_gateway_tx',
+             'idx_payment_transactions_idempotency_key',
+             'idx_payment_transactions_ip_created',
+             'idx_payment_transactions_reg_provider_status',
+             'idx_payment_transactions_fraud_status'
+           )) AS pay_tx_indexes,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'audit_logs'
+           AND indexname IN (
+             'idx_audit_logs_seq_id',
+             'idx_audit_logs_category_created',
+             'idx_audit_logs_severity_created',
+             'idx_audit_logs_ip_hash'
+           )) AS audit_indexes
+    `);
+    const m21s = m21SchemaRes.rows[0];
+    const m21ChainRes = await client.query('SELECT public.verify_audit_log_chain(5000) AS res');
+    const chain = m21ChainRes.rows[0]?.res || {};
+    check(
+      'Migration 021 (23a): audit_logs hash-chain cols/backfill/indexes, payment_transactions fraud/idempotency cols/indexes, singleton security settings & verify_audit_log_chain() intact',
+      m21s.audit_cols === 8 &&
+        m21s.audit_unhashed === 0 &&
+        m21s.pay_tx_cols === 9 &&
+        m21s.sec_singleton === 1 &&
+        m21s.pay_tx_indexes === 5 &&
+        m21s.audit_indexes === 4 &&
+        chain.intact === true &&
+        Number(chain.total_checked) >= 1,
+      `unhashed=${m21s.audit_unhashed}, chain_intact=${chain.intact}, checked=${chain.total_checked}, seq=${chain.first_seq}..${chain.last_seq}`
+    );
+
+    // 23b. Immutability triggers (audit_logs, sms_dispatch_logs, payment_fraud_events, payment_webhook_events),
+    //      unique (provider_key, gateway_transaction_id), and anon/unprivileged access blocks (rolled back cleanly)
+    let m21AuditImmutOk = false;
+    let m21SmsImmutOk = false;
+    let m21FraudImmutOk = false;
+    let m21WebhookNoDelOk = false;
+    let m21UniqueGatewayTxOk = false;
+    let m21AnonBlockedAll = false;
+    await client.query('BEGIN');
+    try {
+      const seqAuditBefore = await client.query('SELECT last_value, is_called FROM public.audit_logs_seq_id_seq');
+
+      const insAudit = await client.query(`
+        INSERT INTO public.audit_logs (action, entity_type, summary, category, severity)
+        VALUES ('qa_chain_verify_021', 'security', 'Migration 021 hash-chain smoke check', 'security', 'info')
+        RETURNING id, seq_id, prev_hash, entry_hash
+      `);
+      const insAuditRow = insAudit.rows[0];
+      const chainAfterIns = await client.query('SELECT public.verify_audit_log_chain(5000) AS res');
+      const blkAuditUpd = await expectError(
+        client,
+        "UPDATE public.audit_logs SET summary = 'TAMPERED' WHERE id = $1",
+        [insAuditRow.id],
+        'sp_m21_audit_upd'
+      );
+      const blkAuditDel = await expectError(
+        client,
+        'DELETE FROM public.audit_logs WHERE id = $1',
+        [insAuditRow.id],
+        'sp_m21_audit_del'
+      );
+      m21AuditImmutOk =
+        Boolean(insAuditRow.entry_hash && insAuditRow.entry_hash.length === 64) &&
+        chainAfterIns.rows[0]?.res?.intact === true &&
+        blkAuditUpd.blocked &&
+        blkAuditDel.blocked;
+
+      // Restore audit_logs_seq_id_seq so rolled-back QA row leaves zero sequence gap
+      await client.query('SELECT setval($1, $2, $3)', [
+        'public.audit_logs_seq_id_seq',
+        Number(seqAuditBefore.rows[0].last_value),
+        Boolean(seqAuditBefore.rows[0].is_called),
+      ]);
+
+      const insSms = await client.query(`
+        INSERT INTO public.sms_dispatch_logs (provider_key, recipient_phone_masked, recipient_phone_hash, country_prefix, status)
+        VALUES ('arkesel', '+233••••447', 'qa-hash-021', '233', 'test')
+        RETURNING id
+      `);
+      const blkSmsUpd = await expectError(
+        client,
+        "UPDATE public.sms_dispatch_logs SET status = 'sent' WHERE id = $1",
+        [insSms.rows[0].id],
+        'sp_m21_sms_upd'
+      );
+      const blkSmsDel = await expectError(
+        client,
+        'DELETE FROM public.sms_dispatch_logs WHERE id = $1',
+        [insSms.rows[0].id],
+        'sp_m21_sms_del'
+      );
+      m21SmsImmutOk = blkSmsUpd.blocked && blkSmsDel.blocked;
+
+      const insFraud = await client.query(`
+        INSERT INTO public.payment_fraud_events (event_type, severity, provider_key, risk_score)
+        VALUES ('qa_velocity_test_021', 'high', 'paystack', 85)
+        RETURNING id
+      `);
+      const blkFraudUpd = await expectError(
+        client,
+        'UPDATE public.payment_fraud_events SET risk_score = 0 WHERE id = $1',
+        [insFraud.rows[0].id],
+        'sp_m21_fraud_upd'
+      );
+      const blkFraudDel = await expectError(
+        client,
+        'DELETE FROM public.payment_fraud_events WHERE id = $1',
+        [insFraud.rows[0].id],
+        'sp_m21_fraud_del'
+      );
+      m21FraudImmutOk = blkFraudUpd.blocked && blkFraudDel.blocked;
+
+      const insWh = await client.query(`
+        INSERT INTO public.payment_webhook_events (provider, external_event_id, event_type, status)
+        VALUES ('paystack', 'qa-wh-021-immut', 'charge.success', 'received')
+        RETURNING id
+      `);
+      // UPDATE status must still work; DELETE must be blocked!
+      await client.query(
+        "UPDATE public.payment_webhook_events SET status = 'processed' WHERE id = $1",
+        [insWh.rows[0].id]
+      );
+      const blkWhDel = await expectError(
+        client,
+        'DELETE FROM public.payment_webhook_events WHERE id = $1',
+        [insWh.rows[0].id],
+        'sp_m21_wh_del'
+      );
+      m21WebhookNoDelOk = blkWhDel.blocked;
+
+      // Unique (provider_key, gateway_transaction_id) blocks duplicate gateway replay
+      await client.query(`
+        INSERT INTO public.payment_transactions (provider_key, amount, currency, gateway_transaction_id, idempotency_key)
+        VALUES ('paystack', 500, 'GHS', 'QA-GW-TX-021', 'qa-idem-021-a')
+      `);
+      const blkDupGwTx = await expectError(
+        client,
+        `INSERT INTO public.payment_transactions (provider_key, amount, currency, gateway_transaction_id, idempotency_key)
+         VALUES ('paystack', 500, 'GHS', 'QA-GW-TX-021', 'qa-idem-021-b')`,
+        [],
+        'sp_m21_dup_gw_tx'
+      );
+      const blkDupIdem = await expectError(
+        client,
+        `INSERT INTO public.payment_transactions (provider_key, amount, currency, gateway_transaction_id, idempotency_key)
+         VALUES ('paystack', 500, 'GHS', 'QA-GW-TX-021-OTHER', 'qa-idem-021-a')`,
+        [],
+        'sp_m21_dup_idem'
+      );
+      m21UniqueGatewayTxOk = blkDupGwTx.blocked && blkDupIdem.blocked;
+
+      await client.query('SET LOCAL ROLE anon');
+      const anonChecks = [
+        ['SELECT * FROM public.payment_sms_security_settings', 'sp_m21_anon_sec'],
+        ['SELECT * FROM public.sms_dispatch_logs', 'sp_m21_anon_sms'],
+        ['SELECT * FROM public.payment_fraud_events', 'sp_m21_anon_fraud'],
+        ['SELECT public.verify_audit_log_chain(100)', 'sp_m21_anon_chain'],
+      ];
+      const anonRes = [];
+      for (const [sql, sp] of anonChecks) {
+        anonRes.push(await expectError(client, sql, [], sp));
+      }
+      m21AnonBlockedAll = anonRes.every((r) => r.blocked);
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 021 (23b): append-only immutability (audit/sms/fraud/webhooks), unique (provider_key, gateway_transaction_id) & idempotency_key, and anon fully blocked',
+      m21AuditImmutOk &&
+        m21SmsImmutOk &&
+        m21FraudImmutOk &&
+        m21WebhookNoDelOk &&
+        m21UniqueGatewayTxOk &&
+        m21AnonBlockedAll,
+      `audit=${m21AuditImmutOk}, sms=${m21SmsImmutOk}, fraud=${m21FraudImmutOk}, webhook_nodel=${m21WebhookNoDelOk}, uniq_tx=${m21UniqueGatewayTxOk}, anon_blocked=${m21AnonBlockedAll}`
+    );
+
+    if (supabaseUrl && publishableKey) {
+      const m21Headers = {
+        apikey: publishableKey,
+        Authorization: `Bearer ${publishableKey}`,
+        'Content-Type': 'application/json',
+      };
+      const [secResp, smsResp, fraudResp, chainRpcResp] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/payment_sms_security_settings?select=*`, { headers: m21Headers }),
+        fetch(`${supabaseUrl}/rest/v1/sms_dispatch_logs?select=*`, { headers: m21Headers }),
+        fetch(`${supabaseUrl}/rest/v1/payment_fraud_events?select=*`, { headers: m21Headers }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/verify_audit_log_chain`, {
+          method: 'POST',
+          headers: m21Headers,
+          body: JSON.stringify({ p_limit: 50 }),
+        }),
+      ]);
+      check(
+        'Migration 021 (23c) PostgREST: anon strictly BLOCKED from payment_sms_security_settings, sms_dispatch_logs, payment_fraud_events & verify_audit_log_chain()',
+        !secResp.ok && !smsResp.ok && !fraudResp.ok && !chainRpcResp.ok,
+        `statuses=${secResp.status}/${smsResp.status}/${fraudResp.status}/${chainRpcResp.status}`
+      );
+    }
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
     if (failed > 0) {

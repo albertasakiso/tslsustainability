@@ -24,7 +24,7 @@ import {
  * - user_profiles, roles, role_permissions (prevents admin lockout / privilege escalation)
  * - payment_providers, notification_providers (contains encrypted/API secret_config & internal vaults)
  * - captcha_challenges, form_rate_limits, alumni_otp_sessions (ephemeral anti-abuse & OTP state)
- * - audit_logs, system_backups (immutable compliance & backup ledgers)
+ * - audit_logs, system_backups, sms_dispatch_logs, payment_fraud_events (immutable compliance & backup ledgers)
  */
 export const BACKUP_TABLE_ALLOWLIST = [
   'site_settings',
@@ -70,7 +70,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
 const ALLOWLIST_SET = new Set<string>(BACKUP_TABLE_ALLOWLIST);
 const GENERATED_COLUMNS_TO_STRIP = new Set<string>(['search_vector']);
 const MAX_SNAPSHOT_BYTES = 15 * 1024 * 1024; // 15 MB snapshot ceiling
-export const SCHEMA_VERSION = '020';
+export const SCHEMA_VERSION = '021';
 const PBKDF2_ITERATIONS = 210_000;
 const ENCRYPTED_FORMAT = 'tsl-encrypted-backup-v1';
 

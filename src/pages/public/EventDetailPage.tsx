@@ -89,6 +89,8 @@ export function EventDetailPage() {
   const [callbackStatus, setCallbackStatus] = useState<{
     checked: boolean;
     ok?: boolean;
+    code?: string;
+    registrationCode?: string | null;
     message?: string;
   }>({ checked: false });
 
@@ -234,7 +236,7 @@ export function EventDetailPage() {
     }
   }, [event, searchParams, setSearchParams, openEventRegistration, isRegistrationOpenNow]);
 
-  // Verify returning payment gateway callback if payment params present
+  // Confirm returning payment gateway callback if payment params present
   useEffect(() => {
     const reference =
       searchParams.get('reference') ||
@@ -244,10 +246,14 @@ export function EventDetailPage() {
     const transactionId = searchParams.get('transaction_id');
     const sessionId = searchParams.get('session_id');
     const provider = searchParams.get('provider');
+    const regParam = searchParams.get('reg');
     if (!reference && !transactionId) return;
 
+    const financeEmail = settings.primary_email || 'info@tslsustainability.com';
+    const financePhone = settings.support_phone || '+233 244 641 447';
+
     let cancelled = false;
-    async function verifyPayment() {
+    async function confirmPaymentCallback() {
       try {
         const res = await fetch('/api/payments', {
           method: 'POST',
@@ -262,31 +268,82 @@ export function EventDetailPage() {
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           verified?: boolean;
+          code?: string;
+          retry_after_seconds?: number;
           status?: string;
           payment_status?: string;
           message?: string;
           error?: string;
         };
-        const isVerified = Boolean(res.ok && data.ok && data.verified === true);
+        const isConfirmed = Boolean(res.ok && data.ok && data.verified === true);
         const displayRef = reference || transactionId || '';
-        const statusLabel = data.status ?? data.payment_status ?? (isVerified ? 'paid' : 'unverified');
+        const statusLabel =
+          data.status ?? data.payment_status ?? (isConfirmed ? 'paid' : 'pending confirmation');
+        const rawCode = (data.code || '').trim().toLowerCase();
+        const errCode =
+          rawCode === 'online_payments_paused' || res.status === 503
+            ? 'online_payments_paused'
+            : rawCode === 'payment_rate_limited' || rawCode === 'rate_limited' || res.status === 429
+              ? 'payment_rate_limited'
+              : rawCode === 'fraud_blocked' || res.status === 403
+                ? 'fraud_blocked'
+                : undefined;
+
+        const retryHeader = Number(res.headers.get('Retry-After'));
+        const retrySec =
+          typeof data.retry_after_seconds === 'number' && data.retry_after_seconds > 0
+            ? data.retry_after_seconds
+            : Number.isFinite(retryHeader) && retryHeader > 0
+              ? retryHeader
+              : undefined;
+        const retryWait = retrySec
+          ? retrySec < 60
+            ? `${Math.ceil(retrySec)} seconds`
+            : `${Math.ceil(retrySec / 60)} minute${Math.ceil(retrySec / 60) === 1 ? '' : 's'}`
+          : 'a few minutes';
+
         if (!cancelled) {
-          if (isVerified) {
+          if (isConfirmed) {
             trackFunnelEvent('payment_completed', {
-              ctaId: 'payment_callback_verified',
+              ctaId: 'payment_callback_confirmed',
               ctaLabel: slug || 'event_payment',
               metadata: { event_slug: slug || '', provider: provider || 'gateway' },
             });
           }
+
+          let message: string;
+          if (isConfirmed) {
+            message =
+              data.message ||
+              `Payment reference ${displayRef} confirmed (${statusLabel}). Your registration is active.`;
+          } else if (errCode === 'online_payments_paused') {
+            message =
+              data.error ||
+              data.message ||
+              'Online payment processing is temporarily paused for security maintenance. Your registration remains recorded — retrieve your proforma invoice for Bank Transfer settlement via My Pass & Receipts.';
+          } else if (errCode === 'payment_rate_limited') {
+            message =
+              data.error ||
+              data.message ||
+              `Too many payment status checks were received. Please wait ${retryWait} before refreshing again and avoid rapid retries.`;
+          } else if (errCode === 'fraud_blocked') {
+            message =
+              data.error ||
+              data.message ||
+              `Payment reference ${displayRef}${regParam ? ` (Reg: ${regParam})` : ''} requires manual confirmation by TSL Finance. Contact ${financeEmail} or ${financePhone} with your registration code for prompt assistance.`;
+          } else {
+            message =
+              data.error ||
+              data.message ||
+              `Payment reference ${displayRef} has not been confirmed yet (status: ${statusLabel}).`;
+          }
+
           setCallbackStatus({
             checked: true,
-            ok: isVerified,
-            message: isVerified
-              ? data.message ||
-                `Payment reference ${displayRef} confirmed (${statusLabel}). Your registration is active.`
-              : data.error ||
-                data.message ||
-                `Payment reference ${displayRef} has not been confirmed yet (status: ${statusLabel}).`,
+            ok: isConfirmed,
+            code: errCode,
+            registrationCode: regParam,
+            message,
           });
         }
       } catch {
@@ -294,17 +351,18 @@ export function EventDetailPage() {
           setCallbackStatus({
             checked: true,
             ok: false,
+            registrationCode: regParam,
             message:
-              'Unable to contact payment verification endpoint right now. Please check your confirmation email or contact our finance desk.',
+              'Unable to reach the payment status service right now. Please check your confirmation email or retrieve your status in My Pass & Receipts.',
           });
         }
       }
     }
-    void verifyPayment();
+    void confirmPaymentCallback();
     return () => {
       cancelled = true;
     };
-  }, [searchParams]);
+  }, [searchParams, slug, settings.primary_email, settings.support_phone]);
 
   const quoteSingle = event ? calculateEventPricing(event, 1) : null;
   const groupMinQty = event ? Math.max(3, event.group_discount_min_qty || 3) : 3;
@@ -651,15 +709,37 @@ export function EventDetailPage() {
         <Container>
           {callbackStatus.checked ? (
             <div
-              role="status"
+              role={callbackStatus.ok ? 'status' : 'alert'}
               aria-live="polite"
-              className={`mb-8 rounded-xl border p-4 text-sm font-medium ${
+              className={`mb-8 flex flex-col justify-between gap-3 rounded-xl border p-4 text-sm font-medium sm:flex-row sm:items-center ${
                 callbackStatus.ok
                   ? 'border-emerald-200 bg-emerald-50 text-[#024526]'
-                  : 'border-amber-300 bg-amber-50 text-amber-950'
+                  : callbackStatus.code === 'fraud_blocked'
+                    ? 'border-rose-200 bg-rose-50 text-rose-950'
+                    : 'border-amber-300 bg-amber-50 text-amber-950'
               }`}
             >
-              {callbackStatus.message}
+              <p className="min-w-0 flex-1">{callbackStatus.message}</p>
+              {!callbackStatus.ok ? (
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <Link
+                    to={
+                      callbackStatus.registrationCode
+                        ? `/my-pass?code=${encodeURIComponent(callbackStatus.registrationCode)}`
+                        : '/my-pass'
+                    }
+                    className="inline-flex min-h-11 items-center rounded-xl border border-current/25 bg-white px-3.5 py-2 text-xs font-semibold text-[#024526] transition-colors hover:bg-[#EFFDFC]"
+                  >
+                    Open My Pass &amp; Proforma Invoice
+                  </Link>
+                  <Link
+                    to="/my-pass?tab=dispute"
+                    className="inline-flex min-h-11 items-center rounded-xl px-3 py-2 text-xs font-semibold underline underline-offset-2"
+                  >
+                    Payment Support
+                  </Link>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
