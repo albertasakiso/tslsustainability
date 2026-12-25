@@ -1,6 +1,14 @@
 @import "./tokens.css";
 @import "tailwindcss";
 
+@layer base {
+  /* Prevent HTML <fieldset> default min-inline-size: min-content from blowing out CSS Grid/Flex columns */
+  fieldset {
+    min-width: 0;
+    min-inline-size: 0;
+  }
+}
+
 /* ==========================================================================
    Self-Hosted Latin Variable Web Fonts (/fonts/*.woff2 — Zero Third-Party RTT, 0 CLS)
    ========================================================================== */

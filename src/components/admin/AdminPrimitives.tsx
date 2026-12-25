@@ -232,9 +232,9 @@ export function AdminSectionCard({
   const padCls = padding === 'none' ? '' : padding === 'sm' ? 'p-4' : 'p-5 sm:p-6';
 
   return (
-    <section className={`bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden ${className}`}>
+    <section className={`min-w-0 bg-white border border-slate-200 rounded-xl shadow-xs overflow-x-clip ${className}`}>
       {(title || actions) && (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-slate-200 bg-slate-50/60">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-slate-200 bg-slate-50/60 rounded-t-xl">
           <div className="flex items-start gap-2.5 min-w-0">
             {icon && <span className="mt-0.5 text-[#0C6460] shrink-0">{icon}</span>}
             <div className="min-w-0">
@@ -249,9 +249,9 @@ export function AdminSectionCard({
           )}
         </div>
       )}
-      <div className={padCls}>{children}</div>
+      <div className={`min-w-0 ${padCls}`}>{children}</div>
       {footer && (
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/60 rounded-b-xl flex flex-wrap items-center justify-between gap-3">
           {footer}
         </div>
       )}

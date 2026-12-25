@@ -3389,7 +3389,7 @@ export function AttendancePassManager() {
               </AdminSectionCard>
 
               <AdminSectionCard
-                className="xl:col-span-5"
+                className="xl:col-span-5 min-w-0"
                 title="Event Badge Sponsor Strip"
                 description={`Select up to ${MAX_BADGE_SPONSORS} TSL Storage-hosted partner logos printed along the badge footer.`}
                 actions={
@@ -3408,8 +3408,8 @@ export function AttendancePassManager() {
                     </p>
                   )}
 
-                  <div className="flex flex-wrap items-end gap-2">
-                    <div className="flex-1 min-w-[180px]">
+                  <div className="flex flex-col sm:flex-row sm:items-end gap-2 min-w-0 w-full">
+                    <div className="w-full sm:w-0 sm:flex-1 min-w-0">
                       <label
                         htmlFor={`${fid}-att-sponsor-add`}
                         className="block text-xs font-semibold text-slate-700 mb-1"
@@ -3424,7 +3424,7 @@ export function AttendancePassManager() {
                         }
                         value={sponsorToAddId}
                         onChange={(e) => setSponsorToAddId(e.target.value)}
-                        className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        className="w-full min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg truncate disabled:bg-slate-100 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       >
                         <option value="">
                           {selectedEventSponsorLogos.length >= MAX_BADGE_SPONSORS
@@ -3464,7 +3464,7 @@ export function AttendancePassManager() {
                         selectedEventSponsorLogos.length >= MAX_BADGE_SPONSORS
                       }
                       onClick={handleAddBadgeSponsor}
-                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                     >
                       <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                       Add
@@ -3476,13 +3476,16 @@ export function AttendancePassManager() {
                       No sponsor logos selected for this event badge strip.
                     </p>
                   ) : (
-                    <ul className="space-y-2" aria-label="Selected event badge sponsors">
+                    <ul
+                      className="space-y-2 min-w-0 w-full max-h-[260px] overflow-y-auto pr-1"
+                      aria-label="Selected event badge sponsors"
+                    >
                       {selectedEventSponsorLogos.map((sp, idx) => (
                         <li
                           key={sp.partner_id || sp.name}
-                          className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 bg-white"
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 bg-white min-w-0 w-full"
                         >
-                          <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex items-center gap-2.5 flex-1 min-w-0 overflow-hidden">
                             <img
                               src={sp.logo_url}
                               alt={sp.name}
@@ -3492,8 +3495,11 @@ export function AttendancePassManager() {
                               decoding="async"
                               className="h-6 w-14 object-contain bg-slate-50 rounded border border-slate-200 p-0.5 shrink-0"
                             />
-                            <div className="min-w-0">
-                              <p className="text-xs font-semibold text-slate-900 truncate">
+                            <div className="min-w-0 flex-1">
+                              <p
+                                title={sp.name}
+                                className="text-xs font-semibold text-slate-900 truncate"
+                              >
                                 {sp.name}
                               </p>
                               {sp.role_label && (

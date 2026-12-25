@@ -2476,11 +2476,11 @@ export function CertificatesManager() {
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
               {/* Left Pane: Designer Controls */}
               <AdminSectionCard
-                className="xl:col-span-5"
+                className="xl:col-span-6 min-w-0"
                 title={form.id ? 'Template Configuration' : 'New Certificate Template'}
                 description="All layout, color, and signature edits preview live on the adjacent A4 canvas."
               >
-                <form onSubmit={(e) => void handleSaveTemplate(e)} className="space-y-5">
+                <form onSubmit={(e) => void handleSaveTemplate(e)} className="space-y-5 min-w-0">
                   {!canManageCerts && (
                     <div
                       role="status"
@@ -2493,7 +2493,7 @@ export function CertificatesManager() {
 
                   <fieldset
                     disabled={!canManageCerts || savingTemplate}
-                    className="space-y-5 disabled:opacity-75"
+                    className="min-w-0 w-full max-w-full space-y-5 disabled:opacity-75"
                   >
                     {/* Identity & Event Type */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2562,7 +2562,7 @@ export function CertificatesManager() {
                     </div>
 
                     {/* 4 Design Preset Selector */}
-                    <fieldset className="space-y-2">
+                    <fieldset className="min-w-0 w-full max-w-full space-y-2">
                       <legend className="text-xs font-semibold text-slate-700">
                         Executive Layout Preset
                       </legend>
@@ -2760,7 +2760,7 @@ export function CertificatesManager() {
                     </div>
 
                     {/* 1–3 SIGNATORIES BUILDER + MASTER DIGITAL / WET-INK TOGGLE */}
-                    <fieldset className="p-4 rounded-xl border border-[#0C6460]/30 bg-[#EFFDFC]/40 space-y-4">
+                    <fieldset className="min-w-0 w-full max-w-full p-4 rounded-xl border border-[#0C6460]/30 bg-[#EFFDFC]/40 space-y-4">
                       <legend className="text-xs font-bold uppercase tracking-wide text-[#024526] px-1">
                         Authorized Signatories (1–3) &amp; Signing Mode
                       </legend>
@@ -2984,7 +2984,7 @@ export function CertificatesManager() {
                         INSTITUTIONAL CONTROLS: SERIAL PREFIX, ACCREDITATION, VALIDITY,
                         FONT PAIRING, CORPORATE STAMP & BACKGROUND WATERMARK
                        ============================================================= */}
-                    <fieldset className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-4">
+                    <fieldset className="min-w-0 w-full max-w-full p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-4">
                       <legend className="text-xs font-bold uppercase tracking-wide text-slate-800 px-1 inline-flex items-center gap-1.5">
                         <Type className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
                         Institutional Credentials, Typography, Stamp &amp; Watermark
@@ -3237,20 +3237,20 @@ export function CertificatesManager() {
                     {/* =============================================================
                         PARTNER & CO-BRANDING STUDIO (HEADER 0/2, CLIENT 0/1, FOOTER 0/6)
                        ============================================================= */}
-                    <fieldset className="p-4 rounded-xl border border-[#0C6460]/35 bg-[#EFFDFC]/35 space-y-5">
+                    <fieldset className="min-w-0 w-full max-w-full p-4 rounded-xl border border-[#0C6460]/35 bg-[#EFFDFC]/35 space-y-5">
                       <legend className="text-xs font-bold uppercase tracking-wide text-[#024526] px-1 inline-flex items-center gap-1.5">
                         <Handshake className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
                         Partner &amp; Co-Branding Studio
                       </legend>
 
                       {/* Zero-Hotlink & Cap Guardrails Banner */}
-                      <div className="rounded-xl border border-[#0C6460]/30 bg-white p-3 text-[11px] text-slate-700 flex items-start gap-2.5">
+                      <div className="min-w-0 rounded-xl border border-[#0C6460]/30 bg-white p-3 text-[11px] text-slate-700 flex items-start gap-2.5">
                         <ShieldCheck
                           className="w-4 h-4 text-[#0C6460] shrink-0 mt-0.5"
                           strokeWidth={1.75}
                           aria-hidden="true"
                         />
-                        <div className="space-y-0.5 leading-relaxed">
+                        <div className="min-w-0 space-y-0.5 leading-relaxed">
                           <p className="font-bold text-[#024526]">
                             A4 Governance Caps &amp; Zero-Hotlink Protection
                           </p>
@@ -3266,9 +3266,9 @@ export function CertificatesManager() {
                       </div>
 
                       {/* 1. Header Co-Issuers Picker (0 / 2 max) */}
-                      <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
+                      <div className="min-w-0 w-full max-w-full p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
                             <p className="text-xs font-bold text-slate-900">
                               Header Co-Issuers (Beside TSL Crest)
                             </p>
@@ -3287,8 +3287,8 @@ export function CertificatesManager() {
                           />
                         </div>
 
-                        <div className="grid grid-cols-1 gap-2">
-                          <div className="relative">
+                        <div className="grid grid-cols-1 gap-2 min-w-0">
+                          <div className="relative min-w-0">
                             <Search
                               className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                               strokeWidth={1.75}
@@ -3300,10 +3300,10 @@ export function CertificatesManager() {
                               value={headerPartnerSearch}
                               onChange={(e) => setHeaderPartnerSearch(e.target.value)}
                               placeholder="Search 38 Storage-backed partners…"
-                              className="w-full min-h-[44px] pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="w-full min-w-0 min-h-[44px] pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             />
                           </div>
-                          <div className="flex gap-2">
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 min-w-0 w-full">
                             <select
                               aria-label="Choose header co-issuer partner"
                               value={headerPickId}
@@ -3312,7 +3312,7 @@ export function CertificatesManager() {
                                 MAX_CERT_HEADER_CO_ISSUERS
                               }
                               onChange={(e) => setHeaderPickId(e.target.value)}
-                              className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="w-full sm:w-0 sm:flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg truncate disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <option value="">Select Storage-backed partner…</option>
                               {filteredHeaderPartnerOptions.prioritized.length > 0 && (
@@ -3342,7 +3342,7 @@ export function CertificatesManager() {
                                   MAX_CERT_HEADER_CO_ISSUERS
                               }
                               onClick={handleAddHeaderCoIssuer}
-                              className="inline-flex items-center gap-1 min-h-[44px] px-3.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="shrink-0 inline-flex items-center justify-center gap-1 min-h-[44px] px-4 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                               Add
@@ -3351,19 +3351,22 @@ export function CertificatesManager() {
                         </div>
 
                         {form.partner_branding_config.header_co_issuers.length > 0 && (
-                          <ul role="list" className="space-y-2">
+                          <ul role="list" className="space-y-2 min-w-0 w-full">
                             {form.partner_branding_config.header_co_issuers.map((item, idx) => (
                               <li
                                 key={`${item.partner_id ?? item.name}-${idx}`}
-                                className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70"
+                                className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70 min-w-0 w-full"
                               >
-                                <div className="flex items-center gap-2 min-w-0">
+                                <div className="flex items-center gap-2 flex-1 min-w-0 overflow-hidden">
                                   <img
                                     src={item.logo_url}
                                     alt=""
                                     className="w-10 h-8 rounded bg-white border border-slate-200 p-1 object-contain shrink-0"
                                   />
-                                  <span className="text-xs font-semibold text-slate-900 truncate">
+                                  <span
+                                    title={item.name}
+                                    className="text-xs font-semibold text-slate-900 truncate block"
+                                  >
                                     {item.name}
                                   </span>
                                 </div>
@@ -3405,7 +3408,7 @@ export function CertificatesManager() {
                       </div>
 
                       {/* 2. Client Co-Brand Picker (0 / 1 max) */}
-                      <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
+                      <div className="min-w-0 w-full max-w-full p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
                         <input
                           ref={oneOffClientFileRef}
                           type="file"
@@ -3416,10 +3419,10 @@ export function CertificatesManager() {
                           className="sr-only"
                         />
 
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
                             <p className="text-xs font-bold text-slate-900 inline-flex items-center gap-1.5">
-                              <Building2 className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              <Building2 className="w-3.5 h-3.5 text-[#0C6460] shrink-0" strokeWidth={1.75} aria-hidden="true" />
                               Corporate Client Co-Branding Banner
                             </p>
                             <p className="text-[11px] text-slate-600">
@@ -3432,7 +3435,7 @@ export function CertificatesManager() {
                           />
                         </div>
 
-                        <div>
+                        <div className="min-w-0">
                           <label
                             htmlFor={`${fid}-cprefix`}
                             className="block text-[11px] font-semibold text-slate-700 mb-1"
@@ -3459,24 +3462,27 @@ export function CertificatesManager() {
                               }
                             }}
                             placeholder="Executive Programme Delivered For"
-                            className="w-full min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            className="w-full min-w-0 min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                           />
                         </div>
 
                         {form.partner_branding_config.client_co_brand ? (
-                          <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50">
-                            <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50 min-w-0 w-full">
+                            <div className="flex items-center gap-2.5 flex-1 min-w-0 overflow-hidden">
                               <img
                                 src={form.partner_branding_config.client_co_brand.logo_url}
                                 alt=""
                                 className="w-12 h-9 rounded bg-white border border-slate-200 p-1 object-contain shrink-0"
                               />
-                              <div className="min-w-0">
+                              <div className="min-w-0 flex-1">
                                 <p className="text-[10px] font-semibold uppercase text-[#0C6460] truncate">
                                   {form.partner_branding_config.client_co_brand.role_label ||
                                     'Executive Programme Delivered For'}
                                 </p>
-                                <p className="text-xs font-bold text-slate-900 truncate">
+                                <p
+                                  title={form.partner_branding_config.client_co_brand.name}
+                                  className="text-xs font-bold text-slate-900 truncate"
+                                >
                                   {form.partner_branding_config.client_co_brand.name}
                                 </p>
                               </div>
@@ -3491,18 +3497,18 @@ export function CertificatesManager() {
                                 }));
                               }}
                               aria-label="Remove corporate client co-brand"
-                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-red-200 bg-white text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                              className="shrink-0 inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-red-200 bg-white text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
                             >
                               <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                             </button>
                           </div>
                         ) : (
-                          <div className="space-y-2.5">
+                          <div className="space-y-2.5 min-w-0">
                             <select
                               aria-label="Select corporate client from directory"
                               value={clientPickId}
                               onChange={(e) => handleSelectClientCoBrand(e.target.value)}
-                              className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="w-full min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <option value="">Pick Corporate Client from directory…</option>
                               {clientPartnerOptions.clients.length > 0 && (
@@ -3525,20 +3531,20 @@ export function CertificatesManager() {
                               )}
                             </select>
 
-                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1 min-w-0">
                               <input
                                 type="text"
                                 aria-label="One-off client name"
                                 value={oneOffClientName}
                                 onChange={(e) => setOneOffClientName(e.target.value)}
                                 placeholder="Or one-off client name…"
-                                className="flex-1 min-w-[150px] min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                className="w-full sm:w-0 sm:flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                               />
                               <button
                                 type="button"
                                 disabled={uploadingOneOffClient}
                                 onClick={() => oneOffClientFileRef.current?.click()}
-                                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-[#d8f8f5] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                className="shrink-0 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-[#d8f8f5] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                               >
                                 {uploadingOneOffClient ? (
                                   <Loader2 className="w-4 h-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
@@ -3553,9 +3559,9 @@ export function CertificatesManager() {
                       </div>
 
                       {/* 3. Footer Endorsement / Sponsor Strip Picker (0 / 6 max) */}
-                      <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
+                      <div className="min-w-0 w-full max-w-full p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
                             <p className="text-xs font-bold text-slate-900">
                               Footer Endorsement / Sponsor Strip
                             </p>
@@ -3574,8 +3580,8 @@ export function CertificatesManager() {
                           />
                         </div>
 
-                        <div className="grid grid-cols-1 gap-3">
-                          <div>
+                        <div className="grid grid-cols-1 gap-3 min-w-0">
+                          <div className="min-w-0">
                             <label
                               htmlFor={`${fid}-flabel`}
                               className="block text-[11px] font-semibold text-slate-700 mb-1"
@@ -3591,7 +3597,7 @@ export function CertificatesManager() {
                                   footer_label: e.target.value,
                                 }))
                               }
-                              className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="w-full min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               {FOOTER_LABEL_PRESETS.map((lbl) => (
                                 <option key={lbl} value={lbl}>
@@ -3608,14 +3614,14 @@ export function CertificatesManager() {
                             </select>
                           </div>
 
-                          <div>
+                          <div className="min-w-0">
                             <span className="block text-[11px] font-semibold text-slate-700 mb-1">
                               Logo Size
                             </span>
                             <div
                               role="group"
                               aria-label="Footer sponsor logo size"
-                              className="grid grid-cols-3 gap-1.5"
+                              className="grid grid-cols-3 gap-1.5 min-w-0"
                             >
                               {LOGO_SIZE_OPTIONS.map((sz) => {
                                 const active = form.partner_branding_config.logo_size === sz.value;
@@ -3630,7 +3636,7 @@ export function CertificatesManager() {
                                         logo_size: sz.value,
                                       }))
                                     }
-                                    className={`min-h-[44px] px-3 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                    className={`min-w-0 min-h-[44px] px-2.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                                       active
                                         ? 'bg-[#0C6460] text-white border-[#0C6460]'
                                         : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -3675,8 +3681,8 @@ export function CertificatesManager() {
                           </label>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-2">
-                          <div className="relative">
+                        <div className="grid grid-cols-1 gap-2 min-w-0">
+                          <div className="relative min-w-0">
                             <Search
                               className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                               strokeWidth={1.75}
@@ -3688,10 +3694,10 @@ export function CertificatesManager() {
                               value={footerPartnerSearch}
                               onChange={(e) => setFooterPartnerSearch(e.target.value)}
                               placeholder="Search sponsors or supporting partners…"
-                              className="w-full min-h-[44px] pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="w-full min-w-0 min-h-[44px] pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             />
                           </div>
-                          <div className="flex gap-2">
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 min-w-0 w-full">
                             <select
                               aria-label="Choose footer sponsor partner"
                               value={footerPickId}
@@ -3700,7 +3706,7 @@ export function CertificatesManager() {
                                 MAX_CERT_FOOTER_SPONSORS
                               }
                               onChange={(e) => setFooterPickId(e.target.value)}
-                              className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="w-full sm:w-0 sm:flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg truncate disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <option value="">Select Storage-backed sponsor…</option>
                               {filteredFooterPartnerOptions.prioritized.length > 0 && (
@@ -3730,7 +3736,7 @@ export function CertificatesManager() {
                                   MAX_CERT_FOOTER_SPONSORS
                               }
                               onClick={handleAddFooterSponsor}
-                              className="inline-flex items-center gap-1 min-h-[44px] px-3.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              className="shrink-0 inline-flex items-center justify-center gap-1 min-h-[44px] px-4 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                               Add
@@ -3739,19 +3745,25 @@ export function CertificatesManager() {
                         </div>
 
                         {form.partner_branding_config.footer_sponsors.length > 0 && (
-                          <ul role="list" className="space-y-2">
+                          <ul
+                            role="list"
+                            className="space-y-2 min-w-0 w-full max-h-[260px] overflow-y-auto pr-1"
+                          >
                             {form.partner_branding_config.footer_sponsors.map((item, idx) => (
                               <li
                                 key={`${item.partner_id ?? item.name}-${idx}`}
-                                className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70"
+                                className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70 min-w-0 w-full"
                               >
-                                <div className="flex items-center gap-2 min-w-0">
+                                <div className="flex items-center gap-2 flex-1 min-w-0 overflow-hidden">
                                   <img
                                     src={item.logo_url}
                                     alt=""
                                     className="w-10 h-8 rounded bg-white border border-slate-200 p-1 object-contain shrink-0"
                                   />
-                                  <span className="text-xs font-semibold text-slate-900 truncate">
+                                  <span
+                                    title={item.name}
+                                    className="text-xs font-semibold text-slate-900 truncate block"
+                                  >
                                     {item.name}
                                   </span>
                                 </div>
@@ -3846,7 +3858,7 @@ export function CertificatesManager() {
                   </fieldset>
 
                   {canManageCerts && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+                    <div className="sticky bottom-0 z-10 -mx-5 sm:-mx-6 -mb-5 sm:-mb-6 px-5 sm:px-6 py-3.5 bg-white/95 backdrop-blur-sm border-t border-slate-200 rounded-b-xl flex flex-wrap items-center justify-between gap-2">
                       {form.id ? (
                         <button
                           type="button"
@@ -3877,7 +3889,7 @@ export function CertificatesManager() {
 
               {/* Right Pane: Sticky Live CertificateRenderer Preview */}
               <AdminSectionCard
-                className="xl:col-span-7 xl:sticky xl:top-20"
+                className="xl:col-span-6 min-w-0 xl:sticky xl:top-20"
                 title={`Live Certificate Preview (${CERTIFICATE_LAYOUT_PRESETS[form.layout_style].label} · ${form.orientation === 'landscape' ? 'Landscape A4' : 'Portrait A4'})`}
                 description={
                   form.enable_digital_signatures
