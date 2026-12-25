@@ -172,6 +172,34 @@ const GLOSSARY_ENTRIES: { id: string; term: string; category: string; definition
     definition:
       'Under IFRS S1, information is material if omitting, misstating, or obscuring it could reasonably influence decisions made by primary users of general purpose financial reports. Double materiality extends this assessment to include significant outward impacts of an entity’s operations on the environment and society, as applied alongside GRI reporting.',
   },
+  {
+    id: 'eu-taxonomy',
+    term: 'EU Taxonomy — European Union Classification System for Sustainable Economic Activities',
+    category: 'Global Framework',
+    definition:
+      'A science-based classification framework defining criteria for environmentally sustainable economic activities across climate change mitigation, climate adaptation, circular economy, water stewardship, pollution prevention, and biodiversity. African exporters, multinational subsidiaries, and green-finance issuers align with EU Taxonomy criteria to access European capital markets and sustainable supply chains.',
+  },
+  {
+    id: 'gri-standards',
+    term: 'GRI Standards — Global Reporting Initiative Sustainability Reporting Standards',
+    category: 'Impact Reporting',
+    definition:
+      'The world’s most widely used modular framework for impact-focused sustainability reporting, covering universal, sector-specific (including Oil & Gas, Coal, Mining, and Agriculture), and topic-specific standards. GRI complements investor-focused IFRS S1 and S2 disclosures by documenting an organization’s outward environmental, social, and economic impacts for broader stakeholders.',
+  },
+  {
+    id: 'tcfd-sasb',
+    term: 'TCFD & SASB — Task Force on Climate-related Financial Disclosures & Sustainability Accounting Standards Board',
+    category: 'Global Frameworks',
+    definition:
+      'Foundational market disclosure frameworks now consolidated into the ISSB’s IFRS S1 and IFRS S2 standards. TCFD established the four-pillar Governance, Strategy, Risk Management, and Metrics & Targets architecture, while SASB provides 77 industry-specific disclosure topics and accounting metrics that entities must consider when identifying material sustainability risks under IFRS S1.',
+  },
+  {
+    id: 'un-sdgs',
+    term: 'UN SDGs — United Nations Sustainable Development Goals',
+    category: 'Global Agenda',
+    definition:
+      'The 17 interconnected global goals adopted under the 2030 Agenda for Sustainable Development—including SDG 7 (Affordable and Clean Energy), SDG 8 (Decent Work and Economic Growth), SDG 12 (Responsible Consumption and Production), and SDG 13 (Climate Action). Organizations map corporate ESG strategies and climate financing initiatives to measurable SDG outcomes to demonstrate alignment with national and global development priorities.',
+  },
 ];
 
 export function EsgHubPage() {

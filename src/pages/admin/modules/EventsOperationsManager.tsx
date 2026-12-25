@@ -2191,12 +2191,24 @@ export function EventsOperationsManager() {
   const activeSponsors = useMemo<BadgeSponsorLogo[]>(() => {
     const targetEventId =
       printAttendees[0]?.event_id || selectedEventId || activeReg?.event_id || null;
-    const filtered = partnersSponsors.filter(
-      (p) =>
-        p.is_published &&
-        Boolean(p.logo_url) &&
-        (!targetEventId || !p.event_id || p.event_id === targetEventId)
-    );
+    const filtered = partnersSponsors
+      .filter(
+        (p) =>
+          p.is_published &&
+          Boolean(p.logo_url) &&
+          ((Boolean(targetEventId) && p.event_id === targetEventId) ||
+            (p.show_on_event_badges === true &&
+              (!p.event_id || !targetEventId || p.event_id === targetEventId)))
+      )
+      .sort((a, b) => {
+        const aEventMatch = Boolean(targetEventId && a.event_id === targetEventId) ? 0 : 1;
+        const bEventMatch = Boolean(targetEventId && b.event_id === targetEventId) ? 0 : 1;
+        if (aEventMatch !== bEventMatch) return aEventMatch - bEventMatch;
+        const aBadgeFlag = a.show_on_event_badges === true ? 0 : 1;
+        const bBadgeFlag = b.show_on_event_badges === true ? 0 : 1;
+        if (aBadgeFlag !== bBadgeFlag) return aBadgeFlag - bBadgeFlag;
+        return (a.display_order ?? 0) - (b.display_order ?? 0);
+      });
     return filtered.slice(0, 6).map((p) => ({ name: p.name, logo_url: p.logo_url }));
   }, [partnersSponsors, printAttendees, selectedEventId, activeReg]);
 

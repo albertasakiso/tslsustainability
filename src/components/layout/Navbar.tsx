@@ -62,7 +62,7 @@ function isNavItemActive(item: NavItemConfig, pathname: string): boolean {
 }
 
 export function Navbar() {
-  const { settings, navItems, services, programs, openSearch } = useCms();
+  const { settings, contactVisibility, navItems, services, programs, openSearch } = useCms();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -121,6 +121,15 @@ export function Navbar() {
   const socials = getConfiguredSocials(settings.social_links);
   const featuredServices = services.slice(0, 6);
   const featuredPrograms = programs.slice(0, 4);
+  const utilityPhone =
+    (contactVisibility.show_support_phone && settings.support_phone?.trim()) ||
+    (contactVisibility.show_secondary_phone && settings.secondary_phone?.trim()) ||
+    (contactVisibility.show_tertiary_phone && settings.tertiary_phone?.trim()) ||
+    '';
+  const utilityEmail =
+    contactVisibility.show_email && settings.primary_email?.trim()
+      ? settings.primary_email.trim()
+      : '';
   const publicNavItems = useMemo(
     () =>
       navItems.filter(
@@ -197,22 +206,22 @@ export function Navbar() {
               <ShieldCheck className="h-3.5 w-3.5 text-amber-300" strokeWidth={1.75} aria-hidden="true" />
               <span translate="no">TSL Academy</span> · ISSB Training Partner
             </span>
-            {settings.support_phone ? (
+            {utilityPhone ? (
               <a
-                href={normalizePhoneHref(settings.support_phone)}
+                href={normalizePhoneHref(utilityPhone)}
                 className="inline-flex shrink-0 items-center gap-1.5 tabular-nums transition-colors hover:text-white"
               >
                 <Phone className="h-3.5 w-3.5 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
-                {settings.support_phone}
+                {utilityPhone}
               </a>
             ) : null}
-            {settings.primary_email ? (
+            {utilityEmail ? (
               <a
-                href={`mailto:${settings.primary_email}`}
+                href={`mailto:${utilityEmail}`}
                 className="inline-flex min-w-0 items-center gap-1.5 truncate transition-colors hover:text-white"
               >
                 <Mail className="h-3.5 w-3.5 shrink-0 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
-                <span className="truncate">{settings.primary_email}</span>
+                <span className="truncate">{utilityEmail}</span>
               </a>
             ) : null}
           </div>
@@ -264,7 +273,7 @@ export function Navbar() {
             width={40}
             height={40}
             decoding="async"
-            className="h-9 w-9 shrink-0 rounded-full border border-slate-200 bg-white object-cover sm:h-10 sm:w-10"
+            className="h-9 w-auto max-w-[9.5rem] shrink-0 rounded-lg border border-slate-200 bg-white object-contain p-0.5 sm:h-10"
           />
           <div className="min-w-0 shrink-0">
             <span

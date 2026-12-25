@@ -1,4 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import {
+  normalizeGhanaPostGps,
+  parseContactDisplayConfig,
+} from '../src/lib/ghanaPostGps';
 import { loadPublicStaffDirectory } from './_lib/staffDirectory';
 import {
   applyCors,
@@ -106,7 +110,25 @@ export default async function handler(
     const orgName = settings?.org_name || 'TSL Sustainability';
     const tagline =
       settings?.tagline ||
-      'ESG Advisory, IFRS S1 & S2 Sustainability Reporting, Climate Risk, GHG Accounting & TSL Academy Executive Training in Ghana and Africa.';
+      "Tomorrow's Prosperity, Today's Responsibility — ESG Advisory, IFRS S1 & S2 Sustainability Reporting, Climate Risk, GHG Accounting & TSL Academy Executive Training in Ghana and Africa.";
+
+    const contactConfig = parseContactDisplayConfig(settings?.contact_display_config);
+    const primaryEmail = (
+      settings ? settings.primary_email ?? '' : 'info@tslsustainability.com'
+    ).trim();
+    const supportPhone = (settings ? settings.support_phone ?? '' : '+233 244 641 447').trim();
+    const secondaryPhone = (
+      settings ? settings.secondary_phone ?? '' : '+233 (0) 302 720 629'
+    ).trim();
+    const tertiaryPhone = (
+      settings ? settings.tertiary_phone ?? '' : '+233 (0) 53 506 5476'
+    ).trim();
+    const officeAddress = (
+      settings
+        ? settings.address ?? ''
+        : 'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana'
+    ).trim();
+    const ghanaPostGps = normalizeGhanaPostGps(settings?.ghana_post_gps);
 
     const lines: string[] = [];
 
@@ -115,10 +137,24 @@ export default async function handler(
     lines.push(`> ${tagline}`);
     lines.push('');
     lines.push(`- Canonical Website: ${siteUrl}`);
-    if (settings?.primary_email) lines.push(`- Primary Email: ${settings.primary_email}`);
-    if (settings?.support_phone) lines.push(`- Primary Phone: ${settings.support_phone}`);
-    if (settings?.secondary_phone) lines.push(`- Secondary Phone: ${settings.secondary_phone}`);
-    if (settings?.address) lines.push(`- Office Address: ${settings.address}`);
+    if (contactConfig.show_email && primaryEmail) {
+      lines.push(`- Primary Email: ${primaryEmail}`);
+    }
+    if (contactConfig.show_support_phone && supportPhone) {
+      lines.push(`- Primary Phone: ${supportPhone}`);
+    }
+    if (contactConfig.show_secondary_phone && secondaryPhone) {
+      lines.push(`- Secondary Phone: ${secondaryPhone}`);
+    }
+    if (contactConfig.show_tertiary_phone && tertiaryPhone) {
+      lines.push(`- Tertiary Phone: ${tertiaryPhone}`);
+    }
+    if (contactConfig.show_address && officeAddress) {
+      lines.push(`- Office Address: ${officeAddress}`);
+    }
+    if (contactConfig.show_ghana_post_gps && ghanaPostGps) {
+      lines.push(`- Ghana Post GPS Digital Address: ${ghanaPostGps}`);
+    }
     lines.push(`- Certificate Verification: ${siteUrl}/verify`);
     lines.push(`- Updated: ${new Date().toISOString()}`);
     lines.push('');

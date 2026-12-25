@@ -20,12 +20,34 @@ const PUBLIC_STAFF_ROLES = [
   'marketing_officer',
 ] as const;
 
+const PUBLIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SAFE_PHOTO_URL_RE = /^(https?:\/\/|\/)/i;
+
 function normalizeKey(name: string): string {
   return name
     .toLowerCase()
     .replace(/\b(dr|ing|prof|mr|mrs|ms|miss)\.?\s*/g, '')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+}
+
+function firstLastKey(normalized: string): string | null {
+  const parts = normalized.split(' ').filter(Boolean);
+  if (parts.length < 2) return null;
+  return `${parts[0]} ${parts[parts.length - 1]}`;
+}
+
+function sanitizePublicPhotoUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !SAFE_PHOTO_URL_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizePublicEmail(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^mailto:/i, '').trim();
+  return PUBLIC_EMAIL_RE.test(cleaned) ? cleaned : null;
 }
 
 /**
@@ -58,30 +80,53 @@ export async function loadPublicStaffDirectory(
   const directory: PublicStaffProfile[] = [];
   const seen = new Set<string>();
 
+  const registerSeen = (key: string): boolean => {
+    const shortKey = firstLastKey(key);
+    if (seen.has(key) || (shortKey && seen.has(shortKey))) {
+      return false;
+    }
+    seen.add(key);
+    if (shortKey) seen.add(shortKey);
+    return true;
+  };
+
   const rawItems = Array.isArray(teamRes.data?.items) ? teamRes.data.items : [];
   for (const item of rawItems) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
-    const role = typeof rec.role === 'string' ? rec.role.trim() : '';
+    const name =
+      typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : typeof rec.title === 'string'
+          ? rec.title.trim()
+          : '';
+    const role =
+      typeof rec.role === 'string' && rec.role.trim()
+        ? rec.role.trim()
+        : typeof rec.subtitle === 'string'
+          ? rec.subtitle.trim()
+          : '';
     if (!name || !role) continue;
 
     const key = normalizeKey(name);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (!key || !registerSeen(key)) continue;
+
+    const rawBio =
+      typeof rec.bio === 'string' && rec.bio.trim()
+        ? rec.bio.trim()
+        : typeof rec.description === 'string' && rec.description.trim()
+          ? rec.description.trim()
+          : null;
 
     directory.push({
       name,
       role,
-      department: typeof rec.department === 'string' && rec.department.trim() ? rec.department.trim() : null,
-      bio: typeof rec.bio === 'string' && rec.bio.trim() ? rec.bio.trim() : null,
-      photo_url:
-        typeof rec.photo_url === 'string' && rec.photo_url.trim()
-          ? rec.photo_url.trim()
-          : null,
+      department:
+        typeof rec.department === 'string' && rec.department.trim() ? rec.department.trim() : null,
+      bio: rawBio,
+      photo_url: sanitizePublicPhotoUrl(rec.photo_url),
       // Only include an email explicitly published on the public CMS About Team card
-      public_email:
-        typeof rec.email === 'string' && rec.email.trim() ? rec.email.trim() : null,
+      public_email: sanitizePublicEmail(rec.email),
       source: 'leadership_cms',
     });
   }
@@ -91,18 +136,17 @@ export async function loadPublicStaffDirectory(
     const role = (staff.job_title || '').trim();
     if (!name || !role) continue;
     // Skip generic bootstrap placeholder accounts if they have no personal name
-    if (/platform administrator/i.test(name)) continue;
+    if (/platform administrator|system administrator|tsl admin/i.test(name)) continue;
 
     const key = normalizeKey(name);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (!key || !registerSeen(key)) continue;
 
     directory.push({
       name,
       role,
       department: staff.department?.trim() || null,
       bio: null,
-      photo_url: staff.avatar_url?.trim() || null,
+      photo_url: sanitizePublicPhotoUrl(staff.avatar_url),
       public_email: null, // NEVER leak private staff auth emails
       source: 'staff_profile',
     });

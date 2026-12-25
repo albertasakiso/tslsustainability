@@ -17,7 +17,9 @@ import {
   Scale,
   ShieldCheck,
   Sparkles,
+  Sprout,
   Users,
+  Zap,
 } from 'lucide-react';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'link' | 'amber' | 'inverse';
@@ -245,32 +247,50 @@ export function ServiceIcon({
 }) {
   const key = (name ?? '').toLowerCase();
   const props = { className, strokeWidth: 1.75, 'aria-hidden': true as const };
+  if (key.includes('zap') || key.includes('electric') || key.includes('power') || key.includes('energy')) {
+    return <Zap {...props} />;
+  }
+  if (key.includes('sprout') || key.includes('agri') || key.includes('farm') || key.includes('food')) {
+    return <Sprout {...props} />;
+  }
+  if (
+    key.includes('scale') ||
+    key.includes('ethic') ||
+    key.includes('compli') ||
+    key.includes('integrit') ||
+    key.includes('gov')
+  ) {
+    return <Scale {...props} />;
+  }
   if (key.includes('shield') || key.includes('assur') || key.includes('audit')) {
     return <ShieldCheck {...props} />;
   }
   if (key.includes('file') || key.includes('report') || key.includes('ifrs')) {
     return <FileCheck2 {...props} />;
   }
-  if (key.includes('leaf') || key.includes('ghg') || key.includes('climate') || key.includes('env')) {
+  if (
+    key.includes('leaf') ||
+    key.includes('ghg') ||
+    key.includes('climate') ||
+    key.includes('env') ||
+    key.includes('cloud')
+  ) {
     return <Leaf {...props} />;
   }
   if (key.includes('grad') || key.includes('train') || key.includes('academy')) {
     return <GraduationCap {...props} />;
   }
-  if (key.includes('user') || key.includes('stake')) {
+  if (key.includes('user') || key.includes('stake') || key.includes('social') || key.includes('communit')) {
     return <Users {...props} />;
   }
   if (key.includes('chart') || key.includes('metric') || key.includes('data')) {
     return <BarChart3 {...props} />;
   }
-  if (key.includes('land') || key.includes('bank') || key.includes('fin')) {
+  if (key.includes('land') || key.includes('bank') || key.includes('fin') || key.includes('impact')) {
     return <Landmark {...props} />;
   }
   if (key.includes('globe') || key.includes('supply') || key.includes('chain')) {
     return <Globe2 {...props} />;
-  }
-  if (key.includes('scale') || key.includes('gov')) {
-    return <Scale {...props} />;
   }
   if (key.includes('book') || key.includes('memo')) {
     return <BookOpen {...props} />;

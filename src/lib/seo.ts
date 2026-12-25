@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { normalizeGhanaPostGps, parseContactDisplayConfig } from './ghanaPostGps';
 import {
   resolveShareImage,
   TSL_DEFAULT_LOGO_URL,
@@ -133,9 +134,14 @@ export function buildOrganizationJsonLd(settings?: {
   logo_url?: string | null;
   primary_email?: string | null;
   support_phone?: string | null;
+  secondary_phone?: string | null;
+  tertiary_phone?: string | null;
   address?: string | null;
+  ghana_post_gps?: string | null;
+  contact_display_config?: unknown;
   social_links?: unknown;
 }): Record<string, unknown> {
+  const visibility = parseContactDisplayConfig(settings?.contact_display_config);
   const socials =
     settings?.social_links && typeof settings.social_links === 'object'
       ? Object.values(settings.social_links as Record<string, unknown>).filter(
@@ -143,7 +149,34 @@ export function buildOrganizationJsonLd(settings?: {
         )
       : ['https://www.youtube.com/channel/UCBFCYxm31dw2EGDFz2QGdAg'];
 
-  return {
+  const email = visibility.show_email
+    ? (settings?.primary_email ?? 'info@tslsustainability.com').trim()
+    : '';
+
+  const phoneCandidates = [
+    visibility.show_support_phone ? (settings?.support_phone ?? '+233 244 641 447') : null,
+    visibility.show_secondary_phone ? settings?.secondary_phone : null,
+    visibility.show_tertiary_phone ? settings?.tertiary_phone : null,
+  ];
+  const visiblePhones = Array.from(
+    new Set(
+      phoneCandidates
+        .map((p) => (typeof p === 'string' ? p.trim() : ''))
+        .filter((p) => p.length > 0)
+    )
+  );
+
+  const streetAddress = visibility.show_address
+    ? (
+        settings?.address ??
+        'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana'
+      ).trim()
+    : '';
+  const ghanaPostGps = visibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(settings?.ghana_post_gps)
+    : '';
+
+  const schema: Record<string, unknown> = {
     '@context': 'https://schema.org',
     '@type': ['Organization', 'EducationalOrganization'],
     name: settings?.org_name || 'TSL Sustainability Ltd',
@@ -151,15 +184,31 @@ export function buildOrganizationJsonLd(settings?: {
     url: SITE_URL,
     logo: settings?.logo_url || TSL_DEFAULT_LOGO_URL,
     slogan: settings?.tagline || "Tomorrow's Prosperity, Today's Responsibility",
-    email: settings?.primary_email || 'info@tslsustainability.com',
-    telephone: settings?.support_phone || '+233 535 065 476',
-    address: {
-      '@type': 'PostalAddress',
-      streetAddress:
-        settings?.address || 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates',
-      addressLocality: 'Accra',
-      addressCountry: 'GH',
-    },
     sameAs: socials,
   };
+
+  if (email) {
+    schema.email = email;
+  }
+  if (visiblePhones.length === 1) {
+    schema.telephone = visiblePhones[0];
+  } else if (visiblePhones.length > 1) {
+    schema.telephone = visiblePhones;
+  }
+  if (streetAddress || ghanaPostGps) {
+    const postalAddress: Record<string, unknown> = {
+      '@type': 'PostalAddress',
+      addressLocality: 'Accra',
+      addressCountry: 'GH',
+    };
+    if (streetAddress) {
+      postalAddress.streetAddress = streetAddress;
+    }
+    if (ghanaPostGps) {
+      postalAddress.postalCode = ghanaPostGps;
+    }
+    schema.address = postalAddress;
+  }
+
+  return schema;
 }

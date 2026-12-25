@@ -1,10 +1,11 @@
 import { useEffect } from 'react';
-import { Clock, Mail, Phone, Wrench } from 'lucide-react';
+import { Clock, Mail, MapPin, Phone, Wrench } from 'lucide-react';
 import { useCms } from '../../context/CmsContext';
 import { formatDate, normalizePhoneHref } from '../../lib/format';
+import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 
 export function MaintenanceGate({ children }: { children: React.ReactNode }) {
-  const { settings, settingsReady } = useCms();
+  const { settings, contactVisibility, settingsReady } = useCms();
 
   useEffect(() => {
     if (!settings.maintenance_mode) return;
@@ -55,18 +56,37 @@ export function MaintenanceGate({ children }: { children: React.ReactNode }) {
       })
     : null;
 
+  const brandLogoUrl = settings.dark_logo_url || settings.logo_url;
+  const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';
+  const visiblePhones = Array.from(
+    new Set(
+      [
+        contactVisibility.show_support_phone ? settings.support_phone?.trim() : '',
+        contactVisibility.show_secondary_phone ? settings.secondary_phone?.trim() : '',
+        contactVisibility.show_tertiary_phone ? settings.tertiary_phone?.trim() : '',
+      ].filter((p): p is string => Boolean(p))
+    )
+  );
+  const visibleAddress = contactVisibility.show_address ? settings.address?.trim() || '' : '';
+  const visibleGhanaPostGps = contactVisibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(settings.ghana_post_gps)
+    : '';
+  const hasVisibleContacts = Boolean(
+    visibleEmail || visiblePhones.length > 0 || visibleAddress || visibleGhanaPostGps
+  );
+
   return (
     <div className="flex min-h-dvh flex-col bg-[#024526] text-white">
       <header className="border-b border-white/10">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-6 py-5">
           <div className="flex items-center gap-3">
-            {settings.logo_url ? (
+            {brandLogoUrl ? (
               <img
-                src={settings.logo_url}
+                src={brandLogoUrl}
                 alt={`${settings.org_name} logo`}
                 width={44}
                 height={44}
-                className="h-11 w-11 rounded-full border border-white/20 bg-white object-cover"
+                className="h-11 w-auto max-w-[10.5rem] rounded-lg border border-white/15 bg-white object-contain p-1"
               />
             ) : null}
             <div>
@@ -108,31 +128,54 @@ export function MaintenanceGate({ children }: { children: React.ReactNode }) {
             </div>
           ) : null}
 
-          <div className="mt-8 border-t border-white/15 pt-6">
-            <p className="text-xs font-semibold tracking-wider text-emerald-200 uppercase">
-              Direct Office Contacts
-            </p>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              {settings.primary_email ? (
-                <a
-                  href={`mailto:${settings.primary_email}`}
-                  className="flex min-h-11 items-center gap-2.5 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-white/15"
-                >
-                  <Mail className="h-4 w-4 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
-                  <span className="truncate">{settings.primary_email}</span>
-                </a>
-              ) : null}
-              {settings.support_phone ? (
-                <a
-                  href={normalizePhoneHref(settings.support_phone)}
-                  className="flex min-h-11 items-center gap-2.5 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-white/15"
-                >
-                  <Phone className="h-4 w-4 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
-                  <span className="tabular-nums">{settings.support_phone}</span>
-                </a>
-              ) : null}
+          {hasVisibleContacts ? (
+            <div className="mt-8 border-t border-white/15 pt-6">
+              <p className="text-xs font-semibold tracking-wider text-emerald-200 uppercase">
+                Direct Office Contacts
+              </p>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                {visibleEmail ? (
+                  <a
+                    href={`mailto:${visibleEmail}`}
+                    className="flex min-h-11 items-center gap-2.5 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-white/15"
+                  >
+                    <Mail className="h-4 w-4 shrink-0 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="truncate">{visibleEmail}</span>
+                  </a>
+                ) : null}
+                {visiblePhones.map((phone) => (
+                  <a
+                    key={phone}
+                    href={normalizePhoneHref(phone)}
+                    className="flex min-h-11 items-center gap-2.5 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-white/15"
+                  >
+                    <Phone className="h-4 w-4 shrink-0 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="tabular-nums">{phone}</span>
+                  </a>
+                ))}
+                {visibleAddress ? (
+                  <div className="flex items-start gap-2.5 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm text-emerald-100 sm:col-span-2">
+                    <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="min-w-0 break-words">{visibleAddress}</span>
+                  </div>
+                ) : null}
+                {visibleGhanaPostGps ? (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-amber-300/25 bg-white/5 px-4 py-3 text-sm text-emerald-100 sm:col-span-2">
+                    <MapPin className="h-4 w-4 shrink-0 text-amber-300" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="text-xs font-semibold tracking-wider text-emerald-200 uppercase">
+                      GhanaPostGPS:
+                    </span>
+                    <code
+                      translate="no"
+                      className="rounded-md border border-amber-300/35 bg-white/10 px-2 py-0.5 font-mono text-xs font-bold tracking-wider text-amber-200 tabular-nums"
+                    >
+                      {visibleGhanaPostGps}
+                    </code>
+                  </div>
+                ) : null}
+              </div>
             </div>
-          </div>
+          ) : null}
         </div>
       </main>
     </div>

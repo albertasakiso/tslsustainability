@@ -1223,7 +1223,7 @@ async function run() {
         (SELECT count(*)::int FROM public.news_articles WHERE is_published = true) AS news_articles,
         (SELECT count(*)::int FROM public.gallery_albums) AS gallery_albums,
         (SELECT count(*)::int FROM public.gallery_media) AS gallery_media,
-        (SELECT count(*)::int FROM public.career_openings WHERE is_published = true) AS career_openings,
+        (SELECT count(*)::int FROM public.career_openings) AS career_openings,
         (SELECT count(*)::int FROM public.issued_certificates WHERE certificate_code = 'TSL-CERT-2026-IFRS-0001') AS sample_cert,
         (SELECT count(*)::int FROM public.contacts) AS contacts,
         (SELECT count(*)::int FROM public.user_profiles WHERE role = 'super_admin' AND is_active = true) AS super_admins
@@ -1232,9 +1232,9 @@ async function run() {
     check(
       'Authentic TSL Sustainability content seeded cleanly',
       sc.site_settings === 1 &&
-        sc.cms_sections >= 12 &&
-        sc.services === 9 &&
-        sc.academy_programs === 6 &&
+        sc.cms_sections >= 14 &&
+        sc.services >= 13 &&
+        sc.academy_programs >= 9 &&
         sc.events === 4 &&
         sc.active_ads === 3 &&
         sc.news_articles === 4 &&
@@ -1417,6 +1417,239 @@ async function run() {
         vcRes.rows[0]?.is_valid === true &&
         Boolean(vcRes.rows[0]?.tpl_name),
       `db=${dm?.database_size_pretty}, tables=${dm?.total_public_tables}, storage_objs=${dm?.storage?.object_count}, inv=${sampleInvNum}, unpriv_blocked=${unprivMetricsBlocked}`
+    );
+
+    // 17. Verify Migration 013: partners_sponsors 'client' tier, show_on_event_badges column & partial index
+    const mig013Schema = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'partners_sponsors'
+           AND column_name = 'show_on_event_badges') AS badge_flag_col,
+        (SELECT count(*)::int FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = 'public' AND t.relname = 'partners_sponsors'
+           AND c.contype = 'c'
+           AND pg_get_constraintdef(c.oid) LIKE '%client%') AS client_check_present,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'partners_sponsors'
+           AND indexname = 'idx_partners_sponsors_event_badges') AS badge_partial_idx
+    `);
+    let clientInsertOk = false;
+    let invalidTierBlocked = false;
+    await client.query('BEGIN');
+    try {
+      const insClient = await client.query(`
+        INSERT INTO public.partners_sponsors (name, slug, category, show_on_event_badges, is_published)
+        VALUES ('_Verify Corporate Client', '_verify-corporate-client-013', 'client', true, false)
+        RETURNING category, show_on_event_badges
+      `);
+      clientInsertOk =
+        insClient.rows[0]?.category === 'client' &&
+        insClient.rows[0]?.show_on_event_badges === true;
+
+      const blkBadTier = await expectError(
+        client,
+        `INSERT INTO public.partners_sponsors (name, slug, category)
+         VALUES ('_Verify Bad Tier', '_verify-bad-tier-013', 'invalid_tier_013')`,
+        [],
+        'sp_partner_bad_tier'
+      );
+      invalidTierBlocked = blkBadTier.blocked;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    const m13 = mig013Schema.rows[0];
+    check(
+      'Migration 013: partners_sponsors supports client tier, show_on_event_badges column, partial index & rejects invalid tiers',
+      m13.badge_flag_col === 1 &&
+        m13.client_check_present >= 1 &&
+        m13.badge_partial_idx === 1 &&
+        clientInsertOk &&
+        invalidTierBlocked,
+      `col=${m13.badge_flag_col}, check=${m13.client_check_present}, idx=${m13.badge_partial_idx}, client_ok=${clientInsertOk}, invalid_blocked=${invalidTierBlocked}`
+    );
+
+    // 18. Verify Migration 014: Full 24-Page Company Profile Alignment
+    const mig014SiteRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'site_settings'
+           AND column_name IN ('tertiary_phone', 'ghana_post_gps', 'contact_display_config')) AS site_cols,
+        (SELECT count(*)::int FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = 'public' AND t.relname = 'site_settings'
+           AND c.conname = 'site_settings_ghana_post_gps_format_check') AS gps_check,
+        (SELECT row_to_json(s) FROM (
+           SELECT address, support_phone, secondary_phone, tertiary_phone, primary_email, tagline, ghana_post_gps, contact_display_config
+           FROM public.site_settings WHERE singleton_key = 'default' LIMIT 1
+         ) s) AS settings_row
+    `);
+    const m14Site = mig014SiteRes.rows[0];
+    const sr = m14Site.settings_row || {};
+    const cfg = sr.contact_display_config || {};
+    const cfgKeys = [
+      'show_email',
+      'show_support_phone',
+      'show_secondary_phone',
+      'show_tertiary_phone',
+      'show_address',
+      'show_ghana_post_gps',
+    ];
+    const cfgValid = cfgKeys.every((k) => typeof cfg[k] === 'boolean');
+
+    let gpsValidAccepted = false;
+    let gpsInvalidBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(
+        "UPDATE public.site_settings SET ghana_post_gps = 'GA-183-8164' WHERE singleton_key = 'default'"
+      );
+      await client.query(
+        "UPDATE public.site_settings SET ghana_post_gps = 'GZ-0123-4567' WHERE singleton_key = 'default'"
+      );
+      await client.query(
+        "UPDATE public.site_settings SET ghana_post_gps = NULL WHERE singleton_key = 'default'"
+      );
+      gpsValidAccepted = true;
+
+      const blkBadGps1 = await expectError(
+        client,
+        "UPDATE public.site_settings SET ghana_post_gps = 'INVALID-123' WHERE singleton_key = 'default'",
+        [],
+        'sp_bad_gps_1'
+      );
+      const blkBadGps2 = await expectError(
+        client,
+        "UPDATE public.site_settings SET ghana_post_gps = 'ga-183-8164' WHERE singleton_key = 'default'",
+        [],
+        'sp_bad_gps_2'
+      );
+      gpsInvalidBlocked = blkBadGps1.blocked && blkBadGps2.blocked;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 014 (18a): site_settings has 3 official phones, GhanaPostGPS column + CHECK guard & contact_display_config',
+      m14Site.site_cols === 3 &&
+        m14Site.gps_check === 1 &&
+        sr.address === 'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana' &&
+        sr.support_phone === '+233 244 641 447' &&
+        sr.secondary_phone === '+233 (0) 302 720 629' &&
+        sr.tertiary_phone === '+233 (0) 53 506 5476' &&
+        sr.primary_email === 'info@tslsustainability.com' &&
+        cfgValid &&
+        gpsValidAccepted &&
+        gpsInvalidBlocked,
+      `cols=${m14Site.site_cols}/3, gps_check=${m14Site.gps_check}, valid_ok=${gpsValidAccepted}, invalid_blocked=${gpsInvalidBlocked}`
+    );
+
+    const mig014CmsRes = await client.query(`
+      SELECT
+        (SELECT items FROM public.cms_sections WHERE page_slug = 'about' AND section_key = 'team' LIMIT 1) AS team_items,
+        (SELECT jsonb_build_object('published', is_published, 'media_url', media_url, 'len', length(COALESCE(body, '')))
+           FROM public.cms_sections WHERE page_slug = 'about' AND section_key = 'founder_message' LIMIT 1) AS founder_msg,
+        (SELECT items FROM public.cms_sections WHERE page_slug = 'about' AND section_key = 'mission_approach' LIMIT 1) AS mission_items,
+        (SELECT items FROM public.cms_sections WHERE page_slug = 'home' AND section_key = 'partner_reasons' LIMIT 1) AS reasons_items,
+        (SELECT items FROM public.cms_sections WHERE page_slug = 'home' AND section_key = 'impact_platforms' AND is_published = true LIMIT 1) AS impact_items,
+        (SELECT count(*)::int FROM public.cms_sections
+          WHERE COALESCE(title, '') ILIKE '%MESTI%' OR COALESCE(subtitle, '') ILIKE '%MESTI%'
+             OR COALESCE(body, '') ILIKE '%MESTI%' OR items::text ILIKE '%MESTI%') AS cms_mesti,
+        (SELECT count(*)::int FROM public.events
+          WHERE COALESCE(summary, '') ILIKE '%MESTI%' OR COALESCE(description, '') ILIKE '%MESTI%'
+             OR partner_logos::text ILIKE '%MESTI%') AS events_mesti,
+        (SELECT count(*)::int FROM public.news_articles
+          WHERE COALESCE(excerpt, '') ILIKE '%MESTI%' OR COALESCE(body, '') ILIKE '%MESTI%') AS news_mesti,
+        (SELECT count(*)::int FROM public.events WHERE contact_phones::text LIKE '%555 551 917%') AS events_legacy_phone,
+        (SELECT count(*)::int FROM public.notification_templates
+          WHERE COALESCE(body_html, '') LIKE '%535 065 476%' OR body_text LIKE '%535 065 476%' OR body_text LIKE '%HSE No.2%') AS tpl_legacy_contact
+    `);
+    const m14Cms = mig014CmsRes.rows[0];
+    const teamItems = Array.isArray(m14Cms.team_items) ? m14Cms.team_items : [];
+    const expectedTeamNames = [
+      'Dr. Ing. Shelter Lotsu',
+      'Mr. Henry Lotsu',
+      'Mr. Dyson Jumpah',
+      'Dr. Alemu H. Girmisso',
+      'Mr. Paul K. Ocran',
+      'Mr. Emmanuel Zinsu',
+      'Angel Mgawe',
+      'Ms. Abiba Umar',
+    ];
+    const teamNames = teamItems.map((m) => m?.name);
+    const teamExactMatch =
+      teamItems.length === 8 &&
+      expectedTeamNames.every((n, i) => teamNames[i] === n) &&
+      !JSON.stringify(teamItems).match(/Hilda|Bubuama/i);
+    const missionItems = Array.isArray(m14Cms.mission_items) ? m14Cms.mission_items : [];
+    const reasonsItems = Array.isArray(m14Cms.reasons_items) ? m14Cms.reasons_items : [];
+    const impactItems = Array.isArray(m14Cms.impact_items) ? m14Cms.impact_items : [];
+
+    check(
+      'Migration 014 (18b): strictly 8 official team members, Founder Message, Vision/Mission/Commitment, 5 Why Choose Us, 3 Impact Platforms & 0 MESTI/legacy leaks',
+      teamExactMatch &&
+        m14Cms.founder_msg?.published === true &&
+        String(m14Cms.founder_msg?.media_url || '').includes('team/dr-lotsu.webp') &&
+        Number(m14Cms.founder_msg?.len || 0) >= 200 &&
+        missionItems.filter((i) => i?.category === 'commitment').length === 4 &&
+        reasonsItems.length === 5 &&
+        impactItems.length === 3 &&
+        m14Cms.cms_mesti === 0 &&
+        m14Cms.events_mesti === 0 &&
+        m14Cms.news_mesti === 0 &&
+        m14Cms.events_legacy_phone === 0 &&
+        m14Cms.tpl_legacy_contact === 0,
+      `team=${teamItems.length}, commitments=${missionItems.filter((i) => i?.category === 'commitment').length}, reasons=${reasonsItems.length}, impact=${impactItems.length}, mesti=${m14Cms.cms_mesti}/${m14Cms.events_mesti}/${m14Cms.news_mesti}`
+    );
+
+    const mig014CatalogRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM public.services WHERE is_published = true) AS total_services,
+        (SELECT count(*)::int FROM public.services
+          WHERE is_published = true
+            AND slug IN (
+              'electricity-power-sector-esg',
+              'agriculture-sector-sustainability',
+              'governance-ethics-compliance',
+              'climate-action-projects-impact-financing'
+            )) AS new_services,
+        (SELECT count(*)::int FROM public.academy_programs WHERE is_published = true) AS total_programs,
+        (SELECT count(*)::int FROM public.academy_programs
+          WHERE is_published = true
+            AND (slug, code) IN (
+              ('water-waste-biodiversity-management', 'TSL-ENV-205'),
+              ('hse-management-sustainability', 'TSL-HSE-206'),
+              ('energy-efficiency-renewable-transitions', 'TSL-ENR-207')
+            )) AS new_programs,
+        (SELECT count(*)::int FROM public.partners_sponsors WHERE is_published = true) AS total_partners,
+        (SELECT count(*)::int FROM public.partners_sponsors WHERE is_published = true AND category = 'client') AS client_partners,
+        (SELECT logo_url FROM public.partners_sponsors WHERE slug = 'sector-fusion-enterprise' LIMIT 1) AS sf_logo_url,
+        (SELECT website_url FROM public.partners_sponsors WHERE slug = 'sector-fusion-enterprise' LIMIT 1) AS sf_website_url
+    `);
+    const m14Cat = mig014CatalogRes.rows[0];
+    let sfLogoHttpOk = true;
+    if (m14Cat.sf_logo_url) {
+      const sfResp = await fetch(m14Cat.sf_logo_url, { method: 'HEAD' });
+      sfLogoHttpOk =
+        sfResp.ok && String(sfResp.headers.get('content-type') || '').toLowerCase().includes('image/webp');
+    } else {
+      sfLogoHttpOk = false;
+    }
+
+    check(
+      'Migration 014 (18c): 13 published services (+4 new), 9 published academy programs (+3 new), 32+ partners/clients & SectorFusion WebP logo + legal URL live',
+      m14Cat.total_services >= 13 &&
+        m14Cat.new_services === 4 &&
+        m14Cat.total_programs >= 9 &&
+        m14Cat.new_programs === 3 &&
+        m14Cat.total_partners >= 32 &&
+        m14Cat.client_partners >= 13 &&
+        String(m14Cat.sf_logo_url || '').endsWith('/tsl-media/partners/sectorfusion-enterprise.webp') &&
+        m14Cat.sf_website_url === 'https://www.sectorfusionenterprise.com' &&
+        sfLogoHttpOk,
+      `services=${m14Cat.total_services} (new=${m14Cat.new_services}), programs=${m14Cat.total_programs} (new=${m14Cat.new_programs}), partners=${m14Cat.total_partners} (clients=${m14Cat.client_partners}), sf_logo_webp=${sfLogoHttpOk}, sf_url=${m14Cat.sf_website_url}`
     );
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);

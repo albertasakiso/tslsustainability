@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 import { Container } from '../../ui';
 import { asRecordArray } from '../../../lib/format';
-import type { CmsSectionRow } from '../../../context/CmsContext';
+import { useCms, type CmsSectionRow } from '../../../context/CmsContext';
 
 interface PartnerGroupItem extends Record<string, unknown> {
   group?: string;
@@ -11,44 +11,54 @@ interface PartnerGroupItem extends Record<string, unknown> {
 
 const VERIFIED_INSTITUTIONAL_PARTNERS = [
   'Ministry of Lands and Natural Resources',
-  'MESTI',
+  'Ministry of Environment, Science & Technology (MEST)',
   'UN Global Compact Network Ghana',
   'Association of Ghana Industries (AGI)',
   'Mövenpick Ambassador Hotel Accra',
   'Perception Management International',
 ];
 
-const VERIFIED_SUMMIT_SPONSORS = [
-  'PwC Ghana',
-  'Rango Construction',
-  'Inogen Alliance',
-  'HPC AG (Germany)',
-  'Tahat Global',
-  'SLB Consulting',
-  'Gibbs West Africa',
+const VERIFIED_MEDIA_PARTNERS = [
+  'Daily Graphic',
+  'GBC News',
+  'Metro TV',
+  'Citi FM',
+  'GhanaWeb',
+  'Joy News',
 ];
+
+function sanitizeOrganizationName(name: string): string {
+  return name
+    .replace(/Ministry of Environment,\s*Science,\s*Technology and Innovation\s*\(MESTI\)/gi, 'Ministry of Environment, Science & Technology (MEST)')
+    .replace(/\bMESTI\b/g, 'MEST');
+}
 
 export function HomeCredibilityBand({
   partnersSection,
 }: {
   partnersSection?: CmsSectionRow;
 }) {
+  const { partnersSponsors } = useCms();
+  const hasLiveDirectory = partnersSponsors.some((p) => p.is_published !== false);
+
   const groups = asRecordArray<PartnerGroupItem>(partnersSection?.items);
 
   const institutionalGroup = groups.find((g) =>
     (g.group ?? '').toLowerCase().includes('institutional')
   );
-  const sponsorGroup = groups.find((g) => (g.group ?? '').toLowerCase().includes('sponsor'));
+  const mediaGroup = groups.find((g) => (g.group ?? '').toLowerCase().includes('media'));
 
-  const partners =
+  const partners = (
     institutionalGroup?.organizations && institutionalGroup.organizations.length > 0
       ? institutionalGroup.organizations
-      : VERIFIED_INSTITUTIONAL_PARTNERS;
+      : VERIFIED_INSTITUTIONAL_PARTNERS
+  ).map(sanitizeOrganizationName);
 
-  const sponsors =
-    sponsorGroup?.organizations && sponsorGroup.organizations.length > 0
-      ? sponsorGroup.organizations
-      : VERIFIED_SUMMIT_SPONSORS;
+  const mediaPartners = (
+    mediaGroup?.organizations && mediaGroup.organizations.length > 0
+      ? mediaGroup.organizations
+      : VERIFIED_MEDIA_PARTNERS
+  ).map(sanitizeOrganizationName);
 
   return (
     <section
@@ -65,47 +75,51 @@ export function HomeCredibilityBand({
               id="credibility-band-heading"
               className="mt-1 text-base font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-lg"
             >
-              {partnersSection?.title || 'Institutional Partners & Summit Sponsors'}
+              {hasLiveDirectory
+                ? 'Summit Broadcast & National Media Coverage'
+                : partnersSection?.title || 'Institutional Partners & Media Coverage'}
             </h2>
           </div>
           <Link
-            to="/about#partners"
+            to="/about#live-partners"
             className="inline-flex min-h-11 shrink-0 items-center gap-1.5 text-sm font-semibold text-[#0C6460] underline-offset-4 transition-colors hover:text-[#024526] hover:underline"
           >
-            Full Institutional Directory
+            Full Partners, Clients &amp; Sponsors Directory
             <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
           </Link>
         </div>
 
         <div className="mt-6 space-y-6">
-          <div>
-            <p className="text-[11px] font-semibold tracking-[0.12em] text-slate-500 uppercase">
-              Institutional &amp; Convening Partners
-            </p>
-            <ul
-              role="list"
-              className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2.5"
-            >
-              {partners.map((org) => (
-                <li
-                  key={org}
-                  className="font-display text-sm font-semibold tracking-tight text-slate-800"
-                >
-                  {org}
-                </li>
-              ))}
-            </ul>
-          </div>
+          {!hasLiveDirectory ? (
+            <div>
+              <p className="text-[11px] font-semibold tracking-[0.12em] text-slate-500 uppercase">
+                Institutional &amp; Convening Partners
+              </p>
+              <ul
+                role="list"
+                className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2.5"
+              >
+                {partners.map((org) => (
+                  <li
+                    key={org}
+                    className="font-display text-sm font-semibold tracking-tight text-slate-800"
+                  >
+                    {org}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
 
-          <div className="border-t border-slate-100 pt-5">
+          <div className={!hasLiveDirectory ? 'border-t border-slate-100 pt-5' : ''}>
             <p className="text-[11px] font-semibold tracking-[0.12em] text-slate-500 uppercase">
-              Summit Sponsors &amp; Technical Contributors
+              2025 Africa Global ESG Summit · Verified Media Coverage Partners
             </p>
             <ul
               role="list"
               className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2.5"
             >
-              {sponsors.map((org) => (
+              {mediaPartners.map((org) => (
                 <li
                   key={org}
                   className="font-display text-sm font-semibold tracking-tight text-slate-700"

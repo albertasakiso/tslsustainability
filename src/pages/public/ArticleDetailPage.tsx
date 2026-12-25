@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, Calendar, Clock, PlayCircle, Tag, User } from 'lucide-react';
 import { LiteYouTubeEmbed } from '../../components/sections/programs/LiteYouTubeEmbed';
@@ -34,21 +34,27 @@ function resolveAuthorPortrait(authorName: string | null | undefined): string | 
   if (lower.includes('shelter') || lower.includes('lotsu')) {
     return `${TSL_STORAGE_PUBLIC_BASE}/team/dr-lotsu.webp`;
   }
-  if (lower.includes('bubuama') || lower.includes('macdonald')) {
-    return `${TSL_STORAGE_PUBLIC_BASE}/team/bubuama.webp`;
-  }
   if (lower.includes('abiba')) {
     return `${TSL_STORAGE_PUBLIC_BASE}/team/abiba.webp`;
   }
-  if (lower.includes('hilda')) {
-    return `${TSL_STORAGE_PUBLIC_BASE}/team/hilda.webp`;
-  }
   return null;
+}
+
+function getAuthorInitials(authorName: string): string {
+  const honorifics = new Set(['dr', 'dr.', 'ing', 'ing.', 'mr', 'mr.', 'ms', 'ms.', 'mrs', 'mrs.', 'prof', 'prof.']);
+  const tokens = authorName
+    .replace(/[^a-zA-Z\s.-]/g, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length > 0 && !honorifics.has(token.toLowerCase()));
+  if (tokens.length === 0) return 'TS';
+  if (tokens.length === 1) return tokens[0].slice(0, 2).toUpperCase();
+  return `${tokens[0][0]}${tokens[tokens.length - 1][0]}`.toUpperCase();
 }
 
 export function ArticleDetailPage() {
   const { slug } = useParams<{ slug: string }>();
   const { articles, settings, loading } = useCms();
+  const [failedPortraitUrl, setFailedPortraitUrl] = useState<string | null>(null);
 
   const article = articles.find((a) => a.slug === slug);
 
@@ -161,6 +167,7 @@ export function ArticleDetailPage() {
   }
 
   const authorPortrait = resolveAuthorPortrait(article.author_name);
+  const showAuthorPortrait = Boolean(authorPortrait && failedPortraitUrl !== authorPortrait);
 
   return (
     <>
@@ -294,7 +301,7 @@ export function ArticleDetailPage() {
                 aria-label="About the author"
                 className="mt-8 flex flex-col items-start gap-4 rounded-2xl border border-[#0C6460]/20 bg-[#EFFDFC]/70 p-5 sm:flex-row sm:items-center"
               >
-                {authorPortrait ? (
+                {showAuthorPortrait && authorPortrait ? (
                   <img
                     src={authorPortrait}
                     alt={article.author_name}
@@ -302,14 +309,15 @@ export function ArticleDetailPage() {
                     height={72}
                     loading="lazy"
                     decoding="async"
+                    onError={() => setFailedPortraitUrl(authorPortrait)}
                     className="h-18 w-18 shrink-0 rounded-xl border border-slate-200 object-cover object-top"
                   />
                 ) : (
                   <div
                     aria-hidden="true"
-                    className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-[#0C6460]/20 bg-white text-[#0C6460]"
+                    className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-[#0C6460]/25 bg-gradient-to-br from-[#024526] to-[#0C6460] font-display text-lg font-bold tracking-wider text-white shadow-2xs"
                   >
-                    <User className="h-6 w-6" strokeWidth={1.75} />
+                    {getAuthorInitials(article.author_name)}
                   </div>
                 )}
 

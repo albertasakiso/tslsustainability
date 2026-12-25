@@ -531,7 +531,23 @@ export function AttendanceKioskPage() {
 
   const activeSponsors = useMemo<BadgeSponsorLogo[]>(() => {
     return partnersSponsors
-      .filter((p) => p.is_published && (!p.event_id || p.event_id === selectedEventId))
+      .filter(
+        (p) =>
+          p.is_published &&
+          Boolean(p.logo_url) &&
+          ((Boolean(selectedEventId) && p.event_id === selectedEventId) ||
+            (p.show_on_event_badges === true &&
+              (!p.event_id || !selectedEventId || p.event_id === selectedEventId)))
+      )
+      .sort((a, b) => {
+        const aEventMatch = Boolean(selectedEventId && a.event_id === selectedEventId) ? 0 : 1;
+        const bEventMatch = Boolean(selectedEventId && b.event_id === selectedEventId) ? 0 : 1;
+        if (aEventMatch !== bEventMatch) return aEventMatch - bEventMatch;
+        const aBadgeFlag = a.show_on_event_badges === true ? 0 : 1;
+        const bBadgeFlag = b.show_on_event_badges === true ? 0 : 1;
+        if (aBadgeFlag !== bBadgeFlag) return aBadgeFlag - bBadgeFlag;
+        return (a.display_order ?? 0) - (b.display_order ?? 0);
+      })
       .slice(0, 4)
       .map((p) => ({ name: p.name, logo_url: p.logo_url }));
   }, [partnersSponsors, selectedEventId]);

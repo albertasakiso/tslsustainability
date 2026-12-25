@@ -91,6 +91,7 @@ export type PartnerSponsorCategory =
   | 'strategic_partner'
   | 'regulatory_partner'
   | 'training_partner'
+  | 'client'
   | 'platinum_sponsor'
   | 'gold_sponsor'
   | 'silver_sponsor'
@@ -249,7 +250,10 @@ export interface Database {
           primary_email: string | null;
           support_phone: string | null;
           secondary_phone: string | null;
+          tertiary_phone: string | null;
           address: string | null;
+          ghana_post_gps: string | null;
+          contact_display_config: Json;
           social_links: Json;
           nav_items: Json;
           footer_columns: Json;
@@ -273,7 +277,10 @@ export interface Database {
           primary_email?: string | null;
           support_phone?: string | null;
           secondary_phone?: string | null;
+          tertiary_phone?: string | null;
           address?: string | null;
+          ghana_post_gps?: string | null;
+          contact_display_config?: Json;
           social_links?: Json;
           nav_items?: Json;
           footer_columns?: Json;
@@ -1607,6 +1614,7 @@ export interface Database {
           description: string | null;
           event_id: string | null;
           featured_on_home: boolean;
+          show_on_event_badges?: boolean;
           is_published: boolean;
           display_order: number;
           created_at: string;
@@ -1622,6 +1630,7 @@ export interface Database {
           description?: string | null;
           event_id?: string | null;
           featured_on_home?: boolean;
+          show_on_event_badges?: boolean;
           is_published?: boolean;
           display_order?: number;
           created_at?: string;

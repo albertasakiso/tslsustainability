@@ -10,8 +10,14 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { useOptionalCms } from '../../context/CmsContext';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { formatCurrency, formatDate } from '../../lib/format';
+import {
+  DEFAULT_CONTACT_DISPLAY_CONFIG,
+  normalizeGhanaPostGps,
+  type ContactDisplayConfig,
+} from '../../lib/ghanaPostGps';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import { Button } from '../ui';
 
@@ -80,10 +86,14 @@ export interface InvoiceDocumentProps {
   invoice: InvoiceRecord;
   orgName?: string;
   orgAddress?: string | null;
+  orgGhanaPostGps?: string | null;
   orgEmail?: string | null;
   orgPhone?: string | null;
+  orgSecondaryPhone?: string | null;
+  orgTertiaryPhone?: string | null;
   orgLogoUrl?: string | null;
   orgTin?: string | null;
+  contactVisibility?: ContactDisplayConfig;
   sheetId?: string;
 }
 
@@ -95,10 +105,14 @@ export interface InvoiceModalProps {
   onClose: () => void;
   orgName?: string;
   orgAddress?: string | null;
+  orgGhanaPostGps?: string | null;
   orgEmail?: string | null;
   orgPhone?: string | null;
+  orgSecondaryPhone?: string | null;
+  orgTertiaryPhone?: string | null;
   orgLogoUrl?: string | null;
   orgTin?: string | null;
+  contactVisibility?: ContactDisplayConfig;
   /** Optional admin callback to dispatch the official invoice email to the billing contact. */
   onEmailInvoice?: () => void | Promise<void>;
   emailing?: boolean;
@@ -256,15 +270,52 @@ export function triggerInvoicePrint(sheetId: string): void {
 export function InvoiceDocument({
   invoice,
   orgName = 'TSL Sustainability Ltd',
-  orgAddress = 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana',
-  orgEmail = 'info@tslsustainability.com',
-  orgPhone = '+233 (0) 535 065 476',
+  orgAddress,
+  orgGhanaPostGps,
+  orgEmail,
+  orgPhone,
+  orgSecondaryPhone,
+  orgTertiaryPhone,
   orgLogoUrl,
   orgTin,
+  contactVisibility: contactVisibilityProp,
   sheetId,
 }: InvoiceDocumentProps) {
+  const cms = useOptionalCms();
   const captionId = useId();
   const [qrUrl, setQrUrl] = useState<string>('');
+
+  const visibility =
+    contactVisibilityProp ?? cms?.contactVisibility ?? DEFAULT_CONTACT_DISPLAY_CONFIG;
+
+  const resolvedAddress = visibility.show_address
+    ? (
+        orgAddress ??
+        cms?.settings.address ??
+        'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana'
+      )?.trim() || ''
+    : '';
+  const resolvedGhanaPostGps = visibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(orgGhanaPostGps ?? cms?.settings.ghana_post_gps)
+    : '';
+  const resolvedEmail = visibility.show_email
+    ? (orgEmail ?? cms?.settings.primary_email ?? 'info@tslsustainability.com')?.trim() || ''
+    : '';
+  const resolvedPhones = Array.from(
+    new Set(
+      [
+        visibility.show_support_phone
+          ? (orgPhone ?? cms?.settings.support_phone ?? '+233 244 641 447')?.trim()
+          : '',
+        visibility.show_secondary_phone
+          ? (orgSecondaryPhone ?? cms?.settings.secondary_phone)?.trim()
+          : '',
+        visibility.show_tertiary_phone
+          ? (orgTertiaryPhone ?? cms?.settings.tertiary_phone)?.trim()
+          : '',
+      ].filter((p): p is string => Boolean(p))
+    )
+  );
 
   const statusMeta = getStatusPresentation(invoice.status);
   const currency = invoice.currency || 'GHS';
@@ -373,15 +424,27 @@ export function InvoiceDocument({
               <p className="text-[11px] font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
                 TSL Academy · ISSB Training &amp; ESG Advisory
               </p>
-              {orgAddress ? (
+              {resolvedAddress ? (
                 <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-slate-600">
-                  {orgAddress}
+                  {resolvedAddress}
                 </p>
               ) : null}
-              <p className="mt-1 text-xs text-slate-600">
-                <span translate="no">{orgEmail || 'info@tslsustainability.com'}</span>
-                {orgPhone ? ` · ${orgPhone}` : ''}
-              </p>
+              {resolvedGhanaPostGps ? (
+                <p className="mt-1 text-xs text-slate-600">
+                  <span className="font-semibold text-slate-700">GhanaPostGPS:</span>{' '}
+                  <code
+                    translate="no"
+                    className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#024526] tabular-nums"
+                  >
+                    {resolvedGhanaPostGps}
+                  </code>
+                </p>
+              ) : null}
+              {resolvedEmail || resolvedPhones.length > 0 ? (
+                <p className="mt-1 text-xs text-slate-600 tabular-nums">
+                  {[resolvedEmail, ...resolvedPhones].filter(Boolean).join(' · ')}
+                </p>
+              ) : null}
               {orgTin ? (
                 <p className="mt-0.5 font-mono text-[11px] text-slate-500">
                   GRA TIN / Reg: {orgTin}
@@ -599,7 +662,9 @@ export function InvoiceDocument({
             <p className="mt-2.5 leading-relaxed text-slate-600">
               {typeof bank.instructions === 'string' && bank.instructions.trim()
                 ? bank.instructions
-                : `Quote invoice number ${invoice.invoice_number} as your payment reference and forward remittance advice or withholding tax certificate to ${orgEmail || 'info@tslsustainability.com'}.`}
+                : resolvedEmail
+                  ? `Quote invoice number ${invoice.invoice_number} as your payment reference and forward remittance advice or withholding tax certificate to ${resolvedEmail}.`
+                  : `Quote invoice number ${invoice.invoice_number} as your payment reference and forward remittance advice or withholding tax certificate to the ${orgName} finance desk.`}
             </p>
             {invoice.notes ? (
               <p className="mt-2 border-t border-slate-200 pt-2 whitespace-pre-line text-slate-700">
@@ -666,11 +731,17 @@ export function InvoiceDocument({
             </p>
             <p>
               All delegate nominations and fee settlements are governed by TSL Academy training
-              enrollment terms. For procurement or GRA tax queries, email{' '}
-              <span translate="no" className="font-semibold text-slate-800">
-                {orgEmail || 'info@tslsustainability.com'}
-              </span>
-              .
+              enrollment terms.
+              {resolvedEmail ? (
+                <>
+                  {' '}
+                  For procurement or GRA tax queries, email{' '}
+                  <span translate="no" className="font-semibold text-slate-800">
+                    {resolvedEmail}
+                  </span>
+                  .
+                </>
+              ) : null}
             </p>
           </div>
 
@@ -704,10 +775,14 @@ export function InvoiceModal({
   onClose,
   orgName = 'TSL Sustainability Ltd',
   orgAddress,
+  orgGhanaPostGps,
   orgEmail,
   orgPhone,
+  orgSecondaryPhone,
+  orgTertiaryPhone,
   orgLogoUrl,
   orgTin,
+  contactVisibility,
   onEmailInvoice,
   emailing = false,
   emailStatus = null,
@@ -814,10 +889,14 @@ export function InvoiceModal({
               invoice={invoice}
               orgName={orgName}
               orgAddress={orgAddress}
+              orgGhanaPostGps={orgGhanaPostGps}
               orgEmail={orgEmail}
               orgPhone={orgPhone}
+              orgSecondaryPhone={orgSecondaryPhone}
+              orgTertiaryPhone={orgTertiaryPhone}
               orgLogoUrl={orgLogoUrl}
               orgTin={orgTin}
+              contactVisibility={contactVisibility}
               sheetId={sheetId}
             />
           ) : null}

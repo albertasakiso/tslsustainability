@@ -9,10 +9,11 @@ import {
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
 import { normalizePhoneHref } from '../../lib/format';
+import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 import { usePageSeo } from '../../lib/seo';
 
 export function PrivacyPolicyPage() {
-  const { settings } = useCms();
+  const { settings, contactVisibility } = useCms();
 
   usePageSeo({
     title: 'Data Protection and Privacy Policy',
@@ -21,11 +22,20 @@ export function PrivacyPolicyPage() {
     path: '/privacy',
   });
 
-  const email = settings.primary_email || 'info@tslsustainability.com';
-  const phone = settings.support_phone || '+233 (0) 535 065 476';
-  const address =
-    settings.address ||
-    'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana';
+  const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';
+  const visiblePhones = Array.from(
+    new Set(
+      [
+        contactVisibility.show_support_phone ? settings.support_phone?.trim() : '',
+        contactVisibility.show_secondary_phone ? settings.secondary_phone?.trim() : '',
+        contactVisibility.show_tertiary_phone ? settings.tertiary_phone?.trim() : '',
+      ].filter((p): p is string => Boolean(p))
+    )
+  );
+  const visibleAddress = contactVisibility.show_address ? settings.address?.trim() || '' : '';
+  const visibleGhanaPostGps = contactVisibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(settings.ghana_post_gps)
+    : '';
 
   return (
     <>
@@ -51,7 +61,20 @@ export function PrivacyPolicyPage() {
                   Data Controller: <span translate="no">{settings.org_name} Ltd</span>
                 </p>
                 <p className="mt-1 text-slate-700">
-                  {address}. Policy version 2026-12, applicable to{' '}
+                  {visibleAddress ? `${visibleAddress}. ` : ''}
+                  {visibleGhanaPostGps ? (
+                    <>
+                      GhanaPostGPS:{' '}
+                      <code
+                        translate="no"
+                        className="rounded border border-[#0C6460]/25 bg-white px-1.5 py-0.5 font-mono text-xs font-semibold text-[#024526] tabular-nums"
+                      >
+                        {visibleGhanaPostGps}
+                      </code>
+                      {'. '}
+                    </>
+                  ) : null}
+                  Policy version 2026-12, applicable to{' '}
                   <span translate="no">tslsustainability.com</span>, TSL Academy registrations,
                   certificate verification, career applications, and advisory enquiries.
                 </p>
@@ -140,18 +163,53 @@ export function PrivacyPolicyPage() {
               <h2 id="contact">7. Data Protection Contact</h2>
               <p>
                 Direct all data protection enquiries, access requests, or opt-out notices to the
-                TSL Sustainability office at {address}, by email at{' '}
-                <a href={`mailto:${email}`}>{email}</a>, or by telephone on{' '}
-                <a href={normalizePhoneHref(phone)} className="tabular-nums">
-                  {phone}
-                </a>
+                TSL Sustainability office
+                {visibleAddress ? ` at ${visibleAddress}` : ''}
+                {visibleGhanaPostGps ? (
+                  <>
+                    {' '}
+                    (GhanaPostGPS:{' '}
+                    <code translate="no" className="font-mono font-semibold tabular-nums">
+                      {visibleGhanaPostGps}
+                    </code>
+                    )
+                  </>
+                ) : null}
+                {visibleEmail ? (
+                  <>
+                    , by email at <a href={`mailto:${visibleEmail}`}>{visibleEmail}</a>
+                  </>
+                ) : null}
+                {visiblePhones.length > 0 ? (
+                  <>
+                    , or by telephone on{' '}
+                    {visiblePhones.map((p, idx) => (
+                      <span key={p}>
+                        {idx > 0 ? (idx === visiblePhones.length - 1 ? ' or ' : ', ') : ''}
+                        <a href={normalizePhoneHref(p)} className="tabular-nums">
+                          {p}
+                        </a>
+                      </span>
+                    ))}
+                  </>
+                ) : null}
+                {!visibleAddress && !visibleGhanaPostGps && !visibleEmail && visiblePhones.length === 0 ? (
+                  <>
+                    {' '}
+                    via our <Link to="/contact">Contact Desk</Link>
+                  </>
+                ) : null}
                 .
               </p>
             </Prose>
 
             <div className="mt-10 flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-6">
               <ButtonLink
-                to={`mailto:${email}?subject=Data%20Protection%20Request`}
+                to={
+                  visibleEmail
+                    ? `mailto:${visibleEmail}?subject=Data%20Protection%20Request`
+                    : '/contact'
+                }
                 variant="primary"
                 iconLeft={<Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
               >

@@ -20,6 +20,7 @@ import {
   Copy,
   Edit3,
   ExternalLink,
+  Eye,
   EyeOff,
   Globe,
   Info,
@@ -43,9 +44,18 @@ import { supabase } from '../../../lib/supabase';
 import type { Json, TableRow } from '../../../lib/database.types';
 import {
   FALLBACK_SITE_SETTINGS,
+  writeCachedSiteSettings,
   type FooterColumnConfig,
   type NavItemConfig,
 } from '../../../context/CmsContext';
+import {
+  GHANA_POST_GPS_REGEX,
+  DEFAULT_CONTACT_DISPLAY_CONFIG,
+  isValidGhanaPostGps,
+  normalizeGhanaPostGps,
+  parseContactDisplayConfig,
+  type ContactDisplayConfig,
+} from '../../../lib/ghanaPostGps';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
@@ -273,8 +283,8 @@ const SECTION_PRESETS: readonly SectionPreset[] = [
     eyebrow: 'Highlights',
     titlePlaceholder: 'Core practice highlights',
     starterItems: [
-      { title: 'IFRS S1 & S2 Alignment', subtitle: 'ISSB Standards', description: '', url: '', extra: {} },
-      { title: 'Ghana ICAG Roadmap', subtitle: 'Regulatory Readiness', description: '', url: '', extra: {} },
+      { title: 'IFRS S1 & S2 Alignment', subtitle: 'ISSB Standards', description: '', url: '', bio: '', photo_url: '', email: '', extra: {} },
+      { title: 'Ghana ICAG Roadmap', subtitle: 'Regulatory Readiness', description: '', url: '', bio: '', photo_url: '', email: '', extra: {} },
     ],
   },
   {
@@ -284,8 +294,8 @@ const SECTION_PRESETS: readonly SectionPreset[] = [
     eyebrow: 'Practice Pillars',
     titlePlaceholder: 'Core advisory & training pillars',
     starterItems: [
-      { title: 'Governance & Strategy', subtitle: '', description: '', url: '', extra: {} },
-      { title: 'Metrics & Assurance', subtitle: '', description: '', url: '', extra: {} },
+      { title: 'Governance & Strategy', subtitle: '', description: '', url: '', bio: '', photo_url: '', email: '', extra: {} },
+      { title: 'Metrics & Assurance', subtitle: '', description: '', url: '', bio: '', photo_url: '', email: '', extra: {} },
     ],
   },
   {
@@ -295,7 +305,22 @@ const SECTION_PRESETS: readonly SectionPreset[] = [
     eyebrow: 'Leadership',
     titlePlaceholder: 'Practice leaders & ISSB faculty',
     starterItems: [
-      { title: 'Facilitator Name', subtitle: 'Managing Partner / Lead Facilitator', description: '', url: '', extra: {} },
+      {
+        title: 'Facilitator Name',
+        subtitle: 'Managing Partner / Lead Facilitator',
+        description: '',
+        url: '',
+        bio: '',
+        photo_url: '',
+        email: '',
+        extra: {
+          __titleKey: 'name',
+          __subKey: 'role',
+          __hasBioKey: true,
+          __hasPhotoKey: true,
+          __hasEmailKey: true,
+        },
+      },
     ],
   },
   {
@@ -305,7 +330,7 @@ const SECTION_PRESETS: readonly SectionPreset[] = [
     eyebrow: 'Partnerships',
     titlePlaceholder: 'Accreditation & institutional partners',
     starterItems: [
-      { title: 'Partner Organisation', subtitle: 'Accreditation / Collaboration', description: '', url: '', extra: {} },
+      { title: 'Partner Organisation', subtitle: 'Accreditation / Collaboration', description: '', url: '', bio: '', photo_url: '', email: '', extra: {} },
     ],
   },
   {
@@ -315,7 +340,7 @@ const SECTION_PRESETS: readonly SectionPreset[] = [
     eyebrow: 'Frequently Asked Questions',
     titlePlaceholder: 'Common questions from preparers & institutions',
     starterItems: [
-      { title: 'Question heading', subtitle: '', description: 'Clear institutional answer.', url: '', extra: {} },
+      { title: 'Question heading', subtitle: '', description: 'Clear institutional answer.', url: '', bio: '', photo_url: '', email: '', extra: {} },
     ],
   },
   {
@@ -325,7 +350,7 @@ const SECTION_PRESETS: readonly SectionPreset[] = [
     eyebrow: 'Governance & Statutory Policy',
     titlePlaceholder: 'Policy provisions & regulatory disclosures',
     starterItems: [
-      { title: '1. Scope & Purpose', subtitle: 'Effective Clause', description: 'Describe institutional scope and Act 843 compliance.', url: '', extra: {} },
+      { title: '1. Scope & Purpose', subtitle: 'Effective Clause', description: 'Describe institutional scope and Act 843 compliance.', url: '', bio: '', photo_url: '', email: '', extra: {} },
     ],
   },
   {
@@ -476,11 +501,50 @@ const SOCIAL_CHANNELS: readonly SocialChannelMeta[] = [
   {
     key: 'whatsapp',
     label: 'WhatsApp Business',
-    placeholder: 'https://wa.me/233535065476 or +233 535 065 476',
+    placeholder: 'https://wa.me/233535065476 or +233 (0) 53 506 5476',
     helper: 'Accepts a wa.me URL or international phone number.',
     inputType: 'text',
   },
 ] as const;
+
+const CONTACT_VISIBILITY_CONTROLS: ReadonlyArray<{
+  key: keyof ContactDisplayConfig;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: 'show_email',
+    label: 'Show Primary Email',
+    description: 'Publish primary contact email across public headers, footers, contact page, and invoices.',
+  },
+  {
+    key: 'show_support_phone',
+    label: 'Show Primary Phone',
+    description: 'Publish primary support telephone number on public contact cards and discovery feeds.',
+  },
+  {
+    key: 'show_secondary_phone',
+    label: 'Show Secondary Phone',
+    description: 'Publish secondary office telephone line across public contact channels.',
+  },
+  {
+    key: 'show_tertiary_phone',
+    label: 'Show Tertiary Phone',
+    description: 'Publish tertiary phone line alongside primary and secondary lines.',
+  },
+  {
+    key: 'show_address',
+    label: 'Show Street Address',
+    description: 'Publish the Accra office street address in footers, contact cards, and invoices.',
+  },
+  {
+    key: 'show_ghana_post_gps',
+    label: 'Show Ghana Post GPS Address',
+    description: 'Publish the standardized GhanaPostGPS digital address badge when a valid code is saved.',
+  },
+];
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function resolveSocialPreviewHref(key: SocialChannelKey, rawValue: string): string | null {
   const trimmed = rawValue.trim();
@@ -539,6 +603,9 @@ interface StructuredCardDraft {
   subtitle: string;
   description: string;
   url: string;
+  bio: string;
+  photo_url: string;
+  email: string;
   extra: Record<string, unknown>;
 }
 
@@ -552,7 +619,22 @@ function tryParseStructuredItems(rawJson: string): StructuredCardDraft[] | null 
         return null;
       }
       const rec = entry as Record<string, unknown>;
-      const { title, name, label, subtitle, role, value, description, body, url, href, ...rest } = rec;
+      const {
+        title,
+        name,
+        label,
+        subtitle,
+        role,
+        value,
+        description,
+        body,
+        url,
+        href,
+        bio,
+        photo_url,
+        email,
+        ...rest
+      } = rec;
       const primaryTitle = String(title ?? name ?? label ?? '');
       const secondary = String(subtitle ?? role ?? value ?? '');
       const desc = String(description ?? body ?? '');
@@ -562,12 +644,18 @@ function tryParseStructuredItems(rawJson: string): StructuredCardDraft[] | null 
         subtitle: secondary,
         description: desc,
         url: link,
+        bio: typeof bio === 'string' ? bio : '',
+        photo_url: typeof photo_url === 'string' ? photo_url : '',
+        email: typeof email === 'string' ? email : '',
         extra: {
           ...rest,
           __titleKey: title !== undefined ? 'title' : name !== undefined ? 'name' : label !== undefined ? 'label' : 'title',
           __subKey: subtitle !== undefined ? 'subtitle' : role !== undefined ? 'role' : value !== undefined ? 'value' : 'subtitle',
           __descKey: description !== undefined ? 'description' : body !== undefined ? 'body' : 'description',
           __urlKey: url !== undefined ? 'url' : href !== undefined ? 'href' : 'url',
+          __hasBioKey: 'bio' in rec,
+          __hasPhotoKey: 'photo_url' in rec,
+          __hasEmailKey: 'email' in rec,
         },
       });
     }
@@ -577,11 +665,23 @@ function tryParseStructuredItems(rawJson: string): StructuredCardDraft[] | null 
   }
 }
 
-function serializeStructuredItems(drafts: StructuredCardDraft[]): string {
+function serializeStructuredItems(
+  drafts: StructuredCardDraft[],
+  isTeamSection = false
+): string {
   const objects = drafts.map((item) => {
-    const { __titleKey, __subKey, __descKey, __urlKey, ...rest } = item.extra;
-    const tKey = String(__titleKey || 'title');
-    const sKey = String(__subKey || 'subtitle');
+    const {
+      __titleKey,
+      __subKey,
+      __descKey,
+      __urlKey,
+      __hasBioKey,
+      __hasPhotoKey,
+      __hasEmailKey,
+      ...rest
+    } = item.extra;
+    const tKey = String(__titleKey || (isTeamSection ? 'name' : 'title'));
+    const sKey = String(__subKey || (isTeamSection ? 'role' : 'subtitle'));
     const dKey = String(__descKey || 'description');
     const uKey = String(__urlKey || 'url');
     const obj: Record<string, unknown> = { ...rest };
@@ -589,6 +689,21 @@ function serializeStructuredItems(drafts: StructuredCardDraft[]): string {
     if (item.subtitle.trim()) obj[sKey] = item.subtitle.trim();
     if (item.description.trim()) obj[dKey] = item.description.trim();
     if (item.url.trim()) obj[uKey] = item.url.trim();
+    if (item.bio.trim()) {
+      obj.bio = item.bio.trim();
+    } else if (__hasBioKey) {
+      delete obj.bio;
+    }
+    if (item.photo_url.trim()) {
+      obj.photo_url = item.photo_url.trim();
+    } else if (isTeamSection || __hasPhotoKey) {
+      obj.photo_url = null;
+    }
+    if (item.email.trim()) {
+      obj.email = item.email.trim();
+    } else if (__hasEmailKey) {
+      delete obj.email;
+    }
     return obj;
   });
   return JSON.stringify(objects, null, 2);
@@ -622,7 +737,12 @@ export function CmsManager() {
   const [academyEmail, setAcademyEmail] = useState('');
   const [supportPhone, setSupportPhone] = useState('');
   const [secondaryPhone, setSecondaryPhone] = useState('');
+  const [tertiaryPhone, setTertiaryPhone] = useState('');
   const [address, setAddress] = useState('');
+  const [ghanaPostGps, setGhanaPostGps] = useState('');
+  const [contactDisplayConfig, setContactDisplayConfig] = useState<ContactDisplayConfig>(
+    DEFAULT_CONTACT_DISPLAY_CONFIG
+  );
   const [officeHours, setOfficeHours] = useState('');
   const [socialDrafts, setSocialDrafts] = useState<Record<SocialChannelKey, string>>({
     youtube: '',
@@ -686,7 +806,10 @@ export function CmsManager() {
         setPrimaryEmail(s.primary_email || '');
         setSupportPhone(s.support_phone || '');
         setSecondaryPhone(s.secondary_phone || '');
+        setTertiaryPhone(s.tertiary_phone || '');
         setAddress(s.address || '');
+        setGhanaPostGps(s.ghana_post_gps || '');
+        setContactDisplayConfig(parseContactDisplayConfig(s.contact_display_config));
 
         const social = asRecord(s.social_links);
         setAcademyEmail(String(social.academy_contact_email ?? ''));
@@ -726,6 +849,9 @@ export function CmsManager() {
       } else {
         setSettingsLoadError(false);
         setSettingsRow(null);
+        setTertiaryPhone('');
+        setGhanaPostGps('');
+        setContactDisplayConfig(DEFAULT_CONTACT_DISPLAY_CONFIG);
         setNavItemsDraft(getDefaultNavItemsDraft());
         setFooterColumnsDraft(getDefaultFooterColumnsDraft());
         setNavDirty(false);
@@ -929,11 +1055,19 @@ export function CmsManager() {
       const linkTotal = cleanFooter.reduce((sum, col) => sum + col.links.length, 0);
 
       if (settingsRow) {
-        const { error } = await supabase
+        const { data: updatedNavRow, error } = await supabase
           .from('site_settings')
           .update(payload)
-          .eq('id', settingsRow.id);
+          .eq('id', settingsRow.id)
+          .select('*')
+          .single();
         if (error) throw error;
+        if (updatedNavRow) {
+          setSettingsRow(updatedNavRow);
+          writeCachedSiteSettings(updatedNavRow);
+        } else {
+          writeCachedSiteSettings(payload);
+        }
         await logAudit(actor, {
           action: 'site_settings.navigation_update',
           entityType: 'site_settings',
@@ -957,6 +1091,7 @@ export function CmsManager() {
           .single();
         if (error) throw error;
         setSettingsRow(data);
+        writeCachedSiteSettings(data);
         await logAudit(actor, {
           action: 'site_settings.navigation_create',
           entityType: 'site_settings',
@@ -1014,6 +1149,16 @@ export function CmsManager() {
       }
     }
 
+    const trimmedGps = ghanaPostGps.trim();
+    const normalizedGps = trimmedGps ? normalizeGhanaPostGps(trimmedGps) : '';
+    if (trimmedGps && !isValidGhanaPostGps(normalizedGps)) {
+      notify(
+        'error',
+        'Invalid Ghana Post GPS digital address. Use standardized format XX-000-0000 or XX-0000-0000 (e.g. GA-183-8164 or GZ-0123-4567).'
+      );
+      return;
+    }
+
     if (!settingsRow && settingsLoadError) {
       notify(
         'error',
@@ -1055,6 +1200,7 @@ export function CmsManager() {
         robots_extra_disallow: extraDisallowPaths,
       };
 
+      const cleanContactDisplayConfig = parseContactDisplayConfig(contactDisplayConfig);
       const payload = {
         org_name: orgName.trim(),
         tagline: tagline.trim() || null,
@@ -1063,24 +1209,39 @@ export function CmsManager() {
         primary_email: primaryEmail.trim() || null,
         support_phone: supportPhone.trim() || null,
         secondary_phone: secondaryPhone.trim() || null,
+        tertiary_phone: tertiaryPhone.trim() || null,
         address: address.trim() || null,
+        ghana_post_gps: normalizedGps || null,
+        contact_display_config: cleanContactDisplayConfig as unknown as Json,
         social_links,
         seo_defaults,
       };
 
       if (settingsRow) {
-        const { error } = await supabase
+        const { data: updatedRow, error } = await supabase
           .from('site_settings')
           .update(payload)
-          .eq('id', settingsRow.id);
+          .eq('id', settingsRow.id)
+          .select('*')
+          .single();
         if (error) throw error;
+        if (updatedRow) {
+          setSettingsRow(updatedRow);
+          writeCachedSiteSettings(updatedRow);
+        } else {
+          writeCachedSiteSettings(payload);
+        }
+        setGhanaPostGps(normalizedGps);
         await logAudit(actor, {
           action: 'site_settings.update',
           entityType: 'site_settings',
           entityId: settingsRow.id,
-          summary: `Updated global site settings, socials & crawler governance for ${payload.org_name}`,
+          summary: `Updated global site settings, contact visibility, socials & crawler governance for ${payload.org_name}`,
           metadata: {
             active_social_channels: configuredSocialCount,
+            has_tertiary_phone: Boolean(payload.tertiary_phone),
+            ghana_post_gps: payload.ghana_post_gps,
+            contact_display_config: cleanContactDisplayConfig,
             robots_allow_ai_bots: robotsAllowAiBots,
             robots_extra_disallow_count: extraDisallowPaths.length,
           },
@@ -1093,6 +1254,8 @@ export function CmsManager() {
           .single();
         if (error) throw error;
         setSettingsRow(data);
+        writeCachedSiteSettings(data);
+        setGhanaPostGps(normalizedGps);
         await logAudit(actor, {
           action: 'site_settings.create',
           entityType: 'site_settings',
@@ -1148,7 +1311,7 @@ export function CmsManager() {
   const applySectionPreset = (preset: SectionPreset) => {
     const uniqueKey = getUniqueSectionKey(formState.page_slug || 'home', preset.key);
     const starter = (preset.starterItems ?? []).map((item) => ({ ...item, extra: { ...item.extra } }));
-    const serialized = serializeStructuredItems(starter);
+    const serialized = serializeStructuredItems(starter, preset.key === 'team');
     setFormState((prev) => ({
       ...prev,
       section_key: uniqueKey,
@@ -1225,12 +1388,29 @@ export function CmsManager() {
     setEditorOpen(true);
   };
 
+  const isTeamSection = useMemo(() => {
+    const pageSlug = formState.page_slug.trim().toLowerCase();
+    const sectionKey = formState.section_key.trim().toLowerCase();
+    return sectionKey === 'team' || (pageSlug === 'about' && sectionKey.includes('team'));
+  }, [formState.page_slug, formState.section_key]);
+
+  const moveStructuredItem = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= structuredItems.length) return;
+    setStructuredItems((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+  };
+
   const switchItemsMode = (nextMode: 'structured' | 'json') => {
     if (nextMode === itemsEditorMode) return;
     if (nextMode === 'json') {
       setFormState((prev) => ({
         ...prev,
-        items_json: serializeStructuredItems(structuredItems),
+        items_json: serializeStructuredItems(structuredItems, isTeamSection),
       }));
       setJsonError(null);
       setItemsEditorMode('json');
@@ -1297,7 +1477,24 @@ export function CmsManager() {
           notify('error', `Structured Item #${i + 1} URL: ${urlCheck.error}`);
           return;
         }
-        nextItems.push(urlCheck.wasNormalized ? { ...it, url: urlCheck.normalized } : it);
+        const photoCheck = validateAndNormalizeCmsUrl(it.photo_url, true);
+        if (!photoCheck.valid) {
+          notify('error', `Structured Item #${i + 1} Portrait Photo URL: ${photoCheck.error}`);
+          return;
+        }
+        const trimmedEmail = it.email.trim();
+        if (trimmedEmail && !SIMPLE_EMAIL_RE.test(trimmedEmail)) {
+          notify(
+            'error',
+            `Structured Item #${i + 1} Contact Email: Enter a valid email address or leave blank.`
+          );
+          return;
+        }
+        nextItems.push({
+          ...it,
+          url: urlCheck.wasNormalized ? urlCheck.normalized : it.url,
+          photo_url: photoCheck.wasNormalized ? photoCheck.normalized : it.photo_url,
+        });
       }
       normalizedStructuredItems = nextItems;
     }
@@ -1305,7 +1502,7 @@ export function CmsManager() {
     let parsedItems: Json = [];
     const rawJsonToParse =
       itemsEditorMode === 'structured'
-        ? serializeStructuredItems(normalizedStructuredItems)
+        ? serializeStructuredItems(normalizedStructuredItems, isTeamSection)
         : formState.items_json.trim() || '[]';
 
     try {
@@ -2622,114 +2819,321 @@ export function CmsManager() {
           {/* 2. Accra Office & Contact Channels */}
           <AdminSectionCard
             title="Accra Office & Contact Details"
-            description="Public office address, telephone numbers, academy enquiry address, and operating hours."
+            description="Public office address, GhanaPostGPS digital address, three official telephone lines, academy enquiry address, and per-field public visibility toggles."
             icon={<MapPin className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           >
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              <div>
-                <label
-                  htmlFor={`${formIdPrefix}-email`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Primary Contact Email
-                </label>
-                <input
-                  id={`${formIdPrefix}-email`}
-                  type="email"
-                  spellCheck={false}
-                  value={primaryEmail}
-                  onChange={(e) => setPrimaryEmail(e.target.value)}
-                  placeholder="info@tslsustainability.com"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
-              </div>
+            {(() => {
+              const normalizedGpsDraft = normalizeGhanaPostGps(ghanaPostGps);
+              const gpsHasValue = ghanaPostGps.trim().length > 0;
+              const gpsIsValid = !gpsHasValue || isValidGhanaPostGps(normalizedGpsDraft);
+              const fieldHasValue: Record<keyof ContactDisplayConfig, boolean> = {
+                show_email: Boolean(primaryEmail.trim()),
+                show_support_phone: Boolean(supportPhone.trim()),
+                show_secondary_phone: Boolean(secondaryPhone.trim()),
+                show_tertiary_phone: Boolean(tertiaryPhone.trim()),
+                show_address: Boolean(address.trim()),
+                show_ghana_post_gps: Boolean(normalizedGpsDraft && gpsIsValid),
+              };
 
-              <div>
-                <label
-                  htmlFor={`${formIdPrefix}-academy-email`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  TSL Academy Coordinator Email
-                </label>
-                <input
-                  id={`${formIdPrefix}-academy-email`}
-                  type="email"
-                  spellCheck={false}
-                  value={academyEmail}
-                  onChange={(e) => setAcademyEmail(e.target.value)}
-                  placeholder="u.abiba@tslsustainability.com"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
-              </div>
+              return (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-email`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Primary Contact Email
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-email`}
+                        type="email"
+                        spellCheck={false}
+                        disabled={!canEdit}
+                        value={primaryEmail}
+                        onChange={(e) => setPrimaryEmail(e.target.value)}
+                        placeholder="info@tslsustainability.com"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
 
-              <div>
-                <label
-                  htmlFor={`${formIdPrefix}-phone1`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Primary Support Phone
-                </label>
-                <input
-                  id={`${formIdPrefix}-phone1`}
-                  type="tel"
-                  value={supportPhone}
-                  onChange={(e) => setSupportPhone(e.target.value)}
-                  placeholder="+233 (0) 535 065 476"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
-              </div>
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-academy-email`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        TSL Academy Coordinator Email
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-academy-email`}
+                        type="email"
+                        spellCheck={false}
+                        disabled={!canEdit}
+                        value={academyEmail}
+                        onChange={(e) => setAcademyEmail(e.target.value)}
+                        placeholder="u.abiba@tslsustainability.com"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
 
-              <div>
-                <label
-                  htmlFor={`${formIdPrefix}-phone2`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Secondary Phone
-                </label>
-                <input
-                  id={`${formIdPrefix}-phone2`}
-                  type="tel"
-                  value={secondaryPhone}
-                  onChange={(e) => setSecondaryPhone(e.target.value)}
-                  placeholder="+233 (0) 555 551 917"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
-              </div>
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-phone1`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Primary Support Phone
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-phone1`}
+                        type="tel"
+                        disabled={!canEdit}
+                        value={supportPhone}
+                        onChange={(e) => setSupportPhone(e.target.value)}
+                        placeholder="+233 244 641 447"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
 
-              <div>
-                <label
-                  htmlFor={`${formIdPrefix}-addr`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Accra Office Address
-                </label>
-                <input
-                  id={`${formIdPrefix}-addr`}
-                  type="text"
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
-                  placeholder="HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
-              </div>
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-phone2`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Secondary Phone
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-phone2`}
+                        type="tel"
+                        disabled={!canEdit}
+                        value={secondaryPhone}
+                        onChange={(e) => setSecondaryPhone(e.target.value)}
+                        placeholder="+233 (0) 302 720 629"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
 
-              <div>
-                <label
-                  htmlFor={`${formIdPrefix}-hours`}
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Office Hours
-                </label>
-                <input
-                  id={`${formIdPrefix}-hours`}
-                  type="text"
-                  value={officeHours}
-                  onChange={(e) => setOfficeHours(e.target.value)}
-                  placeholder="Monday – Friday, 08:30 – 17:00 GMT"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
-              </div>
-            </div>
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-phone3`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Tertiary Phone
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-phone3`}
+                        type="tel"
+                        disabled={!canEdit}
+                        value={tertiaryPhone}
+                        onChange={(e) => setTertiaryPhone(e.target.value)}
+                        placeholder="+233 (0) 53 506 5476"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor={`${formIdPrefix}-hours`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Office Hours
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-hours`}
+                        type="text"
+                        disabled={!canEdit}
+                        value={officeHours}
+                        onChange={(e) => setOfficeHours(e.target.value)}
+                        placeholder="Monday – Friday, 08:30 – 17:00 GMT"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label
+                        htmlFor={`${formIdPrefix}-addr`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Accra Office Street Address
+                      </label>
+                      <input
+                        id={`${formIdPrefix}-addr`}
+                        type="text"
+                        disabled={!canEdit}
+                        value={address}
+                        onChange={(e) => setAddress(e.target.value)}
+                        placeholder="House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`${formIdPrefix}-gps`}
+                          className="block text-xs font-semibold text-slate-700"
+                        >
+                          Ghana Post GPS Digital Address
+                        </label>
+                        {gpsHasValue ? (
+                          gpsIsValid ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800">
+                              <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
+                              Standardized:{' '}
+                              <code className="font-mono tabular-nums">{normalizedGpsDraft}</code>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                              <AlertTriangle className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
+                              Invalid GhanaPostGPS format
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-[11px] text-slate-600 font-mono">
+                            Format: XX-000-0000 or XX-0000-0000
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        id={`${formIdPrefix}-gps`}
+                        type="text"
+                        spellCheck={false}
+                        autoCapitalize="characters"
+                        disabled={!canEdit}
+                        value={ghanaPostGps}
+                        aria-invalid={gpsHasValue && !gpsIsValid}
+                        aria-describedby={`${formIdPrefix}-gps-help`}
+                        onChange={(e) => {
+                          const upper = e.target.value.toUpperCase().replace(/[^A-Z0-9\s-]/g, '');
+                          const candidate = normalizeGhanaPostGps(upper);
+                          if (candidate && GHANA_POST_GPS_REGEX.test(candidate)) {
+                            setGhanaPostGps(candidate);
+                          } else {
+                            setGhanaPostGps(upper);
+                          }
+                        }}
+                        onBlur={() => {
+                          if (ghanaPostGps.trim()) {
+                            setGhanaPostGps(normalizeGhanaPostGps(ghanaPostGps));
+                          }
+                        }}
+                        placeholder="GA-183-8164 or GZ-0123-4567"
+                        className={`w-full min-h-[44px] px-3.5 py-2 text-sm font-mono uppercase tracking-wide border rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 ${
+                          gpsHasValue && !gpsIsValid
+                            ? 'border-red-500 bg-red-50/40 focus-visible:ring-red-700'
+                            : 'border-slate-300 bg-white focus-visible:ring-[#0C6460]'
+                        }`}
+                      />
+                      {gpsHasValue && !gpsIsValid ? (
+                        <p
+                          id={`${formIdPrefix}-gps-help`}
+                          role="alert"
+                          className="mt-1 text-xs font-medium text-red-700"
+                        >
+                          Enter a valid GhanaPostGPS digital address matching{' '}
+                          <code className="font-mono">XX-000-0000</code> or{' '}
+                          <code className="font-mono">XX-0000-0000</code> (for example{' '}
+                          <code className="font-mono">GA-183-8164</code> or{' '}
+                          <code className="font-mono">GZ-0123-4567</code>).
+                        </p>
+                      ) : (
+                        <p id={`${formIdPrefix}-gps-help`} className="mt-1 text-[11px] text-slate-600">
+                          Auto-uppercased and standardized to GhanaPostGPS format (
+                          <code className="font-mono text-slate-800">XX-000-0000</code> or{' '}
+                          <code className="font-mono text-slate-800">XX-0000-0000</code>). Leave
+                          blank if not yet assigned, and toggle{' '}
+                          <strong className="font-semibold text-slate-800">
+                            Show Ghana Post GPS Address
+                          </strong>{' '}
+                          below to publish publicly.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Public Contact Display Visibility Switches */}
+                  <div className="pt-5 border-t border-slate-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900">
+                          Public Contact Display Visibility
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          Control which contact fields render across the public website, invoices,
+                          and AI discovery endpoints. Empty fields remain hidden automatically.
+                        </p>
+                      </div>
+                      <AdminStatusPill
+                        label={`${
+                          CONTACT_VISIBILITY_CONTROLS.filter((c) => contactDisplayConfig[c.key]).length
+                        } of ${CONTACT_VISIBILITY_CONTROLS.length} visible`}
+                        tone="teal"
+                        dot
+                      />
+                    </div>
+
+                    <div
+                      className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
+                      role="group"
+                      aria-label="Public contact display visibility controls"
+                    >
+                      {CONTACT_VISIBILITY_CONTROLS.map((ctrl) => {
+                        const enabled = Boolean(contactDisplayConfig[ctrl.key]);
+                        const hasValue = fieldHasValue[ctrl.key];
+                        return (
+                          <button
+                            key={ctrl.key}
+                            type="button"
+                            aria-pressed={enabled}
+                            disabled={!canEdit}
+                            onClick={() =>
+                              setContactDisplayConfig((prev) => ({
+                                ...prev,
+                                [ctrl.key]: !prev[ctrl.key],
+                              }))
+                            }
+                            className={`flex items-start justify-between gap-3 w-full min-h-[44px] p-3.5 text-left rounded-xl border transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                              enabled
+                                ? 'border-emerald-200 bg-emerald-50/40 hover:bg-emerald-50/70'
+                                : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100/70'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-semibold text-slate-900">
+                                  {ctrl.label}
+                                </span>
+                                {enabled && !hasValue && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900">
+                                    No value yet
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                                {ctrl.description}
+                              </p>
+                            </div>
+                            <span
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 border ${
+                                enabled
+                                  ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                                  : 'bg-white text-slate-700 border-slate-300'
+                              }`}
+                            >
+                              {enabled ? (
+                                <Eye className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
+                              ) : (
+                                <EyeOff className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
+                              )}
+                              {enabled ? 'Shown' : 'Hidden'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </AdminSectionCard>
 
           {/* 3. Dedicated Social Media Channels Structured Editor */}
@@ -3399,135 +3803,396 @@ export function CmsManager() {
               <div className="space-y-3">
                 {structuredItems.length === 0 ? (
                   <p className="text-xs text-slate-600 p-3 rounded-lg bg-slate-50 border border-slate-200">
-                    No structured items added yet. Use “Add Item” below or switch to Raw JSON for custom schemas.
+                    No structured items added yet. Use “{isTeamSection ? 'Add Team Member' : 'Add Structured Item'}” below or switch to Raw JSON for custom schemas.
                   </p>
                 ) : (
-                  structuredItems.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-slate-600 tabular-nums">
-                          Item {idx + 1}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`Remove structured item ${idx + 1}`}
-                          onClick={() =>
-                            setStructuredItems((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-                        >
-                          <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                        </button>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <input
-                          type="text"
-                          aria-label={`Item ${idx + 1} title`}
-                          placeholder="Title / Name / Label…"
-                          value={item.title}
-                          onChange={(e) =>
-                            setStructuredItems((prev) =>
-                              prev.map((it, i) =>
-                                i === idx ? { ...it, title: e.target.value } : it
-                              )
-                            )
-                          }
-                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
-                        <input
-                          type="text"
-                          aria-label={`Item ${idx + 1} subtitle or value`}
-                          placeholder="Subtitle / Role / Value…"
-                          value={item.subtitle}
-                          onChange={(e) =>
-                            setStructuredItems((prev) =>
-                              prev.map((it, i) =>
-                                i === idx ? { ...it, subtitle: e.target.value } : it
-                              )
-                            )
-                          }
-                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
-                        <input
-                          type="text"
-                          aria-label={`Item ${idx + 1} description`}
-                          placeholder="Description / Details…"
-                          value={item.description}
-                          onChange={(e) =>
-                            setStructuredItems((prev) =>
-                              prev.map((it, i) =>
-                                i === idx ? { ...it, description: e.target.value } : it
-                              )
-                            )
-                          }
-                          className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
-                        <div className="min-w-0">
-                          {(() => {
-                            const itemUrlCheck = validateAndNormalizeCmsUrl(item.url, true);
-                            return (
-                              <>
+                  structuredItems.map((item, idx) => {
+                    const isTeamItem =
+                      isTeamSection ||
+                      Boolean(item.extra.__hasPhotoKey) ||
+                      Boolean(item.extra.__hasBioKey) ||
+                      Boolean(item.extra.__hasEmailKey) ||
+                      Boolean(item.photo_url.trim()) ||
+                      Boolean(item.bio.trim()) ||
+                      Boolean(item.email.trim());
+                    const itemEmailTrimmed = item.email.trim();
+                    const itemEmailValid =
+                      !itemEmailTrimmed || SIMPLE_EMAIL_RE.test(itemEmailTrimmed);
+
+                    return (
+                      <div
+                        key={idx}
+                        className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-700 tabular-nums">
+                            {isTeamSection ? `Team Member #${idx + 1}` : `Item ${idx + 1}`}
+                            {item.title.trim() ? ` — ${item.title.trim()}` : ''}
+                          </span>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveStructuredItem(idx, -1)}
+                              aria-label={`Move ${isTeamSection ? 'team member' : 'item'} ${idx + 1} up`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === structuredItems.length - 1}
+                              onClick={() => moveStructuredItem(idx, 1)}
+                              aria-label={`Move ${isTeamSection ? 'team member' : 'item'} ${idx + 1} down`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${isTeamSection ? 'team member' : 'structured item'} ${idx + 1}`}
+                              onClick={() =>
+                                setStructuredItems((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                            >
+                              <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isTeamItem ? (
+                          <div className="space-y-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label
+                                  htmlFor={`${formIdPrefix}-item-${idx}-name`}
+                                  className="block text-[11px] font-semibold text-slate-700 mb-1"
+                                >
+                                  Full Name
+                                </label>
                                 <input
+                                  id={`${formIdPrefix}-item-${idx}-name`}
                                   type="text"
-                                  spellCheck={false}
-                                  aria-label={`Item ${idx + 1} URL`}
-                                  aria-invalid={!itemUrlCheck.valid}
-                                  placeholder="Link URL (optional)…"
-                                  value={item.url}
+                                  disabled={!canEdit}
+                                  placeholder="e.g. Dr. Ing. Shelter Lotsu"
+                                  value={item.title}
                                   onChange={(e) =>
                                     setStructuredItems((prev) =>
                                       prev.map((it, i) =>
-                                        i === idx ? { ...it, url: e.target.value } : it
+                                        i === idx ? { ...it, title: e.target.value } : it
                                       )
                                     )
                                   }
-                                  onBlur={() => {
-                                    const check = validateAndNormalizeCmsUrl(item.url, true);
-                                    if (check.valid && check.wasNormalized) {
-                                      setStructuredItems((prev) =>
-                                        prev.map((it, i) =>
-                                          i === idx ? { ...it, url: check.normalized } : it
-                                        )
-                                      );
-                                    }
-                                  }}
-                                  className={`w-full min-h-[44px] px-3 py-2 text-sm bg-white border rounded-lg focus-visible:outline-none focus-visible:ring-2 ${
-                                    !itemUrlCheck.valid
-                                      ? 'border-red-500 focus-visible:ring-red-700'
-                                      : 'border-slate-300 focus-visible:ring-[#0C6460]'
-                                  }`}
+                                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                                 />
-                                {!itemUrlCheck.valid && (
-                                  <p
-                                    role="alert"
-                                    className="mt-1 text-[11px] font-medium text-red-700"
-                                  >
-                                    {itemUrlCheck.error}
-                                  </p>
-                                )}
-                              </>
-                            );
-                          })()}
-                        </div>
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`${formIdPrefix}-item-${idx}-role`}
+                                  className="block text-[11px] font-semibold text-slate-700 mb-1"
+                                >
+                                  Role / Institutional Title
+                                </label>
+                                <input
+                                  id={`${formIdPrefix}-item-${idx}-role`}
+                                  type="text"
+                                  disabled={!canEdit}
+                                  placeholder="e.g. Founder & CEO, TSL Sustainability Ltd."
+                                  value={item.subtitle}
+                                  onChange={(e) =>
+                                    setStructuredItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx ? { ...it, subtitle: e.target.value } : it
+                                      )
+                                    )
+                                  }
+                                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor={`${formIdPrefix}-item-${idx}-email`}
+                                className="block text-[11px] font-semibold text-slate-700 mb-1"
+                              >
+                                Contact Email (Optional — Public)
+                              </label>
+                              <input
+                                id={`${formIdPrefix}-item-${idx}-email`}
+                                type="email"
+                                spellCheck={false}
+                                disabled={!canEdit}
+                                aria-invalid={!itemEmailValid}
+                                placeholder="e.g. u.abiba@tslsustainability.com (leave blank to keep private)"
+                                value={item.email}
+                                onChange={(e) =>
+                                  setStructuredItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx ? { ...it, email: e.target.value } : it
+                                    )
+                                  )
+                                }
+                                className={`w-full min-h-[44px] px-3 py-2 text-sm bg-white border rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 ${
+                                  !itemEmailValid
+                                    ? 'border-red-500 focus-visible:ring-red-700'
+                                    : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                                }`}
+                              />
+                              {!itemEmailValid && (
+                                <p role="alert" className="mt-1 text-[11px] font-medium text-red-700">
+                                  Enter a valid email address or leave this field blank.
+                                </p>
+                              )}
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor={`${formIdPrefix}-item-${idx}-bio`}
+                                className="block text-[11px] font-semibold text-slate-700 mb-1"
+                              >
+                                Executive Biography
+                              </label>
+                              <textarea
+                                id={`${formIdPrefix}-item-${idx}-bio`}
+                                rows={3}
+                                disabled={!canEdit}
+                                placeholder="Concise factual biography and sustainability advisory role…"
+                                value={item.bio}
+                                onChange={(e) =>
+                                  setStructuredItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx ? { ...it, bio: e.target.value } : it
+                                    )
+                                  )
+                                }
+                                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              />
+                            </div>
+
+                            <div>
+                              <AdminImageUploader
+                                label="Portrait Photo"
+                                value={item.photo_url}
+                                onChange={(url) =>
+                                  setStructuredItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx ? { ...it, photo_url: url } : it
+                                    )
+                                  )
+                                }
+                                folder="team"
+                                aspectHint="square"
+                                maxWidth={900}
+                                disabled={!canEdit}
+                                hint="Uploaded as WebP to tsl-media/team. Leave empty to display an executive monogram crest on the About page."
+                              />
+                            </div>
+
+                            {(!isTeamSection ||
+                              Boolean(item.description.trim()) ||
+                              Boolean(item.url.trim())) && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
+                                <input
+                                  type="text"
+                                  aria-label={`Item ${idx + 1} additional description`}
+                                  placeholder="Additional Description (optional)…"
+                                  value={item.description}
+                                  onChange={(e) =>
+                                    setStructuredItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx ? { ...it, description: e.target.value } : it
+                                      )
+                                    )
+                                  }
+                                  className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                />
+                                <div className="min-w-0">
+                                  {(() => {
+                                    const itemUrlCheck = validateAndNormalizeCmsUrl(item.url, true);
+                                    return (
+                                      <>
+                                        <input
+                                          type="text"
+                                          spellCheck={false}
+                                          aria-label={`Item ${idx + 1} URL`}
+                                          aria-invalid={!itemUrlCheck.valid}
+                                          placeholder="Link URL (optional)…"
+                                          value={item.url}
+                                          onChange={(e) =>
+                                            setStructuredItems((prev) =>
+                                              prev.map((it, i) =>
+                                                i === idx ? { ...it, url: e.target.value } : it
+                                              )
+                                            )
+                                          }
+                                          onBlur={() => {
+                                            const check = validateAndNormalizeCmsUrl(item.url, true);
+                                            if (check.valid && check.wasNormalized) {
+                                              setStructuredItems((prev) =>
+                                                prev.map((it, i) =>
+                                                  i === idx ? { ...it, url: check.normalized } : it
+                                                )
+                                              );
+                                            }
+                                          }}
+                                          className={`w-full min-h-[44px] px-3 py-2 text-sm bg-white border rounded-lg focus-visible:outline-none focus-visible:ring-2 ${
+                                            !itemUrlCheck.valid
+                                              ? 'border-red-500 focus-visible:ring-red-700'
+                                              : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                                          }`}
+                                        />
+                                        {!itemUrlCheck.valid && (
+                                          <p
+                                            role="alert"
+                                            className="mt-1 text-[11px] font-medium text-red-700"
+                                          >
+                                            {itemUrlCheck.error}
+                                          </p>
+                                        )}
+                                      </>
+                                    );
+                                  })()}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <input
+                              type="text"
+                              aria-label={`Item ${idx + 1} title`}
+                              placeholder="Title / Name / Label…"
+                              value={item.title}
+                              onChange={(e) =>
+                                setStructuredItems((prev) =>
+                                  prev.map((it, i) =>
+                                    i === idx ? { ...it, title: e.target.value } : it
+                                  )
+                                )
+                              }
+                              className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            />
+                            <input
+                              type="text"
+                              aria-label={`Item ${idx + 1} subtitle or value`}
+                              placeholder="Subtitle / Role / Value…"
+                              value={item.subtitle}
+                              onChange={(e) =>
+                                setStructuredItems((prev) =>
+                                  prev.map((it, i) =>
+                                    i === idx ? { ...it, subtitle: e.target.value } : it
+                                  )
+                                )
+                              }
+                              className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            />
+                            <input
+                              type="text"
+                              aria-label={`Item ${idx + 1} description`}
+                              placeholder="Description / Details…"
+                              value={item.description}
+                              onChange={(e) =>
+                                setStructuredItems((prev) =>
+                                  prev.map((it, i) =>
+                                    i === idx ? { ...it, description: e.target.value } : it
+                                  )
+                                )
+                              }
+                              className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            />
+                            <div className="min-w-0">
+                              {(() => {
+                                const itemUrlCheck = validateAndNormalizeCmsUrl(item.url, true);
+                                return (
+                                  <>
+                                    <input
+                                      type="text"
+                                      spellCheck={false}
+                                      aria-label={`Item ${idx + 1} URL`}
+                                      aria-invalid={!itemUrlCheck.valid}
+                                      placeholder="Link URL (optional)…"
+                                      value={item.url}
+                                      onChange={(e) =>
+                                        setStructuredItems((prev) =>
+                                          prev.map((it, i) =>
+                                            i === idx ? { ...it, url: e.target.value } : it
+                                          )
+                                        )
+                                      }
+                                      onBlur={() => {
+                                        const check = validateAndNormalizeCmsUrl(item.url, true);
+                                        if (check.valid && check.wasNormalized) {
+                                          setStructuredItems((prev) =>
+                                            prev.map((it, i) =>
+                                              i === idx ? { ...it, url: check.normalized } : it
+                                            )
+                                          );
+                                        }
+                                      }}
+                                      className={`w-full min-h-[44px] px-3 py-2 text-sm bg-white border rounded-lg focus-visible:outline-none focus-visible:ring-2 ${
+                                        !itemUrlCheck.valid
+                                          ? 'border-red-500 focus-visible:ring-red-700'
+                                          : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                                      }`}
+                                    />
+                                    {!itemUrlCheck.valid && (
+                                      <p
+                                        role="alert"
+                                        className="mt-1 text-[11px] font-medium text-red-700"
+                                      >
+                                        {itemUrlCheck.error}
+                                      </p>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
                 <button
                   type="button"
                   onClick={() =>
                     setStructuredItems((prev) => [
                       ...prev,
-                      { title: '', subtitle: '', description: '', url: '', extra: {} },
+                      isTeamSection
+                        ? {
+                            title: '',
+                            subtitle: '',
+                            description: '',
+                            url: '',
+                            bio: '',
+                            photo_url: '',
+                            email: '',
+                            extra: {
+                              __titleKey: 'name',
+                              __subKey: 'role',
+                              __hasBioKey: true,
+                              __hasPhotoKey: true,
+                              __hasEmailKey: true,
+                            },
+                          }
+                        : {
+                            title: '',
+                            subtitle: '',
+                            description: '',
+                            url: '',
+                            bio: '',
+                            photo_url: '',
+                            email: '',
+                            extra: {},
+                          },
                     ])
                   }
                   className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  Add Structured Item
+                  {isTeamSection ? 'Add Team Member' : 'Add Structured Item'}
                 </button>
               </div>
             ) : (

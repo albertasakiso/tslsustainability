@@ -10,6 +10,8 @@ export const ALLOWED_RESUME_MIME_TYPES = new Set([
 
 export const VERIFIED_INDUSTRY_VERTICALS = [
   'Banking',
+  'Electricity & Power',
+  'Agriculture & Agribusiness',
   'Extractive (Mining / Oil & Gas)',
   'Manufacturing',
   'Construction & Infrastructure',
@@ -49,6 +51,15 @@ const TAG_OVERRIDES: Record<string, string> = {
   qa: 'Q&A',
   esg: 'ESG',
   icag: 'ICAG',
+  gri: 'GRI',
+  tcfd: 'TCFD',
+  sasb: 'SASB',
+  sdg: 'SDG',
+  sdgs: 'SDGs',
+  mest: 'MEST',
+  esia: 'ESIA',
+  hse: 'HSE',
+  dei: 'DEI',
 };
 
 export function formatTagLabel(tag: string): string {

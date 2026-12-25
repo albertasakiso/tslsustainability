@@ -32,6 +32,7 @@ import {
 } from '../../components/sections/engage/engageUtils';
 import { useCms } from '../../context/CmsContext';
 import type { InquiryType } from '../../lib/database.types';
+import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 import { usePageSeo } from '../../lib/seo';
 import { trackFunnelEvent } from '../../lib/telemetry';
 
@@ -49,7 +50,7 @@ interface SubmittedConfirmation {
 }
 
 export function ContactPage() {
-  const { settings, services, getSection } = useCms();
+  const { settings, contactVisibility, services, getSection } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const { notify } = useToast();
   const errorSummaryRef = useRef<HTMLDivElement>(null);
@@ -370,11 +371,15 @@ export function ContactPage() {
           setGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
           void formGuard.resetChallenge(true);
         } else {
+          const fallbackEmail =
+            contactVisibility.show_email && settings.primary_email?.trim()
+              ? settings.primary_email.trim()
+              : null;
           setSubmitError(
             result.error ||
-              `Unable to record your submission right now. Please email ${
-                settings.primary_email || 'info@tslsustainability.com'
-              } directly.`
+              (fallbackEmail
+                ? `Unable to record your submission right now. Please email ${fallbackEmail} directly.`
+                : 'Unable to record your submission right now. Please try again shortly.')
           );
           if (result.code !== 'rate_limited') {
             void formGuard.resetChallenge(true);
@@ -432,13 +437,23 @@ export function ContactPage() {
     }
   }
 
-  const primaryEmail = settings.primary_email || 'info@tslsustainability.com';
-  const supportPhone = settings.support_phone || '+233 (0) 535 065 476';
-  const secondaryPhone = settings.secondary_phone || '+233 (0) 555 551 917';
-  const address =
-    settings.address ||
-    'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana';
-  const academyEmail = getAcademyContactEmail(settings.social_links);
+  const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || null : null;
+  const visibleSupportPhone = contactVisibility.show_support_phone
+    ? settings.support_phone?.trim() || null
+    : null;
+  const visibleSecondaryPhone = contactVisibility.show_secondary_phone
+    ? settings.secondary_phone?.trim() || null
+    : null;
+  const visibleTertiaryPhone = contactVisibility.show_tertiary_phone
+    ? settings.tertiary_phone?.trim() || null
+    : null;
+  const visibleAddress = contactVisibility.show_address ? settings.address?.trim() || null : null;
+  const visibleGhanaPostGps = contactVisibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(settings.ghana_post_gps) || null
+    : null;
+  const visibleAcademyEmail = contactVisibility.show_email
+    ? getAcademyContactEmail(settings.social_links)
+    : null;
   const officeHours = getOfficeHoursFromCms(contactSection?.items, settings.social_links);
   const configuredSocials = useMemo(
     () => parseConfiguredSocialLinks(settings.social_links),
@@ -622,7 +637,7 @@ export function ContactPage() {
             autoComplete="tel"
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
-            placeholder="+233 535 065 476…"
+            placeholder="+233 244 641 447…"
             className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-slate-900"
           />
         </div>
@@ -946,16 +961,18 @@ export function ContactPage() {
                 contactSection?.body ||
                 'Reach our Accra office for IFRS S1 and S2 technical proposals, Scope 1 and 2 greenhouse gas baselines, limited assurance readiness, and TSL Academy team nominations.'
               }
-              address={address}
-              supportPhone={supportPhone}
-              secondaryPhone={secondaryPhone}
-              primaryEmail={primaryEmail}
-              academyEmail={academyEmail}
+              address={visibleAddress}
+              ghanaPostGps={visibleGhanaPostGps}
+              supportPhone={visibleSupportPhone}
+              secondaryPhone={visibleSecondaryPhone}
+              tertiaryPhone={visibleTertiaryPhone}
+              primaryEmail={visibleEmail}
+              academyEmail={visibleAcademyEmail}
               officeHours={officeHours}
               socialLinks={configuredSocials}
             />
 
-            <ContactMapCard address={address} />
+            {visibleAddress ? <ContactMapCard address={visibleAddress} /> : null}
 
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)]">
               <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
@@ -963,8 +980,9 @@ export function ContactPage() {
                 <span>Industry Verticals Served</span>
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-                Advisory and training mandates are delivered across twelve sector verticals in Ghana
-                and West Africa.
+                Advisory and training mandates are delivered across{' '}
+                {VERIFIED_INDUSTRY_VERTICALS.length} sector verticals in Ghana and across Africa,
+                including Electricity &amp; Power and Agriculture &amp; Agribusiness.
               </p>
               <ul role="list" className="mt-3.5 flex flex-wrap gap-1.5">
                 {VERIFIED_INDUSTRY_VERTICALS.map((vertical) => (

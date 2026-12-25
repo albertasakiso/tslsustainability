@@ -1,4 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  normalizeGhanaPostGps,
+  parseContactDisplayConfig,
+} from '../../src/lib/ghanaPostGps';
 import { asStringRecord, escapeHtml, formatMoney, getAdminSupabase, getSiteUrl } from './supabase';
 
 export interface InvoiceLineItem {
@@ -67,7 +71,9 @@ export interface InvoiceSiteSummary {
   logo_url: string | null;
   email: string | null;
   phone: string | null;
+  phones?: string[];
   address: string | null;
+  ghana_post_gps?: string | null;
 }
 
 const DEFAULT_LOGO_FALLBACK =
@@ -167,16 +173,44 @@ export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
   const supabase = getAdminSupabase();
   const { data } = await supabase
     .from('site_settings')
-    .select('org_name, logo_url, primary_email, support_phone, address')
+    .select(
+      'org_name, logo_url, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config'
+    )
     .eq('singleton_key', 'default')
     .maybeSingle();
+
+  const hasRow = Boolean(data);
+  const contactConfig = parseContactDisplayConfig(data?.contact_display_config);
+
+  const rawEmail = (hasRow ? data?.primary_email ?? '' : 'info@tslsustainability.com').trim();
+  const rawSupportPhone = (hasRow ? data?.support_phone ?? '' : '+233 244 641 447').trim();
+  const rawSecondaryPhone = (
+    hasRow ? data?.secondary_phone ?? '' : '+233 (0) 302 720 629'
+  ).trim();
+  const rawTertiaryPhone = (
+    hasRow ? data?.tertiary_phone ?? '' : '+233 (0) 53 506 5476'
+  ).trim();
+  const rawAddress = (
+    hasRow
+      ? data?.address ?? ''
+      : 'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana'
+  ).trim();
+  const rawGps = normalizeGhanaPostGps(data?.ghana_post_gps);
+
+  const visiblePhones = [
+    contactConfig.show_support_phone ? rawSupportPhone : '',
+    contactConfig.show_secondary_phone ? rawSecondaryPhone : '',
+    contactConfig.show_tertiary_phone ? rawTertiaryPhone : '',
+  ].filter(Boolean);
 
   return {
     org_name: data?.org_name || 'TSL Sustainability & TSL Academy',
     logo_url: data?.logo_url || DEFAULT_LOGO_FALLBACK,
-    email: data?.primary_email || 'info@tslsustainability.com',
-    phone: data?.support_phone || '+233 30 290 0000',
-    address: data?.address || 'Accra, Ghana',
+    email: contactConfig.show_email && rawEmail ? rawEmail : null,
+    phone: visiblePhones.length > 0 ? visiblePhones.join(' | ') : null,
+    phones: visiblePhones,
+    address: contactConfig.show_address && rawAddress ? rawAddress : null,
+    ghana_post_gps: contactConfig.show_ghana_post_gps && rawGps ? rawGps : null,
   };
 }
 
@@ -562,7 +596,7 @@ export function renderPremiumInvoiceHtml(options: {
       ${invoice.notes ? `<p style="margin-top:16px;font-size:12px;color:#475569"><strong>Notes:</strong> ${escapeHtml(invoice.notes)}</p>` : ''}
 
       <div style="margin-top:24px;padding-top:14px;border-top:1px solid #E2E8F0;font-size:12px;color:#64748B">
-        <strong>${escapeHtml(site.org_name)}</strong>${site.address ? ` · ${escapeHtml(site.address)}` : ''}${site.email ? ` · ${escapeHtml(site.email)}` : ''}${site.phone ? ` · ${escapeHtml(site.phone)}` : ''}<br/>
+        <strong>${escapeHtml(site.org_name)}</strong>${site.address ? ` · ${escapeHtml(site.address)}` : ''}${site.ghana_post_gps ? ` · GhanaPostGPS: ${escapeHtml(site.ghana_post_gps)}` : ''}${site.email ? ` · ${escapeHtml(site.email)}` : ''}${site.phone ? ` · ${escapeHtml(site.phone)}` : ''}<br/>
         <a href="${escapeHtml(siteUrl)}" style="color:#0C6460;text-decoration:none">${escapeHtml(siteUrl)}</a>
       </div>
     </div>
@@ -603,7 +637,16 @@ export function renderPremiumInvoiceText(options: {
     `Balance Due: ${formatMoney(balanceDue, invoice.currency)}`,
     invoice.payment_reference ? `Payment Reference: ${invoice.payment_reference}` : '',
     '',
-    `${site.org_name} | ${site.email || 'info@tslsustainability.com'} | ${siteUrl}`,
+    [
+      site.org_name,
+      site.address || '',
+      site.ghana_post_gps ? `GhanaPostGPS: ${site.ghana_post_gps}` : '',
+      site.email || '',
+      site.phone || '',
+      siteUrl,
+    ]
+      .filter(Boolean)
+      .join(' | '),
   ];
   return lines.filter(Boolean).join('\n');
 }

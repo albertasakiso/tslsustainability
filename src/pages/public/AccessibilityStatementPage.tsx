@@ -16,7 +16,7 @@ import { normalizePhoneHref } from '../../lib/format';
 import { usePageSeo } from '../../lib/seo';
 
 export function AccessibilityStatementPage() {
-  const { settings } = useCms();
+  const { settings, contactVisibility } = useCms();
 
   const pageUrlId = useId();
   const messageId = useId();
@@ -44,8 +44,16 @@ export function AccessibilityStatementPage() {
     path: '/accessibility',
   });
 
-  const email = settings.primary_email || 'info@tslsustainability.com';
-  const phone = settings.support_phone || '+233 (0) 535 065 476';
+  const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';
+  const visiblePhones = Array.from(
+    new Set(
+      [
+        contactVisibility.show_support_phone ? settings.support_phone?.trim() : '',
+        contactVisibility.show_secondary_phone ? settings.secondary_phone?.trim() : '',
+        contactVisibility.show_tertiary_phone ? settings.tertiary_phone?.trim() : '',
+      ].filter((p): p is string => Boolean(p))
+    )
+  );
 
   async function handleFeedbackSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -90,7 +98,10 @@ export function AccessibilityStatementPage() {
           void formGuard.resetChallenge(true);
         } else {
           setError(
-            result.error || `Unable to submit feedback right now. Please email ${email}.`
+            result.error ||
+              (visibleEmail
+                ? `Unable to submit feedback right now. Please email ${visibleEmail}.`
+                : 'Unable to submit feedback right now. Please try again shortly or use our Contact Desk.')
           );
           if (result.code !== 'rate_limited') {
             void formGuard.resetChallenge(true);
@@ -161,11 +172,34 @@ export function AccessibilityStatementPage() {
                 Certain external payment checkout pages hosted by third-party payment providers and
                 embedded event videos hosted on YouTube operate under their respective providers’
                 interfaces. Whenever a visitor encounters difficulty registering online, our Accra
-                coordination desk provides direct telephone and email assistance on{' '}
-                <a href={normalizePhoneHref(phone)} className="tabular-nums">
-                  {phone}
-                </a>{' '}
-                or <a href={`mailto:${email}`}>{email}</a>.
+                coordination desk provides direct assistance
+                {visiblePhones.length > 0 ? (
+                  <>
+                    {' '}
+                    by telephone on{' '}
+                    {visiblePhones.map((p, idx) => (
+                      <span key={p}>
+                        {idx > 0 ? (idx === visiblePhones.length - 1 ? ' or ' : ', ') : ''}
+                        <a href={normalizePhoneHref(p)} className="tabular-nums">
+                          {p}
+                        </a>
+                      </span>
+                    ))}
+                  </>
+                ) : null}
+                {visibleEmail ? (
+                  <>
+                    {visiblePhones.length > 0 ? ' or by email at ' : ' by email at '}
+                    <a href={`mailto:${visibleEmail}`}>{visibleEmail}</a>
+                  </>
+                ) : null}
+                {visiblePhones.length === 0 && !visibleEmail ? (
+                  <>
+                    {' '}
+                    via our <Link to="/contact">Contact Desk</Link>
+                  </>
+                ) : null}
+                .
               </p>
             </Prose>
 
@@ -302,13 +336,23 @@ export function AccessibilityStatementPage() {
                   <PublicFormGuard guard={formGuard} error={guardError} />
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <a
-                      href={`mailto:${email}?subject=Accessibility%20Feedback`}
-                      className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-[#0C6460] hover:underline"
-                    >
-                      <Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                      Or email {email}
-                    </a>
+                    {visibleEmail ? (
+                      <a
+                        href={`mailto:${visibleEmail}?subject=Accessibility%20Feedback`}
+                        className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-[#0C6460] hover:underline"
+                      >
+                        <Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        Or email {visibleEmail}
+                      </a>
+                    ) : (
+                      <Link
+                        to="/contact"
+                        className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-[#0C6460] hover:underline"
+                      >
+                        <Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        Visit Contact Desk
+                      </Link>
+                    )}
                     <Button
                       type="submit"
                       variant="primary"

@@ -17,6 +17,7 @@ import { isExternalCmsHref, safeCmsHref } from '../../lib/cmsSafety';
 import { openCookiePreferences } from '../../lib/consent';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import { normalizePhoneHref } from '../../lib/format';
+import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import {
   PublicFormGuard,
@@ -55,7 +56,7 @@ function extractSocialLinks(raw: unknown): SocialLinkEntry[] {
 }
 
 export function Footer() {
-  const { settings, footerColumns } = useCms();
+  const { settings, contactVisibility, footerColumns } = useCms();
   const emailInputId = useId();
   const feedbackId = useId();
   const verifyHeadingId = useId();
@@ -107,8 +108,36 @@ export function Footer() {
     settings.social_links &&
     typeof settings.social_links === 'object' &&
     typeof (settings.social_links as Record<string, unknown>).academy_contact_email === 'string'
-      ? String((settings.social_links as Record<string, unknown>).academy_contact_email)
+      ? String((settings.social_links as Record<string, unknown>).academy_contact_email).trim()
       : 'u.abiba@tslsustainability.com';
+
+  const visibleAddress = contactVisibility.show_address ? settings.address?.trim() || '' : '';
+  const visibleGhanaPostGps = contactVisibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(settings.ghana_post_gps)
+    : '';
+  const visiblePhones = Array.from(
+    new Set(
+      [
+        contactVisibility.show_support_phone ? settings.support_phone?.trim() : '',
+        contactVisibility.show_secondary_phone ? settings.secondary_phone?.trim() : '',
+        contactVisibility.show_tertiary_phone ? settings.tertiary_phone?.trim() : '',
+      ].filter((p): p is string => Boolean(p))
+    )
+  );
+  const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';
+  const visibleAcademyEmail =
+    contactVisibility.show_email &&
+    academyEmail &&
+    academyEmail.toLowerCase() !== visibleEmail.toLowerCase()
+      ? academyEmail
+      : '';
+  const hasVisibleContacts = Boolean(
+    visibleAddress ||
+      visibleGhanaPostGps ||
+      visiblePhones.length > 0 ||
+      visibleEmail ||
+      visibleAcademyEmail
+  );
 
   function handleNewsletterSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -267,13 +296,13 @@ export function Footer() {
           >
             <Link to="/" className="inline-flex max-w-full items-center gap-3">
               <img
-                src={settings.logo_url || TSL_DEFAULT_LOGO_URL}
+                src={settings.dark_logo_url || settings.logo_url || TSL_DEFAULT_LOGO_URL}
                 alt={`${settings.org_name} logo`}
                 width={48}
                 height={48}
                 loading="lazy"
                 decoding="async"
-                className="h-12 w-12 shrink-0 rounded-full border border-white/20 bg-white object-cover"
+                className="h-12 w-auto max-w-[11rem] shrink-0 rounded-lg border border-white/15 bg-white object-contain p-1"
               />
               <div className="min-w-0">
                 <p
@@ -296,68 +325,85 @@ export function Footer() {
               education through <span translate="no">TSL Academy</span> (ISSB Training Partner).
             </p>
 
-            <ul role="list" className="mt-6 space-y-3 text-sm text-emerald-100">
-              {settings.address ? (
-                <li className="flex items-start gap-2.5">
-                  <MapPin
-                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <span className="min-w-0 break-words">{settings.address}</span>
-                </li>
-              ) : null}
-              {settings.support_phone ? (
-                <li className="flex items-start gap-2.5">
-                  <Phone
-                    className="mt-2 h-4 w-4 shrink-0 text-emerald-300"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
-                    <a
-                      href={normalizePhoneHref(settings.support_phone)}
-                      className="inline-flex min-h-[28px] items-center py-1 transition-colors hover:text-white hover:underline"
-                    >
-                      {settings.support_phone}
-                    </a>
-                    {settings.secondary_phone ? (
-                      <a
-                        href={normalizePhoneHref(settings.secondary_phone)}
-                        className="inline-flex min-h-[28px] items-center py-1 transition-colors hover:text-white hover:underline"
+            {hasVisibleContacts ? (
+              <ul role="list" className="mt-6 space-y-3 text-sm text-emerald-100">
+                {visibleAddress ? (
+                  <li className="flex items-start gap-2.5">
+                    <MapPin
+                      className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 break-words">{visibleAddress}</span>
+                  </li>
+                ) : null}
+                {visibleGhanaPostGps ? (
+                  <li className="flex items-center gap-2.5">
+                    <MapPin
+                      className="h-4 w-4 shrink-0 text-amber-300"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="inline-flex flex-wrap items-center gap-2 text-xs text-emerald-200">
+                      <span className="font-semibold tracking-wide uppercase">GhanaPostGPS:</span>
+                      <code
+                        translate="no"
+                        className="rounded-md border border-amber-300/35 bg-white/10 px-2 py-0.5 font-mono text-xs font-bold tracking-wider text-amber-200 tabular-nums"
                       >
-                        {settings.secondary_phone}
-                      </a>
-                    ) : null}
-                  </div>
-                </li>
-              ) : null}
-              {settings.primary_email ? (
-                <li className="flex min-w-0 items-start gap-2.5">
-                  <Mail
-                    className="mt-2 h-4 w-4 shrink-0 text-emerald-300"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <div className="flex min-w-0 flex-col items-start space-y-1">
-                    <a
-                      href={`mailto:${settings.primary_email}`}
-                      className="inline-flex min-h-[28px] items-center py-1.5 break-all transition-colors hover:text-white hover:underline"
-                    >
-                      {settings.primary_email}
-                    </a>
-                    {academyEmail && academyEmail !== settings.primary_email ? (
-                      <a
-                        href={`mailto:${academyEmail}`}
-                        className="inline-flex min-h-[28px] items-center py-1.5 text-xs text-emerald-200/90 break-all transition-colors hover:text-white hover:underline"
-                      >
-                        Academy Desk: {academyEmail}
-                      </a>
-                    ) : null}
-                  </div>
-                </li>
-              ) : null}
-            </ul>
+                        {visibleGhanaPostGps}
+                      </code>
+                    </span>
+                  </li>
+                ) : null}
+                {visiblePhones.length > 0 ? (
+                  <li className="flex items-start gap-2.5">
+                    <Phone
+                      className="mt-2 h-4 w-4 shrink-0 text-emerald-300"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+                      {visiblePhones.map((phone) => (
+                        <a
+                          key={phone}
+                          href={normalizePhoneHref(phone)}
+                          className="inline-flex min-h-[28px] items-center py-1 transition-colors hover:text-white hover:underline"
+                        >
+                          {phone}
+                        </a>
+                      ))}
+                    </div>
+                  </li>
+                ) : null}
+                {visibleEmail || visibleAcademyEmail ? (
+                  <li className="flex min-w-0 items-start gap-2.5">
+                    <Mail
+                      className="mt-2 h-4 w-4 shrink-0 text-emerald-300"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <div className="flex min-w-0 flex-col items-start space-y-1">
+                      {visibleEmail ? (
+                        <a
+                          href={`mailto:${visibleEmail}`}
+                          className="inline-flex min-h-[28px] items-center py-1.5 break-all transition-colors hover:text-white hover:underline"
+                        >
+                          {visibleEmail}
+                        </a>
+                      ) : null}
+                      {visibleAcademyEmail ? (
+                        <a
+                          href={`mailto:${visibleAcademyEmail}`}
+                          className="inline-flex min-h-[28px] items-center py-1.5 text-xs text-emerald-200/90 break-all transition-colors hover:text-white hover:underline"
+                        >
+                          Academy Desk: {visibleAcademyEmail}
+                        </a>
+                      ) : null}
+                    </div>
+                  </li>
+                ) : null}
+              </ul>
+            ) : null}
 
             {/* Configured Social Links + Verify Certificate */}
             <div className="mt-6 flex flex-wrap items-center gap-2.5">

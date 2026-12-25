@@ -7,8 +7,15 @@ import {
 } from '../lib/supabase';
 import type { TableRow } from '../lib/database.types';
 import { safeCmsHref, safeCmsText } from '../lib/cmsSafety';
+import {
+  DEFAULT_CONTACT_DISPLAY_CONFIG,
+  parseContactDisplayConfig,
+  type ContactDisplayConfig,
+} from '../lib/ghanaPostGps';
 import { TSL_DEFAULT_LOGO_URL, TSL_DEFAULT_OG_IMAGE_URL } from '../lib/mediaDefaults';
 import { setSiteSeoFallback } from '../lib/seo';
+
+export type { ContactDisplayConfig };
 
 export type SiteSettingsRow = TableRow<'site_settings'>;
 export type CmsSectionRow = TableRow<'cms_sections'>;
@@ -42,9 +49,12 @@ export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
   logo_url: TSL_DEFAULT_LOGO_URL,
   dark_logo_url: TSL_DEFAULT_LOGO_URL,
   primary_email: 'info@tslsustainability.com',
-  support_phone: '+233 (0) 535 065 476',
-  secondary_phone: '+233 (0) 555 551 917',
-  address: 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana',
+  support_phone: '+233 244 641 447',
+  secondary_phone: '+233 (0) 302 720 629',
+  tertiary_phone: '+233 (0) 53 506 5476',
+  address: 'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana',
+  ghana_post_gps: null,
+  contact_display_config: { ...DEFAULT_CONTACT_DISPLAY_CONFIG },
   social_links: {
     youtube: 'https://www.youtube.com/channel/UCBFCYxm31dw2EGDFz2QGdAg',
   },
@@ -108,6 +118,7 @@ export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
 
 interface CmsContextValue {
   settings: SiteSettingsRow;
+  contactVisibility: ContactDisplayConfig;
   sections: CmsSectionRow[];
   ads: AdCampaignRow[];
   services: ServiceRow[];
@@ -147,7 +158,7 @@ interface CmsContextValue {
 
 const CmsContext = createContext<CmsContextValue | null>(null);
 
-const SITE_SETTINGS_CACHE_KEY = 'tsl_site_settings_snapshot_v1';
+const SITE_SETTINGS_CACHE_KEY = 'tsl_site_settings_snapshot_v2';
 const SITE_SETTINGS_SYNC_EVENT = 'tsl:site-settings-sync';
 const SETTINGS_BOOTSTRAP_TIMEOUT_MS = 2500;
 
@@ -657,9 +668,15 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     setActiveRegistrationEvent(null);
   }, []);
 
+  const contactVisibility = useMemo<ContactDisplayConfig>(
+    () => parseContactDisplayConfig(settings.contact_display_config),
+    [settings.contact_display_config]
+  );
+
   const value = useMemo<CmsContextValue>(
     () => ({
       settings,
+      contactVisibility,
       sections,
       ads,
       services,
@@ -691,6 +708,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       settings,
+      contactVisibility,
       sections,
       ads,
       services,
@@ -731,4 +749,8 @@ export function useCms(): CmsContextValue {
     throw new Error('useCms must be used within a CmsProvider.');
   }
   return ctx;
+}
+
+export function useOptionalCms(): CmsContextValue | null {
+  return useContext(CmsContext);
 }

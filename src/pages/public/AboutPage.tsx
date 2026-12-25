@@ -2,15 +2,22 @@ import { useState } from 'react';
 import {
   ArrowRight,
   Award,
-  Building2,
+  CheckCircle2,
+  Compass,
+  Eye,
   GraduationCap,
   Mail,
   MapPin,
   Phone,
+  Quote,
+  Radio,
+  ShieldCheck,
+  Target,
   Users,
 } from 'lucide-react';
 import {
   LeadershipProfileDialog,
+  TeamMemberPortrait,
   type LeadershipMember,
 } from '../../components/sections/core/LeadershipProfileDialog';
 import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
@@ -20,6 +27,7 @@ import {
   ButtonLink,
   Card,
   CtaBand,
+  IconBadge,
   MediaFrame,
   PageHero,
   Prose,
@@ -29,8 +37,9 @@ import {
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
 import { resolveCmsCta } from '../../lib/cmsSafety';
-import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { asRecordArray, normalizePhoneHref } from '../../lib/format';
+import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
+import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
 
 interface PartnerGroupItem extends Record<string, unknown> {
@@ -38,116 +47,216 @@ interface PartnerGroupItem extends Record<string, unknown> {
   organizations?: string[];
 }
 
+interface GuidingBlock {
+  title: string;
+  body: string;
+}
+
+interface CommitmentPillar {
+  title: string;
+  description: string;
+}
+
 const VERIFIED_TEAM: LeadershipMember[] = [
   {
     name: 'Dr. Ing. Shelter Lotsu',
-    role: 'Founder, CEO & ESG and Sustainability Specialist',
+    role: 'Founder & CEO, TSL Sustainability Ltd.',
     photo_url: `${TSL_STORAGE_PUBLIC_BASE}/team/dr-lotsu.webp`,
-    bio: 'ESG and Sustainability specialist researching the impact of ESG reporting on business sustainability in developing economies. Corporate trainer and strategic advisor guiding boards and executives in integrating ESG into business models, disclosures, and investment strategy.',
+    bio: 'Founder & CEO of TSL Sustainability Ltd. and ESG & Sustainability specialist guiding boards, executives, and institutions across Africa in integrating ESG into business models, sustainability reporting, and climate investment strategy.',
   },
   {
-    name: 'Ms. Abiba Nibalanaa Umar',
+    name: 'Mr. Henry Lotsu',
+    role: 'Chief Financial Officer',
+    photo_url: null,
+    bio: 'Leads financial stewardship, institutional governance, and commercial resource strategy across TSL Sustainability advisory mandates, TSL Academy programmes, and impact financing engagements.',
+  },
+  {
+    name: 'Mr. Dyson Jumpah',
+    role: 'Chief Compliance Officer',
+    photo_url: null,
+    bio: 'Oversees regulatory compliance, ethics, corporate governance frameworks, and institutional assurance controls aligned with national and international sustainability disclosure requirements.',
+  },
+  {
+    name: 'Dr. Alemu H. Girmisso',
+    role: '(Fractional) Chief Operating Officer',
+    photo_url: null,
+    bio: 'Guides operational execution, pan-African programme delivery, and organizational scale across TSL Sustainability consulting engagements, training cohorts, and strategic partnerships.',
+  },
+  {
+    name: 'Mr. Paul K. Ocran',
+    role: 'ESG Specialist',
+    photo_url: null,
+    bio: 'Supports organizations with ESG maturity diagnostics, sustainability materiality assessments, framework alignment, and technical reporting readiness across African markets.',
+  },
+  {
+    name: 'Mr. Emmanuel Zinsu',
+    role: 'ESG & Sustainability Expert',
+    photo_url: null,
+    bio: 'Advises corporate and industrial clients on environmental management, greenhouse gas transparency, climate risk mitigation, and international sustainability reporting implementation.',
+  },
+  {
+    name: 'Angel Mgawe',
+    role: 'ESG & Sustainability Expert',
+    photo_url: null,
+    bio: 'Delivers technical ESG advisory, stakeholder engagement, social impact programming, and sustainability capacity building for African enterprises and institutional partners.',
+  },
+  {
+    name: 'Ms. Abiba Umar',
     role: 'Executive Assistant',
     photo_url: `${TSL_STORAGE_PUBLIC_BASE}/team/abiba.webp`,
     email: 'u.abiba@tslsustainability.com',
-    bio: 'Leads executive office coordination, client and academy workshop enquiries, participant nominations, and sustainable business advocacy across TSL Sustainability programmes.',
-  },
-  {
-    name: 'Ms. Hilda Sowah',
-    role: 'Event Manager & Executive Assistant',
-    photo_url: `${TSL_STORAGE_PUBLIC_BASE}/team/hilda.webp`,
-    bio: 'Oversees corporate summit and executive workshop execution, venue and delegate logistics, partner coordination, and on-site conference operations.',
-  },
-  {
-    name: 'Mr. MacDonald Bubuama',
-    role: 'Media & Communications Consultant',
-    photo_url: `${TSL_STORAGE_PUBLIC_BASE}/team/bubuama.webp`,
-    bio: 'Brings over 30 years of experience in journalism, development communications, and brand marketing, directing strategic communications, editorial output, and media engagement.',
+    bio: 'Coordinates executive office operations, client advisory correspondence, TSL Academy workshop enquiries, participant nominations, and stakeholder engagement across TSL Sustainability programmes.',
   },
 ];
 
-const VERIFIED_PARTNER_GROUPS: PartnerGroupItem[] = [
+const VERIFIED_MEDIA_COVERAGE_PARTNERS = [
+  'Daily Graphic',
+  'GBC News',
+  'Metro TV',
+  'Citi FM',
+  'GhanaWeb',
+  'Joy News',
+];
+
+const FALLBACK_FOUNDER_PARAGRAPHS = [
+  'Across Africa, sustainability is no longer a peripheral compliance conversation—it is a defining driver of corporate resilience, capital access, and long-term prosperity. At TSL Sustainability Ltd., we believe that tomorrow’s prosperity is built through today’s responsibility.',
+  'We founded TSL Sustainability as an indigenous African ESG advisory and capacity-building institution to bridge global disclosure standards—such as IFRS S1 and S2, GRI Standards, EU Taxonomy, and the UN Sustainable Development Goals—with practical, locally grounded execution.',
+  'Through our advisory mandates, TSL Academy executive programmes, regional summits, and climate action financing platforms, we work alongside boards, regulators, financial institutions, and industry pioneers to embed measurable environmental, social, and governance discipline into everyday decision-making.',
+];
+
+const DEFAULT_VISION =
+  'To be Africa’s most trusted and innovative ESG consulting firm, driving sustainable business transformation, fostering transparency, and advancing a resilient and equitable future.';
+
+const DEFAULT_MISSION =
+  'To empower organizations to integrate Environmental, Social, Governance (ESG) principles into their strategy and operations, fostering transparency, resilience, and sustainable growth that align with global standards while advancing Africa’s development aspirations.';
+
+const DEFAULT_WHO_WE_ARE =
+  'TSL Sustainability Ltd. is a distinguished indigenous ESG consulting and executive training firm operating across Africa from our Accra headquarters. We align corporate strategy, reporting, and capacity building with IFRS S1 & S2, GRI Standards, EU Taxonomy, and the UN Sustainable Development Goals (SDGs), going beyond consultancy to build enduring institutional resilience.';
+
+const DEFAULT_OUR_APPROACH =
+  'Every engagement combines international technical rigor with deep African market insight—linking board oversight directly to operational controls, verifiable metrics, and ICAG’s phased IFRS S1 & S2 and ISSA 5000 assurance roadmap rather than standalone narrative reporting.';
+
+const DEFAULT_COMMITMENT_PILLARS: CommitmentPillar[] = [
   {
-    group: 'Institutional & Convening Partners',
-    organizations: [
-      'Ministry of Lands and Natural Resources',
-      'Ministry of Environment, Science, Technology and Innovation (MESTI)',
-      'UN Global Compact Network Ghana',
-      'Association of Ghana Industries (AGI)',
-      'Mövenpick Ambassador Hotel Accra',
-      'Perception Management International',
-    ],
+    title: 'Institutional Capacity Building',
+    description:
+      'Equipping boards, executives, and technical practitioners with durable ESG governance and reporting competence.',
   },
   {
-    group: 'Summit Sponsors & Technical Contributors',
-    organizations: [
-      'PwC Ghana',
-      'Rango Construction',
-      'Inogen Alliance',
-      'HPC AG (Germany)',
-      'Tahat Global',
-      'SLB Consulting',
-      'Gibbs West Africa',
-    ],
+    title: 'Transparency & Accountability',
+    description:
+      'Elevating corporate disclosures to verifiable, investor-grade IFRS S1 & S2, GRI, and limited assurance standards.',
   },
   {
-    group: 'Participating Corporate & Public Institutions',
-    organizations: [
-      'VALCO',
-      'Ghana Exim Bank',
-      'Jospong Group',
-      'Zoomlion',
-      'Interplast',
-      'GRIDCo',
-      'KPMG',
-      'Ghana Standards Authority',
-      'UBA Ghana',
-      'Securities and Exchange Commission (SEC)',
-      'Environmental Protection Agency (EPA)',
-      'ICAG',
-    ],
+    title: 'Sustainable & Climate Finance Access',
+    description:
+      'Structuring decision-useful ESG metrics and bankable initiatives that unlock green and impact capital.',
   },
   {
-    group: 'Media Coverage Partners',
-    organizations: [
-      'Daily Graphic',
-      'GBC News',
-      'Metro TV',
-      'Citi FM',
-      'GhanaWeb',
-      'Joy News',
-    ],
+    title: 'Global & National Goal Alignment',
+    description:
+      'Connecting organizational leadership directly to national transition plans and the UN Sustainable Development Goals.',
   },
 ];
 
-const FALLBACK_OVERVIEW_FACTS = [
-  {
-    label: 'Headquarters',
-    value: 'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana',
-  },
-  {
-    label: 'Academy Accreditation',
-    value: 'ISSB Training Partner',
-  },
-  {
-    label: 'Core Focus',
-    value: 'ESG Advisory, IFRS S1 & S2 Disclosures, Scope 1 & 2 GHG, ISSA 5000 Assurance Readiness',
-  },
-  {
-    label: 'Contact Desk',
-    value: 'info@tslsustainability.com | +233 (0) 535 065 476',
-  },
-];
+function parseMissionApproachItems(rawItems: unknown): {
+  vision: string;
+  mission: string;
+  whoWeAre: string;
+  whatWeDo: string | null;
+  ourApproach: string;
+  commitments: CommitmentPillar[];
+} {
+  const items = asRecordArray<Record<string, unknown>>(rawItems);
+
+  let vision = '';
+  let mission = '';
+  let whoWeAre = '';
+  let whatWeDo: string | null = null;
+  let ourApproach = '';
+  const commitments: CommitmentPillar[] = [];
+
+  for (const item of items) {
+    const keyText = String(item.key ?? item.kind ?? item.type ?? item.category ?? '').toLowerCase();
+    const title = String(item.title ?? item.label ?? item.heading ?? item.name ?? '').trim();
+    const titleLower = title.toLowerCase();
+    const body = String(
+      item.description ?? item.body ?? item.summary ?? item.text ?? item.content ?? ''
+    ).trim();
+
+    if (keyText.includes('vision') || titleLower === 'our vision' || titleLower === 'vision') {
+      if (body) vision = body;
+      continue;
+    }
+    if (keyText.includes('mission') || titleLower === 'our mission' || titleLower === 'mission') {
+      if (body) mission = body;
+      continue;
+    }
+    if (keyText.includes('who_we_are') || titleLower.includes('who we are')) {
+      if (body) whoWeAre = body;
+      continue;
+    }
+    if (keyText.includes('what_we_do') || titleLower.includes('what we do')) {
+      if (body) whatWeDo = body;
+      continue;
+    }
+    if (keyText.includes('approach') || titleLower.includes('our approach') || titleLower === 'approach') {
+      if (body) ourApproach = body;
+      continue;
+    }
+
+    const nestedPoints = item.pillars ?? item.points ?? item.items ?? item.sub_items ?? item.bullets;
+    if (
+      (keyText.includes('commitment') || titleLower.includes('commitment')) &&
+      Array.isArray(nestedPoints)
+    ) {
+      for (const entry of nestedPoints) {
+        if (typeof entry === 'string' && entry.trim()) {
+          commitments.push({ title: entry.trim(), description: '' });
+        } else if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>;
+          const pTitle = String(rec.title ?? rec.label ?? rec.name ?? '').trim();
+          const pDesc = String(rec.description ?? rec.summary ?? rec.body ?? rec.text ?? '').trim();
+          if (pTitle || pDesc) {
+            commitments.push({ title: pTitle || pDesc, description: pTitle ? pDesc : '' });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (keyText.includes('commitment') || keyText.includes('pillar') || (title && body)) {
+      commitments.push({ title: title || 'Our Commitment', description: body });
+    }
+  }
+
+  return {
+    vision: vision || DEFAULT_VISION,
+    mission: mission || DEFAULT_MISSION,
+    whoWeAre: whoWeAre || DEFAULT_WHO_WE_ARE,
+    whatWeDo,
+    ourApproach: ourApproach || DEFAULT_OUR_APPROACH,
+    commitments: commitments.length > 0 ? commitments : DEFAULT_COMMITMENT_PILLARS,
+  };
+}
+
+function splitParagraphs(text: string | null | undefined): string[] {
+  if (!text) return [];
+  return text
+    .split(/\n{2,}|\r\n\r\n/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+}
 
 export function AboutPage() {
-  const { settings, getSection, isSectionVisible } = useCms();
+  const { settings, contactVisibility, getSection, isSectionVisible } = useCms();
   const [selectedMember, setSelectedMember] = useState<LeadershipMember | null>(null);
 
   const heroSection = getSection('about', 'hero');
   const overview = getSection('about', 'overview');
+  const founderSection = getSection('about', 'founder_message');
   const missionApproach = getSection('about', 'mission_approach');
   const teamSection = getSection('about', 'team');
-  const partnersHeader = getSection('about', 'partners_header');
   const partnersSection = getSection('about', 'partners_and_ecosystem');
   const academyLinkSection = getSection('about', 'academy_link');
   const ctaSection = getSection('about', 'cta');
@@ -181,30 +290,148 @@ export function AboutPage() {
     url: '/services',
   });
 
+  const showFounderSection = isSectionVisible('about', 'founder_message');
   const showMissionApproach = isSectionVisible('about', 'mission_approach');
   const showTeamSection = isSectionVisible('about', 'team');
   const showPartnersSection = isSectionVisible('about', 'partners_and_ecosystem');
   const showAcademyLink = isSectionVisible('about', 'academy_link');
   const showCtaSection = isSectionVisible('about', 'cta');
 
-  const cmsOverviewFacts = asRecordArray<{ label?: string; value?: string }>(overview?.items);
-  const overviewFacts = cmsOverviewFacts.length > 0 ? cmsOverviewFacts : FALLBACK_OVERVIEW_FACTS;
+  // Visibility-gated official contacts
+  const visibleAddress = contactVisibility.show_address ? settings.address?.trim() || '' : '';
+  const visibleGhanaPostGps = contactVisibility.show_ghana_post_gps
+    ? normalizeGhanaPostGps(settings.ghana_post_gps)
+    : '';
+  const visiblePhones = Array.from(
+    new Set(
+      [
+        contactVisibility.show_support_phone ? settings.support_phone?.trim() : '',
+        contactVisibility.show_secondary_phone ? settings.secondary_phone?.trim() : '',
+        contactVisibility.show_tertiary_phone ? settings.tertiary_phone?.trim() : '',
+      ].filter((p): p is string => Boolean(p))
+    )
+  );
+  const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';
+  const academyEmailRaw =
+    settings.social_links &&
+    typeof settings.social_links === 'object' &&
+    typeof (settings.social_links as Record<string, unknown>).academy_contact_email === 'string'
+      ? String((settings.social_links as Record<string, unknown>).academy_contact_email).trim()
+      : 'u.abiba@tslsustainability.com';
+  const visibleAcademyEmail =
+    contactVisibility.show_email &&
+    academyEmailRaw &&
+    academyEmailRaw.toLowerCase() !== visibleEmail.toLowerCase()
+      ? academyEmailRaw
+      : '';
+
+  const fallbackOverviewFacts = [
+    ...(visibleAddress
+      ? [{ label: 'Headquarters', value: visibleAddress }]
+      : []),
+    ...(visibleGhanaPostGps
+      ? [{ label: 'GhanaPostGPS', value: visibleGhanaPostGps }]
+      : []),
+    { label: 'Academy Accreditation', value: 'ISSB Training Partner' },
+    {
+      label: 'Core Focus',
+      value: 'ESG Advisory, IFRS S1 & S2, GRI, EU Taxonomy, GHG Accounting & ISSA 5000 Readiness',
+    },
+    ...(visibleEmail || visiblePhones.length > 0
+      ? [
+          {
+            label: 'Contact Desk',
+            value: [visibleEmail, visiblePhones[0]].filter(Boolean).join(' | '),
+          },
+        ]
+      : []),
+  ];
+
+  const cmsOverviewFacts = asRecordArray<{ label?: string; value?: string }>(overview?.items)
+    .map((fact) => {
+      const label = (fact.label ?? '').toLowerCase();
+      if (label.includes('headquarter') || label.includes('address')) {
+        return visibleAddress ? { ...fact, value: visibleAddress } : null;
+      }
+      if (label.includes('gps')) {
+        return visibleGhanaPostGps ? { ...fact, value: visibleGhanaPostGps } : null;
+      }
+      if (label.includes('contact') || label.includes('phone') || label.includes('email')) {
+        const contactSummary = [visibleEmail, ...visiblePhones].filter(Boolean).join(' · ');
+        return contactSummary ? { ...fact, value: contactSummary } : null;
+      }
+      return fact;
+    })
+    .filter((fact): fact is { label?: string; value?: string } => Boolean(fact));
+
+  if (
+    cmsOverviewFacts.length > 0 &&
+    visibleGhanaPostGps &&
+    !cmsOverviewFacts.some((f) => (f.label ?? '').toLowerCase().includes('gps'))
+  ) {
+    cmsOverviewFacts.splice(1, 0, { label: 'GhanaPostGPS', value: visibleGhanaPostGps });
+  }
+  const overviewFacts = cmsOverviewFacts.length > 0 ? cmsOverviewFacts : fallbackOverviewFacts;
 
   const cmsTeam = asRecordArray<LeadershipMember & Record<string, unknown>>(teamSection?.items);
   const team: LeadershipMember[] = cmsTeam.length > 0 ? cmsTeam : VERIFIED_TEAM;
 
-  const cmsPartnerGroups = asRecordArray<PartnerGroupItem>(partnersSection?.items);
-  const partnerGroups = cmsPartnerGroups.length > 0 ? cmsPartnerGroups : VERIFIED_PARTNER_GROUPS;
-
-  const approachItems = asRecordArray<{ title?: string; description?: string }>(
-    reasonsSection?.items
+  const founderItems = asRecordArray<{ label?: string; value?: string; name?: string; role?: string }>(
+    founderSection?.items
   );
+  const founderSignatoryName =
+    founderItems.find((i) => i.name)?.name ||
+    founderItems.find((i) => (i.label ?? '').toLowerCase().includes('author'))?.value ||
+    'Dr. Ing. Shelter Lotsu';
+  const founderSignatoryRole =
+    founderItems.find((i) => i.role)?.role ||
+    founderItems.find((i) => (i.label ?? '').toLowerCase().includes('position'))?.value ||
+    'Founder & CEO, TSL Sustainability Ltd.';
+  const founderMotto =
+    founderItems.find((i) => (i.label ?? '').toLowerCase().includes('motto'))?.value || '';
+
+  const rawFounderParagraphs = splitParagraphs(founderSection?.body);
+  const cleanedFounderParagraphs = rawFounderParagraphs.filter((paragraph, idx) => {
+    if (idx !== rawFounderParagraphs.length - 1) return true;
+    const normalized = paragraph.toLowerCase();
+    return !(
+      normalized.startsWith(founderSignatoryName.toLowerCase()) &&
+      paragraph.length < 140
+    );
+  });
+  const founderParagraphs =
+    cleanedFounderParagraphs.length > 0 ? cleanedFounderParagraphs : FALLBACK_FOUNDER_PARAGRAPHS;
+
+  const guiding = parseMissionApproachItems(missionApproach?.items);
+  const missionLede =
+    missionApproach?.subtitle &&
+    missionApproach.subtitle.trim().toLowerCase() !== guiding.vision.trim().toLowerCase()
+      ? missionApproach.subtitle
+      : 'Guided by global sustainability standards—IFRS S1 & S2, GRI Standards, EU Taxonomy, and the UN Sustainable Development Goals—tailored for Africa’s economic realities.';
+  const narrativeCards: GuidingBlock[] = [
+    { title: 'Who We Are', body: guiding.whoWeAre },
+    ...(guiding.whatWeDo ? [{ title: 'What We Do', body: guiding.whatWeDo }] : []),
+    { title: 'Our Approach', body: guiding.ourApproach },
+  ];
+
+  // Retain ONLY verified Summit Media Coverage (removing duplicate partner/client/sponsor text directory)
+  const cmsPartnerGroups = asRecordArray<PartnerGroupItem>(partnersSection?.items);
+  const cmsMediaGroup = cmsPartnerGroups.find((g) => (g.group ?? '').toLowerCase().includes('media'));
+  const mediaCoveragePartners =
+    cmsMediaGroup?.organizations && cmsMediaGroup.organizations.length > 0
+      ? cmsMediaGroup.organizations
+      : VERIFIED_MEDIA_COVERAGE_PARTNERS;
+
+  const hasOfficeLocationCard = Boolean(visibleAddress || visibleGhanaPostGps);
+  const hasPhoneCard = visiblePhones.length > 0;
+  const hasEmailCard = Boolean(visibleEmail || visibleAcademyEmail);
+  const officeCardCount = [hasOfficeLocationCard, hasPhoneCard, hasEmailCard].filter(Boolean).length;
 
   usePageSeo({
     title: 'About TSL Sustainability & Leadership',
     description:
       overview?.subtitle ||
-      'Meet the Accra-based leadership team behind TSL Sustainability Ltd and TSL Academy (ISSB Training Partner), our institutional partners, and convening track record.',
+      'Meet the Accra-based leadership team behind TSL Sustainability Ltd and TSL Academy (ISSB Training Partner), read our Founder’s Message, and explore our institutional partners, clients, and sponsors.',
     path: '/about',
     image: overview?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group.webp`,
     jsonLd: [
@@ -237,7 +464,7 @@ export function AboutPage() {
         title={heroSource?.title || 'About TSL Sustainability'}
         lede={
           heroSource?.subtitle ||
-          'Advancing credible ESG governance, IFRS S1 and S2 reporting readiness, and executive sustainability education across Ghana and West Africa.'
+          'An indigenous African ESG consulting and executive training institution advancing credible sustainability governance, IFRS S1 & S2 readiness, and climate action across Ghana and Africa.'
         }
         mediaUrl={heroSource?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group.webp`}
         mediaAlt={heroSource?.media_alt || 'TSL Sustainability delegates and leadership in Accra'}
@@ -273,25 +500,26 @@ export function AboutPage() {
       {/* 1. Institutional Story & Positioning */}
       <Section tone="plain" padding="md" border="bottom" container="default">
         <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
-            <div className="min-w-0 lg:col-span-6">
-              <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
-                Institutional Positioning
+          <div className="min-w-0 lg:col-span-6">
+            <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
+              Institutional Positioning
+            </p>
+            <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
+              {settings.tagline || 'Tomorrow’s Prosperity, Today’s Responsibility'}
+            </h2>
+
+            <Prose className="mt-5">
+              <p>
+                {overview?.body ||
+                  'TSL Sustainability Ltd. is a distinguished indigenous ESG consulting and executive training institution headquartered in Accra, Ghana, serving organizations across Africa. We go beyond consultancy—creating innovative learning platforms through TSL Academy (ISSB Training Partner), convening strategic forums, and forging partnerships that accelerate lasting sustainable transformation.'}
               </p>
-              <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-                {settings.tagline || 'Tomorrow’s Prosperity, Today’s Responsibility'}
-              </h2>
+              <p>
+                {reasonsSection?.body ||
+                  'We embed sustainability at every level, recognizing it as a lever for economic growth, talent development, and meaningful social impact—guiding boards, finance leaders, and regulators from materiality diagnostics and Scope 1 & 2 emissions baselines through ISSA 5000 limited assurance readiness.'}
+              </p>
+            </Prose>
 
-              <Prose className="mt-5">
-                <p>
-                  {overview?.body ||
-                    'TSL Sustainability Ltd is an Accra-based sustainability advisory and executive training institution committed to "Tomorrow’s Prosperity, Today’s Responsibility." Through our corporate advisory practice and TSL Academy — an ISSB Training Partner — we assist boards, finance executives, auditors, and public institutions in integrating environmental, social, and governance discipline into business models, financial reporting, and capital allocation.'}
-                </p>
-                <p>
-                  {reasonsSection?.body ||
-                    'From initial board briefings and materiality diagnostics to Scope 1 and Scope 2 emissions baselines and ISSA 5000 pre-assurance reviews, our practice focuses on audit-ready governance grounded in Ghanaian regulatory expectations and international disclosure standards.'}
-                </p>
-              </Prose>
-
+            {overviewFacts.length > 0 ? (
               <div className="mt-8 grid gap-4 sm:grid-cols-2">
                 {overviewFacts.map((fact, idx) => (
                   <Stat
@@ -301,379 +529,540 @@ export function AboutPage() {
                   />
                 ))}
               </div>
-            </div>
-
-            <div className="min-w-0 space-y-6 lg:col-span-6">
-              <MediaFrame
-                src={
-                  overview?.media_url ||
-                  `${TSL_STORAGE_PUBLIC_BASE}/events/group.webp`
-                }
-                alt={
-                  overview?.media_alt ||
-                  'TSL Sustainability delegates and leadership group photograph in Accra'
-                }
-                ratio="3/2"
-                width={900}
-                height={600}
-                caption="TSL Sustainability speakers, faculty, and corporate delegates photographed during our executive convening in Accra, Ghana."
-              />
-
-              {/* Mission and Approach in Prose */}
-              {showMissionApproach ? (
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-[var(--shadow-xs)] sm:p-7">
-                  <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
-                    {missionApproach?.eyebrow || 'Mission & Advisory Approach'}
-                  </p>
-                  <h3 className="mt-2 text-xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere]">
-                    {missionApproach?.title || 'Standards-Grounded Practice for Developing Economies'}
-                  </h3>
-                  <Prose className="mt-3 text-sm sm:text-base">
-                    <p>
-                      {missionApproach?.subtitle ||
-                        'Our work is shaped by applied research into how structured sustainability reporting strengthens enterprise resilience across Ghana and African capital markets. Every engagement links board oversight directly to accounting records, internal controls, and operational measurement rather than standalone narrative statements.'}
-                    </p>
-                    {missionApproach?.body ? (
-                      <p>{missionApproach.body}</p>
-                    ) : approachItems.length > 0 ? (
-                      <p>
-                        {approachItems
-                          .map((item) => item.description)
-                          .filter(Boolean)
-                          .slice(0, 2)
-                          .join(' ')}
-                      </p>
-                    ) : (
-                      <p>
-                        Advisory methodologies reflect the Institute of Chartered Accountants, Ghana
-                        (ICAG) phased adoption schedule for IFRS&nbsp;S1 and IFRS&nbsp;S2, helping
-                        Significant Public Interest Entities and Other Mandatory Adopters prepare
-                        defensible disclosures ahead of mandatory limited assurance under
-                        ISSA&nbsp;5000.
-                      </p>
-                    )}
-                  </Prose>
-                </div>
-              ) : null}
-            </div>
-        </div>
-      </Section>
-
-      {/* 2. Leadership Team — Uniform aspect-[4/5] Portraits + Native Profile Dialog */}
-      {showTeamSection ? (
-      <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
-        <SectionHeader
-          eyebrow={teamSection?.eyebrow || 'Our People'}
-          title={teamSection?.title || 'Leadership & Core Team'}
-          lede={
-            teamSection?.subtitle ||
-            'Experienced sustainability advisors, event operations leaders, and strategic communications professionals based in Accra.'
-          }
-          action={
-            <ButtonLink
-              to="/careers"
-              variant="secondary"
-              size="sm"
-              iconLeft={<Users className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
-            >
-              View Open Careers
-            </ButtonLink>
-          }
-        />
-
-        <div className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-          {team.map((member, idx) => (
-            <Card
-              key={`${member.name}-${idx}`}
-              tone="plain"
-              padding="md"
-              hoverable
-              media={
-                <MediaFrame
-                  src={member.photo_url || `${TSL_STORAGE_PUBLIC_BASE}/team/dr-lotsu.webp`}
-                  alt={member.name || 'TSL Sustainability leadership member'}
-                  kind="portrait"
-                  ratio="4/5"
-                  width={480}
-                  height={600}
-                  className="rounded-none border-0 border-b border-slate-100"
-                />
-              }
-              footer={
-                <div className="flex flex-col gap-2.5">
-                  {member.email ? (
-                    <a
-                      href={`mailto:${member.email}`}
-                      className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-[#024526] underline-offset-4 transition-colors hover:text-[#0C6460] hover:underline"
-                    >
-                      <Mail className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                      <span className="truncate">{member.email}</span>
-                    </a>
-                  ) : null}
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setSelectedMember(member)}
-                    className="w-full justify-center"
-                  >
-                    Read Full Profile
-                  </Button>
-                </div>
-              }
-            >
-              <h3 className="text-base font-bold text-slate-900">{member.name}</h3>
-              <p className="mt-1 text-xs font-semibold text-[#0C6460]">{member.role}</p>
-              {member.bio ? (
-                <p className="mt-3 line-clamp-3 flex-1 text-xs leading-relaxed text-slate-600">
-                  {member.bio}
-                </p>
-              ) : null}
-            </Card>
-          ))}
-        </div>
-      </Section>
-      ) : null}
-
-      {/* 3. Live Partners & Sponsors Directory (managed in Admin -> Partners & Sponsors) */}
-      <PartnersSponsorsSection mode="full" id="live-partners" />
-
-      {/* 3b. Institutional Partners, Sponsors & Media Partners (Summit Ecosystem Archive) */}
-      {showPartnersSection ? (
-      <Section
-        id="partners"
-        tone="tint"
-        padding="md"
-        border="bottom"
-        container="default"
-        className="scroll-mt-24"
-      >
-        <SectionHeader
-          eyebrow={
-            partnersHeader?.eyebrow || partnersSection?.eyebrow || 'Ecosystem & Convening Track Record'
-          }
-          title={
-            partnersHeader?.title ||
-            partnersSection?.title ||
-            'Institutional Partners, Sponsors & Participating Organizations'
-          }
-          lede={
-            partnersHeader?.subtitle ||
-            partnersSection?.body ||
-            partnersSection?.subtitle ||
-            'Our summits, roundtables, and technical workshops bring together ministries, regulators, assurance firms, industry associations, and national media organizations across Ghana.'
-          }
-        />
-
-        <div className="mt-10 grid gap-6 md:grid-cols-2">
-          {partnerGroups.map((group, idx) => (
-            <Card key={`${group.group}-${idx}`} tone="plain" padding="md">
-              <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3.5">
-                <Building2
-                  className="h-4 w-4 shrink-0 text-[#0C6460]"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <h3 className="text-base font-bold text-[#024526]">{group.group}</h3>
-              </div>
-
-              <ul role="list" className="mt-4 flex flex-wrap gap-2">
-                {(group.organizations ?? []).map((org) => (
-                  <li
-                    key={org}
-                    className="rounded-lg border border-slate-200 bg-[var(--surface-page)] px-3 py-1.5 text-xs font-medium text-slate-800"
-                  >
-                    {org}
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          ))}
-        </div>
-      </Section>
-      ) : null}
-
-      {/* 4. Relationship with TSL Academy */}
-      {showAcademyLink ? (
-      <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
-        <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-12">
-          <div className="min-w-0 lg:col-span-7">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge
-                label={academyLinkSection?.eyebrow || 'ISSB Training Partner'}
-                tone="teal"
-                size="md"
-              />
-              {!academyLinkSection?.eyebrow ? (
-                <Badge label="Capacity Building Arm" tone="slate" size="md" />
-              ) : null}
-            </div>
-
-            <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
-              {academyLinkSection?.title || 'How TSL Sustainability Works Alongside TSL Academy'}
-            </h2>
-
-            <Prose className="mt-4">
-              {academyLinkSection?.subtitle ? <p>{academyLinkSection.subtitle}</p> : null}
-              <p>
-                {academyLinkSection?.body ||
-                  academySection?.body ||
-                  'TSL Academy operates as the dedicated executive education and capacity-building arm of TSL Sustainability. Accredited as an ISSB Training Partner, the Academy translates technical standards into practical workshops, seminars, webinars, technical memos, and applied research for Ghanaian corporate teams.'}
-              </p>
-            </Prose>
-
-            {academyPrimaryCta || academySecondaryCta ? (
-              <div className="mt-7 flex flex-wrap items-center gap-3">
-                {academyPrimaryCta ? (
-                  <ButtonLink
-                    to={academyPrimaryCta.url}
-                    external={academyPrimaryCta.external}
-                    variant="primary"
-                    iconLeft={<GraduationCap className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-                  >
-                    {academyPrimaryCta.label}
-                  </ButtonLink>
-                ) : null}
-                {academySecondaryCta ? (
-                  <ButtonLink
-                    to={academySecondaryCta.url}
-                    external={academySecondaryCta.external}
-                    variant="secondary"
-                    iconLeft={<Award className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
-                  >
-                    {academySecondaryCta.label}
-                  </ButtonLink>
-                ) : null}
-              </div>
             ) : null}
           </div>
 
-          <div className="min-w-0 lg:col-span-5">
+          <div className="min-w-0 lg:col-span-6">
             <MediaFrame
-              src={
-                academyLinkSection?.media_url ||
-                academySection?.media_url ||
-                `${TSL_STORAGE_PUBLIC_BASE}/academy/training-2.webp`
-              }
+              src={overview?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group.webp`}
               alt={
-                academyLinkSection?.media_alt ||
-                academySection?.media_alt ||
-                'Corporate participants collaborating during a TSL Academy technical workshop in Accra'
+                overview?.media_alt ||
+                'TSL Sustainability delegates and leadership group photograph in Accra'
               }
-              ratio="4/3"
-              width={720}
-              height={540}
-              caption="Participants drafting IFRS S1 and S2 disclosure matrices during a TSL Academy executive session in Accra."
+              ratio="3/2"
+              width={900}
+              height={600}
+              caption="TSL Sustainability speakers, faculty, and corporate delegates photographed during our executive convening in Accra, Ghana."
             />
           </div>
         </div>
       </Section>
+
+      {/* 2. Founder's Message (CMS-managed: about/founder_message) */}
+      {showFounderSection ? (
+        <Section
+          id="founders-message"
+          tone="tint"
+          padding="md"
+          border="bottom"
+          container="default"
+          className="scroll-mt-24"
+        >
+          <div className="overflow-hidden rounded-3xl border border-[#0C6460]/20 bg-white p-6 shadow-[var(--shadow-sm)] sm:p-10 lg:p-12">
+            <div className="grid items-start gap-8 lg:grid-cols-12 lg:gap-12">
+              <div className="min-w-0 lg:col-span-4">
+                <TeamMemberPortrait
+                  photoUrl={
+                    founderSection?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/team/dr-lotsu.webp`
+                  }
+                  name={founderSignatoryName}
+                  role={founderSignatoryRole}
+                  className="rounded-2xl shadow-[var(--shadow-sm)]"
+                />
+                <div className="mt-4 rounded-xl border border-slate-200 bg-[var(--surface-page)] px-4 py-3.5">
+                  <p className="font-display text-base font-bold text-[#024526]">
+                    {founderSignatoryName}
+                  </p>
+                  <p className="mt-0.5 text-xs font-semibold text-[#0C6460]">
+                    {founderSignatoryRole}
+                  </p>
+                </div>
+              </div>
+
+              <div className="min-w-0 lg:col-span-8">
+                <div className="flex items-center gap-2.5">
+                  <IconBadge
+                    icon={<Quote className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                    tone="teal"
+                    size="sm"
+                  />
+                  <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
+                    {founderSection?.eyebrow || 'Founder’s Message'}
+                  </p>
+                </div>
+
+                <h2 className="mt-3 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
+                  {founderSection?.title || 'A Message from Our Founder & CEO'}
+                </h2>
+
+                {founderSection?.subtitle ? (
+                  <p className="mt-4 border-l-4 border-[#0C6460] pl-4 text-base font-semibold leading-relaxed text-[#024526] break-words [overflow-wrap:anywhere] sm:text-lg">
+                    {founderSection.subtitle}
+                  </p>
+                ) : null}
+
+                <Prose className="mt-5">
+                  {founderParagraphs.map((paragraph, idx) => (
+                    <p key={idx}>{paragraph}</p>
+                  ))}
+                </Prose>
+
+                {founderMotto ? (
+                  <blockquote className="mt-6 rounded-xl border border-[#0C6460]/20 bg-[#EFFDFC]/75 px-5 py-4 text-sm font-medium italic leading-relaxed text-[#024526]">
+                    “{founderMotto}”
+                  </blockquote>
+                ) : null}
+
+                <div className="mt-7 flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5">
+                  <div>
+                    <p className="font-display text-base font-bold text-slate-900">
+                      {founderSignatoryName}
+                    </p>
+                    <p className="text-xs font-medium text-slate-600">{founderSignatoryRole}</p>
+                  </div>
+                  <Badge label="Tomorrow’s Prosperity, Today’s Responsibility" tone="emerald" size="md" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </Section>
       ) : null}
 
-      {/* 5. Contact & Office CTA */}
+      {/* 3. Vision, Mission, Who We Are, Our Approach & 4 Commitment Pillars */}
+      {showMissionApproach ? (
+        <Section
+          id="guiding-principles"
+          tone="plain"
+          padding="md"
+          border="bottom"
+          container="default"
+          className="scroll-mt-24 bg-white"
+        >
+          <SectionHeader
+            eyebrow={missionApproach?.eyebrow || 'Guiding Principles & Commitment'}
+            title={missionApproach?.title || 'Our Vision, Mission & Institutional Approach'}
+            lede={missionLede}
+          />
+
+          {/* Vision & Mission Executive Cards */}
+          <div className="mt-10 grid gap-6 lg:grid-cols-2">
+            <article className="flex min-w-0 flex-col rounded-2xl border border-emerald-950/15 bg-[#024526] p-6 text-white shadow-[var(--shadow-sm)] sm:p-8">
+              <div className="flex items-center gap-3">
+                <IconBadge
+                  icon={<Eye className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
+                  tone="inverse"
+                  size="md"
+                />
+                <h3 className="font-display text-xl font-bold tracking-tight text-white">
+                  Our Vision
+                </h3>
+              </div>
+              <p className="mt-4 text-base leading-relaxed text-emerald-50/95 break-words [overflow-wrap:anywhere]">
+                {guiding.vision}
+              </p>
+            </article>
+
+            <article className="flex min-w-0 flex-col rounded-2xl border border-[#0C6460]/25 bg-[#EFFDFC] p-6 text-slate-900 shadow-[var(--shadow-xs)] sm:p-8">
+              <div className="flex items-center gap-3">
+                <IconBadge
+                  icon={<Target className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
+                  tone="teal"
+                  size="md"
+                />
+                <h3 className="font-display text-xl font-bold tracking-tight text-[#024526]">
+                  Our Mission
+                </h3>
+              </div>
+              <p className="mt-4 text-base leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere]">
+                {guiding.mission}
+              </p>
+            </article>
+          </div>
+
+          {/* Who We Are, What We Do (optional) & Our Approach */}
+          <div
+            className={`mt-6 grid gap-6 ${
+              narrativeCards.length >= 3 ? 'lg:grid-cols-3' : 'lg:grid-cols-2'
+            }`}
+          >
+            {narrativeCards.map((block, idx) => (
+              <Card key={block.title} tone="plain" padding="md">
+                <div className="flex items-center gap-2.5">
+                  <IconBadge
+                    icon={
+                      idx === 0 ? (
+                        <ShieldCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <Compass className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      )
+                    }
+                    tone="teal"
+                    size="sm"
+                  />
+                  <h3 className="text-lg font-bold tracking-tight text-slate-900">{block.title}</h3>
+                </div>
+                <p className="mt-3 text-sm leading-relaxed text-slate-600 break-words [overflow-wrap:anywhere]">
+                  {block.body}
+                </p>
+              </Card>
+            ))}
+          </div>
+
+          {/* 4 Commitment Pillars */}
+          <div className="mt-10 rounded-2xl border border-slate-200 bg-[var(--surface-page)] p-6 sm:p-8">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-4">
+              <div>
+                <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
+                  Our Commitment
+                </p>
+                <h3 className="mt-1 text-lg font-bold tracking-tight text-slate-900 sm:text-xl">
+                  Four Institutional Pillars Driving Lasting ESG Impact
+                </h3>
+              </div>
+              <Badge label="IFRS S1 & S2 · GRI · EU Taxonomy · SDGs" tone="teal" />
+            </div>
+
+            <ol
+              role="list"
+              className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-4"
+            >
+              {guiding.commitments.map((pillar, idx) => (
+                <li
+                  key={`${pillar.title}-${idx}`}
+                  className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold text-[#0C6460] tabular-nums">
+                      {String(idx + 1).padStart(2, '0')}
+                    </span>
+                    <CheckCircle2
+                      className="h-4 w-4 shrink-0 text-[#0C6460]"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <h4 className="mt-3 text-sm font-bold leading-snug text-slate-900 break-words [overflow-wrap:anywhere]">
+                    {pillar.title}
+                  </h4>
+                  {pillar.description ? (
+                    <p className="mt-2 text-xs leading-relaxed text-slate-600 break-words [overflow-wrap:anywhere]">
+                      {pillar.description}
+                    </p>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
+          </div>
+        </Section>
+      ) : null}
+
+      {/* 4. Official 8-Member Leadership & Specialist Team */}
+      {showTeamSection ? (
+        <Section tone="plain" padding="md" border="bottom" container="default">
+          <SectionHeader
+            eyebrow={teamSection?.eyebrow || 'Meet Our Team'}
+            title={teamSection?.title || 'Leadership & Core Specialists'}
+            lede={
+              teamSection?.subtitle ||
+              'Executive leaders, compliance and finance directors, and ESG & sustainability specialists serving institutions across Ghana and Africa.'
+            }
+            action={
+              <ButtonLink
+                to="/careers"
+                variant="secondary"
+                size="sm"
+                iconLeft={<Users className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                View Open Careers
+              </ButtonLink>
+            }
+          />
+
+          <div className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            {team.map((member, idx) => (
+              <Card
+                key={`${member.name}-${idx}`}
+                tone="plain"
+                padding="md"
+                hoverable
+                media={
+                  <TeamMemberPortrait
+                    photoUrl={member.photo_url}
+                    name={member.name}
+                    role={member.role}
+                    className="rounded-none border-0 border-b border-slate-100"
+                  />
+                }
+                footer={
+                  <div className="flex flex-col gap-2.5">
+                    {contactVisibility.show_email && member.email ? (
+                      <a
+                        href={`mailto:${member.email}`}
+                        className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-[#024526] underline-offset-4 transition-colors hover:text-[#0C6460] hover:underline"
+                      >
+                        <Mail className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                        <span className="truncate">{member.email}</span>
+                      </a>
+                    ) : null}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setSelectedMember(member)}
+                      className="w-full justify-center"
+                    >
+                      Read Full Profile
+                    </Button>
+                  </div>
+                }
+              >
+                <h3 className="text-base font-bold text-slate-900">{member.name}</h3>
+                <p className="mt-1 text-xs font-semibold text-[#0C6460]">{member.role}</p>
+                {member.bio ? (
+                  <p className="mt-3 line-clamp-3 flex-1 text-xs leading-relaxed text-slate-600">
+                    {member.bio}
+                  </p>
+                ) : null}
+              </Card>
+            ))}
+          </div>
+        </Section>
+      ) : null}
+
+      {/* 5. Live Partners, Clients & Sponsors Directory (single authoritative source) */}
+      <div id="partners" className="scroll-mt-24">
+        <PartnersSponsorsSection mode="full" id="live-partners" />
+      </div>
+
+      {/* 5b. Verified Summit Media Coverage (non-duplicative media strip only) */}
+      {showPartnersSection && mediaCoveragePartners.length > 0 ? (
+        <Section tone="tint" padding="sm" border="bottom" container="default">
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-2.5">
+              <Radio className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+              <h2 className="text-sm font-bold tracking-wider text-[#024526] uppercase">
+                Verified Summit Media Coverage
+              </h2>
+            </div>
+            <ul role="list" className="flex flex-wrap gap-2">
+              {mediaCoveragePartners.map((outlet) => (
+                <li
+                  key={outlet}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800"
+                >
+                  {outlet}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </Section>
+      ) : null}
+
+      {/* 6. Relationship with TSL Academy */}
+      {showAcademyLink ? (
+        <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
+          <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-12">
+            <div className="min-w-0 lg:col-span-7">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge
+                  label={academyLinkSection?.eyebrow || 'ISSB Training Partner'}
+                  tone="teal"
+                  size="md"
+                />
+                {!academyLinkSection?.eyebrow ? (
+                  <Badge label="Capacity Building Arm" tone="slate" size="md" />
+                ) : null}
+              </div>
+
+              <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
+                {academyLinkSection?.title || 'How TSL Sustainability Works Alongside TSL Academy'}
+              </h2>
+
+              <Prose className="mt-4">
+                {academyLinkSection?.subtitle ? <p>{academyLinkSection.subtitle}</p> : null}
+                <p>
+                  {academyLinkSection?.body ||
+                    academySection?.body ||
+                    'TSL Academy operates as the dedicated executive education and capacity-building arm of TSL Sustainability. Accredited as an ISSB Training Partner, the Academy translates technical standards into practical workshops, seminars, webinars, technical memos, and applied research for African corporate teams.'}
+                </p>
+              </Prose>
+
+              {academyPrimaryCta || academySecondaryCta ? (
+                <div className="mt-7 flex flex-wrap items-center gap-3">
+                  {academyPrimaryCta ? (
+                    <ButtonLink
+                      to={academyPrimaryCta.url}
+                      external={academyPrimaryCta.external}
+                      variant="primary"
+                      iconLeft={<GraduationCap className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                    >
+                      {academyPrimaryCta.label}
+                    </ButtonLink>
+                  ) : null}
+                  {academySecondaryCta ? (
+                    <ButtonLink
+                      to={academySecondaryCta.url}
+                      external={academySecondaryCta.external}
+                      variant="secondary"
+                      iconLeft={<Award className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+                    >
+                      {academySecondaryCta.label}
+                    </ButtonLink>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="min-w-0 lg:col-span-5">
+              <MediaFrame
+                src={
+                  academyLinkSection?.media_url ||
+                  academySection?.media_url ||
+                  `${TSL_STORAGE_PUBLIC_BASE}/academy/training-2.webp`
+                }
+                alt={
+                  academyLinkSection?.media_alt ||
+                  academySection?.media_alt ||
+                  'Corporate participants collaborating during a TSL Academy technical workshop in Accra'
+                }
+                ratio="4/3"
+                width={720}
+                height={540}
+                caption="Participants drafting IFRS S1 and S2 disclosure matrices during a TSL Academy executive session in Accra."
+              />
+            </div>
+          </div>
+        </Section>
+      ) : null}
+
+      {/* 7. Contact & Office CTA */}
       <Section tone="plain" padding="md" container="default">
         {showCtaSection ? (
-        <CtaBand
-          eyebrow={ctaSection?.eyebrow || 'Accra Office & Advisory Desk'}
-          title={ctaSection?.title || 'Engage Our Advisory or Academy Coordination Desk'}
-          lede={
-            ctaSection?.subtitle ||
-            ctaSection?.body ||
-            'Contact our office in Teshie-Nungua Estates, Accra to discuss corporate ESG advisory proposals, board briefings, or institutional workshop nominations.'
-          }
-          tone="forest"
-          primaryAction={
-            ctaPrimary ? (
-              <ButtonLink
-                to={ctaPrimary.url}
-                external={ctaPrimary.external}
-                variant="inverse"
-                size="lg"
-                iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-              >
-                {ctaPrimary.label}
-              </ButtonLink>
-            ) : undefined
-          }
-          secondaryAction={
-            ctaSecondary ? (
-              <ButtonLink
-                to={ctaSecondary.url}
-                external={ctaSecondary.external}
-                variant="ghost"
-                size="lg"
-                className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
-              >
-                {ctaSecondary.label}
-              </ButtonLink>
-            ) : undefined
-          }
-        />
+          <CtaBand
+            eyebrow={ctaSection?.eyebrow || 'Accra Office & Advisory Desk'}
+            title={ctaSection?.title || 'Engage Our Advisory or Academy Coordination Desk'}
+            lede={
+              ctaSection?.subtitle ||
+              ctaSection?.body ||
+              'Contact our office in Teshie Nungua Estates, Accra to discuss corporate ESG advisory proposals, board briefings, or institutional workshop nominations.'
+            }
+            tone="forest"
+            primaryAction={
+              ctaPrimary ? (
+                <ButtonLink
+                  to={ctaPrimary.url}
+                  external={ctaPrimary.external}
+                  variant="inverse"
+                  size="lg"
+                  iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {ctaPrimary.label}
+                </ButtonLink>
+              ) : undefined
+            }
+            secondaryAction={
+              ctaSecondary ? (
+                <ButtonLink
+                  to={ctaSecondary.url}
+                  external={ctaSecondary.external}
+                  variant="ghost"
+                  size="lg"
+                  className="border border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                >
+                  {ctaSecondary.label}
+                </ButtonLink>
+              ) : undefined
+            }
+          />
         ) : null}
 
-        <ul role="list" className="mt-6 grid gap-4 sm:grid-cols-3">
-          <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
-            <MapPin className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-            <div className="min-w-0">
-              <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
-                Office Address
-              </p>
-              <p className="mt-1 text-sm text-slate-800">
-                {settings.address ||
-                  'HSE No.2 Sunflower Lane, Lily Street, Teshie-Nungua Estates, Accra, Ghana'}
-              </p>
-            </div>
-          </li>
+        {officeCardCount > 0 ? (
+          <ul
+            role="list"
+            className={`mt-6 grid gap-4 ${
+              officeCardCount === 1
+                ? 'sm:grid-cols-1 max-w-xl'
+                : officeCardCount === 2
+                  ? 'sm:grid-cols-2'
+                  : 'sm:grid-cols-3'
+            }`}
+          >
+            {hasOfficeLocationCard ? (
+              <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                <MapPin className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
+                    Office Address
+                  </p>
+                  {visibleAddress ? (
+                    <p className="mt-1 text-sm text-slate-800 break-words">{visibleAddress}</p>
+                  ) : null}
+                  {visibleGhanaPostGps ? (
+                    <p className="mt-2 inline-flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                      <span className="font-semibold text-slate-700">GhanaPostGPS:</span>
+                      <code
+                        translate="no"
+                        className="rounded-md border border-[#0C6460]/25 bg-[#EFFDFC] px-2 py-0.5 font-mono text-xs font-bold text-[#024526] tabular-nums"
+                      >
+                        {visibleGhanaPostGps}
+                      </code>
+                    </p>
+                  ) : null}
+                </div>
+              </li>
+            ) : null}
 
-          <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
-            <Phone className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-            <div className="min-w-0">
-              <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
-                Telephone
-              </p>
-              <div className="mt-0.5 flex flex-col items-start text-sm">
-                {settings.support_phone ? (
-                  <a
-                    href={normalizePhoneHref(settings.support_phone)}
-                    className="inline-flex min-h-11 items-center font-semibold text-slate-900 underline-offset-4 hover:text-[#0C6460] hover:underline"
-                  >
-                    {settings.support_phone}
-                  </a>
-                ) : null}
-                {settings.secondary_phone ? (
-                  <a
-                    href={normalizePhoneHref(settings.secondary_phone)}
-                    className="inline-flex min-h-11 items-center font-semibold text-slate-900 underline-offset-4 hover:text-[#0C6460] hover:underline"
-                  >
-                    {settings.secondary_phone}
-                  </a>
-                ) : null}
-              </div>
-            </div>
-          </li>
+            {hasPhoneCard ? (
+              <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                <Phone className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
+                    Telephone
+                  </p>
+                  <div className="mt-0.5 flex flex-col items-start text-sm tabular-nums">
+                    {visiblePhones.map((phone) => (
+                      <a
+                        key={phone}
+                        href={normalizePhoneHref(phone)}
+                        className="inline-flex min-h-11 items-center font-semibold text-slate-900 underline-offset-4 hover:text-[#0C6460] hover:underline"
+                      >
+                        {phone}
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              </li>
+            ) : null}
 
-          <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
-            <Mail className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-            <div className="min-w-0">
-              <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
-                Email Correspondence
-              </p>
-              <div className="mt-0.5 flex flex-col items-start text-sm">
-                <a
-                  href={`mailto:${settings.primary_email || 'info@tslsustainability.com'}`}
-                  className="inline-flex min-h-11 items-center font-semibold break-all text-slate-900 underline-offset-4 hover:text-[#0C6460] hover:underline"
-                >
-                  {settings.primary_email || 'info@tslsustainability.com'}
-                </a>
-                <a
-                  href="mailto:u.abiba@tslsustainability.com"
-                  className="inline-flex min-h-11 items-center text-xs font-medium break-all text-slate-600 underline-offset-4 hover:text-[#0C6460] hover:underline"
-                >
-                  u.abiba@tslsustainability.com (Nominations)
-                </a>
-              </div>
-            </div>
-          </li>
-        </ul>
+            {hasEmailCard ? (
+              <li className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                <Mail className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold tracking-wider text-slate-600 uppercase">
+                    Email Correspondence
+                  </p>
+                  <div className="mt-0.5 flex flex-col items-start text-sm">
+                    {visibleEmail ? (
+                      <a
+                        href={`mailto:${visibleEmail}`}
+                        className="inline-flex min-h-11 items-center font-semibold break-all text-slate-900 underline-offset-4 hover:text-[#0C6460] hover:underline"
+                      >
+                        {visibleEmail}
+                      </a>
+                    ) : null}
+                    {visibleAcademyEmail ? (
+                      <a
+                        href={`mailto:${visibleAcademyEmail}`}
+                        className="inline-flex min-h-11 items-center text-xs font-medium break-all text-slate-600 underline-offset-4 hover:text-[#0C6460] hover:underline"
+                      >
+                        {visibleAcademyEmail} (Nominations)
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              </li>
+            ) : null}
+          </ul>
+        ) : null}
       </Section>
 
       {/* Native <dialog> Leadership Profile Modal */}

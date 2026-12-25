@@ -166,6 +166,7 @@ function CallbackRequestDialog({
   open: boolean;
   onClose: () => void;
 }) {
+  const { settings, contactVisibility } = useCms();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const headingId = useId();
   const nameId = useId();
@@ -174,6 +175,12 @@ function CallbackRequestDialog({
   const orgId = useId();
   const notesId = useId();
   const location = useLocation();
+
+  const fallbackVisiblePhone =
+    (contactVisibility.show_support_phone && settings.support_phone?.trim()) ||
+    (contactVisibility.show_secondary_phone && settings.secondary_phone?.trim()) ||
+    (contactVisibility.show_tertiary_phone && settings.tertiary_phone?.trim()) ||
+    '';
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -246,7 +253,9 @@ function CallbackRequestDialog({
         } else {
           setError(
             result.error ||
-              'Unable to record your callback request. Call +233 (0) 535 065 476 directly.'
+              (fallbackVisiblePhone
+                ? `Unable to record your callback request. Call ${fallbackVisiblePhone} directly.`
+                : 'Unable to record your callback request right now. Please try again or visit our Contact page.')
           );
           if (result.code !== 'rate_limited') {
             void formGuard.resetChallenge(true);
@@ -368,7 +377,7 @@ function CallbackRequestDialog({
                     autoComplete="tel"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    placeholder="+233 535 065 476…"
+                    placeholder="+233 244 641 447…"
                     className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-slate-900 focus:border-[#0C6460]"
                   />
                 </div>

@@ -3,6 +3,9 @@ import { Link } from 'react-router-dom';
 import {
   ArrowRight,
   CheckCircle2,
+  Globe2,
+  GraduationCap,
+  Landmark,
   Mail,
   ShieldCheck,
 } from 'lucide-react';
@@ -33,7 +36,7 @@ import {
   usePublicFormGuard,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
-import { resolveCmsCta } from '../../lib/cmsSafety';
+import { isExternalCmsHref, resolveCmsCta, safeCmsHref } from '../../lib/cmsSafety';
 import { asRecordArray, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
@@ -49,9 +52,138 @@ const FALLBACK_HERO_FACTS = [
 const FALLBACK_HERO_BODY =
   'TSL Sustainability partners with boards, finance leaders, regulators, and corporate reporting teams to prepare decision-useful sustainability disclosures ahead of Ghana’s mandatory IFRS S1 and S2 adoption timeline.';
 
+interface ImpactPlatformCardData {
+  title: string;
+  subtitle: string;
+  description: string;
+  highlights: string[];
+  ctaLabel: string;
+  ctaUrl: string;
+}
+
+const FALLBACK_IMPACT_PLATFORMS: ImpactPlatformCardData[] = [
+  {
+    title: 'ESG Summits, Conferences & Roundtables',
+    subtitle: 'Flagship Continental Convenings',
+    description:
+      'High-level convenings connecting ministries, regulators, investors, and corporate leaders across Africa to accelerate practical ESG transition.',
+    highlights: [
+      'Africa Global ESG & Sustainability Reporting Summit',
+      'Africa Climate Forum 2026 & Public-Private Climate Roundtables',
+      'Executive Board & Policy Dialogue Forums',
+    ],
+    ctaLabel: 'Explore Summits & Events',
+    ctaUrl: '/events',
+  },
+  {
+    title: 'Webinars & Thematic Workshops',
+    subtitle: 'TSL Academy Practical Learning Tracks',
+    description:
+      'Practitioner-led virtual clinics, masterclasses, and thematic capacity-building sessions equipping finance, audit, and operations teams.',
+    highlights: [
+      'Climate Finance & Transition Capital',
+      'Sustainable Procurement & Supply Chains',
+      'Green Innovation & Corporate Transparency',
+    ],
+    ctaLabel: 'Explore TSL Academy',
+    ctaUrl: '/academy',
+  },
+  {
+    title: 'Climate Action Projects & Impact Financing',
+    subtitle: 'Mobilizing Bankable Climate Solutions',
+    description:
+      'Originating, structuring, and supporting bankable climate mitigation and adaptation initiatives across energy, infrastructure, and local communities.',
+    highlights: [
+      'Climate Action Fund Initiatives',
+      'Project Preparation & Impact Financing',
+      'Sustainable Infrastructure & Energy Projects',
+      'Community Resilience & Adaptation Programs',
+    ],
+    ctaLabel: 'Explore Climate Financing',
+    ctaUrl: '/services/climate-action-projects-impact-financing',
+  },
+];
+
+const FALLBACK_WHY_CHOOSE_REASONS = [
+  {
+    title: 'Expertise',
+    description:
+      'Deep technical command across IFRS S1 & S2, GRI Standards, TCFD, SASB, EU Taxonomy, Scope 1 & 2 GHG accounting, and ISSB Training Partner executive education.',
+  },
+  {
+    title: 'Tailored Solutions',
+    description:
+      'Sector-specific advisory and capacity building engineered for banking, electricity and power, agriculture, extractives, manufacturing, and public institutions.',
+  },
+  {
+    title: 'Proven Results',
+    description:
+      'Track record delivering board ESG strategies, audit-ready sustainability disclosures, national ESG summits, and measurable corporate transition outcomes.',
+  },
+  {
+    title: 'Local Insight, Global Standards',
+    description:
+      'Indigenous African context and Ghana ICAG regulatory alignment seamlessly combined with international investor disclosure and ISSA 5000 assurance rigor.',
+  },
+  {
+    title: 'Commitment to Impact',
+    description:
+      'Going beyond consultancy to build institutional capacity, unlock climate and impact finance, and advance resilient, equitable prosperity across Africa.',
+  },
+];
+
+function extractStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry) => {
+      if (typeof entry === 'string') return entry.trim();
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        return String(rec.title ?? rec.label ?? rec.name ?? rec.text ?? '').trim();
+      }
+      return '';
+    })
+    .filter((s) => s.length > 0);
+}
+
+function normalizeImpactPlatforms(rawItems: unknown): ImpactPlatformCardData[] {
+  const records = asRecordArray<Record<string, unknown>>(rawItems);
+  if (records.length === 0) return FALLBACK_IMPACT_PLATFORMS;
+
+  const parsed = records
+    .map((rec, idx) => {
+      const fallback = FALLBACK_IMPACT_PLATFORMS[idx] ?? FALLBACK_IMPACT_PLATFORMS[0];
+      const title = String(rec.title ?? rec.name ?? rec.heading ?? '').trim();
+      const subtitle = String(rec.subtitle ?? rec.eyebrow ?? '').trim();
+      const description = String(rec.description ?? rec.summary ?? rec.body ?? '').trim();
+      if (!title && !description) return null;
+
+      const highlights = extractStringList(
+        rec.highlights ?? rec.points ?? rec.initiatives ?? rec.sub_items ?? rec.bullets ?? rec.items
+      );
+      const rawUrl = rec.cta_url ?? rec.url ?? rec.href ?? rec.path ?? rec.link;
+      const safeUrl = safeCmsHref(rawUrl, fallback.ctaUrl) ?? fallback.ctaUrl;
+      const ctaLabel =
+        String(rec.cta_label ?? rec.link_label ?? rec.action_label ?? '').trim() || fallback.ctaLabel;
+
+      return {
+        title: title || fallback.title,
+        subtitle: subtitle || fallback.subtitle,
+        description: description || fallback.description,
+        highlights: highlights.length > 0 ? highlights : fallback.highlights,
+        ctaLabel,
+        ctaUrl: safeUrl,
+      };
+    })
+    .filter((item): item is ImpactPlatformCardData => Boolean(item));
+
+  return parsed.length > 0 ? parsed : FALLBACK_IMPACT_PLATFORMS;
+}
+
 export function HomePage() {
   const {
     settings,
+    contactVisibility,
     getSection,
     isSectionVisible,
     services,
@@ -65,6 +197,7 @@ export function HomePage() {
 
   const hero = getSection('home', 'hero');
   const servicesHeader = getSection('home', 'services_header');
+  const impactPlatformsSection = getSection('home', 'impact_platforms');
   const eventsHeader = getSection('home', 'events_header');
   const insightsHeader = getSection('home', 'insights_header');
   const finalCta = getSection('home', 'final_cta');
@@ -76,6 +209,7 @@ export function HomePage() {
   const partnersSection = getSection('about', 'partners_and_ecosystem');
   const roadmapSection = getSection('esg', 'ghana_ifrs_roadmap');
 
+  const showImpactPlatforms = isSectionVisible('home', 'impact_platforms');
   const showPartnersBand = isSectionVisible('about', 'partners_and_ecosystem');
   const showAcademySection = isSectionVisible('home', 'academy_overview');
   const showSummitSection = isSectionVisible('home', 'summit_showcase');
@@ -93,7 +227,7 @@ export function HomePage() {
     url: '/services',
   });
   const servicesHeaderCta = resolveCmsCta(servicesHeader, 'primary', {
-    label: `Explore All ${formatNumber(services.length || 9)} Practices`,
+    label: `Explore All ${formatNumber(services.length || 13)} Practices`,
     url: '/services',
   });
   const reasonsCta = resolveCmsCta(reasons, 'primary', {
@@ -111,14 +245,17 @@ export function HomePage() {
 
   const cmsHeroFacts = asRecordArray<{ label?: string; value?: string }>(hero?.items);
   const heroMetaItems = cmsHeroFacts.length > 0 ? cmsHeroFacts : FALLBACK_HERO_FACTS;
-  const reasonItems = asRecordArray<{ title?: string; description?: string }>(reasons?.items);
+  const cmsReasonItems = asRecordArray<{ title?: string; description?: string }>(reasons?.items);
+  const reasonItems = cmsReasonItems.length > 0 ? cmsReasonItems : FALLBACK_WHY_CHOOSE_REASONS;
+  const impactPlatformCards = normalizeImpactPlatforms(impactPlatformsSection?.items);
 
   const upcomingEvents = events
     .filter((e) => e.status === 'registration_open' || e.status === 'published')
     .sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime())
     .slice(0, 3);
 
-  const featuredServices = services.slice(0, 6);
+  const featuredFlagged = services.filter((s) => s.is_featured);
+  const featuredServices = (featuredFlagged.length > 0 ? featuredFlagged : services).slice(0, 6);
   const summitPhotos = media.filter((m) => m.is_featured).slice(0, 5);
   const galleryPreview = summitPhotos.length > 0 ? summitPhotos : media.slice(0, 5);
 
@@ -192,10 +329,16 @@ export function HomePage() {
           setNlGuardError(result.error || 'Verification failed. Solve the new challenge and try again.');
           void nlGuard.resetChallenge(true);
         } else {
+          const fallbackEmail =
+            contactVisibility.show_email && settings.primary_email?.trim()
+              ? settings.primary_email.trim()
+              : null;
           setNlStatus('error');
           setNlMessage(
             result.error ||
-              'Subscription could not be recorded at this time. Please retry or email info@tslsustainability.com.'
+              (fallbackEmail
+                ? `Subscription could not be recorded at this time. Please retry or email ${fallbackEmail}.`
+                : 'Subscription could not be recorded at this time. Please retry shortly.')
           );
           if (result.code !== 'rate_limited') {
             void nlGuard.resetChallenge(true);
@@ -451,6 +594,97 @@ export function HomePage() {
         <AdCampaignEngine placement="inline_banner" />
       </Section>
 
+      {/* 3b. Our Impact Platforms (CMS-managed: home/impact_platforms) */}
+      {showImpactPlatforms ? (
+        <Section tone="tint" padding="md" border="both" container="default">
+          <SectionHeader
+            eyebrow={impactPlatformsSection?.eyebrow || 'Beyond Consultancy'}
+            title={impactPlatformsSection?.title || 'Our Impact Platforms'}
+            lede={
+              impactPlatformsSection?.subtitle ||
+              impactPlatformsSection?.body ||
+              'We create innovative learning platforms, convene strategic African ESG forums, and originate bankable climate action projects that accelerate lasting sustainable transformation.'
+            }
+          />
+
+          <div className="mt-10 grid gap-6 lg:grid-cols-3">
+            {impactPlatformCards.map((platform, idx) => {
+              const Icon = idx === 0 ? Globe2 : idx === 1 ? GraduationCap : Landmark;
+              const external = isExternalCmsHref(platform.ctaUrl);
+
+              return (
+                <Card
+                  key={`${platform.title}-${idx}`}
+                  tone="plain"
+                  padding="md"
+                  hoverable
+                  header={
+                    <div className="flex items-center justify-between gap-3">
+                      <IconBadge
+                        icon={<Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
+                        tone={idx === 2 ? 'forest' : 'teal'}
+                        size="md"
+                      />
+                      <span className="font-mono text-xs font-semibold text-[#0C6460] tabular-nums">
+                        Platform {String(idx + 1).padStart(2, '0')}
+                      </span>
+                    </div>
+                  }
+                  footer={
+                    external ? (
+                      <a
+                        href={platform.ctaUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-11 items-center gap-1.5 text-sm font-semibold text-[#0C6460] transition-colors hover:text-[#024526]"
+                      >
+                        {platform.ctaLabel}
+                        <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      </a>
+                    ) : (
+                      <Link
+                        to={platform.ctaUrl}
+                        className="inline-flex min-h-11 items-center gap-1.5 text-sm font-semibold text-[#0C6460] transition-colors hover:text-[#024526]"
+                      >
+                        {platform.ctaLabel}
+                        <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      </Link>
+                    )
+                  }
+                >
+                  <h3 className="text-lg font-bold tracking-tight text-slate-900">
+                    {platform.title}
+                  </h3>
+                  {platform.subtitle ? (
+                    <p className="mt-1 text-xs font-semibold text-[#0C6460]">{platform.subtitle}</p>
+                  ) : null}
+                  <p className="mt-2.5 text-sm leading-relaxed text-slate-600">
+                    {platform.description}
+                  </p>
+                  {platform.highlights.length > 0 ? (
+                    <ul role="list" className="mt-4 space-y-2 border-t border-slate-100 pt-4">
+                      {platform.highlights.map((item) => (
+                        <li
+                          key={item}
+                          className="flex items-start gap-2 text-xs leading-relaxed font-medium text-slate-700"
+                        >
+                          <CheckCircle2
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0C6460]"
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                          <span className="min-w-0 break-words">{item}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </Card>
+              );
+            })}
+          </div>
+        </Section>
+      ) : null}
+
       {/* 4. TSL Academy Feature Block with Delivery Modes */}
       {showAcademySection ? (
         <HomeAcademySection academySection={academySection} programs={programs} loading={loading} />
@@ -474,13 +708,13 @@ export function HomePage() {
       {/* 7. Regulatory Timeline Teaser (ICAG 2027 / 2028) */}
       {showRoadmapSection ? <HomeRegulatoryTeaser roadmap={roadmapSection} /> : null}
 
-      {/* 8. Institutional Practice Overview (CMS-managed — hidden cleanly if unpublished) */}
+      {/* 8. Why Choose TSL Sustainability — Balanced 5-Pillar Grid (CMS-managed) */}
       {showReasonsSection && reasons ? (
         <Section tone="plain" padding="md" border="bottom" container="default" className="bg-white">
-          <div className="grid items-start gap-10 lg:grid-cols-12 lg:gap-12">
-            <div className="min-w-0 lg:col-span-5">
+          <div className="grid items-center gap-8 lg:grid-cols-12 lg:gap-12">
+            <div className={`min-w-0 ${reasons.media_url ? 'lg:col-span-7' : 'lg:col-span-9'}`}>
               <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase break-words [overflow-wrap:anywhere]">
-                {reasons.eyebrow || 'Institutional Practice'}
+                {reasons.eyebrow || 'Why Choose TSL Sustainability'}
               </p>
               <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
                 {reasons.title}
@@ -488,16 +722,6 @@ export function HomePage() {
               <p className="mt-4 text-sm leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere] sm:text-base">
                 {reasons.body || reasons.subtitle}
               </p>
-              {reasons.media_url ? (
-                <MediaFrame
-                  src={reasons.media_url}
-                  alt={reasons.media_alt || 'TSL Sustainability executive facilitation session'}
-                  ratio="3/2"
-                  width={640}
-                  height={426}
-                  className="mt-6"
-                />
-              ) : null}
               {reasonsCta ? (
                 <div className="mt-6 flex flex-wrap gap-3">
                   <ButtonLink
@@ -515,11 +739,45 @@ export function HomePage() {
               ) : null}
             </div>
 
-            <ol role="list" className="grid gap-5 sm:grid-cols-2 lg:col-span-7">
-              {reasonItems.map((item, idx) => (
+            {reasons.media_url ? (
+              <div className="min-w-0 lg:col-span-5">
+                <MediaFrame
+                  src={reasons.media_url}
+                  alt={reasons.media_alt || 'TSL Sustainability executive facilitation session'}
+                  ratio="3/2"
+                  width={640}
+                  height={426}
+                />
+              </div>
+            ) : null}
+          </div>
+
+          <ol
+            role="list"
+            className={`mt-10 grid gap-5 sm:grid-cols-2 ${
+              reasonItems.length === 5
+                ? 'lg:grid-cols-6'
+                : reasonItems.length === 4
+                  ? 'lg:grid-cols-4'
+                  : 'lg:grid-cols-3'
+            }`}
+          >
+            {reasonItems.map((item, idx) => {
+              const spanClass =
+                reasonItems.length === 5
+                  ? idx < 3
+                    ? 'lg:col-span-2'
+                    : idx === 4
+                      ? 'sm:col-span-2 lg:col-span-3'
+                      : 'lg:col-span-3'
+                  : reasonItems.length % 2 === 1 && idx === reasonItems.length - 1
+                    ? 'sm:col-span-2 lg:col-span-1'
+                    : '';
+
+              return (
                 <li
                   key={`${item.title}-${idx}`}
-                  className="flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-[var(--surface-page)] p-6 break-words [overflow-wrap:anywhere]"
+                  className={`flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-[var(--surface-page)] p-6 break-words [overflow-wrap:anywhere] ${spanClass}`}
                 >
                   <span className="font-mono text-xs font-semibold text-[#0C6460] tabular-nums">
                     {String(idx + 1).padStart(2, '0')}
@@ -527,9 +785,9 @@ export function HomePage() {
                   <h3 className="mt-3 text-base font-bold text-slate-900">{item.title}</h3>
                   <p className="mt-2 text-sm leading-relaxed text-slate-600">{item.description}</p>
                 </li>
-              ))}
-            </ol>
-          </div>
+              );
+            })}
+          </ol>
         </Section>
       ) : null}
 

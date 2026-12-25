@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import {
+  normalizeGhanaPostGps,
+  parseContactDisplayConfig,
+} from '../src/lib/ghanaPostGps';
 import { enforcePersistentRateLimit } from './_lib/antiAbuse';
 import { loadPublicStaffDirectory } from './_lib/staffDirectory';
 import {
@@ -354,6 +358,90 @@ function buildAgentCard(siteUrl: string) {
   };
 }
 
+const FALLBACK_PUBLIC_CONTACT = {
+  org_name: 'TSL Sustainability',
+  tagline: "Tomorrow's Prosperity, Today's Responsibility",
+  primary_email: 'info@tslsustainability.com',
+  support_phone: '+233 244 641 447',
+  secondary_phone: '+233 (0) 302 720 629',
+  tertiary_phone: '+233 (0) 53 506 5476',
+  address: 'House No. 2, Sunflower Lane, Lily Street, Teshie Nungua Estates, Accra, Ghana',
+} as const;
+
+interface RawOrganizationSettings {
+  org_name?: string | null;
+  tagline?: string | null;
+  logo_url?: string | null;
+  primary_email?: string | null;
+  support_phone?: string | null;
+  secondary_phone?: string | null;
+  tertiary_phone?: string | null;
+  address?: string | null;
+  ghana_post_gps?: string | null;
+  contact_display_config?: unknown;
+  social_links?: unknown;
+  seo_defaults?: unknown;
+  maintenance_mode?: boolean;
+  downtime_banner_active?: boolean;
+  downtime_banner_text?: string | null;
+  updated_at?: string | null;
+}
+
+function projectPublicOrganizationProfile(
+  data: RawOrganizationSettings | null | undefined,
+  includeExtended = false
+): Record<string, unknown> {
+  const hasRow = Boolean(data);
+  const contactConfig = parseContactDisplayConfig(data?.contact_display_config);
+
+  const rawEmail = (hasRow ? data?.primary_email ?? '' : FALLBACK_PUBLIC_CONTACT.primary_email).trim();
+  const rawSupportPhone = (
+    hasRow ? data?.support_phone ?? '' : FALLBACK_PUBLIC_CONTACT.support_phone
+  ).trim();
+  const rawSecondaryPhone = (
+    hasRow ? data?.secondary_phone ?? '' : FALLBACK_PUBLIC_CONTACT.secondary_phone
+  ).trim();
+  const rawTertiaryPhone = (
+    hasRow ? data?.tertiary_phone ?? '' : FALLBACK_PUBLIC_CONTACT.tertiary_phone
+  ).trim();
+  const rawAddress = (hasRow ? data?.address ?? '' : FALLBACK_PUBLIC_CONTACT.address).trim();
+  const normalizedGps = normalizeGhanaPostGps(data?.ghana_post_gps);
+
+  const support_phone = contactConfig.show_support_phone && rawSupportPhone ? rawSupportPhone : null;
+  const secondary_phone =
+    contactConfig.show_secondary_phone && rawSecondaryPhone ? rawSecondaryPhone : null;
+  const tertiary_phone =
+    contactConfig.show_tertiary_phone && rawTertiaryPhone ? rawTertiaryPhone : null;
+
+  const base: Record<string, unknown> = {
+    org_name: data?.org_name || FALLBACK_PUBLIC_CONTACT.org_name,
+    tagline: data?.tagline || FALLBACK_PUBLIC_CONTACT.tagline,
+    primary_email: contactConfig.show_email && rawEmail ? rawEmail : null,
+    support_phone,
+    secondary_phone,
+    tertiary_phone,
+    phones: [support_phone, secondary_phone, tertiary_phone].filter((p): p is string => Boolean(p)),
+    address: contactConfig.show_address && rawAddress ? rawAddress : null,
+    ghana_post_gps:
+      contactConfig.show_ghana_post_gps && normalizedGps ? normalizedGps : null,
+    social_links: data?.social_links ?? {},
+    updated_at: data?.updated_at ?? null,
+  };
+
+  if (includeExtended) {
+    return {
+      ...base,
+      logo_url: data?.logo_url ?? null,
+      seo_defaults: data?.seo_defaults ?? {},
+      maintenance_mode: Boolean(data?.maintenance_mode),
+      downtime_banner_active: Boolean(data?.downtime_banner_active),
+      downtime_banner_text: data?.downtime_banner_text ?? null,
+    };
+  }
+
+  return base;
+}
+
 async function executeTool(
   req: VercelRequest,
   toolName: string,
@@ -367,7 +455,7 @@ async function executeTool(
       const { data, error } = await supabase
         .from('site_settings')
         .select(
-          'org_name, tagline, logo_url, primary_email, support_phone, secondary_phone, address, social_links, seo_defaults, maintenance_mode, downtime_banner_active, downtime_banner_text, updated_at'
+          'org_name, tagline, logo_url, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config, social_links, seo_defaults, maintenance_mode, downtime_banner_active, downtime_banner_text, updated_at'
         )
         .limit(1)
         .maybeSingle();
@@ -375,7 +463,7 @@ async function executeTool(
       if (error) return { isError: true, data: { error: error.message } };
       return {
         data: {
-          ...(data ?? { org_name: 'TSL Sustainability' }),
+          ...projectPublicOrganizationProfile(data, true),
           canonical_url: siteUrl,
           verification_url: `${siteUrl}/verify`,
           endpoints: {
@@ -703,14 +791,14 @@ async function readResource(uri: string): Promise<{
       const { data } = await supabase
         .from('site_settings')
         .select(
-          'org_name, tagline, primary_email, support_phone, secondary_phone, address, social_links, updated_at'
+          'org_name, tagline, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config, social_links, updated_at'
         )
         .limit(1)
         .maybeSingle();
       return {
         ok: true,
         mimeType: 'application/json',
-        text: JSON.stringify(data ?? { org_name: 'TSL Sustainability' }, null, 2),
+        text: JSON.stringify(projectPublicOrganizationProfile(data, false), null, 2),
       };
     }
 
