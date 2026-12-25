@@ -1,5 +1,15 @@
 import QRCode from 'qrcode';
 import { jsPDF } from 'jspdf';
+import {
+  normalizeCertificateFontPairing,
+  normalizeCertificateStampMode,
+  normalizePartnerBrandingConfig,
+  normalizeWatermarkOpacity,
+  sanitizeTrustedStorageUrl,
+  type CertificateFontPairing,
+  type CertificatePartnerLogoItem,
+  type CertificateStampMode,
+} from './documentBranding';
 import { formatDate } from './format';
 import { TSL_DEFAULT_LOGO_URL } from './mediaDefaults';
 import {
@@ -268,15 +278,52 @@ function drawImageContain(
   boxY: number,
   boxW: number,
   boxH: number,
-  alignY: 'center' | 'bottom' = 'center'
+  alignY: 'center' | 'bottom' = 'center',
+  monochrome = false
 ): void {
   if (!img.naturalWidth || !img.naturalHeight) return;
   const scale = Math.min(boxW / img.naturalWidth, boxH / img.naturalHeight);
-  const drawW = img.naturalWidth * scale;
-  const drawH = img.naturalHeight * scale;
+  const drawW = Math.max(1, Math.round(img.naturalWidth * scale));
+  const drawH = Math.max(1, Math.round(img.naturalHeight * scale));
   const drawX = boxX + (boxW - drawW) / 2;
   const drawY = alignY === 'bottom' ? boxY + (boxH - drawH) : boxY + (boxH - drawH) / 2;
+
+  if (!monochrome) {
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+    return;
+  }
+
+  // Deterministic cross-browser grayscale rendering (works identically on Chrome, Safari, Firefox)
+  try {
+    const off = document.createElement('canvas');
+    off.width = drawW;
+    off.height = drawH;
+    const octx = off.getContext('2d');
+    if (octx) {
+      octx.drawImage(img, 0, 0, drawW, drawH);
+      const imgData = octx.getImageData(0, 0, drawW, drawH);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+        d[i] = lum;
+        d[i + 1] = lum;
+        d[i + 2] = lum;
+      }
+      octx.putImageData(imgData, 0, 0);
+      ctx.save();
+      ctx.globalAlpha = 0.78;
+      ctx.drawImage(off, drawX, drawY, drawW, drawH);
+      ctx.restore();
+      return;
+    }
+  } catch {
+    // Fallback to standard draw with reduced alpha if getImageData fails
+  }
+
+  ctx.save();
+  ctx.globalAlpha = 0.75;
   ctx.drawImage(img, drawX, drawY, drawW, drawH);
+  ctx.restore();
 }
 
 function drawImageCover(
@@ -353,16 +400,77 @@ export async function renderCertificateTo300DpiCanvas(
   const showQr = (template.show_qr ?? template.show_qr_verification) !== false;
   const enableDigitalSigs = Boolean(template.enable_digital_signatures);
   const orgName = (options.orgName || 'TSL Sustainability & TSL Academy').trim();
-  const logoSrc = template.logo_url || options.orgLogoUrl || TSL_DEFAULT_LOGO_URL;
+
+  // Enforce TSL Storage / same-origin trust guardrails across every image painted onto the 300 DPI canvas
+  const logoSrc =
+    sanitizeTrustedStorageUrl(template.logo_url) ||
+    sanitizeTrustedStorageUrl(options.orgLogoUrl) ||
+    TSL_DEFAULT_LOGO_URL;
+  const trustedBgUrl = sanitizeTrustedStorageUrl(template.background_image_url);
+
+  // Normalize institutional co-branding (hard caps: max 2 header, 1 client, 6 footer; Storage-only)
+  const partnerBranding = normalizePartnerBrandingConfig(template.partner_branding_config);
+  const legacyPartnerUrl = sanitizeTrustedStorageUrl(template.partner_logo_url);
+  const headerCoIssuers: CertificatePartnerLogoItem[] =
+    partnerBranding.header_co_issuers.length > 0
+      ? partnerBranding.header_co_issuers
+      : legacyPartnerUrl
+        ? [
+            {
+              partner_id: null,
+              slug: null,
+              name: 'Co-Issuing Partner',
+              role_label: 'Co-Issuer',
+              logo_url: legacyPartnerUrl,
+              category: null,
+            },
+          ]
+        : [];
+  const clientCoBrand = partnerBranding.client_co_brand;
+  const footerSponsors = partnerBranding.footer_sponsors;
+
+  // Resolve font pairing (explicit Migration 020 choice overrides legacy preset default)
+  const effectiveFontPairing: CertificateFontPairing = template.font_pairing
+    ? normalizeCertificateFontPairing(template.font_pairing)
+    : layoutKey === 'modern_executive'
+      ? 'executive_sans'
+      : layoutKey === 'minimal_academic'
+        ? 'academic_classic'
+        : 'institutional_serif';
+
+  // Resolve corporate stamp / seal mode
+  const resolvedStampMode: CertificateStampMode = template.stamp_mode
+    ? normalizeCertificateStampMode(template.stamp_mode)
+    : showSeal
+      ? 'svg_seal'
+      : 'none';
+  const trustedStampImageUrl = sanitizeTrustedStorageUrl(template.stamp_image_url);
+
+  // Resolve subtle centered background watermark
+  const watermarkEnabled = Boolean(template.watermark_enabled);
+  const watermarkImageUrl =
+    sanitizeTrustedStorageUrl(template.watermark_image_url) || logoSrc;
+  const watermarkOpacity = normalizeWatermarkOpacity(template.watermark_opacity);
 
   const isModern = layoutKey === 'modern_executive';
   const isGoldSummit = layoutKey === 'gold_seal_summit';
   const isMinimal = layoutKey === 'minimal_academic';
-  const isSerifTitle = layoutKey === 'classic_institutional' || layoutKey === 'gold_seal_summit';
+  const hasDenseExtras = Boolean(clientCoBrand || footerSponsors.length > 0);
 
   const sansFont = "'Inter', 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif";
+  const displaySansFont = "'Space Grotesk', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif";
   const serifFont = "Georgia, 'Times New Roman', serif";
+  const academicSerifFont = "'Palatino Linotype', 'Book Antiqua', Georgia, 'Times New Roman', serif";
   const monoFont = "ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace";
+
+  const headingFontFamily =
+    effectiveFontPairing === 'executive_sans'
+      ? displaySansFont
+      : effectiveFontPairing === 'academic_classic'
+        ? academicSerifFont
+        : serifFont;
+  const bodyFontFamily =
+    effectiveFontPairing === 'academic_classic' ? serifFont : sansFont;
 
   const signatories = normalizeSignatories(template.signatories);
   const effectiveSignatories: CertificateSignatory[] =
@@ -386,10 +494,24 @@ export async function renderCertificateTo300DpiCanvas(
     `https://tslsustainability.com/verify/${encodeURIComponent(data.certificate_code)}`;
 
   // Preload all visual assets concurrently before painting
-  const [logoImg, partnerImg, bgImg, qrDataUrl, ...sigImgs] = await Promise.all([
+  const [
+    logoImg,
+    bgImg,
+    watermarkImg,
+    stampImg,
+    clientBrandImg,
+    qrDataUrl,
+    headerPartnerImgs,
+    footerSponsorImgs,
+    sigImgs,
+  ] = await Promise.all([
     loadSafeImage(logoSrc),
-    loadSafeImage(template.partner_logo_url),
-    loadSafeImage(template.background_image_url),
+    loadSafeImage(trustedBgUrl),
+    watermarkEnabled ? loadSafeImage(watermarkImageUrl) : Promise.resolve(null),
+    resolvedStampMode === 'uploaded_stamp' && trustedStampImageUrl
+      ? loadSafeImage(trustedStampImageUrl)
+      : Promise.resolve(null),
+    clientCoBrand?.logo_url ? loadSafeImage(clientCoBrand.logo_url) : Promise.resolve(null),
     showQr && data.certificate_code
       ? QRCode.toDataURL(verifyUrl, {
           width: 600,
@@ -398,10 +520,15 @@ export async function renderCertificateTo300DpiCanvas(
           color: { dark: '#022c22', light: '#ffffff' },
         }).catch(() => '')
       : Promise.resolve(''),
-    ...effectiveSignatories.map((sig) =>
-      enableDigitalSigs && sig.signing_mode === 'digital' && sig.signature_url
-        ? loadSafeImage(sig.signature_url)
-        : Promise.resolve(null)
+    Promise.all(headerCoIssuers.map((p) => loadSafeImage(p.logo_url))),
+    Promise.all(footerSponsors.map((sp) => loadSafeImage(sp.logo_url))),
+    Promise.all(
+      effectiveSignatories.map((sig) => {
+        const trustedSigUrl = sanitizeTrustedStorageUrl(sig.signature_url);
+        return enableDigitalSigs && sig.signing_mode === 'digital' && trustedSigUrl
+          ? loadSafeImage(trustedSigUrl)
+          : Promise.resolve(null);
+      })
     ),
   ]);
   const qrImg = qrDataUrl ? await loadSafeImage(qrDataUrl) : null;
@@ -465,16 +592,30 @@ export async function renderCertificateTo300DpiCanvas(
   // Inner workspace coordinates
   const contentBoxX = railW;
   const contentBoxW = W - railW;
-  const padX = Math.round(contentBoxW * (orientation === 'portrait' ? 0.058 : 0.048));
-  const padY = Math.round(H * (orientation === 'portrait' ? 0.052 : 0.055));
+  const padX = Math.round(contentBoxW * (orientation === 'portrait' ? 0.056 : 0.046));
+  const padY = Math.round(
+    H * (orientation === 'portrait' ? 0.048 : hasDenseExtras ? 0.046 : 0.054)
+  );
+
+  // Subtle Centered Background Watermark (Trusted Storage only, guarded 2%–12% opacity)
+  if (watermarkEnabled && watermarkImg) {
+    const wmMaxW = Math.round(contentBoxW * 0.34);
+    const wmMaxH = Math.round(H * 0.46);
+    const wmX = contentBoxX + (contentBoxW - wmMaxW) / 2;
+    const wmY = (H - wmMaxH) / 2;
+    ctx.save();
+    ctx.globalAlpha = watermarkOpacity;
+    drawImageContain(ctx, watermarkImg, wmX, wmY, wmMaxW, wmMaxH, 'center');
+    ctx.restore();
+  }
 
   // 3. Engraved Outer & Inner Institutional Borders (non-Modern presets)
   if (showBorder && !isModern) {
-    const outerInsetX = Math.round(contentBoxW * 0.024);
-    const outerInsetY = Math.round(H * 0.026);
+    const outerInsetX = Math.round(contentBoxW * 0.022);
+    const outerInsetY = Math.round(H * 0.024);
     ctx.save();
     ctx.strokeStyle = isGoldSummit ? accent : primary;
-    ctx.lineWidth = isMinimal ? Math.max(3, Math.round(1.2 * U)) : Math.max(7, Math.round(2.6 * U));
+    ctx.lineWidth = isMinimal ? Math.max(3, Math.round(1.2 * U)) : Math.max(7, Math.round(2.5 * U));
     drawRoundedRect(
       ctx,
       contentBoxX + outerInsetX,
@@ -486,8 +627,8 @@ export async function renderCertificateTo300DpiCanvas(
     ctx.stroke();
 
     if (!isMinimal) {
-      const innerInsetX = Math.round(contentBoxW * 0.034);
-      const innerInsetY = Math.round(H * 0.038);
+      const innerInsetX = Math.round(contentBoxW * 0.032);
+      const innerInsetY = Math.round(H * 0.035);
       ctx.strokeStyle = withAlpha(isGoldSummit ? primary : accent, 0.78);
       ctx.lineWidth = Math.max(3, Math.round(1.1 * U));
       ctx.strokeRect(
@@ -504,9 +645,9 @@ export async function renderCertificateTo300DpiCanvas(
   const innerRight = contentBoxX + contentBoxW - padX;
   const innerWidth = innerRight - innerLeft;
 
-  // 4. Header Band (Logo, Org Name, Registry Subline, Optional Partner Logo, CPD Hours Pill)
-  let headerTop = padY;
-  const headerH = Math.round(isGoldSummit ? (orientation === 'portrait' ? 92 * U : 80 * U) : 68 * U);
+  // 4. Header Band (Logo, Org Name, Registry Subline, Up to 2 Header Co-Issuers, CPD Hours Pill)
+  const headerTop = padY;
+  const headerH = Math.round(isGoldSummit ? (orientation === 'portrait' ? 88 * U : 74 * U) : 62 * U);
   if (isGoldSummit) {
     ctx.save();
     ctx.fillStyle = primary;
@@ -515,11 +656,73 @@ export async function renderCertificateTo300DpiCanvas(
     ctx.restore();
   }
 
-  const headerPadX = isGoldSummit ? Math.round(24 * U) : Math.round(8 * U);
+  const headerPadX = isGoldSummit ? Math.round(22 * U) : Math.round(6 * U);
   const headerCenterY = headerTop + headerH / 2;
 
+  // Right Side of Header FIRST (so left org title knows exact remaining maxWidth)
+  let rightCursorX = innerRight - headerPadX;
+  const cpdLabel = (data.cpd_credits || template.cpd_hours_label || '').trim();
+  if (cpdLabel) {
+    ctx.save();
+    const pillFontSize = Math.round(9.5 * U);
+    ctx.font = `700 ${pillFontSize}px ${sansFont}`;
+    const labelUpper = cpdLabel.toUpperCase();
+    const textW = ctx.measureText(labelUpper).width + labelUpper.length * (0.85 * U);
+    const pillPadX = Math.round(13 * U);
+    const pillH = Math.round(26 * U);
+    const pillW = textW + pillPadX * 2;
+    const pillX = rightCursorX - pillW;
+    const pillY = headerCenterY - pillH / 2;
+
+    drawRoundedRect(ctx, pillX, pillY, pillW, pillH, pillH / 2);
+    ctx.strokeStyle = isGoldSummit ? '#FDE68A' : accent;
+    ctx.lineWidth = Math.max(2, Math.round(1.2 * U));
+    ctx.stroke();
+
+    ctx.fillStyle = isGoldSummit ? '#FEF3C7' : primary;
+    ctx.textBaseline = 'middle';
+    drawSpacedText(ctx, labelUpper, pillX + pillW / 2, headerCenterY + Math.round(0.5 * U), 0.85 * U, 'center');
+    ctx.restore();
+    rightCursorX = pillX - Math.round(10 * U);
+  }
+
+  // Up to 2 Header Co-Issuers rendered right-to-left beside the CPD pill
+  const validHeaderPartners = headerCoIssuers
+    .map((item, idx) => ({ item, img: headerPartnerImgs[idx] }))
+    .filter((entry): entry is { item: CertificatePartnerLogoItem; img: HTMLImageElement } =>
+      Boolean(entry.img)
+    );
+
+  if (validHeaderPartners.length > 0) {
+    const pBoxH = Math.round(38 * U);
+    const pBoxMaxW = Math.round((validHeaderPartners.length > 1 ? 82 : 96) * U);
+    const pGap = Math.round(8 * U);
+
+    for (let i = validHeaderPartners.length - 1; i >= 0; i -= 1) {
+      const { img } = validHeaderPartners[i];
+      const aspect = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 2;
+      const innerH = pBoxH - Math.round(8 * U);
+      const naturalW = Math.min(pBoxMaxW - Math.round(12 * U), Math.max(Math.round(36 * U), Math.round(innerH * aspect)));
+      const pBoxW = naturalW + Math.round(12 * U);
+      const pBoxX = rightCursorX - pBoxW;
+      const pBoxY = headerCenterY - pBoxH / 2;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+      drawRoundedRect(ctx, pBoxX, pBoxY, pBoxW, pBoxH, Math.round(6 * U));
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.85)';
+      ctx.lineWidth = Math.max(1.5, Math.round(0.8 * U));
+      ctx.stroke();
+      drawImageContain(ctx, img, pBoxX + Math.round(6 * U), pBoxY + Math.round(4 * U), naturalW, innerH);
+      ctx.restore();
+
+      rightCursorX = pBoxX - pGap;
+    }
+  }
+
   // Circular TSL Logo Badge
-  const logoSize = Math.round(orientation === 'portrait' ? 60 * U : 54 * U);
+  const logoSize = Math.round(orientation === 'portrait' ? 56 * U : 52 * U);
   const logoX = innerLeft + headerPadX;
   const logoY = headerCenterY - logoSize / 2;
 
@@ -551,71 +754,46 @@ export async function renderCertificateTo300DpiCanvas(
   }
   ctx.restore();
 
-  // Org Title + Registry Subline
-  const textStartX = logoX + logoSize + Math.round(14 * U);
+  // Org Title + Registry Subline (constrained cleanly before header co-issuers)
+  const textStartX = logoX + logoSize + Math.round(12 * U);
+  const maxOrgTextW = Math.max(Math.round(140 * U), rightCursorX - textStartX - Math.round(12 * U));
   ctx.save();
   ctx.textBaseline = 'middle';
   ctx.fillStyle = isGoldSummit ? '#FFFFFF' : primary;
-  ctx.font = `800 ${Math.round(14.5 * U)}px ${sansFont}`;
-  drawSpacedText(ctx, orgName.toUpperCase(), textStartX, headerCenterY - Math.round(10 * U), 1.6 * U, 'left');
+  ctx.font = `800 ${Math.round(14 * U)}px ${sansFont}`;
+  ctx.textAlign = 'left';
+  ctx.fillText(orgName.toUpperCase(), textStartX, headerCenterY - Math.round(9 * U), maxOrgTextW);
 
   ctx.fillStyle = isGoldSummit ? '#FDE68A' : '#475569';
-  ctx.font = `600 ${Math.round(9.5 * U)}px ${sansFont}`;
-  drawSpacedText(
-    ctx,
+  ctx.font = `600 ${Math.round(9.2 * U)}px ${sansFont}`;
+  ctx.fillText(
     'ISSB & ESG EXECUTIVE TRAINING REGISTRY · ACCRA, GHANA',
     textStartX,
-    headerCenterY + Math.round(11 * U),
-    1.1 * U,
-    'left'
+    headerCenterY + Math.round(10 * U),
+    maxOrgTextW
   );
   ctx.restore();
 
-  // Right Side of Header: CPD Pill + Optional Partner Logo
-  let rightCursorX = innerRight - headerPadX;
-  const cpdLabel = (data.cpd_credits || template.cpd_hours_label || '').trim();
-  if (cpdLabel) {
-    ctx.save();
-    const pillFontSize = Math.round(9.8 * U);
-    ctx.font = `700 ${pillFontSize}px ${sansFont}`;
-    const labelUpper = cpdLabel.toUpperCase();
-    const textW = ctx.measureText(labelUpper).width + labelUpper.length * (0.9 * U);
-    const pillPadX = Math.round(14 * U);
-    const pillH = Math.round(28 * U);
-    const pillW = textW + pillPadX * 2;
-    const pillX = rightCursorX - pillW;
-    const pillY = headerCenterY - pillH / 2;
-
-    drawRoundedRect(ctx, pillX, pillY, pillW, pillH, pillH / 2);
-    ctx.strokeStyle = isGoldSummit ? '#FDE68A' : accent;
-    ctx.lineWidth = Math.max(2, Math.round(1.2 * U));
-    ctx.stroke();
-
-    ctx.fillStyle = isGoldSummit ? '#FEF3C7' : primary;
-    ctx.textBaseline = 'middle';
-    drawSpacedText(ctx, labelUpper, pillX + pillW / 2, headerCenterY + Math.round(0.5 * U), 0.9 * U, 'center');
-    ctx.restore();
-    rightCursorX = pillX - Math.round(14 * U);
-  }
-
-  if (partnerImg) {
-    const pBoxH = Math.round(42 * U);
-    const pBoxW = Math.round(108 * U);
-    const pBoxX = rightCursorX - pBoxW;
-    const pBoxY = headerCenterY - pBoxH / 2;
-    ctx.save();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
-    drawRoundedRect(ctx, pBoxX, pBoxY, pBoxW, pBoxH, Math.round(6 * U));
-    ctx.fill();
-    drawImageContain(ctx, partnerImg, pBoxX + 6 * U, pBoxY + 4 * U, pBoxW - 12 * U, pBoxH - 8 * U);
-    ctx.restore();
-  }
-
-  // 5. Footer Zone Coordinates (reserved at bottom so center award body always balances vertically)
+  // 5. Footer & Sponsor Strip Coordinates (reserved cleanly inside bottom inner border)
   const footerNoteText = (template.footer_note || '').trim();
-  const footerNoteH = footerNoteText ? Math.round(22 * U) : 0;
-  const footerZoneH = Math.round(orientation === 'portrait' ? 148 * U : 122 * U);
-  const footerBottom = H - padY - footerNoteH;
+  const validFooterSponsors = footerSponsors
+    .map((sp, idx) => ({ sp, img: footerSponsorImgs[idx] }))
+    .filter((entry): entry is { sp: CertificatePartnerLogoItem; img: HTMLImageElement } =>
+      Boolean(entry.img)
+    );
+
+  const footerNoteH = footerNoteText ? Math.round(18 * U) : 0;
+  const sponsorStripH =
+    validFooterSponsors.length > 0
+      ? Math.round((orientation === 'portrait' ? 58 : 50) * U)
+      : 0;
+  const footerZoneH = Math.round(
+    (orientation === 'portrait' ? 140 : hasDenseExtras ? 106 : 118) * U
+  );
+  const bottomInnerSafeY = H - padY;
+  const sponsorStripBottom = bottomInnerSafeY - footerNoteH;
+  const sponsorStripTop = sponsorStripBottom - sponsorStripH;
+  const footerBottom = sponsorStripTop - (sponsorStripH > 0 ? Math.round(6 * U) : 0);
   const footerTop = footerBottom - footerZoneH;
 
   // Footer top hairline rule
@@ -629,9 +807,9 @@ export async function renderCertificateTo300DpiCanvas(
   ctx.restore();
 
   // 6. Center Award Body (vertically centered between header and footer)
-  const bodyTop = headerTop + headerH + Math.round(16 * U);
-  const bodyBottom = footerTop - Math.round(16 * U);
-  const bodyAvailH = bodyBottom - bodyTop;
+  const bodyTop = headerTop + headerH + Math.round(10 * U);
+  const bodyBottom = footerTop - Math.round(10 * U);
+  const bodyAvailH = Math.max(Math.round(160 * U), bodyBottom - bodyTop);
   const anchorX = isModern ? innerLeft + Math.round(8 * U) : innerLeft + innerWidth / 2;
   const textAlign: 'left' | 'center' = isModern ? 'left' : 'center';
 
@@ -643,104 +821,176 @@ export async function renderCertificateTo300DpiCanvas(
   const dateLine = completionDateFormatted
     ? `Completed ${completionDateFormatted} · Issued ${issueDateFormatted}`
     : `Issued ${issueDateFormatted}`;
-
-  const titleFontFamily = isSerifTitle ? serifFont : sansFont;
+  const accreditationCode =
+    (data.accreditation_code || template.accreditation_code || '').trim() || null;
+  const validUntilFormatted = data.valid_until ? formatDate(data.valid_until) : null;
 
   // Compute dynamic font sizes & wrapped lines to center the entire block harmoniously
-  const eyebrowSize = Math.round(10.8 * U);
+  const clientPillH = clientCoBrand ? Math.round(28 * U) : 0;
+  const eyebrowSize = Math.round(10.5 * U);
   const titleSize = fitSingleLineFontSize(
     ctx,
     titleText,
     innerWidth * 0.92,
-    Math.round(orientation === 'portrait' ? 42 * U : 39 * U),
-    Math.round(24 * U),
-    (s) => `700 ${s}px ${titleFontFamily}`
+    Math.round(orientation === 'portrait' ? 40 * U : hasDenseExtras ? 35 * U : 38 * U),
+    Math.round(22 * U),
+    (s) => `700 ${s}px ${headingFontFamily}`
   );
-  const subtitleSize = Math.round(12.2 * U);
+  const subtitleSize = Math.round(11.8 * U);
   const recipientSize = fitSingleLineFontSize(
     ctx,
     data.recipient_name,
     innerWidth * 0.84,
-    Math.round(orientation === 'portrait' ? 38 * U : 35 * U),
-    Math.round(22 * U),
-    (s) => `800 ${s}px ${titleFontFamily}`
+    Math.round(orientation === 'portrait' ? 36 * U : hasDenseExtras ? 32 * U : 35 * U),
+    Math.round(20 * U),
+    (s) => `800 ${s}px ${headingFontFamily}`
   );
-  const orgSize = Math.round(13.2 * U);
-  const bodySize = Math.round(12.8 * U);
-  const programSize = Math.round(18.5 * U);
-  const dateSize = Math.round(11.2 * U);
+  const orgSize = Math.round(12.6 * U);
+  const bodySize = Math.round(hasDenseExtras ? 11.8 * U : 12.6 * U);
+  const programSize = Math.round(hasDenseExtras ? 16.5 * U : 18 * U);
+  const dateSize = Math.round(10.8 * U);
 
-  ctx.font = `400 ${bodySize}px ${sansFont}`;
+  ctx.font = `400 ${bodySize}px ${bodyFontFamily}`;
   const bodyMaxW = innerWidth * (isModern ? 0.9 : 0.8);
   const bodyLines = wrapTextLines(ctx, bodyText, bodyMaxW, 4);
 
   ctx.font = `700 ${programSize}px ${sansFont}`;
   const programLines = wrapTextLines(ctx, data.program_title, innerWidth * 0.86, 2);
 
-  // Measure total height of center stack
-  const gapEyebrow = Math.round(14 * U);
-  const gapTitle = Math.round(20 * U);
-  const gapSubtitle = Math.round(18 * U);
-  const underlinePad = Math.round(10 * U);
-  const gapOrg = data.organization ? Math.round(14 * U) + orgSize : 0;
-  const bodyLineH = Math.round(bodySize * 1.52);
-  const programLineH = Math.round(programSize * 1.32);
+  // Measure total height of center stack and compress gaps smoothly if content is dense
+  const baseGaps = {
+    client: clientCoBrand ? Math.round(10 * U) : 0,
+    eyebrow: Math.round(11 * U),
+    title: Math.round(15 * U),
+    subtitle: Math.round(14 * U),
+    underline: Math.round(8 * U),
+    orgTop: data.organization ? Math.round(11 * U) : 0,
+    bodyTop: Math.round(15 * U),
+    programTop: Math.round(13 * U),
+    dateTop: Math.round(10 * U),
+  };
+  const bodyLineH = Math.round(bodySize * 1.48);
+  const programLineH = Math.round(programSize * 1.28);
 
-  const stackH =
+  const rawTextH =
+    clientPillH +
     eyebrowSize +
-    gapEyebrow +
     titleSize +
-    gapTitle +
     subtitleSize +
-    gapSubtitle +
     recipientSize +
-    underlinePad +
-    gapOrg +
-    Math.round(20 * U) +
+    (data.organization ? orgSize : 0) +
     bodyLines.length * bodyLineH +
-    Math.round(18 * U) +
     programLines.length * programLineH +
-    Math.round(14 * U) +
-    dateSize;
+    Math.round(dateSize * 1.5);
+  const rawGapsH = Object.values(baseGaps).reduce((a, b) => a + b, 0);
+  const gapScale =
+    rawTextH + rawGapsH > bodyAvailH && rawGapsH > 0
+      ? Math.max(0.45, (bodyAvailH - rawTextH) / rawGapsH)
+      : 1;
+  const g = (px: number) => Math.round(px * gapScale);
 
+  const stackH = rawTextH + Math.round(rawGapsH * gapScale);
   let curY = bodyTop + Math.max(0, (bodyAvailH - stackH) / 2);
 
   ctx.save();
   ctx.textBaseline = 'top';
 
+  // Optional Corporate Client Co-Brand Banner
+  if (clientCoBrand) {
+    const prefixText = (
+      clientCoBrand.role_label || 'Executive Programme Delivered For'
+    ).toUpperCase();
+    const clientNameText = clientCoBrand.name;
+    const prefixFont = Math.round(8.8 * U);
+    const nameFont = Math.round(10.2 * U);
+    const pillPadX = Math.round(14 * U);
+    const itemGap = Math.round(9 * U);
+
+    ctx.font = `700 ${prefixFont}px ${sansFont}`;
+    const prefixW = ctx.measureText(prefixText).width;
+    ctx.font = `700 ${nameFont}px ${sansFont}`;
+    const nameW = ctx.measureText(clientNameText).width;
+    const logoBoxH = Math.round(19 * U);
+    const logoBoxW = clientBrandImg
+      ? Math.min(
+          Math.round(72 * U),
+          Math.max(
+            Math.round(24 * U),
+            Math.round((clientBrandImg.naturalWidth / Math.max(1, clientBrandImg.naturalHeight)) * logoBoxH)
+          )
+        )
+      : 0;
+
+    const totalContentW =
+      prefixW + (logoBoxW > 0 ? itemGap + logoBoxW : 0) + itemGap + nameW;
+    const maxPillW = innerWidth * 0.88;
+    const pillW = Math.min(maxPillW, totalContentW + pillPadX * 2);
+    const pillX = isModern ? anchorX : anchorX - pillW / 2;
+
+    ctx.save();
+    drawRoundedRect(ctx, pillX, curY, pillW, clientPillH, clientPillH / 2);
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.95)';
+    ctx.fill();
+    ctx.strokeStyle = withAlpha(accent, 0.38);
+    ctx.lineWidth = Math.max(2, Math.round(1 * U));
+    ctx.stroke();
+
+    const pillMidY = curY + clientPillH / 2;
+    let cx = pillX + pillPadX;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#475569';
+    ctx.font = `700 ${prefixFont}px ${sansFont}`;
+    ctx.fillText(prefixText, cx, pillMidY, Math.max(40, pillW - pillPadX * 2));
+    cx += prefixW + itemGap;
+
+    if (clientBrandImg && logoBoxW > 0) {
+      drawImageContain(ctx, clientBrandImg, cx, pillMidY - logoBoxH / 2, logoBoxW, logoBoxH);
+      cx += logoBoxW + itemGap;
+    }
+
+    ctx.fillStyle = '#0F172A';
+    ctx.font = `700 ${nameFont}px ${sansFont}`;
+    const remW = Math.max(30, pillX + pillW - pillPadX - cx);
+    ctx.fillText(clientNameText, cx, pillMidY, remW);
+    ctx.restore();
+
+    curY += clientPillH + g(baseGaps.client);
+  }
+
   // Eyebrow
   ctx.fillStyle = secondary;
   ctx.font = `700 ${eyebrowSize}px ${sansFont}`;
-  drawSpacedText(ctx, 'OFFICIAL INSTITUTIONAL CREDENTIAL', anchorX, curY, 2.8 * U, textAlign);
-  curY += eyebrowSize + gapEyebrow;
+  drawSpacedText(ctx, 'OFFICIAL INSTITUTIONAL CREDENTIAL', anchorX, curY, 2.5 * U, textAlign);
+  curY += eyebrowSize + g(baseGaps.eyebrow);
 
   // Main Title
   ctx.fillStyle = primary;
-  ctx.font = `700 ${titleSize}px ${titleFontFamily}`;
+  ctx.font = `700 ${titleSize}px ${headingFontFamily}`;
   ctx.textAlign = textAlign;
   ctx.fillText(titleText, anchorX, curY);
-  curY += titleSize + gapTitle;
+  curY += titleSize + g(baseGaps.title);
 
   // Subtitle
   ctx.fillStyle = '#475569';
-  ctx.font = `500 ${subtitleSize}px ${sansFont}`;
+  ctx.font = `500 ${subtitleSize}px ${bodyFontFamily}`;
   ctx.textAlign = textAlign;
   ctx.fillText(subtitleText, anchorX, curY);
-  curY += subtitleSize + gapSubtitle;
+  curY += subtitleSize + g(baseGaps.subtitle);
 
   // Recipient Name + Accent Rule
   ctx.fillStyle = '#020617';
-  ctx.font = `800 ${recipientSize}px ${titleFontFamily}`;
+  ctx.font = `800 ${recipientSize}px ${headingFontFamily}`;
   ctx.textAlign = textAlign;
   const recipientWidth = ctx.measureText(data.recipient_name).width;
   ctx.fillText(data.recipient_name, anchorX, curY);
-  curY += recipientSize + underlinePad;
+  curY += recipientSize + g(baseGaps.underline);
 
-  const rulePad = Math.round(32 * U);
+  const rulePad = Math.round(30 * U);
   const ruleW = Math.min(innerWidth * 0.85, recipientWidth + (isModern ? rulePad : rulePad * 2));
   const ruleStartX = isModern ? anchorX : anchorX - ruleW / 2;
   ctx.strokeStyle = accent;
-  ctx.lineWidth = Math.max(4, Math.round(2.2 * U));
+  ctx.lineWidth = Math.max(4, Math.round(2.1 * U));
   ctx.beginPath();
   ctx.moveTo(ruleStartX, curY);
   ctx.lineTo(ruleStartX + ruleW, curY);
@@ -748,18 +998,18 @@ export async function renderCertificateTo300DpiCanvas(
 
   // Organization
   if (data.organization) {
-    curY += Math.round(14 * U);
+    curY += g(baseGaps.orgTop);
     ctx.fillStyle = '#334155';
-    ctx.font = `600 ${orgSize}px ${sansFont}`;
+    ctx.font = `600 ${orgSize}px ${bodyFontFamily}`;
     ctx.textAlign = textAlign;
-    ctx.fillText(data.organization, anchorX, curY);
+    ctx.fillText(data.organization, anchorX, curY, innerWidth * 0.88);
     curY += orgSize;
   }
 
   // Body Narrative
-  curY += Math.round(20 * U);
+  curY += g(baseGaps.bodyTop);
   ctx.fillStyle = '#334155';
-  ctx.font = `400 ${bodySize}px ${sansFont}`;
+  ctx.font = `400 ${bodySize}px ${bodyFontFamily}`;
   ctx.textAlign = textAlign;
   for (const line of bodyLines) {
     ctx.fillText(line, anchorX, curY);
@@ -767,7 +1017,7 @@ export async function renderCertificateTo300DpiCanvas(
   }
 
   // Programme Title
-  curY += Math.round(14 * U);
+  curY += g(baseGaps.programTop);
   ctx.fillStyle = primary;
   ctx.font = `700 ${programSize}px ${sansFont}`;
   ctx.textAlign = textAlign;
@@ -776,23 +1026,82 @@ export async function renderCertificateTo300DpiCanvas(
     curY += programLineH;
   }
 
-  // Completion & Issue Date
-  curY += Math.round(12 * U);
+  // Completion / Issue Date + Inline Accreditation & Valid Until Badges
+  curY += g(baseGaps.dateTop);
+  const badgeH = Math.round(18 * U);
+  const badgeFont = Math.round(9.4 * U);
+  const badgePadX = Math.round(8 * U);
+  const metaGap = Math.round(10 * U);
+
+  ctx.font = `500 ${dateSize}px ${sansFont}`;
+  const dateTextW = ctx.measureText(dateLine).width;
+
+  const accText = accreditationCode ? `Accreditation: ${accreditationCode}` : '';
+  ctx.font = `700 ${badgeFont}px ${monoFont}`;
+  const accW = accText ? ctx.measureText(accText).width + badgePadX * 2 : 0;
+
+  const valText = validUntilFormatted ? `Valid Until ${validUntilFormatted}` : '';
+  ctx.font = `700 ${badgeFont}px ${sansFont}`;
+  const valW = valText ? ctx.measureText(valText).width + badgePadX * 2 : 0;
+
+  const totalMetaW =
+    dateTextW + (accW > 0 ? metaGap + accW : 0) + (valW > 0 ? metaGap + valW : 0);
+  let metaX = isModern ? anchorX : anchorX - totalMetaW / 2;
+  const metaMidY = curY + badgeH / 2;
+
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
   ctx.fillStyle = '#475569';
   ctx.font = `500 ${dateSize}px ${sansFont}`;
-  ctx.textAlign = textAlign;
-  ctx.fillText(dateLine, anchorX, curY);
+  ctx.fillText(dateLine, metaX, metaMidY);
+  metaX += dateTextW;
+
+  if (accW > 0) {
+    metaX += metaGap;
+    drawRoundedRect(ctx, metaX, curY, accW, badgeH, Math.round(4 * U));
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fill();
+    ctx.strokeStyle = withAlpha(primary, 0.25);
+    ctx.lineWidth = Math.max(1.5, Math.round(0.9 * U));
+    ctx.stroke();
+    ctx.fillStyle = primary;
+    ctx.font = `700 ${badgeFont}px ${monoFont}`;
+    ctx.fillText(accText, metaX + badgePadX, metaMidY);
+    metaX += accW;
+  }
+
+  if (valW > 0) {
+    metaX += metaGap;
+    drawRoundedRect(ctx, metaX, curY, valW, badgeH, Math.round(4 * U));
+    ctx.fillStyle = 'rgba(255, 251, 235, 0.85)';
+    ctx.fill();
+    ctx.strokeStyle = withAlpha(accent, 0.35);
+    ctx.lineWidth = Math.max(1.5, Math.round(0.9 * U));
+    ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${badgeFont}px ${sansFont}`;
+    ctx.fillText(valText, metaX + badgePadX, metaMidY);
+  }
+  ctx.restore();
   ctx.restore();
 
-  // 7. Footer Right: Embossed Circular Seal + Crisp 300 DPI Verification QR
-  const sealSize = showSeal ? Math.round(orientation === 'portrait' ? 88 * U : 80 * U) : 0;
-  const qrBoxSize = showQr ? Math.round(orientation === 'portrait' ? 82 * U : 74 * U) : 0;
-  const badgeGap = showSeal && showQr ? Math.round(16 * U) : 0;
-  const qrCaptionExtra = showQr ? Math.round(22 * U) : 0;
+  // 7. Footer Right: Corporate Stamp / Embossed Circular Seal + Crisp 300 DPI Verification QR
+  const hasVisibleStamp =
+    (resolvedStampMode === 'uploaded_stamp' && Boolean(stampImg)) ||
+    (resolvedStampMode !== 'none' && showSeal);
+  const sealSize = hasVisibleStamp
+    ? Math.round((orientation === 'portrait' ? 84 : hasDenseExtras ? 72 : 78) * U)
+    : 0;
+  const qrBoxSize = showQr
+    ? Math.round((orientation === 'portrait' ? 80 : hasDenseExtras ? 68 : 74) * U)
+    : 0;
+  const badgeGap = hasVisibleStamp && showQr ? Math.round(14 * U) : 0;
+  const qrCaptionExtra = showQr ? Math.round(20 * U) : 0;
   const rightBadgesW = sealSize + qrBoxSize + badgeGap + (showQr ? Math.round(12 * U) : 0);
 
   let badgeCursorRight = innerRight;
-  const footerContentBottom = footerBottom - Math.round(6 * U);
+  const footerContentBottom = footerBottom - Math.round(4 * U);
 
   // Verification QR Block
   if (showQr) {
@@ -817,23 +1126,30 @@ export async function renderCertificateTo300DpiCanvas(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.fillStyle = '#1E293B';
-    ctx.font = `700 ${Math.round(8.2 * U)}px ${monoFont}`;
-    ctx.fillText(data.certificate_code, qrColCenterX, qrY + qrBoxSize + Math.round(4 * U));
+    ctx.font = `700 ${Math.round(8 * U)}px ${monoFont}`;
+    ctx.fillText(data.certificate_code, qrColCenterX, qrY + qrBoxSize + Math.round(3.5 * U));
 
     ctx.fillStyle = '#64748B';
-    ctx.font = `500 ${Math.round(7.4 * U)}px ${sansFont}`;
-    ctx.fillText('tslsustainability.com/verify', qrColCenterX, qrY + qrBoxSize + Math.round(14 * U));
+    ctx.font = `500 ${Math.round(7.2 * U)}px ${sansFont}`;
+    ctx.fillText('tslsustainability.com/verify', qrColCenterX, qrY + qrBoxSize + Math.round(13 * U));
     ctx.restore();
 
     badgeCursorRight -= qrColW + badgeGap;
   }
 
-  // Embossed Circular Seal
-  if (showSeal) {
+  // Uploaded Corporate Stamp OR Embossed Circular SVG-Style Seal
+  if (resolvedStampMode === 'uploaded_stamp' && stampImg) {
+    const stampX = badgeCursorRight - sealSize;
+    const stampY = footerContentBottom - sealSize - Math.round(4 * U);
+    ctx.save();
+    drawImageContain(ctx, stampImg, stampX, stampY, sealSize, sealSize, 'center');
+    ctx.restore();
+  } else if (resolvedStampMode !== 'none' && showSeal) {
     const sealR = sealSize / 2;
     const sealCx = badgeCursorRight - sealR;
     const sealCy = footerContentBottom - sealR - Math.round(4 * U);
     const sealText = (template.seal_text?.trim() || 'OFFICIAL REGISTRY SEAL').toUpperCase();
+    const showSubTsl = !sealText.includes('TSL ACADEMY');
 
     ctx.save();
     // Soft warm parchment tint
@@ -848,46 +1164,49 @@ export async function renderCertificateTo300DpiCanvas(
     ctx.lineWidth = Math.max(4, Math.round(2 * U));
     ctx.stroke();
 
-    // Solid inner primary ring
+    // Solid inner primary ring + clip inside so multi-word text never bleeds outside
     ctx.setLineDash([]);
     ctx.beginPath();
-    ctx.arc(sealCx, sealCy, sealR - Math.round(6 * U), 0, Math.PI * 2);
+    ctx.arc(sealCx, sealCy, sealR - Math.round(5.5 * U), 0, Math.PI * 2);
     ctx.strokeStyle = primary;
     ctx.lineWidth = Math.max(2, Math.round(1.1 * U));
     ctx.stroke();
+    ctx.clip();
 
-    // Seal wrapped label + TSL ACADEMY footer
+    // Seal wrapped label + optional TSL ACADEMY subline
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const sealFont = Math.round(7.6 * U);
+    const sealFont = Math.round(6.6 * U);
     ctx.font = `800 ${sealFont}px ${sansFont}`;
-    const sealLines = wrapTextLines(ctx, sealText, sealSize * 0.72, 3);
-    const sealLineH = Math.round(sealFont * 1.25);
-    const totalSealTextH = sealLines.length * sealLineH + Math.round(10 * U);
+    const sealLines = wrapTextLines(ctx, sealText, sealSize * 0.68, 3);
+    const sealLineH = Math.round(sealFont * 1.2);
+    const totalSealTextH = sealLines.length * sealLineH + (showSubTsl ? Math.round(9 * U) : 0);
     let sy = sealCy - totalSealTextH / 2 + sealLineH / 2;
     ctx.fillStyle = accent;
     for (const line of sealLines) {
       ctx.fillText(line, sealCx, sy);
       sy += sealLineH;
     }
-    ctx.fillStyle = '#334155';
-    ctx.font = `700 ${Math.round(7.2 * U)}px ${sansFont}`;
-    ctx.fillText('TSL ACADEMY', sealCx, sy + Math.round(2 * U));
+    if (showSubTsl) {
+      ctx.fillStyle = '#334155';
+      ctx.font = `700 ${Math.round(6.2 * U)}px ${sansFont}`;
+      ctx.fillText('TSL ACADEMY', sealCx, sy + Math.round(1.5 * U));
+    }
     ctx.restore();
   }
 
   // 8. Footer Left: 1–3 Signatories (Digital Uploaded Signatures OR Clean Wet-Ink Space)
-  const sigAreaRight = innerRight - rightBadgesW - Math.round(24 * U);
-  const sigAreaW = Math.max(Math.round(260 * U), sigAreaRight - innerLeft);
+  const sigAreaRight = innerRight - rightBadgesW - Math.round(22 * U);
+  const sigAreaW = Math.max(Math.round(250 * U), sigAreaRight - innerLeft);
   const sigCount = effectiveSignatories.length;
-  const sigGap = Math.round(26 * U);
-  const maxSingleW = sigCount === 1 ? Math.min(sigAreaW, Math.round(290 * U)) : sigAreaW;
+  const sigGap = Math.round(24 * U);
+  const maxSingleW = sigCount === 1 ? Math.min(sigAreaW, Math.round(280 * U)) : sigAreaW;
   const sigStartX =
     sigCount === 1 && !isModern ? innerLeft + (sigAreaW - maxSingleW) / 2 : innerLeft;
   const colW = (maxSingleW - sigGap * (sigCount - 1)) / sigCount;
 
-  const sigRuleY = footerContentBottom - Math.round(42 * U);
-  const sigImgBoxH = Math.round(48 * U);
+  const sigRuleY = footerContentBottom - Math.round(38 * U);
+  const sigImgBoxH = Math.round((hasDenseExtras ? 40 : 46) * U);
   const sigImgBoxY = sigRuleY - sigImgBoxH - Math.round(4 * U);
 
   effectiveSignatories.forEach((sig, idx) => {
@@ -923,29 +1242,115 @@ export async function renderCertificateTo300DpiCanvas(
     ctx.textBaseline = 'top';
 
     ctx.fillStyle = '#0F172A';
-    ctx.font = `700 ${Math.round(11.4 * U)}px ${sansFont}`;
-    ctx.fillText(sig.name, colAnchorX, sigRuleY + Math.round(6 * U), colW);
+    ctx.font = `700 ${Math.round(11 * U)}px ${sansFont}`;
+    ctx.fillText(sig.name, colAnchorX, sigRuleY + Math.round(5 * U), colW);
 
     ctx.fillStyle = '#475569';
-    ctx.font = `500 ${Math.round(9.8 * U)}px ${sansFont}`;
-    ctx.fillText(sig.title, colAnchorX, sigRuleY + Math.round(21 * U), colW);
+    ctx.font = `500 ${Math.round(9.5 * U)}px ${sansFont}`;
+    ctx.fillText(sig.title, colAnchorX, sigRuleY + Math.round(19 * U), colW);
 
     if (sig.organization) {
       ctx.fillStyle = '#64748B';
-      ctx.font = `400 ${Math.round(8.8 * U)}px ${sansFont}`;
-      ctx.fillText(sig.organization, colAnchorX, sigRuleY + Math.round(34 * U), colW);
+      ctx.font = `400 ${Math.round(8.5 * U)}px ${sansFont}`;
+      ctx.fillText(sig.organization, colAnchorX, sigRuleY + Math.round(31 * U), colW);
     }
     ctx.restore();
   });
 
-  // 9. Optional Footer Registry Note (positioned cleanly inside the inner border)
+  // 9. Optional Footer Endorsement / Sponsor Strip (Max 6 Trusted Storage Logos)
+  if (validFooterSponsors.length > 0) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.78)';
+    ctx.lineWidth = Math.max(1.5, Math.round(0.8 * U));
+    ctx.beginPath();
+    ctx.moveTo(innerLeft, sponsorStripTop);
+    ctx.lineTo(innerRight, sponsorStripTop);
+    ctx.stroke();
+
+    // Strip heading label
+    const labelY = sponsorStripTop + Math.round(6 * U);
+    ctx.fillStyle = '#64748B';
+    ctx.font = `700 ${Math.round(7.8 * U)}px ${sansFont}`;
+    ctx.textBaseline = 'top';
+    drawSpacedText(
+      ctx,
+      partnerBranding.footer_label.toUpperCase(),
+      innerLeft + innerWidth / 2,
+      labelY,
+      1.3 * U,
+      'center'
+    );
+
+    // Auto-scale sponsor logo dimensions based on configured logo_size & sponsor count
+    const many = validFooterSponsors.length >= 4;
+    const rawLogoH =
+      partnerBranding.logo_size === 'compact'
+        ? many
+          ? 18
+          : 22
+        : partnerBranding.logo_size === 'prominent'
+          ? many
+            ? 25
+            : 31
+          : many
+            ? 22
+            : 27;
+    const rawLogoMaxW =
+      partnerBranding.logo_size === 'compact'
+        ? many
+          ? 76
+          : 92
+        : partnerBranding.logo_size === 'prominent'
+          ? many
+            ? 94
+            : 120
+          : many
+            ? 86
+            : 106;
+
+    const availStripH = Math.max(Math.round(16 * U), sponsorStripBottom - (labelY + Math.round(13 * U)));
+    const logoH = Math.min(availStripH, Math.round(rawLogoH * U));
+    const logoGap = Math.round((many ? 16 : 22) * U);
+    const maxSlotW = Math.min(
+      Math.round(rawLogoMaxW * U),
+      Math.floor((innerWidth - logoGap * (validFooterSponsors.length - 1)) / validFooterSponsors.length)
+    );
+
+    const drawWidths = validFooterSponsors.map(({ img }) => {
+      const ratio = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 2;
+      return Math.min(maxSlotW, Math.max(Math.round(24 * U), Math.round(logoH * ratio)));
+    });
+    const totalRowW =
+      drawWidths.reduce((sum, w) => sum + w, 0) +
+      logoGap * Math.max(0, validFooterSponsors.length - 1);
+    let sx = innerLeft + (innerWidth - totalRowW) / 2;
+    const logoY = labelY + Math.round(13 * U) + Math.max(0, (availStripH - logoH) / 2);
+
+    validFooterSponsors.forEach(({ img }, idx) => {
+      const slotW = drawWidths[idx];
+      drawImageContain(
+        ctx,
+        img,
+        sx,
+        logoY,
+        slotW,
+        logoH,
+        'center',
+        partnerBranding.monochrome_sponsors
+      );
+      sx += slotW + logoGap;
+    });
+    ctx.restore();
+  }
+
+  // 10. Optional Footer Registry Note (positioned cleanly inside the inner border)
   if (footerNoteText) {
     ctx.save();
     ctx.fillStyle = '#64748B';
-    ctx.font = `400 ${Math.round(8.4 * U)}px ${sansFont}`;
+    ctx.font = `400 ${Math.round(8.2 * U)}px ${sansFont}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    const noteBaselineY = H - Math.round(H * (orientation === 'portrait' ? 0.043 : 0.045));
+    const noteBaselineY = bottomInnerSafeY + Math.round(2 * U);
     ctx.fillText(footerNoteText, innerLeft + innerWidth / 2, noteBaselineY, innerWidth);
     ctx.restore();
   }

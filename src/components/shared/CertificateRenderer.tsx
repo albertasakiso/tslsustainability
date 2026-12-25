@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   normalizeCertificateFontPairing,
@@ -238,8 +238,10 @@ export function triggerCertificatePrint(
         height: ${hMm} !important;
         max-width: none !important;
         margin: 0 !important;
+        border: none !important;
         border-radius: 0 !important;
         box-shadow: none !important;
+        transform: none !important;
         -webkit-print-color-adjust: exact !important;
         print-color-adjust: exact !important;
       }
@@ -281,6 +283,7 @@ export function CertificateRenderer({
 }: CertificateRendererProps) {
   const autoId = `tsl-cert-sheet-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const resolvedId = elementId || autoId;
+  const stageRef = useRef<HTMLDivElement>(null);
   const [qrUrl, setQrUrl] = useState<string>('');
 
   const layoutKey = (
@@ -291,6 +294,28 @@ export function CertificateRenderer({
   const preset = CERTIFICATE_LAYOUT_PRESETS[layoutKey];
 
   const orientation = template.orientation === 'portrait' ? 'portrait' : 'landscape';
+  // Native ISO 216 A4 canvas pixel coordinates (96 DPI: 297×210mm -> 1123×794px, 210×297mm -> 794×1123px)
+  const baseWidth = orientation === 'portrait' ? 794 : 1123;
+  const baseHeight = orientation === 'portrait' ? 1123 : 794;
+  const [stageWidth, setStageWidth] = useState<number>(baseWidth);
+
+  useLayoutEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const nextWidth = el.getBoundingClientRect().width;
+      if (nextWidth > 0) {
+        setStageWidth((prev) => (Math.abs(prev - nextWidth) > 0.5 ? nextWidth : prev));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [baseWidth]);
+
+  const previewScale = stageWidth > 0 ? stageWidth / baseWidth : 1;
   const primary = template.primary_color || preset.defaultPrimary;
   const secondary = template.secondary_color || preset.defaultSecondary;
   const accent = template.accent_color || preset.defaultAccent;
@@ -414,449 +439,485 @@ export function CertificateRenderer({
   const isModern = layoutKey === 'modern_executive';
   const isGoldSummit = layoutKey === 'gold_seal_summit';
   const isMinimal = layoutKey === 'minimal_academic';
+  const isPortrait = orientation === 'portrait';
   const hasDenseExtras = Boolean(clientCoBrand || footerSponsors.length > 0);
 
-  // Auto-scale footer sponsor logo height based on configured size AND count so A4 never overflows
-  const footerLogoHeightClass = (() => {
+  // Adaptive recipient font size so long executive names & titles stay single-line/balanced on A4
+  const recipientLength = data.recipient_name.trim().length;
+  const recipientFontSizePx =
+    recipientLength > 46
+      ? hasDenseExtras
+        ? 22
+        : 24
+      : recipientLength > 32
+        ? hasDenseExtras
+          ? 27
+          : 30
+        : hasDenseExtras
+          ? 33
+          : 37;
+
+  const titleLength = titleText.length;
+  const titleFontSizePx =
+    titleLength > 36
+      ? hasDenseExtras
+        ? 27
+        : 30
+      : hasDenseExtras
+        ? 33
+        : 37;
+
+  // Auto-scale footer sponsor logo height based on configured size AND count on native A4 coordinates
+  const footerLogoSizeClass = (() => {
     const many = footerSponsors.length >= 4;
     if (partnerBranding.logo_size === 'compact') {
-      return many
-        ? 'h-[clamp(12px,1.9cqi,18px)] max-w-[clamp(44px,8.5cqi,78px)]'
-        : 'h-[clamp(14px,2.2cqi,22px)] max-w-[clamp(54px,10.5cqi,96px)]';
+      return many ? 'h-[18px] max-w-[82px]' : 'h-[22px] max-w-[100px]';
     }
     if (partnerBranding.logo_size === 'prominent') {
-      return many
-        ? 'h-[clamp(15px,2.5cqi,25px)] max-w-[clamp(56px,10cqi,96px)]'
-        : 'h-[clamp(19px,3.2cqi,32px)] max-w-[clamp(72px,13cqi,124px)]';
+      return many ? 'h-[25px] max-w-[104px]' : 'h-[32px] max-w-[132px]';
     }
-    return many
-      ? 'h-[clamp(13px,2.2cqi,22px)] max-w-[clamp(50px,9.5cqi,88px)]'
-      : 'h-[clamp(16px,2.7cqi,27px)] max-w-[clamp(64px,11.5cqi,110px)]';
+    return many ? 'h-[22px] max-w-[94px]' : 'h-[27px] max-w-[116px]';
   })();
 
   const sigGridCols =
     effectiveSignatories.length === 1
-      ? 'grid-cols-1 max-w-xs mx-auto'
+      ? 'grid-cols-1 max-w-[300px] mx-auto'
       : effectiveSignatories.length === 2
-        ? 'grid-cols-2 max-w-2xl mx-auto'
+        ? 'grid-cols-2 max-w-[600px] mx-auto'
         : 'grid-cols-3';
 
   return (
-    <div className={`w-full [container-type:inline-size] ${className}`}>
-      <article
-        id={resolvedId}
-        data-tsl-certificate-sheet="true"
-        style={{
-          aspectRatio: orientation === 'portrait' ? '210 / 297' : '297 / 210',
-          backgroundColor: '#FFFFFF',
-          backgroundImage: trustedBackgroundUrl
-            ? `linear-gradient(rgba(255,255,255,0.92), rgba(255,255,255,0.94)), url(${trustedBackgroundUrl})`
-            : undefined,
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-          fontFamily: bodyFontFamily,
-          WebkitPrintColorAdjust: 'exact',
-          printColorAdjust: 'exact',
-        }}
-        className="relative flex w-full overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-lg select-none"
+    <div className={`w-full ${className}`}>
+      {/* Aspect-locked outer stage prevents CLS and scales the exact native A4 canvas proportionally */}
+      <div
+        ref={stageRef}
+        style={{ aspectRatio: `${baseWidth} / ${baseHeight}` }}
+        className="relative w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg"
       >
-        {/* Left Vertical Accent Rail for Modern Executive Preset */}
-        {isModern ? (
-          <div
-            style={{ backgroundColor: primary }}
-            className="flex w-[6.5%] shrink-0 flex-col items-center justify-between py-6 text-white"
-          >
-            <div style={{ backgroundColor: accent }} className="h-12 w-1.5 rounded-full" />
-            <span
-              translate="no"
-              className="text-[clamp(7px,1.05cqi,11px)] font-bold tracking-[0.26em] text-white/80 uppercase [writing-mode:vertical-rl] rotate-180"
-            >
-              TSL ACADEMY · ACCRA
-            </span>
-            <div style={{ backgroundColor: accent }} className="h-12 w-1.5 rounded-full" />
-          </div>
-        ) : null}
-
-        {/* Outer Decorative Border Container */}
-        <div
-          className={`relative flex flex-1 flex-col justify-between ${
-            orientation === 'portrait' ? 'p-[5%]' : hasDenseExtras ? 'p-[3.6%]' : 'p-[4.2%]'
-          }`}
+        <article
+          id={resolvedId}
+          data-tsl-certificate-sheet="true"
+          style={{
+            width: `${baseWidth}px`,
+            height: `${baseHeight}px`,
+            transform: `scale(${previewScale})`,
+            transformOrigin: 'top left',
+            backgroundColor: '#FFFFFF',
+            backgroundImage: trustedBackgroundUrl
+              ? `linear-gradient(rgba(255,255,255,0.92), rgba(255,255,255,0.94)), url(${trustedBackgroundUrl})`
+              : undefined,
+            backgroundSize: 'cover',
+            backgroundPosition: 'center',
+            fontFamily: bodyFontFamily,
+            WebkitPrintColorAdjust: 'exact',
+            printColorAdjust: 'exact',
+          }}
+          className="relative flex overflow-hidden bg-white text-slate-900 select-none"
         >
-          {/* Subtle Centered Watermark (Trusted Storage only, pointer-events-none) */}
-          {watermarkEnabled && watermarkImageUrl ? (
+          {/* Left Vertical Accent Rail for Modern Executive Preset */}
+          {isModern ? (
             <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center overflow-hidden"
+              style={{ backgroundColor: primary }}
+              className="flex w-[70px] shrink-0 flex-col items-center justify-between py-7 text-white"
             >
-              <img
-                src={watermarkImageUrl}
-                alt=""
-                width={320}
-                height={320}
-                decoding="async"
-                style={{ opacity: watermarkOpacity }}
-                className="h-auto max-h-[46%] w-auto max-w-[34%] object-contain"
-              />
+              <div style={{ backgroundColor: accent }} className="h-14 w-1.5 rounded-full" />
+              <span
+                translate="no"
+                className="text-[11px] font-bold tracking-[0.26em] text-white/85 uppercase [writing-mode:vertical-rl] rotate-180"
+              >
+                TSL ACADEMY · ACCRA
+              </span>
+              <div style={{ backgroundColor: accent }} className="h-14 w-1.5 rounded-full" />
             </div>
           ) : null}
 
-          {showBorder && !isModern ? (
-            <>
+          {/* Outer Decorative Border Container */}
+          <div
+            className={`relative flex flex-1 flex-col justify-between ${
+              isPortrait ? 'p-[46px]' : hasDenseExtras ? 'px-[42px] py-[34px]' : 'px-[46px] py-[40px]'
+            }`}
+          >
+            {/* Subtle Centered Watermark (Trusted Storage only, pointer-events-none) */}
+            {watermarkEnabled && watermarkImageUrl ? (
               <div
                 aria-hidden="true"
-                style={{
-                  borderColor: isGoldSummit ? accent : primary,
-                  borderWidth: isMinimal ? '1px' : '2.5px',
-                }}
-                className="pointer-events-none absolute inset-[2.2%] rounded-sm border"
-              />
-              {!isMinimal ? (
+                className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center overflow-hidden"
+              >
+                <img
+                  src={watermarkImageUrl}
+                  alt=""
+                  width={340}
+                  height={340}
+                  decoding="async"
+                  style={{ opacity: watermarkOpacity }}
+                  className="h-auto max-h-[340px] w-auto max-w-[340px] object-contain"
+                />
+              </div>
+            ) : null}
+
+            {showBorder && !isModern ? (
+              <>
                 <div
                   aria-hidden="true"
                   style={{
-                    borderColor: isGoldSummit ? primary : accent,
+                    borderColor: isGoldSummit ? accent : primary,
+                    borderWidth: isMinimal ? '1px' : '2.5px',
                   }}
-                  className="pointer-events-none absolute inset-[3.2%] border border-solid opacity-75"
+                  className="pointer-events-none absolute inset-[18px] rounded-[4px] border"
                 />
-              ) : null}
-            </>
-          ) : null}
-
-          {/* Header Band: Institutional Logo(s) + Up to 2 Header Co-Issuers + CPD Pill */}
-          <header
-            className={`relative z-10 flex items-center justify-between gap-3 ${
-              isGoldSummit ? 'rounded-lg px-[3%] py-[1.8%] text-white' : ''
-            }`}
-            style={isGoldSummit ? { backgroundColor: primary } : undefined}
-          >
-            <div className="flex min-w-0 items-center gap-[clamp(8px,1.4cqi,15px)]">
-              <img
-                src={logoSrc}
-                alt={`${orgName} official emblem`}
-                width={54}
-                height={54}
-                decoding="async"
-                className="h-[clamp(26px,5.6cqi,54px)] w-[clamp(26px,5.6cqi,54px)] shrink-0 rounded-full border border-slate-200 bg-white object-contain p-0.5"
-              />
-              <div className="min-w-0 text-left">
-                <p
-                  translate="no"
-                  style={!isGoldSummit ? { color: primary } : undefined}
-                  className={`truncate text-[clamp(8.5px,1.45cqi,15px)] font-extrabold tracking-[0.11em] uppercase ${
-                    isGoldSummit ? 'text-white' : ''
-                  }`}
-                >
-                  {orgName}
-                </p>
-                <p
-                  className={`truncate text-[clamp(6.5px,0.98cqi,10.5px)] font-semibold tracking-[0.09em] uppercase ${
-                    isGoldSummit ? 'text-amber-200' : 'text-slate-600'
-                  }`}
-                >
-                  ISSB &amp; ESG Executive Training Registry · Accra, Ghana
-                </p>
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-[clamp(6px,1.1cqi,12px)]">
-              {headerCoIssuers.length > 0 ? (
-                <div
-                  aria-label="Co-issuing partner institutions"
-                  className="flex items-center gap-[clamp(5px,0.9cqi,10px)]"
-                >
-                  {headerCoIssuers.map((partner, idx) => (
-                    <div
-                      key={partner.partner_id || partner.slug || `${partner.name}-${idx}`}
-                      className="flex items-center gap-1.5 rounded-md border border-slate-200/80 bg-white/95 px-[clamp(4px,0.7cqi,8px)] py-[clamp(2px,0.35cqi,4px)]"
-                    >
-                      <img
-                        src={partner.logo_url}
-                        alt={partner.name}
-                        width={96}
-                        height={38}
-                        decoding="async"
-                        className="h-[clamp(18px,3.8cqi,36px)] max-w-[clamp(54px,9.5cqi,96px)] object-contain"
-                      />
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              {cpdLabel ? (
-                <span
-                  style={{
-                    borderColor: isGoldSummit ? '#FDE68A' : accent,
-                    color: isGoldSummit ? '#FEF3C7' : primary,
-                  }}
-                  className="rounded-full border px-[clamp(7px,1.1cqi,13px)] py-[clamp(2px,0.35cqi,4px)] text-[clamp(6.5px,0.98cqi,10.5px)] font-bold tracking-wider uppercase tabular-nums"
-                >
-                  {cpdLabel}
-                </span>
-              ) : null}
-            </div>
-          </header>
-
-          {/* Center Award Body */}
-          <main
-            className={`relative z-10 flex flex-1 flex-col justify-center ${
-              hasDenseExtras ? 'py-[1.3%]' : 'py-[2.2%]'
-            } ${isModern ? 'items-start text-left' : 'items-center text-center'}`}
-          >
-            {/* Optional Corporate Client Co-Brand Banner */}
-            {clientCoBrand ? (
-              <div
-                style={{ borderColor: `${accent}55` }}
-                className="mb-[1%] inline-flex max-w-[86%] items-center gap-[clamp(6px,1cqi,12px)] rounded-full border bg-slate-50/90 px-[clamp(8px,1.4cqi,16px)] py-[clamp(2px,0.45cqi,5px)]"
-              >
-                <span className="text-[clamp(6.5px,0.92cqi,10px)] font-bold tracking-[0.12em] text-slate-600 uppercase">
-                  {clientCoBrand.role_label || 'Executive Programme Delivered For'}
-                </span>
-                <img
-                  src={clientCoBrand.logo_url}
-                  alt={clientCoBrand.name}
-                  width={84}
-                  height={24}
-                  decoding="async"
-                  className="h-[clamp(13px,2.3cqi,22px)] max-w-[clamp(48px,8.5cqi,84px)] object-contain"
-                />
-                <span className="truncate text-[clamp(7px,1.02cqi,11px)] font-bold text-slate-900">
-                  {clientCoBrand.name}
-                </span>
-              </div>
-            ) : null}
-
-            <p
-              style={{ color: secondary }}
-              className="text-[clamp(7px,1.08cqi,11.5px)] font-bold tracking-[0.25em] uppercase"
-            >
-              Official Institutional Credential
-            </p>
-
-            <h1
-              style={{
-                color: primary,
-                fontFamily: headingFontFamily,
-              }}
-              className="mt-[0.6%] text-[clamp(15px,3.4cqi,39px)] leading-tight font-bold tracking-tight"
-            >
-              {titleText}
-            </h1>
-
-            <p className="mt-[1.1%] text-[clamp(7.5px,1.18cqi,12.5px)] font-medium tracking-wide text-slate-600">
-              {subtitleText}
-            </p>
-
-            {/* Recipient Name */}
-            <p
-              style={{
-                fontFamily: headingFontFamily,
-                borderColor: accent,
-              }}
-              className={`mt-[0.9%] border-b-2 pb-[0.6%] text-[clamp(15px,3.15cqi,35px)] leading-tight font-extrabold tracking-tight text-slate-950 ${
-                isModern ? 'pr-8' : 'px-8'
-              }`}
-            >
-              {data.recipient_name}
-            </p>
-
-            {data.organization ? (
-              <p className="mt-[0.7%] text-[clamp(7.5px,1.22cqi,13.5px)] font-semibold text-slate-700">
-                {data.organization}
-              </p>
-            ) : null}
-
-            <p
-              className={`mt-[1.2%] max-w-[82%] text-[clamp(7.5px,1.18cqi,13px)] leading-relaxed text-slate-700 ${
-                isModern ? 'max-w-[90%]' : ''
-              }`}
-            >
-              {bodyText}
-            </p>
-
-            <p
-              style={{ color: primary }}
-              className="mt-[0.9%] max-w-[86%] text-[clamp(9.5px,1.65cqi,18.5px)] leading-snug font-bold"
-            >
-              {data.program_title}
-            </p>
-
-            <div className="mt-[0.8%] flex flex-wrap items-center justify-center gap-x-[clamp(8px,1.4cqi,16px)] gap-y-1 text-[clamp(7px,1.02cqi,11.5px)] font-medium text-slate-600 tabular-nums">
-              <span>
-                {completionDateFormatted
-                  ? `Completed ${completionDateFormatted} · Issued ${issueDateFormatted}`
-                  : `Issued ${issueDateFormatted}`}
-              </span>
-              {accreditationCode ? (
-                <span
-                  style={{ borderColor: `${primary}33`, color: primary }}
-                  className="rounded border bg-slate-50 px-[clamp(5px,0.8cqi,9px)] py-[1px] font-mono text-[clamp(6.5px,0.92cqi,10px)] font-bold"
-                >
-                  Accreditation: {accreditationCode}
-                </span>
-              ) : null}
-              {validUntilFormatted ? (
-                <span
-                  style={{ borderColor: `${accent}55`, color: accent }}
-                  className="rounded border bg-amber-50/70 px-[clamp(5px,0.8cqi,9px)] py-[1px] text-[clamp(6.5px,0.92cqi,10px)] font-bold"
-                >
-                  Valid Until {validUntilFormatted}
-                </span>
-              ) : null}
-            </div>
-          </main>
-
-          {/* Footer: 1–3 Signatories + Embossed/Uploaded Stamp + QR Verification */}
-          <footer className="relative z-10 flex items-end justify-between gap-4 border-t border-slate-200/80 pt-[1.8%]">
-            {/* Signatories Area (supports wet-ink manual signing space OR transparent digital PNGs) */}
-            <div className={`grid flex-1 gap-[clamp(10px,2cqi,24px)] ${sigGridCols}`}>
-              {effectiveSignatories.map((sig, idx) => {
-                const trustedSigUrl = sanitizeTrustedStorageUrl(sig.signature_url);
-                const useDigitalImage =
-                  enableDigitalSigs &&
-                  sig.signing_mode === 'digital' &&
-                  Boolean(trustedSigUrl);
-                return (
+                {!isMinimal ? (
                   <div
-                    key={`${sig.name}-${idx}`}
-                    className={`flex flex-col ${isModern ? 'items-start text-left' : 'items-center text-center'}`}
-                  >
-                    {/* Dedicated signature zone: transparent PNG when enabled, or clean unobstructed white space for wet-ink signing */}
-                    <div className="flex h-[clamp(20px,3.8cqi,42px)] w-full items-end justify-center pb-1">
-                      {useDigitalImage && trustedSigUrl ? (
-                        <img
-                          src={trustedSigUrl}
-                          alt={`Digital signature of ${sig.name}`}
-                          width={130}
-                          height={42}
-                          decoding="async"
-                          className="max-h-full max-w-[130px] object-contain mix-blend-multiply"
-                        />
-                      ) : null}
-                    </div>
-                    <div className="w-full border-t border-slate-700 pt-1">
-                      <p className="truncate text-[clamp(7.5px,1.12cqi,12px)] font-bold text-slate-900">
-                        {sig.name}
-                      </p>
-                      <p className="truncate text-[clamp(6.5px,0.9cqi,10px)] font-medium text-slate-600">
-                        {sig.title}
-                      </p>
-                      {sig.organization ? (
-                        <p className="truncate text-[clamp(6px,0.85cqi,9px)] text-slate-500">
-                          {sig.organization}
-                        </p>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Institutional Embossed Seal / Uploaded Corporate Stamp + QR Verification Code */}
-            <div className="flex shrink-0 items-end gap-[clamp(8px,1.3cqi,15px)]">
-              {resolvedStampMode === 'uploaded_stamp' && trustedStampImageUrl ? (
-                <div className="flex h-[clamp(40px,7.6cqi,78px)] w-[clamp(40px,7.6cqi,78px)] items-center justify-center">
-                  <img
-                    src={trustedStampImageUrl}
-                    alt="Official institutional stamp"
-                    width={78}
-                    height={78}
-                    decoding="async"
-                    className="max-h-full max-w-full object-contain"
+                    aria-hidden="true"
+                    style={{
+                      borderColor: isGoldSummit ? primary : accent,
+                    }}
+                    className="pointer-events-none absolute inset-[26px] border border-solid opacity-75"
                   />
-                </div>
-              ) : resolvedStampMode !== 'none' && showSeal ? (
-                <div
-                  style={{
-                    borderColor: accent,
-                    color: primary,
-                  }}
-                  className="flex h-[clamp(44px,8cqi,82px)] w-[clamp(44px,8cqi,82px)] shrink-0 flex-col items-center justify-center overflow-hidden rounded-full border-2 border-dashed bg-amber-50/40 p-1 text-center"
-                >
-                  <div
-                    style={{ borderColor: primary }}
-                    className="flex h-full w-full flex-col items-center justify-center overflow-hidden rounded-full border px-1.5 py-1"
-                  >
-                    <span
-                      style={{ color: accent }}
-                      className="line-clamp-3 max-w-full break-words text-[clamp(4.8px,0.64cqi,7px)] leading-[1.15] font-extrabold tracking-[0.06em] uppercase"
-                    >
-                      {sealText}
-                    </span>
-                    {!sealText.toUpperCase().includes('TSL ACADEMY') ? (
-                      <span
-                        translate="no"
-                        className="mt-0.5 max-w-full shrink-0 truncate text-[clamp(4.5px,0.58cqi,6.5px)] leading-none font-bold text-slate-700"
-                      >
-                        TSL ACADEMY
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
+                ) : null}
+              </>
+            ) : null}
 
-              {showQr ? (
-                <div className="flex flex-col items-center text-center">
-                  {qrUrl ? (
-                    <img
-                      src={qrUrl}
-                      alt={`Verify certificate ${data.certificate_code}`}
-                      width={72}
-                      height={72}
-                      decoding="async"
-                      className="h-[clamp(38px,7.2cqi,72px)] w-[clamp(38px,7.2cqi,72px)] rounded border border-slate-200 bg-white p-0.5"
-                    />
-                  ) : (
-                    <div className="h-[clamp(38px,7.2cqi,72px)] w-[clamp(38px,7.2cqi,72px)] rounded border border-dashed border-slate-300 bg-slate-50" />
-                  )}
+            {/* Header Band: Institutional Logo(s) + Up to 2 Header Co-Issuers + CPD Pill */}
+            <header
+              className={`relative z-10 flex items-center justify-between gap-4 ${
+                isGoldSummit ? 'rounded-lg px-6 py-3.5 text-white' : ''
+              }`}
+              style={isGoldSummit ? { backgroundColor: primary } : undefined}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                <img
+                  src={logoSrc}
+                  alt={`${orgName} official emblem`}
+                  width={54}
+                  height={54}
+                  decoding="async"
+                  className="h-[52px] w-[52px] shrink-0 rounded-full border border-slate-200 bg-white object-contain p-0.5"
+                />
+                <div className="min-w-0 text-left">
                   <p
                     translate="no"
-                    className="mt-0.5 font-mono text-[clamp(5.5px,0.8cqi,8.5px)] font-bold text-slate-800"
+                    style={!isGoldSummit ? { color: primary } : undefined}
+                    className={`truncate font-extrabold tracking-[0.11em] uppercase ${
+                      isPortrait ? 'text-[13px]' : 'text-[15px]'
+                    } ${isGoldSummit ? 'text-white' : ''}`}
                   >
-                    {data.certificate_code}
+                    {orgName}
                   </p>
-                  <p className="text-[clamp(5px,0.7cqi,7.5px)] text-slate-500">
-                    tslsustainability.com/verify
+                  <p
+                    className={`truncate font-semibold tracking-[0.09em] uppercase ${
+                      isPortrait ? 'text-[9px]' : 'text-[10.5px]'
+                    } ${isGoldSummit ? 'text-amber-200' : 'text-slate-600'}`}
+                  >
+                    ISSB &amp; ESG Executive Training Registry · Accra, Ghana
                   </p>
                 </div>
-              ) : null}
-            </div>
-          </footer>
-
-          {/* Optional Footer Endorsement / Sponsor Strip (Max 6 Trusted Storage Logos) */}
-          {footerSponsors.length > 0 ? (
-            <div
-              aria-label={partnerBranding.footer_label}
-              className="relative z-10 mt-[1.2%] flex flex-col items-center gap-[clamp(3px,0.5cqi,6px)] border-t border-slate-200/70 pt-[1%]"
-            >
-              <p className="text-[clamp(5.5px,0.78cqi,8.5px)] font-bold tracking-[0.16em] text-slate-500 uppercase">
-                {partnerBranding.footer_label}
-              </p>
-              <div className="flex w-full flex-nowrap items-center justify-center gap-[clamp(8px,1.5cqi,20px)] overflow-hidden">
-                {footerSponsors.map((sp, idx) => (
-                  <img
-                    key={sp.partner_id || sp.slug || `${sp.name}-${idx}`}
-                    src={sp.logo_url}
-                    alt={sp.name}
-                    width={96}
-                    height={28}
-                    decoding="async"
-                    className={`${footerLogoHeightClass} shrink-0 object-contain ${
-                      partnerBranding.monochrome_sponsors ? 'grayscale opacity-75' : ''
-                    }`}
-                  />
-                ))}
               </div>
-            </div>
-          ) : null}
 
-          {template.footer_note ? (
-            <p className="relative z-10 mt-1 text-center text-[clamp(5.5px,0.8cqi,8.5px)] text-slate-500">
-              {template.footer_note}
-            </p>
-          ) : null}
-        </div>
-      </article>
+              <div className="flex shrink-0 items-center gap-2.5">
+                {headerCoIssuers.length > 0 ? (
+                  <div
+                    aria-label="Co-issuing partner institutions"
+                    className="flex items-center gap-2"
+                  >
+                    {headerCoIssuers.map((partner, idx) => (
+                      <div
+                        key={partner.partner_id || partner.slug || `${partner.name}-${idx}`}
+                        className="flex items-center rounded-md border border-slate-200/80 bg-white/95 px-2 py-1"
+                      >
+                        <img
+                          src={partner.logo_url}
+                          alt={partner.name}
+                          width={96}
+                          height={36}
+                          decoding="async"
+                          className={
+                            isPortrait
+                              ? 'h-[28px] max-w-[72px] object-contain'
+                              : 'h-[34px] max-w-[96px] object-contain'
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                {cpdLabel ? (
+                  <span
+                    style={{
+                      borderColor: isGoldSummit ? '#FDE68A' : accent,
+                      color: isGoldSummit ? '#FEF3C7' : primary,
+                    }}
+                    className="whitespace-nowrap rounded-full border px-3 py-1 text-[10.5px] font-bold tracking-wider uppercase tabular-nums"
+                  >
+                    {cpdLabel}
+                  </span>
+                ) : null}
+              </div>
+            </header>
+
+            {/* Center Award Body */}
+            <main
+              className={`relative z-10 flex min-h-0 flex-1 flex-col justify-center ${
+                hasDenseExtras ? 'py-2' : 'py-4'
+              } ${isModern ? 'items-start text-left' : 'items-center text-center'}`}
+            >
+              {/* Optional Corporate Client Co-Brand Banner */}
+              {clientCoBrand ? (
+                <div
+                  style={{ borderColor: `${accent}55` }}
+                  className="mb-2.5 inline-flex max-w-[88%] items-center gap-2.5 rounded-full border bg-slate-50/90 px-4 py-1"
+                >
+                  <span className="shrink-0 text-[10px] font-bold tracking-[0.12em] text-slate-600 uppercase">
+                    {clientCoBrand.role_label || 'Executive Programme Delivered For'}
+                  </span>
+                  <img
+                    src={clientCoBrand.logo_url}
+                    alt={clientCoBrand.name}
+                    width={84}
+                    height={24}
+                    decoding="async"
+                    className="h-[21px] max-w-[84px] shrink-0 object-contain"
+                  />
+                  <span className="truncate text-[11px] font-bold text-slate-900">
+                    {clientCoBrand.name}
+                  </span>
+                </div>
+              ) : null}
+
+              <p
+                style={{ color: secondary }}
+                className="text-[11.5px] font-bold tracking-[0.25em] uppercase"
+              >
+                Official Institutional Credential
+              </p>
+
+              <h1
+                style={{
+                  color: primary,
+                  fontFamily: headingFontFamily,
+                  fontSize: `${titleFontSizePx}px`,
+                }}
+                className="mt-1.5 max-w-[92%] leading-tight font-bold tracking-tight"
+              >
+                {titleText}
+              </h1>
+
+              <p className="mt-2.5 text-[13px] font-medium tracking-wide text-slate-600">
+                {subtitleText}
+              </p>
+
+              {/* Recipient Name */}
+              <p
+                style={{
+                  fontFamily: headingFontFamily,
+                  borderColor: accent,
+                  fontSize: `${recipientFontSizePx}px`,
+                }}
+                className={`mt-2 max-w-[92%] border-b-2 pb-1.5 leading-tight font-extrabold tracking-tight break-words text-slate-950 ${
+                  isModern ? 'pr-8' : 'px-8'
+                }`}
+              >
+                {data.recipient_name}
+              </p>
+
+              {data.organization ? (
+                <p className="mt-2 max-w-[88%] text-[14px] font-semibold text-slate-700">
+                  {data.organization}
+                </p>
+              ) : null}
+
+              <p
+                className={`mt-3 line-clamp-3 text-[13.5px] leading-[1.52] text-slate-700 ${
+                  isModern ? 'max-w-[90%]' : 'max-w-[80%]'
+                }`}
+              >
+                {bodyText}
+              </p>
+
+              <p
+                style={{ color: primary }}
+                className="mt-2.5 line-clamp-2 max-w-[88%] text-[19px] leading-snug font-bold"
+              >
+                {data.program_title}
+              </p>
+
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11.5px] font-medium text-slate-600 tabular-nums">
+                <span>
+                  {completionDateFormatted
+                    ? `Completed ${completionDateFormatted} · Issued ${issueDateFormatted}`
+                    : `Issued ${issueDateFormatted}`}
+                </span>
+                {accreditationCode ? (
+                  <span
+                    style={{ borderColor: `${primary}33`, color: primary }}
+                    className="rounded border bg-slate-50 px-2 py-0.5 font-mono text-[10px] font-bold"
+                  >
+                    Accreditation: {accreditationCode}
+                  </span>
+                ) : null}
+                {validUntilFormatted ? (
+                  <span
+                    style={{ borderColor: `${accent}55`, color: accent }}
+                    className="rounded border bg-amber-50/70 px-2 py-0.5 text-[10px] font-bold"
+                  >
+                    Valid Until {validUntilFormatted}
+                  </span>
+                ) : null}
+              </div>
+            </main>
+
+            {/* Footer: 1–3 Signatories + Embossed/Uploaded Stamp + QR Verification */}
+            <footer className="relative z-10 flex items-end justify-between gap-6 border-t border-slate-200/80 pt-3.5">
+              {/* Signatories Area (supports wet-ink manual signing space OR transparent digital PNGs) */}
+              <div className={`grid flex-1 gap-6 ${sigGridCols}`}>
+                {effectiveSignatories.map((sig, idx) => {
+                  const trustedSigUrl = sanitizeTrustedStorageUrl(sig.signature_url);
+                  const useDigitalImage =
+                    enableDigitalSigs &&
+                    sig.signing_mode === 'digital' &&
+                    Boolean(trustedSigUrl);
+                  return (
+                    <div
+                      key={`${sig.name}-${idx}`}
+                      className={`flex min-w-0 flex-col ${isModern ? 'items-start text-left' : 'items-center text-center'}`}
+                    >
+                      {/* Dedicated signature zone: transparent PNG when enabled, or clean unobstructed white space for wet-ink signing */}
+                      <div className="flex h-[38px] w-full items-end justify-center pb-1">
+                        {useDigitalImage && trustedSigUrl ? (
+                          <img
+                            src={trustedSigUrl}
+                            alt={`Digital signature of ${sig.name}`}
+                            width={130}
+                            height={38}
+                            decoding="async"
+                            className="max-h-full max-w-[130px] object-contain mix-blend-multiply"
+                          />
+                        ) : null}
+                      </div>
+                      <div className="w-full border-t border-slate-700 pt-1">
+                        <p className="truncate text-[12px] font-bold text-slate-900">
+                          {sig.name}
+                        </p>
+                        <p className="truncate text-[10px] font-medium text-slate-600">
+                          {sig.title}
+                        </p>
+                        {sig.organization ? (
+                          <p className="truncate text-[9px] text-slate-500">
+                            {sig.organization}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Institutional Embossed Seal / Uploaded Corporate Stamp + QR Verification Code */}
+              <div className="flex shrink-0 items-end gap-4">
+                {resolvedStampMode === 'uploaded_stamp' && trustedStampImageUrl ? (
+                  <div className="flex h-[78px] w-[78px] items-center justify-center">
+                    <img
+                      src={trustedStampImageUrl}
+                      alt="Official institutional stamp"
+                      width={78}
+                      height={78}
+                      decoding="async"
+                      className="max-h-full max-w-full object-contain"
+                    />
+                  </div>
+                ) : resolvedStampMode !== 'none' && showSeal ? (
+                  <div
+                    style={{
+                      borderColor: accent,
+                      color: primary,
+                    }}
+                    className="flex h-[80px] w-[80px] shrink-0 flex-col items-center justify-center overflow-hidden rounded-full border-2 border-dashed bg-amber-50/40 p-1 text-center"
+                  >
+                    <div
+                      style={{ borderColor: primary }}
+                      className="flex h-full w-full flex-col items-center justify-center overflow-hidden rounded-full border px-1.5 py-1"
+                    >
+                      <span
+                        style={{ color: accent }}
+                        className="line-clamp-3 max-w-full break-words text-[7px] leading-[1.15] font-extrabold tracking-[0.06em] uppercase"
+                      >
+                        {sealText}
+                      </span>
+                      {!sealText.toUpperCase().includes('TSL ACADEMY') ? (
+                        <span
+                          translate="no"
+                          className="mt-0.5 max-w-full shrink-0 truncate text-[6.5px] leading-none font-bold text-slate-700"
+                        >
+                          TSL ACADEMY
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
+                {showQr ? (
+                  <div className="flex flex-col items-center text-center">
+                    {qrUrl ? (
+                      <img
+                        src={qrUrl}
+                        alt={`Verify certificate ${data.certificate_code}`}
+                        width={70}
+                        height={70}
+                        decoding="async"
+                        className="h-[70px] w-[70px] rounded border border-slate-200 bg-white p-0.5"
+                      />
+                    ) : (
+                      <div className="h-[70px] w-[70px] rounded border border-dashed border-slate-300 bg-slate-50" />
+                    )}
+                    <p
+                      translate="no"
+                      className="mt-0.5 font-mono text-[8.5px] font-bold text-slate-800"
+                    >
+                      {data.certificate_code}
+                    </p>
+                    <p className="text-[7.5px] text-slate-500">
+                      tslsustainability.com/verify
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            </footer>
+
+            {/* Optional Footer Endorsement / Sponsor Strip (Max 6 Trusted Storage Logos) */}
+            {footerSponsors.length > 0 ? (
+              <div
+                aria-label={partnerBranding.footer_label}
+                className="relative z-10 mt-2.5 flex flex-col items-center gap-1.5 border-t border-slate-200/70 pt-2"
+              >
+                <p className="text-[8.5px] font-bold tracking-[0.16em] text-slate-500 uppercase">
+                  {partnerBranding.footer_label}
+                </p>
+                <div className="flex w-full flex-nowrap items-center justify-center gap-5 overflow-hidden">
+                  {footerSponsors.map((sp, idx) => (
+                    <img
+                      key={sp.partner_id || sp.slug || `${sp.name}-${idx}`}
+                      src={sp.logo_url}
+                      alt={sp.name}
+                      width={96}
+                      height={28}
+                      decoding="async"
+                      className={`${footerLogoSizeClass} shrink-0 object-contain ${
+                        partnerBranding.monochrome_sponsors ? 'grayscale opacity-75' : ''
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {template.footer_note ? (
+              <p className="relative z-10 mt-1.5 text-center text-[8.5px] text-slate-500">
+                {template.footer_note}
+              </p>
+            ) : null}
+          </div>
+        </article>
+      </div>
     </div>
   );
 }

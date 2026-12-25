@@ -635,6 +635,20 @@ export function CertificatesManager() {
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [deleteTplTarget, setDeleteTplTarget] = useState<CertTemplateRow | null>(null);
 
+  // Live Pre-Save Test Case Sandbox state (lets admins test custom names/orgs/events & download before saving)
+  const [testSandboxOpen, setTestSandboxOpen] = useState(false);
+  const [testRecipientName, setTestRecipientName] = useState('Abena Osei-Mensah');
+  const [testOrganization, setTestOrganization] = useState(
+    'Ghana Sustainability & Assurance Forum'
+  );
+  const [testProgramTitle, setTestProgramTitle] = useState(
+    'IFRS S1 & S2 Sustainability Reporting for Preparers'
+  );
+  const [testCompletionDate, setTestCompletionDate] = useState(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [testEventId, setTestEventId] = useState('');
+
   // Issue Certificate Modal (Individual OR Bulk Checked-In)
   const [issueOpen, setIssueOpen] = useState(false);
   const [issueMode, setIssueMode] = useState<'individual' | 'bulk'>('bulk');
@@ -1660,6 +1674,7 @@ export function CertificatesManager() {
         completion_date: cert.completion_date,
         issue_date: cert.issue_date,
         valid_until: cert.valid_until ?? null,
+        accreditation_code: resolvedCfg.accreditation_code ?? liveTpl?.accreditation_code ?? null,
         cpd_credits: resolvedCfg.cpd_hours_label ?? liveTpl?.cpd_hours_label ?? null,
         verify_url: `${origin}/verify/${encodeURIComponent(cert.certificate_code)}`,
       } as CertificateData,
@@ -1670,7 +1685,8 @@ export function CertificatesManager() {
     busyKey: string,
     mode: 'print' | 'pdf' | 'png',
     tplConfig: CertificateTemplateConfig,
-    certData: CertificateData
+    certData: CertificateData,
+    filenameSuffix = ''
   ) => {
     if (exportBusyKey) return;
     setExportBusyKey(busyKey);
@@ -1678,7 +1694,7 @@ export function CertificatesManager() {
       const opts = {
         orgName: settings.org_name || 'TSL Sustainability & TSL Academy',
         orgLogoUrl: settings.logo_url,
-        filenameBase: `TSL-Certificate-${certData.certificate_code}`,
+        filenameBase: `TSL-Certificate-${certData.certificate_code}${filenameSuffix}`,
       };
       if (mode === 'print') {
         await printCertificateExact(tplConfig, certData, opts);
@@ -2206,27 +2222,101 @@ export function CertificatesManager() {
     },
   ];
 
-  const previewTemplateConfig = useMemo(() => toRendererTemplateConfig(form), [form]);
+  const previewTemplateConfig = useMemo(() => {
+    const baseCfg = toRendererTemplateConfig(form);
+    const branding = normalizePartnerBrandingConfig(baseCfg.partner_branding_config);
+    if (branding.auto_inherit_event_partners && testEventId) {
+      const eventLinked = storagePartners
+        .filter((p) => p.event_id === testEventId)
+        .map((p) => partnerRowToLogoItem(p, null))
+        .filter((item): item is CertificatePartnerLogoItem => Boolean(item));
+      if (eventLinked.length > 0) {
+        return {
+          ...baseCfg,
+          partner_branding_config: normalizePartnerBrandingConfig({
+            ...branding,
+            footer_sponsors: [...branding.footer_sponsors, ...eventLinked],
+          }),
+        };
+      }
+    }
+    return baseCfg;
+  }, [form, storagePartners, testEventId]);
+
+  const hasUnsavedTemplateChanges = useMemo(() => {
+    if (!form.id) return true;
+    const saved = templates.find((t) => t.id === form.id);
+    if (!saved) return true;
+    const savedCfg = rowToRendererConfig(saved);
+    const draftCfg = toRendererTemplateConfig(form);
+    return (
+      saved.name !== form.name.trim() ||
+      (saved.event_type ?? 'workshop') !== form.event_type ||
+      (saved.program_type ?? '') !== (form.program_type.trim() || form.event_type || 'academy_workshop') ||
+      Boolean(saved.is_default) !== Boolean(form.is_default) ||
+      JSON.stringify(savedCfg) !== JSON.stringify(draftCfg)
+    );
+  }, [form, templates]);
+
   const sampleValidUntil = useMemo(() => {
     const yrs = form.validity_years.trim() ? Number(form.validity_years) : null;
-    return computeCertificateValidUntil(new Date().toISOString().slice(0, 10), yrs);
-  }, [form.validity_years]);
+    const anchorDate = testCompletionDate || new Date().toISOString().slice(0, 10);
+    return computeCertificateValidUntil(anchorDate, yrs);
+  }, [form.validity_years, testCompletionDate]);
 
-  const samplePreviewData = useMemo(
-    () =>
-      ({
-        certificate_code: `${sanitizeSerialPrefix(form.serial_prefix)}-${new Date().getFullYear()}-SAMPLE`,
-        recipient_name: 'Abena Osei-Mensah',
-        organization: 'Ghana Sustainability & Assurance Forum',
-        program_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
-        event_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
-        completion_date: new Date().toISOString().slice(0, 10),
-        issue_date: new Date().toISOString().slice(0, 10),
-        valid_until: sampleValidUntil,
-        cpd_credits: form.cpd_hours_label || '16 Executive CPD Hours',
-      }) as CertificateData,
-    [form.cpd_hours_label, form.serial_prefix, sampleValidUntil]
+  const selectedTestEvent = useMemo(
+    () => events.find((ev) => ev.id === testEventId) ?? null,
+    [events, testEventId]
   );
+
+  const samplePreviewData = useMemo(() => {
+    const issueDate = testCompletionDate || new Date().toISOString().slice(0, 10);
+    const effectiveProgram =
+      (selectedTestEvent?.title?.trim() || testProgramTitle.trim()) ||
+      'IFRS S1 & S2 Sustainability Reporting for Preparers';
+    return {
+      certificate_code: `${sanitizeSerialPrefix(form.serial_prefix)}-${new Date().getFullYear()}-SAMPLE`,
+      recipient_name: testRecipientName.trim() || 'Abena Osei-Mensah',
+      organization: testOrganization.trim() || null,
+      program_title: effectiveProgram,
+      event_title: effectiveProgram,
+      completion_date: issueDate,
+      issue_date: issueDate,
+      valid_until: sampleValidUntil,
+      accreditation_code: form.accreditation_code.trim() || null,
+      cpd_credits: form.cpd_hours_label || '16 Executive CPD Hours',
+    } as CertificateData;
+  }, [
+    form.accreditation_code,
+    form.cpd_hours_label,
+    form.serial_prefix,
+    sampleValidUntil,
+    selectedTestEvent,
+    testCompletionDate,
+    testOrganization,
+    testProgramTitle,
+    testRecipientName,
+  ]);
+
+  const applyPreviewTestPreset = (preset: 'standard' | 'long_name' | 'corporate') => {
+    setTestEventId('');
+    setTestCompletionDate(new Date().toISOString().slice(0, 10));
+    if (preset === 'long_name') {
+      setTestRecipientName('Prof. Dr. Nana Ama Boakye-Yiadom, FCCA');
+      setTestOrganization('Ministry of Energy and Green Transition (Republic of Ghana)');
+      setTestProgramTitle(
+        'Executive Assurance Programme on ISSA 5000 & IFRS S1/S2 Sustainability Disclosures'
+      );
+    } else if (preset === 'corporate') {
+      setTestRecipientName('Kwame Boateng-Mensah');
+      setTestOrganization('Stanbic Bank Ghana Ltd');
+      setTestProgramTitle('Scope 1, 2 & 3 Financed Emissions Accounting Masterclass');
+    } else {
+      setTestRecipientName('Abena Osei-Mensah');
+      setTestOrganization('Ghana Sustainability & Assurance Forum');
+      setTestProgramTitle('IFRS S1 & S2 Sustainability Reporting for Preparers');
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -3892,12 +3982,19 @@ export function CertificatesManager() {
                 className="xl:col-span-6 min-w-0 xl:sticky xl:top-20"
                 title={`Live Certificate Preview (${CERTIFICATE_LAYOUT_PRESETS[form.layout_style].label} · ${form.orientation === 'landscape' ? 'Landscape A4' : 'Portrait A4'})`}
                 description={
-                  form.enable_digital_signatures
-                    ? 'Digital Signatures enabled for signatories with uploaded signatures.'
-                    : 'Manual Wet-Ink Signing mode active — clean signing lines preserved.'
+                  hasUnsavedTemplateChanges
+                    ? 'Unsaved draft active — Preview, Print, PDF & HD 300 DPI Image include all current edits before saving.'
+                    : form.enable_digital_signatures
+                      ? 'Digital Signatures enabled for signatories with uploaded signatures.'
+                      : 'Manual Wet-Ink Signing mode active — clean signing lines preserved.'
                 }
                 actions={
                   <div className="flex flex-wrap items-center gap-2">
+                    <AdminStatusPill
+                      label={hasUnsavedTemplateChanges ? 'Unsaved Draft Live' : 'Saved Template'}
+                      tone={hasUnsavedTemplateChanges ? 'amber' : 'emerald'}
+                      dot
+                    />
                     <button
                       type="button"
                       disabled={exportBusyKey !== null}
@@ -3906,7 +4003,8 @@ export function CertificatesManager() {
                           'preview:print',
                           'print',
                           previewTemplateConfig,
-                          samplePreviewData
+                          samplePreviewData,
+                          hasUnsavedTemplateChanges ? '-DRAFT' : ''
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
@@ -3922,7 +4020,8 @@ export function CertificatesManager() {
                           'preview:pdf',
                           'pdf',
                           previewTemplateConfig,
-                          samplePreviewData
+                          samplePreviewData,
+                          hasUnsavedTemplateChanges ? '-DRAFT' : ''
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
@@ -3938,7 +4037,8 @@ export function CertificatesManager() {
                           'preview:png',
                           'png',
                           previewTemplateConfig,
-                          samplePreviewData
+                          samplePreviewData,
+                          hasUnsavedTemplateChanges ? '-DRAFT' : ''
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-[#024526] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
@@ -3949,15 +4049,151 @@ export function CertificatesManager() {
                   </div>
                 }
               >
-                <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col items-center justify-center">
-                  <div className={form.orientation === 'portrait' ? 'w-full max-w-[460px]' : 'w-full'}>
-                    <CertificateRenderer
-                      elementId="tsl-cert-designer-live-preview"
-                      template={previewTemplateConfig}
-                      data={samplePreviewData}
-                      orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
-                      orgLogoUrl={settings.logo_url}
-                    />
+                <div className="space-y-4">
+                  <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col items-center justify-center">
+                    <div className={form.orientation === 'portrait' ? 'w-full max-w-[460px]' : 'w-full'}>
+                      <CertificateRenderer
+                        elementId="tsl-cert-designer-live-preview"
+                        template={previewTemplateConfig}
+                        data={samplePreviewData}
+                        orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+                        orgLogoUrl={settings.logo_url}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Pre-Save Test Case Sandbox */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-slate-900">
+                          Test Case Sandbox (Pre-Save Testing)
+                        </p>
+                        <p className="text-[11px] text-slate-600">
+                          Switch test delegate names, long organisations, or event partners and download PDF/PNG before saving.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        aria-expanded={testSandboxOpen}
+                        onClick={() => setTestSandboxOpen((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-[#0C6460] bg-white border border-[#0C6460]/30 rounded-lg hover:bg-[#EFFDFC] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        {testSandboxOpen ? 'Hide Test Fields' : 'Customize Test Case'}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => applyPreviewTestPreset('standard')}
+                        className="min-h-[36px] px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Standard Sample
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyPreviewTestPreset('long_name')}
+                        className="min-h-[36px] px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Long Name Stress Test
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyPreviewTestPreset('corporate')}
+                        className="min-h-[36px] px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Corporate Cohort
+                      </button>
+                    </div>
+
+                    {testSandboxOpen && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+                        <div>
+                          <label
+                            htmlFor={`${fid}-test-name`}
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Test Recipient Name
+                          </label>
+                          <input
+                            id={`${fid}-test-name`}
+                            type="text"
+                            value={testRecipientName}
+                            onChange={(e) => setTestRecipientName(e.target.value)}
+                            className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`${fid}-test-org`}
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Test Organisation
+                          </label>
+                          <input
+                            id={`${fid}-test-org`}
+                            type="text"
+                            value={testOrganization}
+                            onChange={(e) => setTestOrganization(e.target.value)}
+                            className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor={`${fid}-test-prog`}
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Test Programme / Event Title
+                          </label>
+                          <input
+                            id={`${fid}-test-prog`}
+                            type="text"
+                            disabled={Boolean(testEventId)}
+                            value={selectedTestEvent ? selectedTestEvent.title : testProgramTitle}
+                            onChange={(e) => setTestProgramTitle(e.target.value)}
+                            className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`${fid}-test-event`}
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Simulate Live Event (Auto-Inherit Partners)
+                          </label>
+                          <select
+                            id={`${fid}-test-event`}
+                            value={testEventId}
+                            onChange={(e) => setTestEventId(e.target.value)}
+                            className="w-full min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="">None (Use custom title above)</option>
+                            {events.map((ev) => (
+                              <option key={ev.id} value={ev.id}>
+                                {ev.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`${fid}-test-date`}
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Test Completion / Issue Date
+                          </label>
+                          <input
+                            id={`${fid}-test-date`}
+                            type="date"
+                            value={testCompletionDate}
+                            onChange={(e) => setTestCompletionDate(e.target.value)}
+                            className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               </AdminSectionCard>
