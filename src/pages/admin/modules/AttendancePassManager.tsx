@@ -80,8 +80,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
   type AdminTone,
 } from '../../../components/admin/AdminPrimitives';
 import {
@@ -357,6 +359,9 @@ export function AttendancePassManager() {
   } | null>(null);
   const [undoing, setUndoing] = useState(false);
   const [matrixSearch, setMatrixSearch] = useState('');
+  const [matrixStatusFilter, setMatrixStatusFilter] = useState<'all' | 'full' | 'partial' | 'absent'>('all');
+  const [matrixPage, setMatrixPage] = useState(1);
+  const [matrixPageSize, setMatrixPageSize] = useState(25);
   const [markAllPrintedConfirmOpen, setMarkAllPrintedConfirmOpen] = useState(false);
   const [markingPrinted, setMarkingPrinted] = useState(false);
 
@@ -616,13 +621,32 @@ export function AttendancePassManager() {
 
   const filteredMatrixDelegates = useMemo(() => {
     const q = matrixSearch.trim().toLowerCase();
-    if (!q) return matrixDelegates;
-    return matrixDelegates.filter(({ attendee }) =>
-      `${attendee.full_name} ${attendee.organization ?? ''} ${attendee.checkin_pin} ${attendee.registration_code} ${attendee.email ?? ''} ${attendee.attendee_role}`
-        .toLowerCase()
-        .includes(q)
-    );
-  }, [matrixDelegates, matrixSearch]);
+    return matrixDelegates.filter(({ attendee, attendedCount }) => {
+      if (q) {
+        const hay = `${attendee.full_name} ${attendee.organization ?? ''} ${attendee.checkin_pin} ${attendee.registration_code} ${attendee.email ?? ''} ${attendee.attendee_role}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (matrixStatusFilter === 'full') {
+        return matrixSessions.length > 0 && attendedCount === matrixSessions.length;
+      }
+      if (matrixStatusFilter === 'partial') {
+        return attendedCount > 0 && attendedCount < matrixSessions.length;
+      }
+      if (matrixStatusFilter === 'absent') {
+        return attendedCount === 0;
+      }
+      return true;
+    });
+  }, [matrixDelegates, matrixSearch, matrixStatusFilter, matrixSessions.length]);
+
+  useEffect(() => {
+    setMatrixPage(1);
+  }, [matrixSearch, matrixStatusFilter, selectedEventId]);
+
+  const paginatedMatrixDelegates = useMemo(
+    () => paginateItems(filteredMatrixDelegates, matrixPage, matrixPageSize),
+    [filteredMatrixDelegates, matrixPage, matrixPageSize]
+  );
 
   const stats = useMemo(() => {
     const total = scopedAttendees.length;
@@ -3062,31 +3086,51 @@ export function AttendancePassManager() {
                       className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                     />
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
-                    <AdminStatusPill
-                      label={`${formatNumber(
-                        matrixDelegates.filter(
-                          (d) =>
-                            d.attendedCount === matrixSessions.length && matrixSessions.length > 0
-                        ).length
-                      )} Full Attendance`}
-                      tone="emerald"
-                    />
-                    <AdminStatusPill
-                      label={`${formatNumber(
-                        matrixDelegates.filter(
-                          (d) =>
-                            d.attendedCount > 0 && d.attendedCount < matrixSessions.length
-                        ).length
-                      )} Partial`}
-                      tone="amber"
-                    />
-                    <AdminStatusPill
-                      label={`${formatNumber(matrixSessions.length)} Session${
-                        matrixSessions.length === 1 ? '' : 's'
-                      }`}
-                      tone="teal"
-                    />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor={`${fid}-matrix-status`} className="sr-only">
+                      Filter attendance matrix by completion status
+                    </label>
+                    <select
+                      id={`${fid}-matrix-status`}
+                      value={matrixStatusFilter}
+                      onChange={(e) =>
+                        setMatrixStatusFilter(
+                          e.target.value as 'all' | 'full' | 'partial' | 'absent'
+                        )
+                      }
+                      className="min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <option value="all">All Attendance Levels</option>
+                      <option value="full">Full Attendance</option>
+                      <option value="partial">Partial Attendance</option>
+                      <option value="absent">Not Yet Checked In</option>
+                    </select>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
+                      <AdminStatusPill
+                        label={`${formatNumber(
+                          matrixDelegates.filter(
+                            (d) =>
+                              d.attendedCount === matrixSessions.length && matrixSessions.length > 0
+                          ).length
+                        )} Full Attendance`}
+                        tone="emerald"
+                      />
+                      <AdminStatusPill
+                        label={`${formatNumber(
+                          matrixDelegates.filter(
+                            (d) =>
+                              d.attendedCount > 0 && d.attendedCount < matrixSessions.length
+                          ).length
+                        )} Partial`}
+                        tone="amber"
+                      />
+                      <AdminStatusPill
+                        label={`${formatNumber(matrixSessions.length)} Session${
+                          matrixSessions.length === 1 ? '' : 's'
+                        }`}
+                        tone="teal"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -3097,8 +3141,9 @@ export function AttendancePassManager() {
                     description="Register delegates for this event or clear your search filter to view per-session attendance."
                   />
                 ) : (
-                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                    <table className="min-w-full divide-y divide-slate-200 text-xs">
+                  <div className="space-y-3">
+                    <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                      <table className="min-w-full divide-y divide-slate-200 text-xs">
                       <caption className="sr-only">
                         Per-Session Delegate Attendance Matrix
                       </caption>
@@ -3140,7 +3185,7 @@ export function AttendancePassManager() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 bg-white">
-                        {filteredMatrixDelegates.map(({ attendee, sessMap, attendedCount }) => {
+                        {paginatedMatrixDelegates.items.map(({ attendee, sessMap, attendedCount }) => {
                           const isFull =
                             attendedCount === matrixSessions.length && matrixSessions.length > 0;
                           return (
@@ -3207,6 +3252,18 @@ export function AttendancePassManager() {
                         })}
                       </tbody>
                     </table>
+                    </div>
+
+                    <AdminPaginationBar
+                      totalItems={paginatedMatrixDelegates.totalItems}
+                      page={paginatedMatrixDelegates.page}
+                      pageSize={paginatedMatrixDelegates.pageSize}
+                      onPageChange={setMatrixPage}
+                      onPageSizeChange={setMatrixPageSize}
+                      pageSizeOptions={[10, 25, 50, 100]}
+                      itemLabel="delegates"
+                      ariaLabel="Per-session attendance matrix pagination"
+                    />
                   </div>
                 )}
               </div>

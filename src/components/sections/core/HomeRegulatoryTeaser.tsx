@@ -10,7 +10,7 @@ interface RoadmapPhaseItem extends Record<string, unknown> {
   scope?: string;
 }
 
-const VERIFIED_ROADMAP_PHASES: RoadmapPhaseItem[] = [
+const DEFAULT_ROADMAP_PHASES: RoadmapPhaseItem[] = [
   {
     phase: '2024 – 2026',
     status: 'Voluntary Early Adoption',
@@ -39,7 +39,7 @@ const VERIFIED_ROADMAP_PHASES: RoadmapPhaseItem[] = [
 
 export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
   const cmsPhases = asRecordArray<RoadmapPhaseItem>(roadmap?.items);
-  const phases = cmsPhases.length > 0 ? cmsPhases : VERIFIED_ROADMAP_PHASES;
+  const phases = cmsPhases.length > 0 ? cmsPhases : DEFAULT_ROADMAP_PHASES;
   const headerCta =
     resolveCmsCta(roadmap, 'secondary', null) ?? {
       label: 'Read ESG Hub Guidance',
@@ -48,7 +48,7 @@ export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
     };
 
   return (
-    <Section tone="ink" padding="md" container="default">
+    <Section tone="plain" padding="md" border="both" container="default" className="bg-white">
       <SectionHeader
         eyebrow={roadmap?.eyebrow || 'Regulatory Compliance Timeline'}
         title={roadmap?.title || 'Ghana ICAG IFRS S1 & S2 Phased Adoption Roadmap'}
@@ -57,13 +57,13 @@ export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
           roadmap?.subtitle ||
           'The Institute of Chartered Accountants, Ghana (ICAG) established a staged implementation schedule aligning corporate reporting entities with ISSB sustainability standards.'
         }
-        tone="dark"
+        tone="light"
         action={
           headerCta ? (
             <ButtonLink
               to={headerCta.url}
               external={headerCta.external}
-              variant="inverse"
+              variant="secondary"
               iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
             >
               {headerCta.label}
@@ -72,48 +72,97 @@ export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
         }
       />
 
-      <ol
-        role="list"
-        className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-4"
-      >
-        {phases.map((item, idx) => (
-          <li
-            key={`${item.phase}-${idx}`}
-            className="flex min-w-0 flex-col rounded-2xl border border-white/15 bg-white/[0.04] p-5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-200 tabular-nums">
-                <CalendarClock className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                <span>Stage {String(idx + 1).padStart(2, '0')}</span>
-              </span>
-              <Badge
-                label={item.status || 'Milestone'}
-                tone={idx === 1 ? 'amber' : 'inverse'}
-              />
-            </div>
+      {/* Connected Horizontal Milestone Stepper (Desktop Rail + Balanced White Stage Cards) */}
+      <div className="relative mt-10">
+        {/* Horizontal connecting rail behind stage indicators on desktop */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-5 right-[12.5%] left-[12.5%] hidden h-0.5 bg-gradient-to-r from-[#0C6460]/30 via-[#024526]/45 to-[#0C6460]/30 lg:block"
+        />
 
-            <h3 className="mt-4 font-display text-lg font-bold tracking-tight text-white tabular-nums">
-              {item.phase}
-            </h3>
+        <ol role="list" className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+          {phases.map((item, idx) => {
+            const isPrimaryMandatory = idx === 1;
+            const stageNumber = String(idx + 1).padStart(2, '0');
 
-            <p className="mt-2.5 flex-1 text-sm leading-relaxed text-emerald-100/85">
-              {item.scope}
-            </p>
-          </li>
-        ))}
-      </ol>
+            return (
+              <li
+                key={`${item.phase}-${idx}`}
+                className="relative flex min-w-0 flex-col"
+              >
+                {/* Numbered Circular Milestone Node */}
+                <div className="mb-4 flex items-center gap-3 lg:justify-center">
+                  <span
+                    className={`relative z-10 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full font-mono text-xs font-bold tabular-nums shadow-2xs ${
+                      isPrimaryMandatory
+                        ? 'border-2 border-[#B45309] bg-[#024526] text-white ring-4 ring-amber-100'
+                        : 'border-2 border-[#0C6460]/35 bg-[#EFFDFC] text-[#024526]'
+                    }`}
+                  >
+                    {stageNumber}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 lg:hidden">
+                    <CalendarClock
+                      className="h-3.5 w-3.5 text-[#0C6460]"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span>Stage {stageNumber}</span>
+                  </span>
+                </div>
 
-      {/* Interactive Readiness Diagnostic CTA Card */}
-      <div className="mt-8 flex flex-col justify-between gap-5 rounded-2xl border border-amber-300/35 bg-white/[0.07] p-6 sm:flex-row sm:items-center sm:p-7">
+                {/* Balanced White Milestone Card */}
+                <div
+                  className={`relative flex flex-1 flex-col overflow-hidden rounded-2xl border bg-white p-5 ${
+                    isPrimaryMandatory
+                      ? 'border-[#0C6460]/40 shadow-[var(--shadow-sm)]'
+                      : 'border-slate-200 shadow-[var(--shadow-xs)]'
+                  }`}
+                >
+                  {/* Executive Forest / Amber Top Accent Bar on Stage 02 (1 Jan 2027 SPIEs) */}
+                  {isPrimaryMandatory ? (
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-x-0 top-0 h-1.5 bg-gradient-to-r from-[#024526] via-[#0C6460] to-[#B45309]"
+                    />
+                  ) : null}
+
+                  <div className={`flex flex-wrap items-center justify-between gap-2 ${isPrimaryMandatory ? 'pt-1' : ''}`}>
+                    <span className="hidden items-center gap-1.5 text-xs font-semibold text-[#0C6460] tabular-nums lg:inline-flex">
+                      <CalendarClock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>Stage {stageNumber}</span>
+                    </span>
+                    <Badge
+                      label={item.status || 'Milestone'}
+                      tone={isPrimaryMandatory ? 'amber' : 'teal'}
+                    />
+                  </div>
+
+                  <h3 className="mt-3.5 font-display text-lg font-bold tracking-tight text-[#024526] tabular-nums">
+                    {item.phase}
+                  </h3>
+
+                  <p className="mt-2.5 flex-1 text-sm leading-relaxed text-slate-600">
+                    {item.scope}
+                  </p>
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+
+      {/* Cohesive Forest Green Readiness Check CTA Banner (matches CtaBand tone="forest") */}
+      <div className="mt-8 flex flex-col justify-between gap-5 rounded-2xl border border-[#024526] bg-[#024526] p-6 text-white shadow-[var(--shadow-sm)] sm:flex-row sm:items-center sm:p-8">
         <div className="min-w-0 max-w-2xl">
           <p className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-[0.14em] text-amber-200 uppercase">
             <ClipboardCheck className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <span>Interactive Compliance Self-Assessment</span>
           </p>
-          <h3 className="mt-1.5 font-display text-lg font-bold tracking-tight text-white sm:text-xl">
+          <h3 className="mt-1.5 font-display text-xl font-bold tracking-tight text-white sm:text-2xl">
             Take the 2-Minute IFRS S1/S2 Readiness Check
           </h3>
-          <p className="mt-1.5 text-sm leading-relaxed text-emerald-100/90">
+          <p className="mt-2 text-sm leading-relaxed text-emerald-100/90">
             Identify your statutory Ghana ICAG wave (2027 SPIE vs. 2028 OMA), Year-2 ISSA&nbsp;5000
             limited assurance deadline, and top three priority actions.
           </p>

@@ -17,6 +17,7 @@ import {
   MailX,
   MessageSquare,
   MessageSquareOff,
+  Newspaper,
   Plus,
   Save,
   Send,
@@ -1379,64 +1380,73 @@ export function MarketingCrmManager() {
           !canManageMarketing ? <AdminStatusPill label="Read-Only Access" tone="slate" /> : undefined
         }
         actions={
-          !canManageMarketing ? undefined : activeTab === 'contacts' ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setImportOpen(true)}
-                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-              >
-                <Upload className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Import CSV
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to="/admin/newsletters"
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-[#d8f8f5] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Newspaper className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              Newsletter Studio
+            </Link>
+            {!canManageMarketing ? null : activeTab === 'contacts' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(true)}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Upload className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Import CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContactForm({
+                      id: '',
+                      full_name: '',
+                      email: '',
+                      phone: '',
+                      organization: '',
+                      job_title: '',
+                      source: 'manual_import',
+                      tags: '',
+                      email_opt_in: true,
+                      sms_opt_in: true,
+                    });
+                    setContactOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Add Contact
+                </button>
+              </>
+            ) : (
               <button
                 type="button"
                 onClick={() => {
-                  setContactForm({
+                  setPrefilledSegmentNote(null);
+                  setPendingSelectedSegment(null);
+                  setCampForm({
                     id: '',
-                    full_name: '',
-                    email: '',
-                    phone: '',
-                    organization: '',
-                    job_title: '',
-                    source: 'manual_import',
-                    tags: '',
-                    email_opt_in: true,
-                    sms_opt_in: true,
+                    title: '',
+                    channel: 'email',
+                    subject: '',
+                    body_template:
+                      'Hello {{full_name}},\n\nWe invite {{organization}} to register for our upcoming TSL Sustainability Academy cohort.\n\nWarm regards,\nTSL Sustainability',
+                    target_event_id: '',
+                    target_tags: '',
+                    target_source: '',
                   });
-                  setContactOpen(true);
+                  setCampOpen(true);
                 }}
-                className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
               >
                 <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Add Contact
+                Compose Campaign
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setPrefilledSegmentNote(null);
-                setPendingSelectedSegment(null);
-                setCampForm({
-                  id: '',
-                  title: '',
-                  channel: 'email',
-                  subject: '',
-                  body_template:
-                    'Hello {{full_name}},\n\nWe invite {{organization}} to register for our upcoming TSL Sustainability Academy cohort.\n\nWarm regards,\nTSL Sustainability',
-                  target_event_id: '',
-                  target_tags: '',
-                  target_source: '',
-                });
-                setCampOpen(true);
-              }}
-              className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
-            >
-              <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-              Compose Campaign
-            </button>
-          )
+            )}
+          </div>
         }
       />
 

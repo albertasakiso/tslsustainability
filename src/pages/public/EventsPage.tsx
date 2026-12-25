@@ -602,7 +602,7 @@ export function EventsPage() {
     return { upcoming, completed, all: events.length };
   }, [events]);
 
-  // Auto-pivot /events away from empty Upcoming tab when 0 future events are currently open
+  // Auto-pivot /events away from empty Upcoming tab cleanly to Past Archive when 0 future events are open
   useEffect(() => {
     if (
       !loading &&
@@ -613,10 +613,18 @@ export function EventsPage() {
     ) {
       autoPivotedRef.current = true;
       const next = new URLSearchParams(searchParams);
-      next.set('status', 'all');
+      next.set('status', counts.completed > 0 ? 'completed' : 'all');
       setSearchParams(next, { replace: true });
     }
-  }, [loading, events.length, hasExplicitStatusParam, counts.upcoming, searchParams, setSearchParams]);
+  }, [
+    loading,
+    events.length,
+    hasExplicitStatusParam,
+    counts.upcoming,
+    counts.completed,
+    searchParams,
+    setSearchParams,
+  ]);
 
   const filteredAndSorted = useMemo(() => {
     const nowMs = Date.now();

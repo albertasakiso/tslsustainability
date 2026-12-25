@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   Send,
   Star,
   Tag,
@@ -37,8 +38,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
 } from '../../../components/admin/AdminPrimitives';
 import {
   asStringArray,
@@ -229,6 +232,14 @@ const EMPTY_FORM: TemplateFormState = {
 };
 
 type ActiveInsertField = 'subject' | 'body_html' | 'body_text';
+type TemplateActiveFilter = 'all' | 'active' | 'inactive';
+type TemplateSortOption =
+  | 'updated_desc'
+  | 'updated_asc'
+  | 'name_asc'
+  | 'name_desc'
+  | 'channel_asc'
+  | 'trigger_asc';
 
 interface ServerPreviewResult {
   subject: string;
@@ -249,8 +260,12 @@ export function NotificationTemplatesManager() {
   const [loading, setLoading] = useState(true);
   const [templates, setTemplates] = useState<NotificationTemplateRow[]>([]);
   const [channelFilter, setChannelFilter] = useState<'all' | NotificationTemplateChannel>('all');
+  const [activeFilter, setActiveFilter] = useState<TemplateActiveFilter>('all');
   const [triggerFilter, setTriggerFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<TemplateSortOption>('updated_desc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
 
   // Editor state
   const [form, setForm] = useState<TemplateFormState>(EMPTY_FORM);
@@ -368,8 +383,10 @@ export function NotificationTemplatesManager() {
 
   const filteredTemplates = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return templates.filter((t) => {
+    const matched = templates.filter((t) => {
       if (channelFilter !== 'all' && t.channel !== channelFilter) return false;
+      if (activeFilter === 'active' && !t.is_active) return false;
+      if (activeFilter === 'inactive' && t.is_active) return false;
       if (triggerFilter !== 'all' && t.trigger_key !== triggerFilter) return false;
       if (q) {
         const hay = `${t.name} ${t.slug} ${t.trigger_key} ${t.subject ?? ''} ${t.body_text}`.toLowerCase();
@@ -377,7 +394,36 @@ export function NotificationTemplatesManager() {
       }
       return true;
     });
-  }, [templates, channelFilter, triggerFilter, searchQuery]);
+
+    return [...matched].sort((a, b) => {
+      const aTime = Date.parse(a.updated_at || a.created_at || '') || 0;
+      const bTime = Date.parse(b.updated_at || b.created_at || '') || 0;
+      switch (sortBy) {
+        case 'updated_asc':
+          return aTime - bTime;
+        case 'name_asc':
+          return a.name.localeCompare(b.name);
+        case 'name_desc':
+          return b.name.localeCompare(a.name);
+        case 'channel_asc': {
+          const cmp = a.channel.localeCompare(b.channel);
+          return cmp !== 0 ? cmp : a.name.localeCompare(b.name);
+        }
+        case 'trigger_asc': {
+          const cmp = a.trigger_key.localeCompare(b.trigger_key);
+          return cmp !== 0 ? cmp : a.name.localeCompare(b.name);
+        }
+        case 'updated_desc':
+        default:
+          return bTime - aTime;
+      }
+    });
+  }, [templates, channelFilter, activeFilter, triggerFilter, searchQuery, sortBy]);
+
+  const paginatedTemplates = useMemo(
+    () => paginateItems(filteredTemplates, page, pageSize),
+    [filteredTemplates, page, pageSize]
+  );
 
   const kpis = useMemo(() => {
     const emailCount = templates.filter((t) => t.channel === 'email').length;
@@ -871,34 +917,85 @@ export function NotificationTemplatesManager() {
 
       {/* Filterable Template Selector Strip */}
       <AdminSectionCard
-        title="Template Library"
-        description="Filter by channel or trigger event, select a template to edit, toggle active/default status, or duplicate a baseline layout."
-        padding="sm"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor={`${fid}-ch-filter`} className="sr-only">
-              Filter by channel
+        title={`Template Library (${formatNumber(filteredTemplates.length)})`}
+        description="Filter by channel, status, or trigger event, sort the library, select a template to edit, toggle active/default status, or duplicate a baseline layout."
+        padding="none"
+      >
+        {/* Search, Filter & Sort Toolbar */}
+        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+          <div className="flex-1 min-w-[200px]">
+            <label htmlFor={`${fid}-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Search
+            </label>
+            <div className="relative">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <input
+                id={`${fid}-search`}
+                type="search"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Search name, slug, trigger, subject…"
+                className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor={`${fid}-ch-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Channel
             </label>
             <select
               id={`${fid}-ch-filter`}
               value={channelFilter}
-              onChange={(e) =>
-                setChannelFilter(e.target.value as 'all' | NotificationTemplateChannel)
-              }
+              onChange={(e) => {
+                setChannelFilter(e.target.value as 'all' | NotificationTemplateChannel);
+                setPage(1);
+              }}
               className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               <option value="all">All Channels ({templates.length})</option>
               <option value="email">Email Only ({kpis.emailCount})</option>
               <option value="sms">SMS Only ({kpis.smsCount})</option>
             </select>
+          </div>
 
-            <label htmlFor={`${fid}-tr-filter`} className="sr-only">
-              Filter by trigger key
+          <div>
+            <label htmlFor={`${fid}-active-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Status
+            </label>
+            <select
+              id={`${fid}-active-filter`}
+              value={activeFilter}
+              onChange={(e) => {
+                setActiveFilter(e.target.value as TemplateActiveFilter);
+                setPage(1);
+              }}
+              className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <option value="all">All Statuses</option>
+              <option value="active">Active ({kpis.activeCount})</option>
+              <option value="inactive">Inactive / Paused ({templates.length - kpis.activeCount})</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor={`${fid}-tr-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Trigger Key
             </label>
             <select
               id={`${fid}-tr-filter`}
               value={triggerFilter}
-              onChange={(e) => setTriggerFilter(e.target.value)}
+              onChange={(e) => {
+                setTriggerFilter(e.target.value);
+                setPage(1);
+              }}
               className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               <option value="all">All Trigger Keys</option>
@@ -908,125 +1005,170 @@ export function NotificationTemplatesManager() {
                 </option>
               ))}
             </select>
+          </div>
 
-            <label htmlFor={`${fid}-search`} className="sr-only">
-              Search notification templates
+          <div>
+            <label htmlFor={`${fid}-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Sort By
             </label>
-            <input
-              id={`${fid}-search`}
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search name, slug, trigger…"
-              className="min-h-[44px] w-48 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            />
+            <select
+              id={`${fid}-sort`}
+              value={sortBy}
+              onChange={(e) => {
+                setSortBy(e.target.value as TemplateSortOption);
+                setPage(1);
+              }}
+              className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <option value="updated_desc">Recently Updated</option>
+              <option value="updated_asc">Oldest Updated</option>
+              <option value="name_asc">Name (A–Z)</option>
+              <option value="name_desc">Name (Z–A)</option>
+              <option value="channel_asc">Channel (Email → SMS)</option>
+              <option value="trigger_asc">Trigger Key (A–Z)</option>
+            </select>
           </div>
-        }
-      >
-        {loading ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {Array.from({ length: 3 }).map((_, idx) => (
-              <div key={idx} className="h-24 rounded-xl bg-slate-100 motion-safe:animate-pulse" />
-            ))}
-          </div>
-        ) : filteredTemplates.length === 0 ? (
-          <AdminEmptyState
-            icon={<Mail className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-            title="No templates match your filter"
-            description="Adjust the channel or trigger filter, or create a new Email or SMS template."
-          />
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {filteredTemplates.map((tpl) => {
-              const selected = form.id === tpl.id;
-              return (
-                <div
-                  key={tpl.id}
-                  className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
-                    selected
-                      ? 'border-[#0C6460] bg-[#EFFDFC]/60'
-                      : 'border-slate-200 bg-white hover:bg-slate-50/70'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => loadTemplateIntoForm(tpl)}
-                    className="text-left space-y-1.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
-                  >
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <AdminStatusPill
-                        label={tpl.channel === 'email' ? 'Email' : 'SMS'}
-                        tone={tpl.channel === 'email' ? 'teal' : 'sky'}
-                      />
-                      {tpl.is_default && <AdminStatusPill label="Default" tone="forest" />}
-                      <AdminStatusPill
-                        label={tpl.is_active ? 'Active' : 'Paused'}
-                        tone={tpl.is_active ? 'emerald' : 'slate'}
-                        dot={tpl.is_active}
-                      />
-                    </div>
-                    <p className="text-sm font-semibold text-slate-900 line-clamp-1">{tpl.name}</p>
-                    <p className="text-[11px] font-mono text-slate-600 truncate" translate="no">
-                      {tpl.trigger_key} · {tpl.slug}
-                    </p>
-                  </button>
 
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-200/70">
-                    <span className="text-[11px] text-slate-500 tabular-nums">
-                      Updated {formatDate(tpl.updated_at)}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => loadTemplateIntoForm(tpl)}
-                        aria-label={`Edit ${tpl.name}`}
-                        className="inline-flex items-center justify-center min-w-[36px] min-h-[36px] px-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      </button>
-                      {canManage && (
-                        <>
-                          {!tpl.is_default && (
+          {(searchQuery ||
+            channelFilter !== 'all' ||
+            activeFilter !== 'all' ||
+            triggerFilter !== 'all' ||
+            sortBy !== 'updated_desc') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setChannelFilter('all');
+                setActiveFilter('all');
+                setTriggerFilter('all');
+                setSortBy('updated_desc');
+                setPage(1);
+              }}
+              className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+
+        <div className="p-4">
+          {loading ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {Array.from({ length: 3 }).map((_, idx) => (
+                <div key={idx} className="h-24 rounded-xl bg-slate-100 motion-safe:animate-pulse" />
+              ))}
+            </div>
+          ) : filteredTemplates.length === 0 ? (
+            <AdminEmptyState
+              icon={<Mail className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              title="No templates match your filter"
+              description="Adjust the channel, status, or trigger filter, or create a new Email or SMS template."
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {paginatedTemplates.items.map((tpl) => {
+                const selected = form.id === tpl.id;
+                return (
+                  <div
+                    key={tpl.id}
+                    className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
+                      selected
+                        ? 'border-[#0C6460] bg-[#EFFDFC]/60'
+                        : 'border-slate-200 bg-white hover:bg-slate-50/70'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => loadTemplateIntoForm(tpl)}
+                      className="text-left space-y-1.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <AdminStatusPill
+                          label={tpl.channel === 'email' ? 'Email' : 'SMS'}
+                          tone={tpl.channel === 'email' ? 'teal' : 'sky'}
+                        />
+                        {tpl.is_default && <AdminStatusPill label="Default" tone="forest" />}
+                        <AdminStatusPill
+                          label={tpl.is_active ? 'Active' : 'Paused'}
+                          tone={tpl.is_active ? 'emerald' : 'slate'}
+                          dot={tpl.is_active}
+                        />
+                      </div>
+                      <p className="text-sm font-semibold text-slate-900 line-clamp-1">{tpl.name}</p>
+                      <p className="text-[11px] font-mono text-slate-600 truncate" translate="no">
+                        {tpl.trigger_key} · {tpl.slug}
+                      </p>
+                    </button>
+
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-200/70">
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        Updated {formatDate(tpl.updated_at)}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => loadTemplateIntoForm(tpl)}
+                          aria-label={`Edit ${tpl.name}`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] px-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                        {canManage && (
+                          <>
+                            {!tpl.is_default && (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => void handleQuickToggle(tpl, 'is_default')}
+                                aria-label={`Set ${tpl.name} as default`}
+                                title="Set as default for trigger"
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                <Star className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={saving}
-                              onClick={() => void handleQuickToggle(tpl, 'is_default')}
-                              aria-label={`Set ${tpl.name} as default`}
-                              title="Set as default for trigger"
-                              className="inline-flex items-center justify-center min-w-[36px] min-h-[36px] text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              onClick={() => void handleDuplicate(tpl)}
+                              aria-label={`Duplicate ${tpl.name}`}
+                              title="Duplicate template"
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
-                              <Star className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                              <CopyPlus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() => void handleDuplicate(tpl)}
-                            aria-label={`Duplicate ${tpl.name}`}
-                            title="Duplicate template"
-                            className="inline-flex items-center justify-center min-w-[36px] min-h-[36px] text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                          >
-                            <CopyPlus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() => setDeleteTarget(tpl)}
-                            aria-label={`Delete ${tpl.name}`}
-                            title="Delete template"
-                            className="inline-flex items-center justify-center min-w-[36px] min-h-[36px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          </button>
-                        </>
-                      )}
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => setDeleteTarget(tpl)}
+                              aria-label={`Delete ${tpl.name}`}
+                              title="Delete template"
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <AdminPaginationBar
+          totalItems={filteredTemplates.length}
+          page={paginatedTemplates.page}
+          pageSize={paginatedTemplates.pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+          pageSizeOptions={[10, 25, 50, 100]}
+          itemLabel="templates"
+          ariaLabel="Notification templates pagination"
+          className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+        />
       </AdminSectionCard>
 
       {/* Side-by-Side Editor & Live Preview Studio */}
@@ -1164,7 +1306,7 @@ export function NotificationTemplatesManager() {
                       type="button"
                       onClick={() => insertMergeTag(tag.key)}
                       title={`Insert {{${tag.key}}} — sample: ${tag.sample}`}
-                      className="min-h-[36px] px-2.5 py-1 text-[11px] font-mono font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      className="min-h-[44px] px-2.5 py-1 text-[11px] font-mono font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                       translate="no"
                     >
                       {`{{${tag.key}}}`}
@@ -1338,7 +1480,7 @@ export function NotificationTemplatesManager() {
                   <button
                     type="button"
                     onClick={() => setPreviewMode('rendered')}
-                    className={`inline-flex items-center gap-1 min-h-[36px] px-2.5 text-xs font-semibold rounded-md transition-colors ${
+                    className={`inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                       previewMode === 'rendered'
                         ? 'bg-[#0C6460] text-white'
                         : 'text-slate-700 hover:bg-slate-100'
@@ -1350,7 +1492,7 @@ export function NotificationTemplatesManager() {
                   <button
                     type="button"
                     onClick={() => setPreviewMode('plain')}
-                    className={`inline-flex items-center gap-1 min-h-[36px] px-2.5 text-xs font-semibold rounded-md transition-colors ${
+                    className={`inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                       previewMode === 'plain'
                         ? 'bg-[#0C6460] text-white'
                         : 'text-slate-700 hover:bg-slate-100'
@@ -1365,14 +1507,14 @@ export function NotificationTemplatesManager() {
                 type="button"
                 disabled={previewLoading}
                 onClick={() => void handleServerPreview()}
-                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${previewLoading ? 'motion-safe:animate-spin' : ''}`}
                   strokeWidth={1.75}
                   aria-hidden="true"
                 />
-                {previewLoading ? 'Rendering…' : 'Verify via API'}
+                {previewLoading ? 'Rendering…' : 'Test via API'}
               </button>
             </div>
           }

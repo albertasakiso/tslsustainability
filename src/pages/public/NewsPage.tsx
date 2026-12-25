@@ -1,6 +1,6 @@
 import { useMemo, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowRight, Calendar, Clock, User } from 'lucide-react';
+import { ArrowRight, Calendar, Clock, Mail, User } from 'lucide-react';
 import { estimateReadingTimeMinutes } from '../../components/sections/programs/markdownProse';
 import {
   Badge,
@@ -277,6 +277,16 @@ export function NewsPage() {
         mediaUrl={heroSection?.media_url}
         mediaAlt={heroSection?.media_alt}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'Insights' }]}
+        actions={
+          <ButtonLink
+            to="/newsletters"
+            variant="inverse"
+            iconLeft={<Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+            iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            Company Newsletters Archive
+          </ButtonLink>
+        }
       />
 
       <Section tone="plain" padding="md" container="default">

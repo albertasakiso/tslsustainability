@@ -76,6 +76,10 @@
       "destination": "/api/cron-jobs"
     },
     {
+      "source": "/api/newsletters",
+      "destination": "/api/newsletters"
+    },
+    {
       "source": "/",
       "has": [
         {

@@ -37,6 +37,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
   'ad_campaigns',
   'notification_templates',
   'news_articles',
+  'newsletter_issues',
   'gallery_albums',
   'gallery_media',
   'career_openings',
@@ -64,7 +65,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
 const ALLOWLIST_SET = new Set<string>(BACKUP_TABLE_ALLOWLIST);
 const GENERATED_COLUMNS_TO_STRIP = new Set<string>(['search_vector']);
 const MAX_SNAPSHOT_BYTES = 15 * 1024 * 1024; // 15 MB snapshot ceiling
-const SCHEMA_VERSION = '015';
+const SCHEMA_VERSION = '018';
 
 const snapshotSchema = z.object({
   schema_version: z.string().trim().min(1).max(32),

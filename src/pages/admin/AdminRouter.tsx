@@ -103,6 +103,9 @@ const CertificatesManager = lazy(() =>
 const MarketingCrmManager = lazy(() =>
   import('./modules/MarketingCrmManager').then((m) => ({ default: m.MarketingCrmManager }))
 );
+const NewsletterManager = lazy(() =>
+  import('./modules/NewsletterManager').then((m) => ({ default: m.NewsletterManager }))
+);
 const AdCampaignsManager = lazy(() =>
   import('./modules/AdCampaignsManager').then((m) => ({ default: m.AdCampaignsManager }))
 );
@@ -270,6 +273,14 @@ const NAV_GROUPS: NavGroup[] = [
         keywords: 'contacts email sms newsletter',
       },
       {
+        to: '/admin/newsletters',
+        label: 'Newsletter Studio',
+        icon: Newspaper,
+        permission: 'marketing.view',
+        anyPermissions: ['marketing.view', 'marketing.manage', 'cms.edit'],
+        keywords: 'newsletter briefing digest subscribers pdf archive broadcast issues',
+      },
+      {
         to: '/admin/templates',
         label: 'Email & SMS Templates',
         icon: FileCode2,
@@ -366,6 +377,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/admin/certificates': 'Certificates & Verification',
   '/admin/finance': 'Finance & Disputes',
   '/admin/marketing': 'Participant CRM & Campaigns',
+  '/admin/newsletters': 'Company Newsletter Studio',
   '/admin/templates': 'Email & SMS Templates',
   '/admin/partners': 'Partners & Sponsors',
   '/admin/ads': 'Interactive Ads',
@@ -442,6 +454,12 @@ const ADMIN_MODULES: readonly AdminModuleSpec[] = [
     label: 'Participant CRM & Campaigns',
     required: ['marketing.view', 'marketing.manage'],
     render: () => <MarketingCrmManager />,
+  },
+  {
+    path: '/admin/newsletters',
+    label: 'Company Newsletter Studio',
+    required: ['marketing.view', 'marketing.manage', 'cms.edit'],
+    render: () => <NewsletterManager />,
   },
   {
     path: '/admin/templates',

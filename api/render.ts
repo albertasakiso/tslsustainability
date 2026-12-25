@@ -80,6 +80,12 @@ const PAGE_METADATA_DEFAULTS: Record<
       'Technical sustainability reporting memos, IFRS S1 & S2 regulatory updates, and TSL Sustainability publications.',
     cmsSlug: 'insights',
   },
+  newsletters: {
+    heading: 'Company Newsletters & Technical Briefings',
+    description:
+      'Published editions of the TSL Sustainability newsletter covering Ghana IFRS S1 & S2 adoption milestones, ESG governance updates, and TSL Academy digests.',
+    cmsSlug: 'insights',
+  },
   gallery: {
     heading: 'Summit & Workshop Photo Gallery',
     description:
@@ -279,6 +285,7 @@ ${jsonLdScript}
       <a href="${escapeHtml(siteUrl)}/academy">TSL Academy</a> |
       <a href="${escapeHtml(siteUrl)}/events">Events</a> |
       <a href="${escapeHtml(siteUrl)}/insights">Insights</a> |
+      <a href="${escapeHtml(siteUrl)}/newsletters">Newsletters</a> |
       <a href="${escapeHtml(siteUrl)}/gallery">Gallery</a> |
       <a href="${escapeHtml(siteUrl)}/careers">Careers</a> |
       <a href="${escapeHtml(siteUrl)}/verify">Verify Certificate</a> |
@@ -642,6 +649,62 @@ export default async function handler(
       }
     }
 
+    // 4b. Newsletter Edition Detail: /newsletters?issue=<slug> or /newsletters/:slug
+    const newsletterIssueSlug =
+      segments[0] === 'newsletters'
+        ? segments[1] || getQueryParam(req, 'issue')
+        : '';
+    if (!payload && newsletterIssueSlug) {
+      const { data: issue } = await supabase
+        .from('newsletter_issues')
+        .select('*')
+        .eq('slug', newsletterIssueSlug)
+        .eq('published_publicly', true)
+        .in('status', ['sent', 'archived'])
+        .maybeSingle();
+
+      if (issue) {
+        const ogImage = resolveOgImage(issue.cover_image_url, seoOgImage, settings?.logo_url);
+        const issueCanonical = `/newsletters?issue=${encodeURIComponent(issue.slug)}`;
+        payload = {
+          title: `${issue.issue_number}: ${issue.title} | ${orgName}`,
+          description: issue.summary || issue.subtitle || defaultDesc,
+          canonicalPath: issueCanonical,
+          ogType: 'article',
+          imageUrl: ogImage,
+          imageAlt: `${issue.title} — ${orgName}`,
+          markdown: [
+            `# ${issue.issue_number} — ${issue.title}`,
+            issue.subtitle ? `> ${issue.subtitle}` : '',
+            '',
+            issue.sent_at ? `Published: ${issue.sent_at}` : '',
+            issue.pdf_url ? `[Download PDF Edition](${issue.pdf_url})` : '',
+            '',
+            issue.summary || '',
+            '',
+            issue.content_markdown || '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          bodyHtml: `<article><p><strong>${escapeHtml(issue.issue_number)}</strong></p><h1>${escapeHtml(issue.title)}</h1>${issue.subtitle ? `<p>${escapeHtml(issue.subtitle)}</p>` : ''}${issue.summary ? `<p>${escapeHtml(issue.summary)}</p>` : ''}${issue.pdf_url ? `<p><a href="${escapeHtml(issue.pdf_url)}">Download PDF Edition</a></p>` : ''}<div>${escapeHtml(issue.content_markdown)}</div></article>`,
+          jsonLd: [
+            orgLd,
+            {
+              '@context': 'https://schema.org',
+              '@type': 'Article',
+              headline: issue.title,
+              description: issue.summary || issue.subtitle || defaultDesc,
+              image: ogImage,
+              datePublished: issue.sent_at || issue.created_at,
+              dateModified: issue.updated_at,
+              publisher: { '@id': `${siteUrl}/#organization` },
+              mainEntityOfPage: `${siteUrl}${issueCanonical}`,
+            },
+          ],
+        };
+      }
+    }
+
     // 5. Gallery Album Detail: /gallery/:slug
     if (!payload && segments[0] === 'gallery' && segments[1]) {
       const { data: album } = await supabase
@@ -783,8 +846,16 @@ export default async function handler(
       const meta = PAGE_METADATA_DEFAULTS[pageKey];
       const cmsPageSlug = meta?.cmsSlug ?? pageKey;
 
-      const [sectionsRes, servicesRes, programsRes, eventsRes, articlesRes, albumsRes, staffList] =
-        await Promise.all([
+      const [
+        sectionsRes,
+        servicesRes,
+        programsRes,
+        eventsRes,
+        articlesRes,
+        newslettersRes,
+        albumsRes,
+        staffList,
+      ] = await Promise.all([
           supabase
             .from('cms_sections')
             .select('section_key, title, subtitle, eyebrow, body, media_url, media_alt')
@@ -818,6 +889,15 @@ export default async function handler(
                 .eq('is_published', true)
                 .order('published_at', { ascending: false })
                 .limit(10)
+            : Promise.resolve({ data: null }),
+          pageKey === 'newsletters' || pageKey === 'insights' || pageKey === 'news'
+            ? supabase
+                .from('newsletter_issues')
+                .select('issue_number, slug, title, summary, sent_at, pdf_url, cover_image_url')
+                .eq('published_publicly', true)
+                .in('status', ['sent', 'archived'])
+                .order('sent_at', { ascending: false })
+                .limit(20)
             : Promise.resolve({ data: null }),
           pageKey === 'gallery'
             ? supabase
@@ -954,6 +1034,28 @@ export default async function handler(
           );
           htmlParts.push(
             `<h2>Latest Insights &amp; News</h2><ul>${list.map((a) => `<li><a href="${escapeHtml(siteUrl)}/insights/${escapeHtml(a.slug)}">${escapeHtml(a.title)}</a> — ${escapeHtml(a.excerpt)}</li>`).join('')}</ul>`
+          );
+        }
+      }
+
+      if (pageKey === 'newsletters' || pageKey === 'insights' || pageKey === 'news') {
+        const nlList = newslettersRes.data ?? [];
+        if (nlList.length > 0) {
+          mdParts.push(
+            '## Company Newsletters',
+            ...nlList.map(
+              (n) =>
+                `- [${n.issue_number} — ${n.title}](${siteUrl}/newsletters?issue=${encodeURIComponent(n.slug)}): ${n.summary || ''}`
+            ),
+            ''
+          );
+          htmlParts.push(
+            `<h2>Company Newsletters</h2><ul>${nlList
+              .map(
+                (n) =>
+                  `<li><a href="${escapeHtml(siteUrl)}/newsletters?issue=${encodeURIComponent(n.slug)}">${escapeHtml(n.issue_number)} — ${escapeHtml(n.title)}</a> — ${escapeHtml(n.summary)}</li>`
+              )
+              .join('')}</ul>`
           );
         }
       }

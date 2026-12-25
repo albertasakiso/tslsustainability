@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowRight,
   Award,
@@ -6,17 +6,13 @@ import {
   Compass,
   Eye,
   FileDown,
-  Globe,
   GraduationCap,
   Mail,
   MapPin,
-  Newspaper,
   Phone,
   Quote,
-  Radio,
   ShieldCheck,
   Target,
-  Tv,
   Users,
 } from 'lucide-react';
 import {
@@ -24,7 +20,10 @@ import {
   TeamMemberPortrait,
   type LeadershipMember,
 } from '../../components/sections/core/LeadershipProfileDialog';
-import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
+import {
+  PartnerSpotlightDialog,
+  PartnersSponsorsSection,
+} from '../../components/sections/PartnersSponsorsSection';
 import {
   Badge,
   Button,
@@ -46,11 +45,6 @@ import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
 
-interface PartnerGroupItem extends Record<string, unknown> {
-  group?: string;
-  organizations?: string[];
-}
-
 interface GuidingBlock {
   title: string;
   body: string;
@@ -61,7 +55,7 @@ interface CommitmentPillar {
   description: string;
 }
 
-const VERIFIED_TEAM: LeadershipMember[] = [
+const DEFAULT_LEADERSHIP_TEAM: LeadershipMember[] = [
   {
     name: 'Dr. Ing. Shelter Lotsu',
     role: 'Founder & CEO, TSL Sustainability Ltd.',
@@ -113,39 +107,18 @@ const VERIFIED_TEAM: LeadershipMember[] = [
   },
 ];
 
-const SUMMIT_MEDIA_COVERAGE_OUTLETS = [
-  'Daily Graphic',
-  'GBC News',
-  'Metro TV',
-  'Citi FM',
-  'GhanaWeb',
-  'Joy News',
-];
-
-function getMediaOutletMeta(outletName: string): {
-  medium: string;
-  kind: 'print' | 'tv' | 'radio' | 'digital';
-} {
-  const lower = outletName.trim().toLowerCase();
-  if (lower.includes('graphic') || lower.includes('times') || lower.includes('business')) {
-    return { medium: 'National Daily Print', kind: 'print' };
-  }
-  if (lower.includes('gbc')) {
-    return { medium: 'National Public Broadcast', kind: 'tv' };
-  }
-  if (lower.includes('metro tv')) {
-    return { medium: 'National Television', kind: 'tv' };
-  }
-  if (lower.includes('citi')) {
-    return { medium: 'Broadcast Radio & Digital', kind: 'radio' };
-  }
-  if (lower.includes('ghanaweb') || lower.includes('myjoyonline') || lower.includes('citinewsroom')) {
-    return { medium: 'Digital Newsroom', kind: 'digital' };
-  }
-  if (lower.includes('joy')) {
-    return { medium: 'Television, Radio & Digital', kind: 'tv' };
-  }
-  return { medium: 'Press & Broadcast Coverage', kind: 'print' };
+function getOrganizationInitials(name: string): string {
+  const words = name
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 0 && !['of', 'and', 'the', 'for', 'in'].includes(w.toLowerCase()));
+  if (words.length === 0) return 'TSL';
+  if (words.length === 1) return words[0].slice(0, 3).toUpperCase();
+  return words
+    .slice(0, 3)
+    .map((w) => w[0])
+    .join('')
+    .toUpperCase();
 }
 
 const FALLBACK_FOUNDER_PARAGRAPHS = [
@@ -279,8 +252,11 @@ function splitParagraphs(text: string | null | undefined): string[] {
 }
 
 export function AboutPage() {
-  const { settings, contactVisibility, teamMembers, getSection, isSectionVisible } = useCms();
+  const { settings, contactVisibility, teamMembers, partnersSponsors, getSection, isSectionVisible } =
+    useCms();
   const [selectedMember, setSelectedMember] = useState<LeadershipMember | null>(null);
+  const [mediaSpotlightIndex, setMediaSpotlightIndex] = useState<number | null>(null);
+  const [failedMediaLogos, setFailedMediaLogos] = useState<Record<string, string>>({});
   const companyProfilePdfUrl = safeCmsHref(settings.company_profile_pdf_url, null);
 
   const heroSection = getSection('about', 'hero');
@@ -288,7 +264,6 @@ export function AboutPage() {
   const founderSection = getSection('about', 'founder_message');
   const missionApproach = getSection('about', 'mission_approach');
   const teamSection = getSection('about', 'team');
-  const partnersSection = getSection('about', 'partners_and_ecosystem');
   const academyLinkSection = getSection('about', 'academy_link');
   const ctaSection = getSection('about', 'cta');
   const reasonsSection = getSection('home', 'partner_reasons');
@@ -414,7 +389,7 @@ export function AboutPage() {
     focus_areas: m.credentials ? [m.credentials] : undefined,
   }));
   const team: LeadershipMember[] =
-    liveDbTeam.length > 0 ? liveDbTeam : cmsTeam.length > 0 ? cmsTeam : VERIFIED_TEAM;
+    liveDbTeam.length > 0 ? liveDbTeam : cmsTeam.length > 0 ? cmsTeam : DEFAULT_LEADERSHIP_TEAM;
 
   const founderItems = asRecordArray<{ label?: string; value?: string; name?: string; role?: string }>(
     founderSection?.items
@@ -454,13 +429,14 @@ export function AboutPage() {
     { title: 'Our Approach', body: guiding.ourApproach },
   ];
 
-  // Retain Summit Press & Broadcast Coverage outlets (non-duplicative media showcase)
-  const cmsPartnerGroups = asRecordArray<PartnerGroupItem>(partnersSection?.items);
-  const cmsMediaGroup = cmsPartnerGroups.find((g) => (g.group ?? '').toLowerCase().includes('media'));
-  const mediaCoveragePartners =
-    cmsMediaGroup?.organizations && cmsMediaGroup.organizations.length > 0
-      ? cmsMediaGroup.organizations
-      : SUMMIT_MEDIA_COVERAGE_OUTLETS;
+  // Live admin-backed Press & Broadcast media partners (hides section automatically when all turned off)
+  const liveMediaPartners = useMemo(
+    () =>
+      partnersSponsors
+        .filter((p) => p.category === 'media_partner' && p.is_published !== false)
+        .sort((a, b) => (a.display_order ?? 999) - (b.display_order ?? 999) || a.name.localeCompare(b.name)),
+    [partnersSponsors]
+  );
 
   const hasOfficeLocationCard = Boolean(visibleAddress || visibleGhanaPostGps);
   const hasPhoneCard = visiblePhones.length > 0;
@@ -823,7 +799,7 @@ export function AboutPage() {
 
       {/* 4. Official 8-Member Leadership & Specialist Team */}
       {showTeamSection ? (
-        <Section tone="plain" padding="md" border="bottom" container="default">
+        <Section id="team" tone="plain" padding="md" border="bottom" container="default" className="scroll-mt-24">
           <SectionHeader
             eyebrow={teamSection?.eyebrow || 'Meet Our Team'}
             title={teamSection?.title || 'Leadership & Core Specialists'}
@@ -898,9 +874,16 @@ export function AboutPage() {
         <PartnersSponsorsSection mode="full" id="live-partners" />
       </div>
 
-      {/* 5b. In the Media — Press & Broadcast Coverage */}
-      {showPartnersSection && mediaCoveragePartners.length > 0 ? (
-        <Section id="in-the-media" tone="tint" padding="md" border="bottom" container="default" className="scroll-mt-24">
+      {/* 5b. In the Media — 100% Admin-Backed Press & Broadcast Coverage */}
+      {showPartnersSection && liveMediaPartners.length > 0 ? (
+        <Section
+          id="in-the-media"
+          tone="tint"
+          padding="md"
+          border="bottom"
+          container="default"
+          className="scroll-mt-24"
+        >
           <SectionHeader
             eyebrow="In the Media"
             title="Press & Broadcast Coverage"
@@ -918,38 +901,63 @@ export function AboutPage() {
           />
 
           <ul role="list" className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {mediaCoveragePartners.map((outlet) => {
-              const info = getMediaOutletMeta(outlet);
-              const Icon =
-                info.kind === 'tv'
-                  ? Tv
-                  : info.kind === 'radio'
-                    ? Radio
-                    : info.kind === 'digital'
-                      ? Globe
-                      : Newspaper;
+            {liveMediaPartners.map((partner, idx) => {
+              const showLogo = Boolean(
+                partner.logo_url && failedMediaLogos[partner.id] !== partner.logo_url
+              );
+              const channelLabel = partner.media_channel?.trim() || 'Press & Broadcast Coverage';
 
               return (
-                <li
-                  key={outlet}
-                  className="flex items-start gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)]"
-                >
-                  <IconBadge
-                    icon={<Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
-                    tone="teal"
-                    size="md"
-                  />
-                  <div className="min-w-0">
-                    <p className="text-[11px] font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
-                      {info.medium}
-                    </p>
-                    <h3 className="mt-1 font-display text-base font-bold tracking-tight text-slate-900">
-                      {outlet}
-                    </h3>
-                    <p className="mt-1 text-xs text-slate-600">
-                      2025 Africa Global ESG Summit · Accra
-                    </p>
-                  </div>
+                <li key={partner.id}>
+                  <button
+                    type="button"
+                    onClick={() => setMediaSpotlightIndex(idx)}
+                    aria-label={`View ${partner.name} profile and logo`}
+                    className="group flex h-full w-full cursor-pointer items-center gap-4 rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-[var(--shadow-xs)] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-200 hover:-translate-y-0.5 hover:border-[#0C6460]/55 hover:shadow-[var(--shadow-md)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460]"
+                  >
+                    <div className="flex h-14 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200/90 bg-white p-1.5 shadow-2xs">
+                      {showLogo && partner.logo_url ? (
+                        <img
+                          src={partner.logo_url}
+                          alt={`${partner.name} logo`}
+                          loading="lazy"
+                          decoding="async"
+                          onError={() =>
+                            setFailedMediaLogos((prev) => ({
+                              ...prev,
+                              [partner.id]: partner.logo_url ?? '',
+                            }))
+                          }
+                          className="h-auto max-h-full w-auto max-w-full object-contain motion-safe:transition-transform motion-safe:duration-200 group-hover:scale-105"
+                        />
+                      ) : (
+                        <span
+                          aria-hidden="true"
+                          className="font-display text-xs font-extrabold tracking-wider text-[#024526]"
+                        >
+                          {getOrganizationInitials(partner.name)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[11px] font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
+                        {channelLabel}
+                      </p>
+                      <h3 className="mt-1 font-display text-base font-bold tracking-tight text-slate-900 group-hover:text-[#024526]">
+                        {partner.name}
+                      </h3>
+                      <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600">
+                        {partner.description?.trim() || '2025 Africa Global ESG Summit · Accra'}
+                      </p>
+                    </div>
+
+                    <ArrowRight
+                      className="h-4 w-4 shrink-0 text-slate-400 transition-colors group-hover:text-[#0C6460]"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  </button>
                 </li>
               );
             })}
@@ -1170,6 +1178,14 @@ export function AboutPage() {
         member={selectedMember}
         open={Boolean(selectedMember)}
         onClose={() => setSelectedMember(null)}
+      />
+
+      {/* Native <dialog> Media Partner Logo Zoom Modal */}
+      <PartnerSpotlightDialog
+        items={liveMediaPartners}
+        activeIndex={mediaSpotlightIndex}
+        onSelectIndex={setMediaSpotlightIndex}
+        onClose={() => setMediaSpotlightIndex(null)}
       />
     </>
   );

@@ -162,6 +162,24 @@ export type PaymentChallengePriority = 'normal' | 'high' | 'urgent';
 export type PaymentWebhookEventStatus = 'received' | 'processed' | 'ignored' | 'failed';
 export type EventWaitlistStatus = 'waiting' | 'promoted' | 'registered' | 'expired' | 'cancelled';
 export type PromoCodeDiscountType = 'percent' | 'fixed';
+export type NewsletterEditionType =
+  | 'monthly_briefing'
+  | 'regulatory_alert'
+  | 'academy_digest'
+  | 'summit_update'
+  | 'special_report';
+export type NewsletterTargetAudience =
+  | 'all_subscribers'
+  | 'academy_alumni'
+  | 'corporate_clients'
+  | 'event_attendees'
+  | 'custom_tags';
+export type NewsletterIssueStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'sending'
+  | 'sent'
+  | 'archived';
 
 export interface Database {
   public: {
@@ -1664,6 +1682,7 @@ export interface Database {
           category: PartnerSponsorCategory;
           logo_url: string | null;
           website_url: string | null;
+          media_channel: string | null;
           description: string | null;
           event_id: string | null;
           featured_on_home: boolean;
@@ -1680,6 +1699,7 @@ export interface Database {
           category?: PartnerSponsorCategory;
           logo_url?: string | null;
           website_url?: string | null;
+          media_channel?: string | null;
           description?: string | null;
           event_id?: string | null;
           featured_on_home?: boolean;
@@ -2120,6 +2140,64 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['scheduled_notification_runs']['Insert']>;
         Relationships: [];
       };
+      newsletter_issues: {
+        Row: {
+          id: string;
+          issue_number: string;
+          slug: string;
+          title: string;
+          subtitle: string | null;
+          edition_type: NewsletterEditionType;
+          cover_image_url: string | null;
+          summary: string | null;
+          content_markdown: string;
+          body_html: string | null;
+          pdf_url: string | null;
+          pdf_filename: string | null;
+          target_audience: NewsletterTargetAudience;
+          target_tags: string[];
+          status: NewsletterIssueStatus;
+          scheduled_for: string | null;
+          sent_at: string | null;
+          published_publicly: boolean;
+          recipient_count: number;
+          sent_count: number;
+          failed_count: number;
+          send_cursor_index: number;
+          created_by: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          issue_number?: string;
+          slug: string;
+          title: string;
+          subtitle?: string | null;
+          edition_type?: NewsletterEditionType;
+          cover_image_url?: string | null;
+          summary?: string | null;
+          content_markdown?: string;
+          body_html?: string | null;
+          pdf_url?: string | null;
+          pdf_filename?: string | null;
+          target_audience?: NewsletterTargetAudience;
+          target_tags?: string[];
+          status?: NewsletterIssueStatus;
+          scheduled_for?: string | null;
+          sent_at?: string | null;
+          published_publicly?: boolean;
+          recipient_count?: number;
+          sent_count?: number;
+          failed_count?: number;
+          send_cursor_index?: number;
+          created_by?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['newsletter_issues']['Insert']>;
+        Relationships: [];
+      };
     };
     Views: {
       public_payment_providers: {
@@ -2295,6 +2373,10 @@ export interface Database {
         Returns: string;
       };
       generate_payment_challenge_number: {
+        Args: Record<string, never>;
+        Returns: string;
+      };
+      generate_newsletter_issue_number: {
         Args: Record<string, never>;
         Returns: string;
       };

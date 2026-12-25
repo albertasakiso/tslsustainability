@@ -68,6 +68,7 @@ export default async function handler(
       programsRes,
       eventsRes,
       newsRes,
+      newslettersRes,
       galleryRes,
       careersRes,
     ] = await Promise.all([
@@ -93,6 +94,13 @@ export default async function handler(
         .select('*')
         .eq('is_published', true)
         .order('published_at', { ascending: false })
+        .limit(mode === 'full' ? 25 : 8),
+      supabase
+        .from('newsletter_issues')
+        .select('issue_number, slug, title, subtitle, edition_type, summary, content_markdown, pdf_url, sent_at')
+        .eq('published_publicly', true)
+        .in('status', ['sent', 'archived'])
+        .order('sent_at', { ascending: false })
         .limit(mode === 'full' ? 25 : 8),
       supabase
         .from('gallery_albums')
@@ -319,6 +327,27 @@ export default async function handler(
       }
       lines.push('');
     }
+
+    // Company Newsletters
+    const newsletters = newslettersRes.data ?? [];
+    lines.push('## Company Newsletters & Technical Briefings');
+    lines.push('');
+    lines.push(`- [Newsletter Archive](${siteUrl}/newsletters): Published TSL Sustainability briefings, regulatory alerts, and TSL Academy digests`);
+    for (const issue of newsletters) {
+      const url = `${siteUrl}/newsletters?issue=${encodeURIComponent(issue.slug)}`;
+      lines.push(
+        `- [${issue.issue_number} — ${issue.title}](${url}) (${issue.edition_type}): ${issue.summary || issue.subtitle || ''}`
+      );
+      if (mode === 'full') {
+        if (issue.pdf_url) lines.push(`  - PDF Edition: ${issue.pdf_url}`);
+        if (issue.content_markdown) {
+          lines.push(
+            `  - Excerpt: ${issue.content_markdown.slice(0, 1200)}${issue.content_markdown.length > 1200 ? '…' : ''}`
+          );
+        }
+      }
+    }
+    lines.push('');
 
     // Gallery Albums
     const albums = galleryRes.data ?? [];

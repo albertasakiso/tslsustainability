@@ -12,6 +12,7 @@ import llmsHandler from '../../api/llms';
 import mcpHandler from '../../api/mcp';
 import monitoringHandler from '../../api/monitoring';
 import myPassHandler from '../../api/my-pass';
+import newslettersHandler from '../../api/newsletters';
 import notificationsHandler from '../../api/notifications';
 import paymentsHandler from '../../api/payments';
 import publicSubmitHandler from '../../api/public-submit';
@@ -39,6 +40,7 @@ const API_HANDLERS: Record<string, ApiHandler> = {
   mcp: mcpHandler,
   monitoring: monitoringHandler,
   'my-pass': myPassHandler,
+  newsletters: newslettersHandler,
   notifications: notificationsHandler,
   payments: paymentsHandler,
   'public-submit': publicSubmitHandler,

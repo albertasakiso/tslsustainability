@@ -19,15 +19,22 @@ import { prefersReducedMotion } from '../../lib/a11y';
 import type { PartnerSponsorCategory } from '../../lib/database.types';
 import { safeCmsHref } from '../../lib/cmsSafety';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
+import { formatNumber } from '../../lib/format';
 import {
   Badge,
   Button,
   ButtonLink,
   Card,
   Container,
+  EmptyState,
+  ListControlsBar,
+  Pagination,
   Section,
   SectionHeader,
   type BadgeTone,
+  type ListActiveChip,
+  type ListFilterConfig,
+  type ListSortOption,
 } from '../ui';
 
 const CATEGORY_ORDER: PartnerSponsorCategory[] = [
@@ -42,7 +49,18 @@ const CATEGORY_ORDER: PartnerSponsorCategory[] = [
   'media_partner',
 ];
 
-type RelationshipGroup = 'all' | 'partners' | 'clients' | 'sponsors';
+type RelationshipGroup = 'all' | 'partners' | 'clients' | 'sponsors' | 'media';
+type DirectorySortKey = 'featured' | 'name_asc' | 'name_desc' | 'category';
+
+const DIRECTORY_PAGE_SIZES = [8, 12, 24, 48];
+const DEFAULT_DIRECTORY_PAGE_SIZE = 12;
+
+const DIRECTORY_SORT_OPTIONS: ListSortOption[] = [
+  { value: 'featured', label: 'Featured Order' },
+  { value: 'name_asc', label: 'Name A–Z' },
+  { value: 'name_desc', label: 'Name Z–A' },
+  { value: 'category', label: 'Category Order' },
+];
 
 const CATEGORY_META: Record<
   PartnerSponsorCategory,
@@ -98,9 +116,9 @@ const CATEGORY_META: Record<
   },
   media_partner: {
     label: 'Media & Broadcast Partners',
-    shortLabel: 'Media Partner',
+    shortLabel: 'Media & Press',
     tone: 'slate',
-    group: 'partners',
+    group: 'media',
   },
 };
 
@@ -109,6 +127,7 @@ const GROUP_LABELS: Record<RelationshipGroup, string> = {
   partners: 'Partners',
   clients: 'Clients',
   sponsors: 'Corporate Sponsors',
+  media: 'Media & Press',
 };
 
 const DIRECTORY_GROUP_LABELS: Record<RelationshipGroup, string> = {
@@ -116,11 +135,22 @@ const DIRECTORY_GROUP_LABELS: Record<RelationshipGroup, string> = {
   partners: 'Partners',
   clients: 'Clients',
   sponsors: 'Sponsors',
+  media: 'Media & Press',
 };
 
 function parseRelationshipGroup(raw: string | null): RelationshipGroup {
-  if (raw === 'partners' || raw === 'clients' || raw === 'sponsors') return raw;
+  if (raw === 'partners' || raw === 'clients' || raw === 'sponsors' || raw === 'media') return raw;
   return 'all';
+}
+
+function parseDirectorySort(raw: string | null): DirectorySortKey {
+  if (raw === 'name_asc' || raw === 'name_desc' || raw === 'category') return raw;
+  return 'featured';
+}
+
+function parseDirectoryPageSize(raw: string | null): number {
+  const n = Number(raw);
+  return DIRECTORY_PAGE_SIZES.includes(n) ? n : DEFAULT_DIRECTORY_PAGE_SIZE;
 }
 
 function getRelationshipGroup(category: PartnerSponsorCategory): Exclude<RelationshipGroup, 'all'> {
@@ -153,7 +183,7 @@ function sortLogoFirst(items: PartnerSponsorRow[]): PartnerSponsorRow[] {
   });
 }
 
-function PartnerSpotlightDialog({
+export function PartnerSpotlightDialog({
   items,
   activeIndex,
   onSelectIndex,
@@ -208,6 +238,7 @@ function PartnerSpotlightDialog({
   const safeWebsite = partner ? safeCmsHref(partner.website_url, null) : null;
   const isExternalWebsite = Boolean(safeWebsite && /^https?:\/\//i.test(safeWebsite));
   const showLogo = Boolean(partner?.logo_url && failedLogoUrl !== partner.logo_url);
+  const mediaChannel = partner?.media_channel?.trim() || null;
 
   const fallbackSummary = meta
     ? `${partner?.name} collaborates with TSL Sustainability and TSL Academy as part of our ${meta.label.toLowerCase()} network supporting ESG governance, IFRS S1 & S2 sustainability reporting, and climate resilience across Ghana and Africa.`
@@ -227,6 +258,7 @@ function PartnerSpotlightDialog({
           <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-5 py-4 sm:px-6">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <Badge label={meta.shortLabel} tone={meta.tone} size="md" />
+              {mediaChannel ? <Badge label={mediaChannel} tone="teal" size="md" /> : null}
               {total > 1 && activeIndex !== null ? (
                 <span className="font-mono text-xs font-semibold text-slate-600 tabular-nums">
                   {activeIndex + 1} of {total}
@@ -298,7 +330,7 @@ function PartnerSpotlightDialog({
             {/* Organization Identity & Relationship Summary */}
             <div className="mt-6">
               <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
-                {meta.label}
+                {mediaChannel ? `${meta.label} · ${mediaChannel}` : meta.label}
               </p>
               <h2
                 id={headingId}
@@ -390,12 +422,14 @@ function PartnerCard({
   onSelect,
   compact = false,
   carousel = false,
+  inertClone = false,
   headingLevel = 'h3',
 }: {
   partner: PartnerSponsorRow;
   onSelect: (partner: PartnerSponsorRow) => void;
   compact?: boolean;
   carousel?: boolean;
+  inertClone?: boolean;
   headingLevel?: 'h3' | 'h4';
 }) {
   const [failedLogoUrl, setFailedLogoUrl] = useState<string | null>(null);
@@ -406,22 +440,28 @@ function PartnerCard({
     group: 'partners' as const,
   };
   const showLogo = Boolean(partner.logo_url && failedLogoUrl !== partner.logo_url);
+  const mediaChannel = partner.media_channel?.trim() || null;
   const HeadingTag = headingLevel;
 
   return (
     <button
       type="button"
+      tabIndex={inertClone ? -1 : undefined}
       onClick={() => onSelect(partner)}
       data-cta={`partner_profile_${partner.slug}`}
-      aria-label={`View ${partner.name} profile and logo`}
-      className={`group flex h-full w-full cursor-pointer flex-col justify-between rounded-2xl border border-slate-200 bg-white text-left transition-[border-color,box-shadow] duration-200 hover:border-[#0C6460]/55 hover:shadow-[var(--shadow-sm)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
-        carousel ? 'p-4' : compact ? 'p-4' : 'p-5'
+      aria-label={inertClone ? undefined : `View ${partner.name} profile and logo`}
+      className={`group relative z-0 flex h-full w-full cursor-pointer flex-col justify-between rounded-2xl border border-slate-200 bg-white text-left motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-200 hover:z-20 hover:border-[#0C6460]/60 focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
+        carousel
+          ? 'p-4 hover:-translate-y-2 hover:scale-[1.05] hover:shadow-xl focus-visible:-translate-y-1.5 focus-visible:scale-[1.03] focus-visible:shadow-lg'
+          : compact
+            ? 'p-4 hover:-translate-y-1 hover:shadow-[var(--shadow-md)]'
+            : 'p-5 hover:-translate-y-1 hover:shadow-[var(--shadow-md)]'
       }`}
     >
       <div className="w-full">
         {/* Executive Clean White Logo Stage (object-contain, zero cropping) */}
         <div
-          className={`relative flex w-full items-center justify-center rounded-xl border ${
+          className={`relative flex w-full items-center justify-center overflow-hidden rounded-xl border ${
             showLogo
               ? 'border-slate-200/80 bg-white'
               : 'border-[#0C6460]/15 bg-[#EFFDFC]/55'
@@ -430,16 +470,16 @@ function PartnerCard({
           {showLogo && partner.logo_url ? (
             <img
               src={partner.logo_url}
-              alt={`${partner.name} logo`}
+              alt={inertClone ? '' : `${partner.name} logo`}
               loading="lazy"
               decoding="async"
               onError={() => setFailedLogoUrl(partner.logo_url ?? null)}
-              className="h-auto max-h-full w-auto max-w-full object-contain motion-safe:transition-transform motion-safe:duration-200 group-hover:scale-[1.03]"
+              className="h-auto max-h-full w-auto max-w-full object-contain motion-safe:transition-transform motion-safe:duration-200 group-hover:scale-110"
             />
           ) : (
             <div
               aria-hidden="true"
-              className="flex h-12 min-w-12 items-center justify-center rounded-xl border border-[#0C6460]/20 bg-white px-3 font-display text-sm font-extrabold tracking-wider text-[#024526] shadow-2xs"
+              className="flex h-12 min-w-12 items-center justify-center rounded-xl border border-[#0C6460]/20 bg-white px-3 font-display text-sm font-extrabold tracking-wider text-[#024526] shadow-2xs motion-safe:transition-transform motion-safe:duration-200 group-hover:scale-110"
             >
               {getInitials(partner.name)}
             </div>
@@ -453,8 +493,9 @@ function PartnerCard({
           </span>
         </div>
 
-        <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="mb-2 flex flex-wrap items-center gap-1.5">
           <Badge label={meta.shortLabel} tone={meta.tone} />
+          {mediaChannel ? <Badge label={mediaChannel} tone="teal" /> : null}
         </div>
 
         <HeadingTag
@@ -495,7 +536,7 @@ function GroupFilterBar({
   labels?: Record<RelationshipGroup, string>;
   linkToAboutDirectory?: boolean;
 }) {
-  const pills: RelationshipGroup[] = ['all', 'partners', 'clients', 'sponsors'].filter(
+  const pills: RelationshipGroup[] = ['all', 'partners', 'clients', 'sponsors', 'media'].filter(
     (g): g is RelationshipGroup => g === 'all' || counts[g as RelationshipGroup] > 0
   );
 
@@ -505,7 +546,7 @@ function GroupFilterBar({
   return (
     <div
       role="group"
-      aria-label="Filter organizations by classification"
+      aria-label="Filter organizations by category"
       className={`flex flex-wrap items-center gap-2 ${compact ? 'mt-4' : 'mt-6'}`}
     >
       {pills.map((key) => {
@@ -569,7 +610,7 @@ export interface PartnersSponsorsSectionProps {
   className?: string;
 }
 
-const MAX_HOME_CURATED_PARTNERS = 12;
+const MAX_HOME_FEATURED_PARTNERS = 12;
 
 export function PartnersSponsorsSection({
   mode = 'full',
@@ -585,29 +626,60 @@ export function PartnersSponsorsSection({
   const { partnersSponsors } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const source = items ?? partnersSponsors;
-  const [activeGroup, setActiveGroup] = useState<RelationshipGroup>(() =>
-    mode === 'full' ? parseRelationshipGroup(searchParams.get('group')) : 'all'
-  );
-  const [spotlightIndex, setSpotlightIndex] = useState<number | null>(null);
 
-  // Carousel refs & state (for mode="home_carousel")
-  const trackRef = useRef<HTMLDivElement>(null);
+  const isDirectoryMode = mode === 'full' || mode === 'events';
+  const syncUrlParams = mode === 'full';
+
+  const [activeGroup, setActiveGroup] = useState<RelationshipGroup>(() =>
+    syncUrlParams ? parseRelationshipGroup(searchParams.get('group')) : 'all'
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(() =>
+    syncUrlParams ? searchParams.get('partner_q') || '' : ''
+  );
+  const [selectedCategory, setSelectedCategory] = useState<string>(() =>
+    syncUrlParams ? searchParams.get('partner_cat') || 'all' : 'all'
+  );
+  const [sortBy, setSortBy] = useState<DirectorySortKey>(() =>
+    syncUrlParams ? parseDirectorySort(searchParams.get('partner_sort')) : 'featured'
+  );
+  const [pageSize, setPageSize] = useState<number>(() =>
+    syncUrlParams ? parseDirectoryPageSize(searchParams.get('partner_per_page')) : DEFAULT_DIRECTORY_PAGE_SIZE
+  );
+  const [currentPage, setCurrentPage] = useState<number>(() => {
+    if (!syncUrlParams) return 1;
+    const n = Number(searchParams.get('partner_page') || '1');
+    return Number.isInteger(n) && n >= 1 ? n : 1;
+  });
+
+  const [spotlightPartnerId, setSpotlightPartnerId] = useState<string | null>(null);
+  const directoryTopRef = useRef<HTMLDivElement>(null);
+
+  // Continuous Marquee Carousel refs & state (for mode="home_carousel")
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const marqueeTrackRef = useRef<HTMLDivElement>(null);
   const [isPaused, setIsPaused] = useState(false);
-  const [isHovered, setIsHovered] = useState(false);
-  const [isFocusedWithin, setIsFocusedWithin] = useState(false);
   const [carouselLiveStatus, setCarouselLiveStatus] = useState('');
 
   // Honor ?group= URL parameter when navigating via deep-linked category links onto /about
   useEffect(() => {
-    if (mode !== 'full') return;
-    const urlGroup = parseRelationshipGroup(searchParams.get('group'));
-    setActiveGroup(urlGroup);
-  }, [mode, searchParams]);
+    if (!syncUrlParams) return;
+    setActiveGroup(parseRelationshipGroup(searchParams.get('group')));
+  }, [syncUrlParams, searchParams]);
 
   const publishedAll = useMemo(
     () => source.filter((p) => p.is_published !== false),
     [source]
   );
+
+  // Auto-open Partner Spotlight modal when arriving via /about?partner=<slug>#live-partners
+  const deepLinkPartnerSlug = syncUrlParams ? searchParams.get('partner')?.trim().toLowerCase() || '' : '';
+  useEffect(() => {
+    if (!syncUrlParams || !deepLinkPartnerSlug || publishedAll.length === 0) return;
+    const matched = publishedAll.find((p) => p.slug.toLowerCase() === deepLinkPartnerSlug);
+    if (matched) {
+      setSpotlightPartnerId(matched.id);
+    }
+  }, [syncUrlParams, deepLinkPartnerSlug, publishedAll]);
 
   const baseList = useMemo(() => {
     if (mode === 'home_carousel') {
@@ -616,7 +688,7 @@ export function PartnersSponsorsSection({
     if (mode === 'home') {
       const pool = publishedAll.filter((p) => p.featured_on_home);
       const candidates = pool.length > 0 ? pool : publishedAll.filter((p) => !p.event_id);
-      return sortLogoFirst(candidates).slice(0, MAX_HOME_CURATED_PARTNERS);
+      return sortLogoFirst(candidates).slice(0, MAX_HOME_FEATURED_PARTNERS);
     }
     if (mode === 'event_detail' && eventId) {
       const eventSpecific = publishedAll.filter((p) => p.event_id === eventId);
@@ -633,10 +705,6 @@ export function PartnersSponsorsSection({
       }
       return sortLogoFirst(merged);
     }
-    if (mode === 'events') {
-      return sortLogoFirst(publishedAll);
-    }
-    // mode === 'full' (About page)
     return sortLogoFirst(publishedAll);
   }, [publishedAll, mode, eventId]);
 
@@ -647,6 +715,7 @@ export function PartnersSponsorsSection({
       partners: 0,
       clients: 0,
       sponsors: 0,
+      media: 0,
     };
     for (const item of countSource) {
       counts[getRelationshipGroup(item.category)] += 1;
@@ -657,12 +726,73 @@ export function PartnersSponsorsSection({
   const effectiveGroup: RelationshipGroup =
     activeGroup !== 'all' && groupCounts[activeGroup] === 0 ? 'all' : activeGroup;
 
-  const filtered = useMemo(() => {
-    if (effectiveGroup === 'all') return baseList;
-    return baseList.filter((item) => getRelationshipGroup(item.category) === effectiveGroup);
+  const availableCategories = useMemo(() => {
+    const present = new Set<PartnerSponsorCategory>();
+    for (const item of baseList) {
+      if (effectiveGroup === 'all' || getRelationshipGroup(item.category) === effectiveGroup) {
+        present.add(item.category);
+      }
+    }
+    return CATEGORY_ORDER.filter((cat) => present.has(cat));
   }, [baseList, effectiveGroup]);
 
+  const effectiveCategory =
+    selectedCategory === 'all' || availableCategories.includes(selectedCategory as PartnerSponsorCategory)
+      ? selectedCategory
+      : 'all';
+
+  const filteredAndSorted = useMemo(() => {
+    const needle = isDirectoryMode ? searchQuery.trim().toLowerCase() : '';
+    const matched = baseList.filter((item) => {
+      if (effectiveGroup !== 'all' && getRelationshipGroup(item.category) !== effectiveGroup) {
+        return false;
+      }
+      if (isDirectoryMode && effectiveCategory !== 'all' && item.category !== effectiveCategory) {
+        return false;
+      }
+      if (!needle) return true;
+      const catMeta = CATEGORY_META[item.category];
+      const haystack = [
+        item.name,
+        item.description ?? '',
+        item.media_channel ?? '',
+        catMeta?.label ?? '',
+        catMeta?.shortLabel ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+
+    if (!isDirectoryMode) return matched;
+
+    const copy = [...matched];
+    if (sortBy === 'name_asc') {
+      copy.sort((a, b) => a.name.localeCompare(b.name));
+    } else if (sortBy === 'name_desc') {
+      copy.sort((a, b) => b.name.localeCompare(a.name));
+    } else if (sortBy === 'category') {
+      copy.sort(
+        (a, b) =>
+          CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) ||
+          a.name.localeCompare(b.name)
+      );
+    }
+    // 'featured' retains sortLogoFirst order
+    return copy;
+  }, [baseList, effectiveGroup, isDirectoryMode, effectiveCategory, searchQuery, sortBy]);
+
+  // Pagination for full & events directory modes
+  const totalPages = Math.max(1, Math.ceil(filteredAndSorted.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedDirectoryItems = useMemo(() => {
+    if (!isDirectoryMode) return filteredAndSorted;
+    const start = (safePage - 1) * pageSize;
+    return filteredAndSorted.slice(start, start + pageSize);
+  }, [isDirectoryMode, filteredAndSorted, safePage, pageSize]);
+
   const groupedByTier = useMemo(() => {
+    const sourceSlice = isDirectoryMode ? paginatedDirectoryItems : filteredAndSorted;
     const buckets: {
       category: PartnerSponsorCategory;
       label: string;
@@ -670,7 +800,7 @@ export function PartnersSponsorsSection({
     }[] = [];
 
     for (const cat of CATEGORY_ORDER) {
-      const matches = filtered.filter((p) => p.category === cat);
+      const matches = sourceSlice.filter((p) => p.category === cat);
       if (matches.length > 0) {
         buckets.push({
           category: cat,
@@ -680,107 +810,169 @@ export function PartnersSponsorsSection({
       }
     }
     return buckets;
-  }, [filtered]);
+  }, [isDirectoryMode, paginatedDirectoryItems, filteredAndSorted]);
 
-  // Flat list aligned with visual order for Spotlight Modal Previous / Next stepping
+  // Spotlight modal list: full filtered list across pages, plus deep-linked partner fallback
   const spotlightList = useMemo(() => {
-    if (mode === 'full' || mode === 'events') {
-      return groupedByTier.flatMap((tier) => tier.items);
-    }
-    if (mode === 'home') {
-      return baseList;
-    }
-    return filtered;
-  }, [mode, groupedByTier, baseList, filtered]);
+    const candidate = mode === 'home' ? baseList : filteredAndSorted;
+    if (!spotlightPartnerId) return candidate;
+    if (candidate.some((p) => p.id === spotlightPartnerId)) return candidate;
+    const deepLinked = publishedAll.find((p) => p.id === spotlightPartnerId);
+    return deepLinked ? [deepLinked, ...candidate] : candidate;
+  }, [mode, baseList, filteredAndSorted, spotlightPartnerId, publishedAll]);
 
-  const openSpotlightFor = useCallback(
-    (partner: PartnerSponsorRow) => {
-      const idx = spotlightList.findIndex((item) => item.id === partner.id);
-      setSpotlightIndex(idx >= 0 ? idx : 0);
+  const spotlightIndex = useMemo(() => {
+    if (!spotlightPartnerId) return null;
+    const idx = spotlightList.findIndex((p) => p.id === spotlightPartnerId);
+    return idx >= 0 ? idx : null;
+  }, [spotlightPartnerId, spotlightList]);
+
+  const openSpotlightFor = useCallback((partner: PartnerSponsorRow) => {
+    setSpotlightPartnerId(partner.id);
+  }, []);
+
+  const closeSpotlight = useCallback(() => {
+    setSpotlightPartnerId(null);
+    if (syncUrlParams && searchParams.has('partner')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('partner');
+      setSearchParams(next, { replace: true });
+    }
+  }, [syncUrlParams, searchParams, setSearchParams]);
+
+  const handleSpotlightSelectIndex = useCallback(
+    (nextIndex: number) => {
+      const target = spotlightList[nextIndex];
+      if (target) setSpotlightPartnerId(target.id);
     },
     [spotlightList]
   );
 
-  const handleGroupChange = useCallback(
-    (next: RelationshipGroup) => {
-      setActiveGroup(next);
-      setSpotlightIndex(null);
-      if (mode === 'full') {
+  const syncDirectoryParams = useCallback(
+    (patch: {
+      group?: RelationshipGroup;
+      q?: string;
+      cat?: string;
+      sort?: DirectorySortKey;
+      page?: number;
+      perPage?: number;
+    }) => {
+      const nextGroup = patch.group ?? activeGroup;
+      const nextQ = patch.q ?? searchQuery;
+      const nextCat = patch.cat ?? effectiveCategory;
+      const nextSort = patch.sort ?? sortBy;
+      const nextPerPage = patch.perPage ?? pageSize;
+      const nextPage = patch.page ?? 1;
+
+      setActiveGroup(nextGroup);
+      setSearchQuery(nextQ);
+      setSelectedCategory(nextCat);
+      setSortBy(nextSort);
+      setPageSize(nextPerPage);
+      setCurrentPage(nextPage);
+
+      if (syncUrlParams) {
         const params = new URLSearchParams(searchParams);
-        if (next === 'all') {
-          params.delete('group');
-        } else {
-          params.set('group', next);
-        }
+        if (nextGroup === 'all') params.delete('group');
+        else params.set('group', nextGroup);
+
+        if (!nextQ.trim()) params.delete('partner_q');
+        else params.set('partner_q', nextQ);
+
+        if (nextCat === 'all') params.delete('partner_cat');
+        else params.set('partner_cat', nextCat);
+
+        if (nextSort === 'featured') params.delete('partner_sort');
+        else params.set('partner_sort', nextSort);
+
+        if (nextPage <= 1) params.delete('partner_page');
+        else params.set('partner_page', String(nextPage));
+
+        if (nextPerPage === DEFAULT_DIRECTORY_PAGE_SIZE) params.delete('partner_per_page');
+        else params.set('partner_per_page', String(nextPerPage));
+
         setSearchParams(params, { replace: true });
       }
+    },
+    [
+      activeGroup,
+      searchQuery,
+      effectiveCategory,
+      sortBy,
+      pageSize,
+      syncUrlParams,
+      searchParams,
+      setSearchParams,
+    ]
+  );
+
+  const handleGroupChange = useCallback(
+    (next: RelationshipGroup) => {
+      setSpotlightPartnerId(null);
+      if (isDirectoryMode) {
+        syncDirectoryParams({ group: next, cat: 'all', page: 1 });
+        return;
+      }
+      setActiveGroup(next);
       if (mode === 'home_carousel') {
-        trackRef.current?.scrollTo({
-          left: 0,
-          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-        });
-        const label = next === 'all' ? 'all classifications' : GROUP_LABELS[next].toLowerCase();
+        viewportRef.current?.scrollTo({ left: 0, behavior: 'auto' });
+        const label = next === 'all' ? 'all categories' : GROUP_LABELS[next].toLowerCase();
         setCarouselLiveStatus(`Filtered carousel to ${label}.`);
       }
     },
-    [mode, searchParams, setSearchParams]
+    [isDirectoryMode, syncDirectoryParams, mode]
   );
 
-  const stepCarousel = useCallback(
-    (direction: 'prev' | 'next', announce = true) => {
-      const track = trackRef.current;
-      if (!track) return;
-      const stepPx = Math.max(260, Math.round(track.clientWidth * 0.72));
-      const maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
-      if (maxScroll <= 4) return;
+  const marqueeDurationSec = Math.max(24, Math.round(filteredAndSorted.length * 2.6));
+  const useInfiniteMarquee = mode === 'home_carousel' && filteredAndSorted.length >= 3;
 
-      const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
-      if (direction === 'next') {
-        if (track.scrollLeft >= maxScroll - 12) {
-          track.scrollTo({ left: 0, behavior });
-        } else {
-          track.scrollBy({ left: stepPx, behavior });
+  // Manual Previous / Next step for both continuous CSS marquee & reduced-motion scroll track
+  const stepCarousel = useCallback(
+    (direction: 'prev' | 'next') => {
+      const reduced = prefersReducedMotion();
+      const track = marqueeTrackRef.current;
+      const viewport = viewportRef.current;
+
+      if (!reduced && useInfiniteMarquee && track && typeof track.getAnimations === 'function') {
+        const anim = track.getAnimations()[0];
+        if (anim && typeof anim.currentTime === 'number') {
+          const durationMs = marqueeDurationSec * 1000;
+          const stepMs = Math.max(2200, Math.round(durationMs / Math.max(filteredAndSorted.length, 4)) * 2);
+          const delta = direction === 'next' ? stepMs : -stepMs;
+          const nextTime = (((anim.currentTime + delta) % durationMs) + durationMs) % durationMs;
+          anim.currentTime = nextTime;
+          setCarouselLiveStatus(
+            direction === 'next'
+              ? 'Advanced carousel to next organizations.'
+              : 'Moved carousel to previous organizations.'
+          );
+          return;
         }
-        if (announce) setCarouselLiveStatus('Advanced to next organizations.');
-      } else {
-        if (track.scrollLeft <= 12) {
-          track.scrollTo({ left: maxScroll, behavior });
+      }
+
+      if (viewport) {
+        const stepPx = Math.max(260, Math.round(viewport.clientWidth * 0.7));
+        const maxScroll = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+        if (maxScroll <= 4) return;
+        const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth';
+        if (direction === 'next') {
+          if (viewport.scrollLeft >= maxScroll - 12) viewport.scrollTo({ left: 0, behavior });
+          else viewport.scrollBy({ left: stepPx, behavior });
+          setCarouselLiveStatus('Advanced to next organizations.');
         } else {
-          track.scrollBy({ left: -stepPx, behavior });
+          if (viewport.scrollLeft <= 12) viewport.scrollTo({ left: maxScroll, behavior });
+          else viewport.scrollBy({ left: -stepPx, behavior });
+          setCarouselLiveStatus('Moved to previous organizations.');
         }
-        if (announce) setCarouselLiveStatus('Moved to previous organizations.');
       }
     },
-    []
+    [useInfiniteMarquee, marqueeDurationSec, filteredAndSorted.length]
   );
-
-  // Gentle auto-advance for home_carousel (strictly respects prefers-reduced-motion, hover, focus, pause, modal)
-  useEffect(() => {
-    if (mode !== 'home_carousel') return;
-    if (isPaused || isHovered || isFocusedWithin || spotlightIndex !== null) return;
-    if (filtered.length <= 1) return;
-    if (prefersReducedMotion()) return;
-
-    const timer = window.setInterval(() => {
-      if (prefersReducedMotion()) return;
-      const track = trackRef.current;
-      if (!track) return;
-      const maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
-      if (maxScroll <= 4) return;
-      const cardStep = 266;
-      if (track.scrollLeft >= maxScroll - 12) {
-        track.scrollTo({ left: 0, behavior: 'smooth' });
-      } else {
-        track.scrollBy({ left: cardStep, behavior: 'smooth' });
-      }
-    }, 3600);
-
-    return () => window.clearInterval(timer);
-  }, [mode, isPaused, isHovered, isFocusedWithin, spotlightIndex, filtered.length]);
 
   if (baseList.length === 0) return null;
 
   const hasClients = groupCounts.clients > 0;
+  const hasMedia = groupCounts.media > 0;
 
   const defaultEyebrow =
     mode === 'home_carousel'
@@ -794,12 +986,14 @@ export function PartnersSponsorsSection({
           : mode === 'event_detail'
             ? 'Event Partners & Institutional Alignment'
             : hasClients
-              ? 'Partners, Clients & Sponsors'
+              ? 'Partners, Clients, Sponsors & Media'
               : 'Institutional Partners & Sponsors';
 
   const defaultTitle =
     mode === 'home_carousel'
-      ? 'Partners, Clients & Corporate Sponsors'
+      ? hasMedia
+        ? 'Partners, Clients, Sponsors & Media'
+        : 'Partners, Clients & Corporate Sponsors'
       : mode === 'home'
         ? hasClients
           ? 'Trusted by Regulators, Corporate Clients & Event Sponsors'
@@ -814,27 +1008,19 @@ export function PartnersSponsorsSection({
 
   const defaultLede =
     mode === 'home_carousel' || mode === 'home'
-      ? 'TSL Sustainability and TSL Academy collaborate with recognized global reporting standard-setters, national regulators, corporate clients, and event sponsors to advance credible ESG adoption in Ghana.'
+      ? 'TSL Sustainability and TSL Academy collaborate with recognized global reporting standard-setters, national regulators, corporate clients, event sponsors, and Ghanaian press outlets to advance credible ESG adoption.'
       : mode === 'events'
-        ? 'Explore the strategic partners, regulatory bodies, and corporate sponsors backing our IFRS S1/S2 technical workshops and executive ESG summits.'
-        : 'Recognized institutional partners, corporate clients, and event sponsors collaborating with TSL Sustainability and TSL Academy across advisory mandates, executive training, and national ESG summits.';
+        ? 'Explore the strategic partners, regulatory bodies, corporate sponsors, and media outlets supporting our IFRS S1/S2 technical workshops and executive ESG summits.'
+        : 'Recognized institutional partners, corporate clients, event sponsors, and media outlets collaborating with TSL Sustainability and TSL Academy across advisory mandates, executive training, and national ESG summits.';
 
-  // 1. Footer-Adjacent Accessible Homepage Carousel (mode="home_carousel")
+  // 1. Footer-Adjacent Continuous Infinite Marquee Homepage Carousel (mode="home_carousel")
   if (mode === 'home_carousel') {
     return (
       <>
         <section
           id={id}
           aria-roledescription="carousel"
-          aria-label="Partners, clients, and corporate sponsors"
-          onMouseEnter={() => setIsHovered(true)}
-          onMouseLeave={() => setIsHovered(false)}
-          onFocusCapture={() => setIsFocusedWithin(true)}
-          onBlurCapture={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setIsFocusedWithin(false);
-            }
-          }}
+          aria-label="Partners, clients, corporate sponsors, and media"
           className={`border-t border-slate-200 bg-white py-12 sm:py-16 ${className}`}
         >
           <Container>
@@ -866,7 +1052,7 @@ export function PartnersSponsorsSection({
               </div>
             </div>
 
-            {/* Classification Filter Pills + Accessible Carousel Controls */}
+            {/* Classification Filter Pills + Accessible Pause/Play & Manual Controls */}
             <div className="mt-5 flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
               <div className="-mt-4">
                 <GroupFilterBar
@@ -885,7 +1071,7 @@ export function PartnersSponsorsSection({
                     setIsPaused((prev) => {
                       const next = !prev;
                       setCarouselLiveStatus(
-                        next ? 'Carousel auto-advance paused.' : 'Carousel auto-advance resumed.'
+                        next ? 'Carousel motion paused.' : 'Carousel motion resumed.'
                       );
                       return next;
                     });
@@ -927,37 +1113,77 @@ export function PartnersSponsorsSection({
 
             <p className="visually-hidden" aria-live="polite">
               {carouselLiveStatus ||
-                `Showing ${filtered.length} ${
+                `Showing ${filteredAndSorted.length} ${
                   effectiveGroup === 'all'
                     ? 'organizations'
                     : GROUP_LABELS[effectiveGroup].toLowerCase()
                 }.`}
             </p>
-
-            {/* Scroll-Snap Horizontal Logo Track (Zero focus-clipping mask, overscroll-behavior-x: contain) */}
-            <div
-              ref={trackRef}
-              role="region"
-              aria-label={`${GROUP_LABELS[effectiveGroup]} showcase track`}
-              className="tsl-partner-carousel-track mt-6"
-            >
-              {filtered.map((partner) => (
-                <div
-                  key={partner.id}
-                  className="tsl-partner-carousel-slide w-[232px] sm:w-[252px]"
-                >
-                  <PartnerCard partner={partner} onSelect={openSpotlightFor} carousel />
-                </div>
-              ))}
-            </div>
           </Container>
+
+          {/* Continuous Infinite Marquee Viewport (overflow-x: clip + py-6 allows unclipped hover pop-up) */}
+          <div className="mx-auto mt-2 max-w-[90rem] px-4 sm:px-6 lg:px-8">
+            <div
+              ref={viewportRef}
+              role="region"
+              aria-label={`${GROUP_LABELS[effectiveGroup]} continuous showcase`}
+              className="tsl-partner-marquee-viewport"
+            >
+              <div
+                key={`${effectiveGroup}-${filteredAndSorted.length}`}
+                ref={marqueeTrackRef}
+                data-marquee-active={useInfiniteMarquee ? 'true' : 'false'}
+                data-paused={isPaused || spotlightIndex !== null ? 'true' : 'false'}
+                style={
+                  useInfiniteMarquee
+                    ? ({ '--tsl-marquee-duration': `${marqueeDurationSec}s` } as React.CSSProperties)
+                    : undefined
+                }
+                className="tsl-partner-marquee-track"
+              >
+                {/* Set 1 (Primary accessible sequence — read once by keyboard & screen readers) */}
+                <div className="flex shrink-0 gap-4 pr-4">
+                  {filteredAndSorted.map((partner) => (
+                    <div
+                      key={partner.id}
+                      className="tsl-partner-carousel-slide w-[232px] sm:w-[252px]"
+                    >
+                      <PartnerCard partner={partner} onSelect={openSpotlightFor} carousel />
+                    </div>
+                  ))}
+                </div>
+
+                {/* Set 2 (Continuous visual duplicate for infinite marquee; hidden from AT & reduced-motion) */}
+                {useInfiniteMarquee ? (
+                  <div
+                    aria-hidden="true"
+                    className="tsl-partner-marquee-clone flex shrink-0 gap-4 pr-4"
+                  >
+                    {filteredAndSorted.map((partner) => (
+                      <div
+                        key={`clone-${partner.id}`}
+                        className="tsl-partner-carousel-slide w-[232px] sm:w-[252px]"
+                      >
+                        <PartnerCard
+                          partner={partner}
+                          onSelect={openSpotlightFor}
+                          carousel
+                          inertClone
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
         </section>
 
         <PartnerSpotlightDialog
           items={spotlightList}
           activeIndex={spotlightIndex}
-          onSelectIndex={setSpotlightIndex}
-          onClose={() => setSpotlightIndex(null)}
+          onSelectIndex={handleSpotlightSelectIndex}
+          onClose={closeSpotlight}
         />
       </>
     );
@@ -994,7 +1220,7 @@ export function PartnersSponsorsSection({
           />
 
           <div className="mt-5 grid gap-4 sm:grid-cols-2">
-            {filtered.map((partner) => (
+            {filteredAndSorted.map((partner) => (
               <PartnerCard
                 key={partner.id}
                 partner={partner}
@@ -1008,8 +1234,8 @@ export function PartnersSponsorsSection({
         <PartnerSpotlightDialog
           items={spotlightList}
           activeIndex={spotlightIndex}
-          onSelectIndex={setSpotlightIndex}
-          onClose={() => setSpotlightIndex(null)}
+          onSelectIndex={handleSpotlightSelectIndex}
+          onClose={closeSpotlight}
         />
       </>
     );
@@ -1076,14 +1302,77 @@ export function PartnersSponsorsSection({
         <PartnerSpotlightDialog
           items={spotlightList}
           activeIndex={spotlightIndex}
-          onSelectIndex={setSpotlightIndex}
-          onClose={() => setSpotlightIndex(null)}
+          onSelectIndex={handleSpotlightSelectIndex}
+          onClose={closeSpotlight}
         />
       </>
     );
   }
 
-  // 4. Full tier-grouped executive showcase for AboutPage & EventsPage
+  // 4. Full searchable, filterable, paginated executive directory for AboutPage & EventsPage
+  const directoryFilters: ListFilterConfig[] = [
+    {
+      key: 'category',
+      label: 'Tier / Category',
+      value: effectiveCategory,
+      options: [
+        { value: 'all', label: 'All Tiers' },
+        ...availableCategories.map((cat) => ({
+          value: cat,
+          label: CATEGORY_META[cat].label,
+        })),
+      ],
+      onChange: (nextCat) => syncDirectoryParams({ cat: nextCat, page: 1 }),
+    },
+  ];
+
+  const directoryChips: ListActiveChip[] = [];
+  if (effectiveGroup !== 'all') {
+    directoryChips.push({
+      key: 'group',
+      label: `Group: ${DIRECTORY_GROUP_LABELS[effectiveGroup]}`,
+      onRemove: () => syncDirectoryParams({ group: 'all', cat: 'all', page: 1 }),
+    });
+  }
+  if (effectiveCategory !== 'all') {
+    directoryChips.push({
+      key: 'cat',
+      label: `Category: ${CATEGORY_META[effectiveCategory as PartnerSponsorCategory]?.shortLabel ?? effectiveCategory}`,
+      onRemove: () => syncDirectoryParams({ cat: 'all', page: 1 }),
+    });
+  }
+  if (searchQuery.trim()) {
+    directoryChips.push({
+      key: 'q',
+      label: `Search: “${searchQuery.trim()}”`,
+      onRemove: () => syncDirectoryParams({ q: '', page: 1 }),
+    });
+  }
+  if (sortBy !== 'featured') {
+    const label = DIRECTORY_SORT_OPTIONS.find((o) => o.value === sortBy)?.label ?? sortBy;
+    directoryChips.push({
+      key: 'sort',
+      label: `Sorted: ${label}`,
+      onRemove: () => syncDirectoryParams({ sort: 'featured', page: 1 }),
+    });
+  }
+
+  const directorySummary =
+    filteredAndSorted.length === 0
+      ? `0 matching organizations out of ${formatNumber(baseList.length)} published entries.`
+      : `${formatNumber(filteredAndSorted.length)} ${
+          filteredAndSorted.length === 1 ? 'organization' : 'organizations'
+        }${effectiveGroup !== 'all' ? ` in ${DIRECTORY_GROUP_LABELS[effectiveGroup]}` : ''}${
+          searchQuery.trim() ? ` matching “${searchQuery.trim()}”` : ''
+        }.`;
+
+  const scrollToDirectoryTop = () => {
+    directoryTopRef.current?.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  };
+
   return (
     <>
       <Section
@@ -1094,21 +1383,23 @@ export function PartnersSponsorsSection({
         container="default"
         className={`scroll-mt-24 ${className}`}
       >
-        <SectionHeader
-          eyebrow={eyebrow || defaultEyebrow}
-          title={title || defaultTitle}
-          lede={lede || defaultLede}
-          action={
-            <Link
-              to="/contact?tab=rfp"
-              data-cta={`partners_${mode}_sponsor_inquiry`}
-              className="inline-flex min-h-11 items-center gap-1.5 text-sm font-semibold text-[#0C6460] underline-offset-4 transition-colors hover:text-[#024526] hover:underline"
-            >
-              Partner or Sponsor With TSL
-              <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-            </Link>
-          }
-        />
+        <div ref={directoryTopRef} className="scroll-mt-24">
+          <SectionHeader
+            eyebrow={eyebrow || defaultEyebrow}
+            title={title || defaultTitle}
+            lede={lede || defaultLede}
+            action={
+              <Link
+                to="/contact?tab=rfp"
+                data-cta={`partners_${mode}_sponsor_inquiry`}
+                className="inline-flex min-h-11 items-center gap-1.5 text-sm font-semibold text-[#0C6460] underline-offset-4 transition-colors hover:text-[#024526] hover:underline"
+              >
+                Partner or Sponsor With TSL
+                <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              </Link>
+            }
+          />
+        </div>
 
         <GroupFilterBar
           activeGroup={effectiveGroup}
@@ -1116,51 +1407,111 @@ export function PartnersSponsorsSection({
           counts={groupCounts}
         />
 
+        <ListControlsBar
+          ariaLabel="Search, filter, and sort partners, clients, sponsors, and media"
+          searchLabel="Search Organizations"
+          searchPlaceholder="Search organization name, sector, or media channel…"
+          searchValue={searchQuery}
+          onSearchChange={(val) => syncDirectoryParams({ q: val, page: 1 })}
+          filters={directoryFilters}
+          sortLabel="Sort by"
+          sortValue={sortBy}
+          sortOptions={DIRECTORY_SORT_OPTIONS}
+          onSortChange={(val) => syncDirectoryParams({ sort: parseDirectorySort(val), page: 1 })}
+          activeChips={directoryChips}
+          onClearAll={
+            directoryChips.length > 0
+              ? () =>
+                  syncDirectoryParams({
+                    group: 'all',
+                    q: '',
+                    cat: 'all',
+                    sort: 'featured',
+                    page: 1,
+                  })
+              : undefined
+          }
+          summaryText={directorySummary}
+          className="mt-5"
+        />
+
         <p className="mt-3 text-xs text-slate-600">
           Select any organization to view its full logo and partnership details.
         </p>
 
-        <p className="visually-hidden" aria-live="polite">
-          Showing {filtered.length}{' '}
-          {effectiveGroup === 'all'
-            ? 'organizations'
-            : DIRECTORY_GROUP_LABELS[effectiveGroup].toLowerCase()}
-          .
-        </p>
+        {filteredAndSorted.length === 0 ? (
+          <div className="mt-7">
+            <EmptyState
+              title="No organizations matched your filter"
+              description="Reset your search or category filter to view all published partners, corporate clients, sponsors, and media outlets."
+              actionLabel="Reset Directory Filters"
+              onAction={() =>
+                syncDirectoryParams({
+                  group: 'all',
+                  q: '',
+                  cat: 'all',
+                  sort: 'featured',
+                  page: 1,
+                })
+              }
+            />
+          </div>
+        ) : (
+          <>
+            <div className="mt-7 space-y-8">
+              {groupedByTier.map((tier) => (
+                <div key={tier.category}>
+                  <div className="mb-4 flex items-center gap-2 border-b border-slate-200/80 pb-2.5">
+                    <Building2 className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                    <h3 className="text-sm font-bold tracking-[0.08em] text-[#024526] uppercase">
+                      {tier.label}
+                    </h3>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600 tabular-nums">
+                      {tier.items.length}
+                    </span>
+                  </div>
 
-        <div className="mt-7 space-y-8">
-          {groupedByTier.map((tier) => (
-            <div key={tier.category}>
-              <div className="mb-4 flex items-center gap-2 border-b border-slate-200/80 pb-2.5">
-                <Building2 className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-                <h3 className="text-sm font-bold tracking-[0.08em] text-[#024526] uppercase">
-                  {tier.label}
-                </h3>
-                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600 tabular-nums">
-                  {tier.items.length}
-                </span>
-              </div>
-
-              <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {tier.items.map((partner) => (
-                  <PartnerCard
-                    key={partner.id}
-                    partner={partner}
-                    onSelect={openSpotlightFor}
-                    headingLevel="h4"
-                  />
-                ))}
-              </div>
+                  <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                    {tier.items.map((partner) => (
+                      <PartnerCard
+                        key={partner.id}
+                        partner={partner}
+                        onSelect={openSpotlightFor}
+                        headingLevel="h4"
+                      />
+                    ))}
+                  </div>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+
+            <Pagination
+              page={safePage}
+              totalPages={totalPages}
+              totalItems={filteredAndSorted.length}
+              pageSize={pageSize}
+              pageSizeOptions={DIRECTORY_PAGE_SIZES}
+              itemLabel={filteredAndSorted.length === 1 ? 'organization' : 'organizations'}
+              alwaysShowSummary
+              onPageChange={(nextPage) => {
+                syncDirectoryParams({ page: nextPage });
+                scrollToDirectoryTop();
+              }}
+              onPageSizeChange={(nextSize) => {
+                syncDirectoryParams({ perPage: nextSize, page: 1 });
+                scrollToDirectoryTop();
+              }}
+              className="mt-8"
+            />
+          </>
+        )}
       </Section>
 
       <PartnerSpotlightDialog
         items={spotlightList}
         activeIndex={spotlightIndex}
-        onSelectIndex={setSpotlightIndex}
-        onClose={() => setSpotlightIndex(null)}
+        onSelectIndex={handleSpotlightSelectIndex}
+        onClose={closeSpotlight}
       />
     </>
   );

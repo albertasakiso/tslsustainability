@@ -59,7 +59,9 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminStatusPill,
+  paginateItems,
   type AdminTone,
 } from '../../../components/admin/AdminPrimitives';
 import {
@@ -74,6 +76,18 @@ type PartnerRow = TableRow<'partners_sponsors'>;
 type EventSummary = Pick<TableRow<'events'>, 'id' | 'title' | 'start_date'>;
 type LogoFilter = 'all' | 'missing' | 'has_logo';
 type ViewMode = 'grid' | 'table';
+type GridSortKey = 'order_asc' | 'order_desc' | 'name_asc' | 'name_desc' | 'tier_asc' | 'newest';
+
+const MEDIA_CHANNEL_OPTIONS = [
+  'TV',
+  'Radio',
+  'Print',
+  'Digital',
+  'TV & Radio',
+  'Print & Digital',
+  'Radio, TV & Digital',
+  'TV, Radio & Digital',
+] as const;
 
 const ACCEPTED_LOGO_TYPES = 'image/webp,image/jpeg,image/png,image/avif,image/gif,image/svg+xml';
 
@@ -104,6 +118,7 @@ interface PartnerFormState {
   name: string;
   slug: string;
   category: PartnerSponsorCategory;
+  media_channel: string;
   logo_url: string;
   website_url: string;
   description: string;
@@ -118,6 +133,7 @@ const EMPTY_FORM: PartnerFormState = {
   name: '',
   slug: '',
   category: 'strategic_partner',
+  media_channel: '',
   logo_url: '',
   website_url: '',
   description: '',
@@ -433,11 +449,15 @@ export function PartnersSponsorsManager() {
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [logoFilter, setLogoFilter] = useState<LogoFilter>('all');
 
-  // Card Grid view filters & selection
+  // Card Grid view filters, sorting, pagination & selection
   const [gridSearch, setGridSearch] = useState('');
   const [gridCategory, setGridCategory] = useState('all');
+  const [gridMediaChannel, setGridMediaChannel] = useState('all');
   const [gridEvent, setGridEvent] = useState('all');
   const [gridStatus, setGridStatus] = useState('all');
+  const [gridSort, setGridSort] = useState<GridSortKey>('order_asc');
+  const [gridPage, setGridPage] = useState(1);
+  const [gridPageSize, setGridPageSize] = useState(24);
   const [gridSelectedIds, setGridSelectedIds] = useState<Set<string>>(() => new Set());
   const [gridBulkBusy, setGridBulkBusy] = useState(false);
 
@@ -566,14 +586,34 @@ export function PartnersSponsorsManager() {
     return partners;
   }, [partners, logoFilter]);
 
+  const distinctMediaChannels = useMemo(() => {
+    const set = new Set<string>(MEDIA_CHANNEL_OPTIONS);
+    for (const row of partners) {
+      if (row.media_channel && row.media_channel.trim()) {
+        set.add(row.media_channel.trim());
+      }
+    }
+    return Array.from(set);
+  }, [partners]);
+
   const gridFilteredPartners = useMemo(() => {
     const q = gridSearch.trim().toLowerCase();
-    return partnersFilteredByLogo.filter((row) => {
+    const filtered = partnersFilteredByLogo.filter((row) => {
       if (q) {
-        const hay = `${row.name} ${row.slug} ${row.category} ${row.website_url ?? ''} ${row.description ?? ''}`.toLowerCase();
+        const hay = `${row.name} ${row.slug} ${row.category} ${row.media_channel ?? ''} ${row.website_url ?? ''} ${row.description ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       if (gridCategory !== 'all' && row.category !== gridCategory) return false;
+      if (gridMediaChannel === '__has_channel__' && !(row.media_channel && row.media_channel.trim())) {
+        return false;
+      }
+      if (
+        gridMediaChannel !== 'all' &&
+        gridMediaChannel !== '__has_channel__' &&
+        (row.media_channel ?? '').trim() !== gridMediaChannel
+      ) {
+        return false;
+      }
       if (gridEvent === '__global__' && row.event_id) return false;
       if (gridEvent !== 'all' && gridEvent !== '__global__' && row.event_id !== gridEvent) return false;
       if (gridStatus === 'published' && !row.is_published) return false;
@@ -582,7 +622,42 @@ export function PartnersSponsorsManager() {
       if (gridStatus === 'badges' && !row.show_on_event_badges) return false;
       return true;
     });
-  }, [partnersFilteredByLogo, gridSearch, gridCategory, gridEvent, gridStatus]);
+
+    return [...filtered].sort((a, b) => {
+      switch (gridSort) {
+        case 'order_desc':
+          return (b.display_order ?? 0) - (a.display_order ?? 0) || a.name.localeCompare(b.name);
+        case 'name_asc':
+          return a.name.localeCompare(b.name);
+        case 'name_desc':
+          return b.name.localeCompare(a.name);
+        case 'tier_asc':
+          return a.category.localeCompare(b.category) || (a.display_order ?? 0) - (b.display_order ?? 0);
+        case 'newest':
+          return (b.created_at || '').localeCompare(a.created_at || '');
+        case 'order_asc':
+        default:
+          return (a.display_order ?? 0) - (b.display_order ?? 0) || a.name.localeCompare(b.name);
+      }
+    });
+  }, [
+    partnersFilteredByLogo,
+    gridSearch,
+    gridCategory,
+    gridMediaChannel,
+    gridEvent,
+    gridStatus,
+    gridSort,
+  ]);
+
+  useEffect(() => {
+    setGridPage(1);
+  }, [logoFilter, gridSearch, gridCategory, gridMediaChannel, gridEvent, gridStatus, gridSort]);
+
+  const paginatedGrid = useMemo(
+    () => paginateItems(gridFilteredPartners, gridPage, gridPageSize),
+    [gridFilteredPartners, gridPage, gridPageSize]
+  );
 
   const gridSelectedRows = useMemo(
     () => gridFilteredPartners.filter((row) => gridSelectedIds.has(row.id)),
@@ -593,10 +668,11 @@ export function PartnersSponsorsManager() {
     let count = 0;
     if (gridSearch.trim()) count += 1;
     if (gridCategory !== 'all') count += 1;
+    if (gridMediaChannel !== 'all') count += 1;
     if (gridEvent !== 'all') count += 1;
     if (gridStatus !== 'all') count += 1;
     return count;
-  }, [gridSearch, gridCategory, gridEvent, gridStatus]);
+  }, [gridSearch, gridCategory, gridMediaChannel, gridEvent, gridStatus]);
 
   const urlCheck = useMemo(() => validateWebsiteUrl(form.website_url), [form.website_url]);
 
@@ -624,6 +700,7 @@ export function PartnersSponsorsManager() {
       name: row.name,
       slug: row.slug,
       category: row.category,
+      media_channel: row.media_channel ?? '',
       logo_url: row.logo_url ?? '',
       website_url: row.website_url ?? '',
       description: row.description ?? '',
@@ -766,6 +843,10 @@ export function PartnersSponsorsManager() {
         name: form.name.trim(),
         slug: normalizedSlug,
         category: form.category,
+        media_channel:
+          form.category === 'media_partner' && form.media_channel.trim()
+            ? form.media_channel.trim()
+            : null,
         logo_url: form.logo_url.trim() || null,
         website_url: urlCheck.normalized,
         description: form.description.trim() || null,
@@ -1493,11 +1574,22 @@ export function PartnersSponsorsManager() {
     },
     {
       key: 'category',
-      label: 'Tier / Category',
+      label: 'Tier & Channel',
       sortable: true,
+      exportValue: (row) =>
+        row.media_channel
+          ? `${TIER_META[row.category]?.shortLabel ?? row.category} (${row.media_channel})`
+          : (TIER_META[row.category]?.shortLabel ?? row.category),
       render: (row) => {
         const meta = TIER_META[row.category] ?? { label: row.category, shortLabel: row.category, tone: 'slate' as AdminTone };
-        return <AdminStatusPill label={meta.shortLabel} tone={meta.tone} />;
+        return (
+          <div className="flex flex-wrap items-center gap-1">
+            <AdminStatusPill label={meta.shortLabel} tone={meta.tone} />
+            {row.media_channel && (
+              <AdminStatusPill label={row.media_channel} tone="teal" />
+            )}
+          </div>
+        );
       },
     },
     {
@@ -1931,6 +2023,26 @@ export function PartnersSponsorsManager() {
                 </select>
               </div>
 
+              <div className="min-w-[165px]">
+                <label htmlFor={`${fid}-gchan`} className="block text-xs font-semibold text-slate-600 mb-1">
+                  Media Channel
+                </label>
+                <select
+                  id={`${fid}-gchan`}
+                  value={gridMediaChannel}
+                  onChange={(e) => setGridMediaChannel(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Channels</option>
+                  <option value="__has_channel__">Any Media Channel</option>
+                  {distinctMediaChannels.map((ch) => (
+                    <option key={ch} value={ch}>
+                      {ch}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="min-w-[175px]">
                 <label htmlFor={`${fid}-gevt`} className="block text-xs font-semibold text-slate-600 mb-1">
                   Scope / Event
@@ -1969,6 +2081,25 @@ export function PartnersSponsorsManager() {
                 </select>
               </div>
 
+              <div className="min-w-[165px]">
+                <label htmlFor={`${fid}-gsort`} className="block text-xs font-semibold text-slate-600 mb-1">
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-gsort`}
+                  value={gridSort}
+                  onChange={(e) => setGridSort(e.target.value as GridSortKey)}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="order_asc">Display Order (Asc)</option>
+                  <option value="order_desc">Display Order (Desc)</option>
+                  <option value="name_asc">Name (A → Z)</option>
+                  <option value="name_desc">Name (Z → A)</option>
+                  <option value="tier_asc">Tier / Category</option>
+                  <option value="newest">Recently Added</option>
+                </select>
+              </div>
+
               <div className="flex items-center gap-2 ml-auto">
                 {gridActiveFilterCount > 0 && (
                   <button
@@ -1976,6 +2107,7 @@ export function PartnersSponsorsManager() {
                     onClick={() => {
                       setGridSearch('');
                       setGridCategory('all');
+                      setGridMediaChannel('all');
                       setGridEvent('all');
                       setGridStatus('all');
                     }}
@@ -2110,8 +2242,9 @@ export function PartnersSponsorsManager() {
               />
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {gridFilteredPartners.map((row) => {
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                {paginatedGrid.items.map((row) => {
                 const meta = TIER_META[row.category] ?? {
                   label: row.category,
                   shortLabel: row.category,
@@ -2228,6 +2361,9 @@ export function PartnersSponsorsManager() {
                       <div className="space-y-1.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <AdminStatusPill label={meta.shortLabel} tone={meta.tone} />
+                          {row.media_channel && (
+                            <AdminStatusPill label={row.media_channel} tone="teal" />
+                          )}
                           {row.event_id ? (
                             <span
                               className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 max-w-full truncate"
@@ -2360,6 +2496,19 @@ export function PartnersSponsorsManager() {
                   </article>
                 );
               })}
+              </div>
+
+              <AdminPaginationBar
+                totalItems={paginatedGrid.totalItems}
+                page={paginatedGrid.page}
+                pageSize={paginatedGrid.pageSize}
+                onPageChange={setGridPage}
+                onPageSizeChange={setGridPageSize}
+                pageSizeOptions={[12, 24, 48, 96]}
+                itemLabel="partners & sponsors"
+                sizeLabel="Cards per page"
+                ariaLabel="Partners and sponsors grid pagination"
+              />
             </div>
           )}
         </div>
@@ -2372,9 +2521,9 @@ export function PartnersSponsorsManager() {
           loading={loading}
           defaultSortKey="display_order"
           defaultSortDir="asc"
-          searchPlaceholder="Search organization name, slug, description, website…"
+          searchPlaceholder="Search organization name, slug, channel, description, website…"
           searchAccessor={(row) =>
-            `${row.name} ${row.slug} ${row.category} ${row.website_url ?? ''} ${row.description ?? ''}`
+            `${row.name} ${row.slug} ${row.category} ${row.media_channel ?? ''} ${row.website_url ?? ''} ${row.description ?? ''}`
           }
           filters={[
             {
@@ -2382,6 +2531,18 @@ export function PartnersSponsorsManager() {
               label: 'Tier',
               options: PARTNER_TIERS.map((t) => ({ value: t.value, label: t.label })),
               predicate: (row, val) => row.category === val,
+            },
+            {
+              key: 'media_channel',
+              label: 'Media Channel',
+              options: [
+                { value: '__has_channel__', label: 'Any Media Channel' },
+                ...distinctMediaChannels.map((ch) => ({ value: ch, label: ch })),
+              ],
+              predicate: (row, val) =>
+                val === '__has_channel__'
+                  ? Boolean(row.media_channel && row.media_channel.trim())
+                  : (row.media_channel ?? '').trim() === val,
             },
             {
               key: 'event',
@@ -2625,9 +2786,14 @@ export function PartnersSponsorsManager() {
               <select
                 id={`${fid}-ptier`}
                 value={form.category}
-                onChange={(e) =>
-                  setForm((p) => ({ ...p, category: e.target.value as PartnerSponsorCategory }))
-                }
+                onChange={(e) => {
+                  const nextCategory = e.target.value as PartnerSponsorCategory;
+                  setForm((p) => ({
+                    ...p,
+                    category: nextCategory,
+                    media_channel: nextCategory === 'media_partner' ? p.media_channel : '',
+                  }));
+                }}
                 className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
                 {PARTNER_TIERS.map((tier) => (
@@ -2637,6 +2803,34 @@ export function PartnersSponsorsManager() {
                 ))}
               </select>
             </div>
+
+            {form.category === 'media_partner' && (
+              <div>
+                <label
+                  htmlFor={`${fid}-pchannel`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Media Channel (TV / Radio / Print / Digital)
+                </label>
+                <select
+                  id={`${fid}-pchannel`}
+                  value={form.media_channel}
+                  onChange={(e) => setForm((p) => ({ ...p, media_channel: e.target.value }))}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="">Select media channel…</option>
+                  {MEDIA_CHANNEL_OPTIONS.map((ch) => (
+                    <option key={ch} value={ch}>
+                      {ch}
+                    </option>
+                  ))}
+                  {form.media_channel &&
+                    !(MEDIA_CHANNEL_OPTIONS as readonly string[]).includes(form.media_channel) && (
+                      <option value={form.media_channel}>{form.media_channel}</option>
+                    )}
+                </select>
+              </div>
+            )}
 
             <div>
               <label htmlFor={`${fid}-pevent`} className="block text-xs font-semibold text-slate-700 mb-1">
@@ -2958,7 +3152,7 @@ export function PartnersSponsorsManager() {
                 {batchStats.duplicatePartnerIds.size > 0 && (
                   <span className="inline-flex items-center gap-1 font-semibold text-[#92400E]">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    Multiple files point to the same partner — verify assignments below.
+                    Multiple files point to the same partner — review assignments below.
                   </span>
                 )}
               </div>

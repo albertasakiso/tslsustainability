@@ -168,6 +168,7 @@ function resolveDevApiRoute(
     '/api/finance': { file: 'api/finance.ts' },
     '/api/my-pass': { file: 'api/my-pass.ts' },
     '/api/cron-jobs': { file: 'api/cron-jobs.ts' },
+    '/api/newsletters': { file: 'api/newsletters.ts' },
   };
 
   if (pathname in staticRewrites) {

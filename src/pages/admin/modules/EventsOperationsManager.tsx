@@ -27,6 +27,7 @@ import {
   Download,
   Edit3,
   FileText,
+  Filter,
   IdCard,
   Link2,
   Mail,
@@ -98,8 +99,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
   type AdminTone,
 } from '../../../components/admin/AdminPrimitives';
 import {
@@ -687,6 +690,16 @@ export function EventsOperationsManager() {
   const [selectedEventId, setSelectedEventId] = useState<string>('');
   const hasInitializedEventRef = useRef<boolean>(false);
   const [manualQuery, setManualQuery] = useState('');
+  const [rosterSearch, setRosterSearch] = useState('');
+  const [rosterStatusFilter, setRosterStatusFilter] = useState<
+    'all' | 'checked_in' | 'unchecked' | 'cancelled'
+  >('all');
+  const [rosterBadgeFilter, setRosterBadgeFilter] = useState<'all' | 'printed' | 'unprinted'>('all');
+  const [rosterSort, setRosterSort] = useState<
+    'name_asc' | 'name_desc' | 'org_asc' | 'status' | 'recent'
+  >('name_asc');
+  const [rosterPage, setRosterPage] = useState(1);
+  const [rosterPageSize, setRosterPageSize] = useState(10);
   const [sessionLabel, setSessionLabel] = useState('Day 1 Main Session');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -3083,18 +3096,90 @@ export function EventsOperationsManager() {
     }
   };
 
+  useEffect(() => {
+    setRosterPage(1);
+  }, [selectedEventId, manualQuery, rosterSearch, rosterStatusFilter, rosterBadgeFilter, rosterSort]);
+
+  const activeRosterFilterCount = useMemo(() => {
+    let count = 0;
+    if (rosterSearch.trim()) count += 1;
+    if (rosterStatusFilter !== 'all') count += 1;
+    if (rosterBadgeFilter !== 'all') count += 1;
+    return count;
+  }, [rosterSearch, rosterStatusFilter, rosterBadgeFilter]);
+
+  const resetRosterFilters = () => {
+    setRosterSearch('');
+    setRosterStatusFilter('all');
+    setRosterBadgeFilter('all');
+    setRosterPage(1);
+  };
+
   const selectedEventAttendees = useMemo(() => {
-    const list = selectedEventId
+    const base = selectedEventId
       ? attendees.filter((a) => a.event_id === selectedEventId)
       : attendees;
-    const q = manualQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((a) =>
-      `${a.full_name} ${a.email ?? ''} ${a.organization ?? ''} ${a.ticket_qr_code} ${a.checkin_pin}`
-        .toLowerCase()
-        .includes(q)
-    );
-  }, [attendees, selectedEventId, manualQuery]);
+    const scanQ = manualQuery.trim().toLowerCase();
+    const rosterQ = rosterSearch.trim().toLowerCase();
+
+    const filtered = base.filter((a) => {
+      const isCancelled = regMap.get(a.registration_id)?.status === 'cancelled';
+      const inCurrentSession = isCheckedInForCurrentSession(a.id);
+
+      if (rosterStatusFilter === 'checked_in' && !inCurrentSession) return false;
+      if (rosterStatusFilter === 'unchecked' && (inCurrentSession || isCancelled)) return false;
+      if (rosterStatusFilter === 'cancelled' && !isCancelled) return false;
+
+      if (rosterBadgeFilter === 'printed' && !a.badge_printed) return false;
+      if (rosterBadgeFilter === 'unprinted' && a.badge_printed) return false;
+
+      const haystack = `${a.full_name} ${a.email ?? ''} ${a.organization ?? ''} ${a.ticket_qr_code} ${a.checkin_pin}`.toLowerCase();
+      if (scanQ && !haystack.includes(scanQ)) return false;
+      if (rosterQ && !haystack.includes(rosterQ)) return false;
+      return true;
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      switch (rosterSort) {
+        case 'name_desc':
+          return b.full_name.localeCompare(a.full_name);
+        case 'org_asc':
+          return (
+            (a.organization ?? 'zzz').localeCompare(b.organization ?? 'zzz') ||
+            a.full_name.localeCompare(b.full_name)
+          );
+        case 'status': {
+          const rank = (att: AttendeeRow) => {
+            if (regMap.get(att.registration_id)?.status === 'cancelled') return 2;
+            return isCheckedInForCurrentSession(att.id) ? 0 : 1;
+          };
+          return rank(a) - rank(b) || a.full_name.localeCompare(b.full_name);
+        }
+        case 'recent':
+          return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        case 'name_asc':
+        default:
+          return a.full_name.localeCompare(b.full_name);
+      }
+    });
+    return sorted;
+  }, [
+    attendees,
+    selectedEventId,
+    manualQuery,
+    rosterSearch,
+    rosterStatusFilter,
+    rosterBadgeFilter,
+    rosterSort,
+    regMap,
+    isCheckedInForCurrentSession,
+  ]);
+
+  const rosterSlice = useMemo(
+    () => paginateItems(selectedEventAttendees, rosterPage, rosterPageSize),
+    [selectedEventAttendees, rosterPage, rosterPageSize]
+  );
 
   const selectedRosterCount = useMemo(
     () => selectedEventAttendees.filter((a) => selectedAttendeeIds.has(a.id)).length,
@@ -3867,7 +3952,7 @@ export function EventsOperationsManager() {
               type="button"
               onClick={() => void copyText(`promo-${p.id}`, p.code, `promo code ${p.code}`)}
               aria-label={`Copy promo code ${p.code}`}
-              className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-500 hover:text-[#0C6460] rounded"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-500 hover:text-[#0C6460] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               {copiedKey === `promo-${p.id}` ? (
                 <Check className="w-3.5 h-3.5 text-emerald-700" strokeWidth={2} aria-hidden="true" />
@@ -4071,6 +4156,8 @@ export function EventsOperationsManager() {
       label: 'Ratings (/5)',
       sortable: true,
       className: 'px-3',
+      sortValue: (s) =>
+        Number(((s.content_rating + s.facilitator_rating + s.logistics_rating) / 3).toFixed(2)),
       exportValue: (s) =>
         `Content ${s.content_rating}/5 | Facilitator ${s.facilitator_rating}/5 | Logistics ${s.logistics_rating}/5`,
       render: (s) => (
@@ -4813,6 +4900,141 @@ export function EventsOperationsManager() {
                 }
               >
                 <div className="space-y-3">
+                  {/* Roster Search, Filters & Sort Controls */}
+                  <search className="p-3 rounded-xl bg-white border border-slate-200 space-y-2.5">
+                    <div className="flex flex-wrap items-end gap-2.5">
+                      <div className="flex-1 min-w-[180px]">
+                        <label
+                          htmlFor={`${fid}-roster-search`}
+                          className="block text-[11px] font-semibold text-slate-600 mb-1"
+                        >
+                          Search Roster
+                        </label>
+                        <div className="relative">
+                          <Search
+                            className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id={`${fid}-roster-search`}
+                            type="search"
+                            value={rosterSearch}
+                            onChange={(e) => {
+                              setRosterSearch(e.target.value);
+                              setRosterPage(1);
+                            }}
+                            placeholder="Name, organization, email, ticket, PIN…"
+                            autoComplete="off"
+                            className="w-full min-h-[44px] pl-9 pr-11 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                          {rosterSearch && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRosterSearch('');
+                                setRosterPage(1);
+                              }}
+                              aria-label="Clear roster search"
+                              className="absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-11 h-11 text-slate-500 hover:text-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="min-w-[135px]">
+                        <label
+                          htmlFor={`${fid}-roster-status`}
+                          className="block text-[11px] font-semibold text-slate-600 mb-1"
+                        >
+                          Check-In Status
+                        </label>
+                        <select
+                          id={`${fid}-roster-status`}
+                          value={rosterStatusFilter}
+                          onChange={(e) => {
+                            setRosterStatusFilter(
+                              e.target.value as 'all' | 'checked_in' | 'unchecked' | 'cancelled'
+                            );
+                            setRosterPage(1);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <option value="all">All Statuses</option>
+                          <option value="checked_in">Checked In (Session)</option>
+                          <option value="unchecked">Not Checked In</option>
+                          <option value="cancelled">Cancelled</option>
+                        </select>
+                      </div>
+
+                      <div className="min-w-[125px]">
+                        <label
+                          htmlFor={`${fid}-roster-badge`}
+                          className="block text-[11px] font-semibold text-slate-600 mb-1"
+                        >
+                          Badge
+                        </label>
+                        <select
+                          id={`${fid}-roster-badge`}
+                          value={rosterBadgeFilter}
+                          onChange={(e) => {
+                            setRosterBadgeFilter(e.target.value as 'all' | 'printed' | 'unprinted');
+                            setRosterPage(1);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <option value="all">All Badges</option>
+                          <option value="printed">Badge Printed</option>
+                          <option value="unprinted">Not Printed</option>
+                        </select>
+                      </div>
+
+                      <div className="min-w-[140px]">
+                        <label
+                          htmlFor={`${fid}-roster-sort`}
+                          className="block text-[11px] font-semibold text-slate-600 mb-1"
+                        >
+                          Sort By
+                        </label>
+                        <select
+                          id={`${fid}-roster-sort`}
+                          value={rosterSort}
+                          onChange={(e) => {
+                            setRosterSort(
+                              e.target.value as
+                                | 'name_asc'
+                                | 'name_desc'
+                                | 'org_asc'
+                                | 'status'
+                                | 'recent'
+                            );
+                            setRosterPage(1);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <option value="name_asc">Name (A–Z)</option>
+                          <option value="name_desc">Name (Z–A)</option>
+                          <option value="org_asc">Organization (A–Z)</option>
+                          <option value="status">Check-In Status</option>
+                          <option value="recent">Most Recent</option>
+                        </select>
+                      </div>
+
+                      {activeRosterFilterCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={resetRosterFilters}
+                          className="inline-flex items-center gap-1 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <Filter className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          Reset ({activeRosterFilterCount})
+                        </button>
+                      )}
+                    </div>
+                  </search>
+
                   {/* Roster Selection & Bulk Check-In Toolbar */}
                   {canCheckIn && (
                     <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
@@ -4850,15 +5072,15 @@ export function EventsOperationsManager() {
                     </div>
                   )}
 
-                  <div className="divide-y divide-slate-100 max-h-[440px] overflow-y-auto border border-slate-200 rounded-xl">
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl">
                     {selectedEventAttendees.length === 0 ? (
                       <AdminEmptyState
                         icon={<Users className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
                         title="No delegates match the active filter"
-                        description="Select another event desk or clear the search query."
+                        description="Select another event desk or clear the search and status filters."
                       />
                     ) : (
-                      selectedEventAttendees.map((att) => {
+                      rosterSlice.items.map((att) => {
                         const checked = selectedAttendeeIds.has(att.id);
                         const isCancelled = regMap.get(att.registration_id)?.status === 'cancelled';
                         const inCurrentSession = isCheckedInForCurrentSession(att.id);
@@ -4967,6 +5189,20 @@ export function EventsOperationsManager() {
                       })
                     )}
                   </div>
+
+                  {selectedEventAttendees.length > 0 && (
+                    <AdminPaginationBar
+                      totalItems={selectedEventAttendees.length}
+                      page={rosterSlice.page}
+                      pageSize={rosterPageSize}
+                      onPageChange={setRosterPage}
+                      onPageSizeChange={setRosterPageSize}
+                      pageSizeOptions={[10, 25, 50, 100]}
+                      itemLabel="delegates"
+                      sizeLabel="Delegates per page"
+                      ariaLabel="Delegate roster pagination"
+                    />
+                  )}
                 </div>
               </AdminSectionCard>
             </div>
@@ -5166,7 +5402,7 @@ export function EventsOperationsManager() {
                           key={roleKey}
                           type="button"
                           onClick={() => setBadgePreviewRole(roleKey)}
-                          className={`min-h-[36px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                          className={`min-h-[44px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                             active
                               ? 'bg-[#0C6460] text-white border-[#0C6460]'
                               : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -5265,6 +5501,9 @@ export function EventsOperationsManager() {
               columns={waitlistColumns}
               getRowId={(w) => w.id}
               loading={loading}
+              defaultSortKey="created_at"
+              defaultSortDir="desc"
+              defaultPageSize={10}
               searchPlaceholder="Search lead name, email, phone, organization…"
               searchAccessor={(w) =>
                 `${w.full_name} ${w.email} ${w.phone ?? ''} ${w.organization ?? ''} ${eventTitleMap.get(w.event_id) ?? ''}`
@@ -5287,6 +5526,16 @@ export function EventsOperationsManager() {
                     { value: 'cancelled', label: 'Cancelled' },
                   ],
                   predicate: (w, v) => w.status === v,
+                },
+                {
+                  key: 'seats',
+                  label: 'Seats',
+                  options: [
+                    { value: 'single', label: '1 Seat (Individual)' },
+                    { value: 'group', label: '2+ Seats (Group)' },
+                  ],
+                  predicate: (w, v) =>
+                    v === 'single' ? w.seats_requested <= 1 : w.seats_requested >= 2,
                 },
               ]}
               dateAccessor={(w) => w.created_at}
@@ -5342,6 +5591,9 @@ export function EventsOperationsManager() {
               columns={promoColumns}
               getRowId={(p) => p.id}
               loading={loading}
+              defaultSortKey="code"
+              defaultSortDir="asc"
+              defaultPageSize={10}
               searchPlaceholder="Search voucher code, description, event, partner…"
               searchAccessor={(p) =>
                 `${p.code} ${p.description ?? ''} ${p.event_id ? eventTitleMap.get(p.event_id) ?? '' : 'all events'} ${
@@ -5368,12 +5620,29 @@ export function EventsOperationsManager() {
                   predicate: (p, v) => p.discount_type === v,
                 },
                 {
+                  key: 'validity',
+                  label: 'Validity',
+                  options: [
+                    { value: 'valid', label: 'Currently Valid' },
+                    { value: 'expired', label: 'Expired' },
+                    { value: 'no_expiry', label: 'No Expiry' },
+                  ],
+                  predicate: (p, v) => {
+                    if (v === 'no_expiry') return !p.valid_until;
+                    const isExpired =
+                      Boolean(p.valid_until) && new Date(p.valid_until!).getTime() < Date.now();
+                    return v === 'expired' ? isExpired : !isExpired;
+                  },
+                },
+                {
                   key: 'event',
                   label: 'Event Scope',
                   options: events.map((e) => ({ value: e.id, label: e.title })),
                   predicate: (p, v) => p.event_id === v,
                 },
               ]}
+              dateAccessor={(p) => p.created_at}
+              dateFilterLabel="Created"
               csvFilename="tsl-promo-codes.csv"
               toolbarExtra={
                 canManageEvents ? (
@@ -5521,6 +5790,9 @@ export function EventsOperationsManager() {
               columns={surveyColumns}
               getRowId={(s) => s.id}
               loading={loading}
+              defaultSortKey="submitted_at"
+              defaultSortDir="desc"
+              defaultPageSize={10}
               searchPlaceholder="Search respondent, email, key takeaways, improvement notes…"
               searchAccessor={(s) =>
                 `${s.respondent_name} ${s.respondent_email} ${s.key_takeaways ?? ''} ${s.improvement_suggestions ?? ''} ${
@@ -5542,6 +5814,21 @@ export function EventsOperationsManager() {
                       : v === 'passive'
                         ? s.nps_score >= 7 && s.nps_score <= 8
                         : s.nps_score <= 6,
+                },
+                {
+                  key: 'avg_rating',
+                  label: 'Avg Rating',
+                  options: [
+                    { value: 'high', label: '4.0+ / 5 (High)' },
+                    { value: 'mid', label: '3.0–3.9 / 5 (Moderate)' },
+                    { value: 'low', label: 'Below 3.0 / 5 (Follow-up)' },
+                  ],
+                  predicate: (s, v) => {
+                    const avg = (s.content_rating + s.facilitator_rating + s.logistics_rating) / 3;
+                    if (v === 'high') return avg >= 4;
+                    if (v === 'mid') return avg >= 3 && avg < 4;
+                    return avg < 3;
+                  },
                 },
                 {
                   key: 'testimonial',

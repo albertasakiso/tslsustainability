@@ -10,7 +10,6 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { HomeAcademySection } from '../../components/sections/core/HomeAcademySection';
-import { HomeCredibilityBand } from '../../components/sections/core/HomeCredibilityBand';
 import { HomeEventsSection } from '../../components/sections/core/HomeEventsSection';
 import { HomeInsightsSection } from '../../components/sections/core/HomeInsightsSection';
 import { HomeRegulatoryTeaser } from '../../components/sections/core/HomeRegulatoryTeaser';
@@ -211,11 +210,9 @@ export function HomePage() {
   const reasons = getSection('home', 'partner_reasons');
   const academySection = getSection('home', 'academy_overview');
   const summit = getSection('home', 'summit_showcase');
-  const partnersSection = getSection('about', 'partners_and_ecosystem');
   const roadmapSection = getSection('esg', 'ghana_ifrs_roadmap');
 
   const showImpactPlatforms = isSectionVisible('home', 'impact_platforms');
-  const showPartnersBand = isSectionVisible('about', 'partners_and_ecosystem');
   const showAcademySection = isSectionVisible('home', 'academy_overview');
   const showSummitSection = isSectionVisible('home', 'summit_showcase');
   const showRoadmapSection = isSectionVisible('esg', 'ghana_ifrs_roadmap');
@@ -235,10 +232,32 @@ export function HomePage() {
     .slice(0, 3);
 
   const nextHeroEvent = upcomingEvents[0];
-  const heroPrimaryCta = resolveCmsCta(hero, 'primary', {
+  const rawHeroPrimaryCta = resolveCmsCta(hero, 'primary', {
     label: nextHeroEvent ? 'Register for Upcoming Workshop' : 'Explore TSL Academy Events',
     url: nextHeroEvent ? `/events/${nextHeroEvent.slug}` : '/events',
   });
+  const heroPrimaryCta = (() => {
+    if (!rawHeroPrimaryCta) return null;
+    const slugMatch = rawHeroPrimaryCta.url.match(/^\/events\/([a-z0-9-]+)/i);
+    if (slugMatch) {
+      const targetSlug = slugMatch[1].toLowerCase();
+      const linked = events.find((e) => e.slug.toLowerCase() === targetSlug);
+      const isLapsed =
+        linked &&
+        (linked.status === 'completed' ||
+          linked.status === 'cancelled' ||
+          (Number.isFinite(Date.parse(linked.end_date || linked.start_date)) &&
+            Date.parse(linked.end_date || linked.start_date) < nowMs));
+      if (isLapsed) {
+        return {
+          label: nextHeroEvent ? 'Register for Upcoming Workshop' : 'Explore TSL Academy Events',
+          url: nextHeroEvent ? `/events/${nextHeroEvent.slug}` : '/events',
+          external: false,
+        };
+      }
+    }
+    return rawHeroPrimaryCta;
+  })();
   const heroSecondaryCta = resolveCmsCta(hero, 'secondary', {
     label: 'Explore Advisory Services',
     url: '/services',
@@ -703,20 +722,18 @@ export function HomePage() {
         <HomeAcademySection academySection={academySection} programs={programs} loading={loading} />
       ) : null}
 
-      {/* 5. Upcoming Events & Flagship Workshop Spotlight */}
+      {/* 5. Upcoming Events & Flagship Workshop Spotlight (auto-hides when 0 future events) */}
       <HomeEventsSection
         spotlight={spotlight}
         eventsHeader={eventsHeader}
         upcomingEvents={upcomingEvents}
+        allEvents={events}
         loading={loading}
         onRegister={openEventRegistration}
       />
 
       {/* 6. 2025 Africa Global ESG Summit Story & Gallery Mosaic */}
       {showSummitSection ? <HomeSummitSection summit={summit} photos={galleryPreview} /> : null}
-
-      {/* 6b. 2025 Africa Global ESG Summit Institutional Partners & Convening Sponsors */}
-      {showPartnersBand ? <HomeCredibilityBand partnersSection={partnersSection} /> : null}
 
       {/* 7. Regulatory Timeline Teaser (ICAG 2027 / 2028) */}
       {showRoadmapSection ? <HomeRegulatoryTeaser roadmap={roadmapSection} /> : null}

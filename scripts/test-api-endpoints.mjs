@@ -139,6 +139,8 @@ async function main() {
     'health',
     'finance',
     'my-pass',
+    'newsletters',
+    'cron-jobs',
   ];
 
   const results = [];
@@ -1779,9 +1781,9 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
-            rExp.body?.snapshot?.schema_version === '015' &&
+            rExp.body?.snapshot?.schema_version === '018' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
-            rExp.body?.snapshot?.tables?.length === 36,
+            rExp.body?.snapshot?.tables?.length === 37,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
         );
         cleanupIds.backupId = rExp.body.backup?.id || null;
@@ -1834,7 +1836,7 @@ async function main() {
           `Scoped restore failed: ${JSON.stringify(rRes.body)}`
         );
 
-        return `36 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 verified, tamper blocked (400), scoped restore ok`;
+        return `37 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
       });
 
       // 8l. First-Party Telemetry (/api/telemetry) + Unified Monitoring & Funnels (/api/monitoring)
@@ -1958,6 +1960,137 @@ async function main() {
           'Missing required Finance dashboard collections'
         );
         return `invoices=${r.body.invoices.length}, payments=${r.body.payments.length}, credit_notes=${r.body.credit_notes.length}, challenges=${r.body.challenges.length}, webhooks=${r.body.webhook_events.length}`;
+      });
+
+      // 8n. Company Newsletters Admin CRUD, Preview & Cron Maintenance (/api/newsletters & /api/cron-jobs)
+      await runCheck('POST /api/newsletters (admin list, preview_html, create -> update -> duplicate -> delete)', async () => {
+        const rList = await invokeHandler(handlers.newsletters, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'list' },
+        });
+        assert(
+          rList.statusCode === 200 &&
+            rList.body?.ok === true &&
+            Array.isArray(rList.body?.issues) &&
+            rList.body.issues.length >= 2 &&
+            rList.body?.audience_counts &&
+            typeof rList.body.audience_counts.all_subscribers === 'number',
+          `Newsletter list failed: ${rList.statusCode} ${JSON.stringify(rList.body)}`
+        );
+
+        const rPreview = await invokeHandler(handlers.newsletters, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'preview_html',
+            issue_number: 'TSL-NL-QA-99',
+            title: 'QA Briefing Preview',
+            edition_type: 'monthly_briefing',
+            content_markdown: '## Executive Update\n\nKey IFRS S1 & S2 governance notes.',
+            pdf_url: `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-logo.webp`,
+          },
+        });
+        assert(
+          rPreview.statusCode === 200 &&
+            rPreview.body?.ok === true &&
+            String(rPreview.body?.html || '').includes('Download PDF Edition') &&
+            String(rPreview.body?.html || '').includes('Act 843'),
+          `Newsletter preview_html failed: ${JSON.stringify(rPreview.body)}`
+        );
+
+        let createdId = null;
+        let dupId = null;
+        try {
+          const rCreate = await invokeHandler(handlers.newsletters, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'create',
+              title: `QA Newsletter Edition ${Date.now()}`,
+              edition_type: 'special_report',
+              summary: 'Automated API test edition.',
+              content_markdown: '## Heading\n\nBody paragraph.',
+              target_audience: 'all_subscribers',
+              published_publicly: false,
+            },
+          });
+          assert(
+            rCreate.statusCode === 201 && rCreate.body?.ok === true && rCreate.body?.issue?.id,
+            `Newsletter create failed: ${rCreate.statusCode} ${JSON.stringify(rCreate.body)}`
+          );
+          createdId = rCreate.body.issue.id;
+
+          const rUpdate = await invokeHandler(handlers.newsletters, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'update',
+              id: createdId,
+              subtitle: 'Updated QA Subtitle',
+            },
+          });
+          assert(
+            rUpdate.statusCode === 200 && rUpdate.body?.issue?.subtitle === 'Updated QA Subtitle',
+            `Newsletter update failed: ${JSON.stringify(rUpdate.body)}`
+          );
+
+          const rDup = await invokeHandler(handlers.newsletters, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'duplicate', id: createdId },
+          });
+          assert(
+            rDup.statusCode === 201 && rDup.body?.issue?.id && rDup.body.issue.id !== createdId,
+            `Newsletter duplicate failed: ${JSON.stringify(rDup.body)}`
+          );
+          dupId = rDup.body.issue.id;
+
+          const rDel1 = await invokeHandler(handlers.newsletters, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'delete', id: dupId },
+          });
+          assert(rDel1.statusCode === 200 && rDel1.body?.ok === true, 'Delete duplicate failed');
+          dupId = null;
+
+          const rDel2 = await invokeHandler(handlers.newsletters, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'delete', id: createdId },
+          });
+          assert(rDel2.statusCode === 200 && rDel2.body?.ok === true, 'Delete created failed');
+          createdId = null;
+
+          return `${rList.body.issues.length} editions listed, preview HTML + CRUD + duplicate + delete passed`;
+        } finally {
+          const adminClient = createClient(supabaseUrl, secretKey, {
+            auth: { persistSession: false, autoRefreshToken: false },
+          });
+          if (dupId) {
+            try { await adminClient.from('newsletter_issues').delete().eq('id', dupId); } catch {}
+          }
+          if (createdId) {
+            try { await adminClient.from('newsletter_issues').delete().eq('id', createdId); } catch {}
+          }
+        }
+      });
+
+      await runCheck('POST /api/cron-jobs (401 unauth + 200 super_admin with maintenance & newsletters)', async () => {
+        const rUnauth = await invokeHandler(handlers['cron-jobs'], { method: 'POST' });
+        assert(rUnauth.statusCode === 401, `Expected 401 for unauthenticated cron-jobs, got ${rUnauth.statusCode}`);
+        const rRun = await invokeHandler(handlers['cron-jobs'], { method: 'POST', headers: authHeaders });
+        assert(
+          rRun.statusCode === 200 &&
+            rRun.body?.ok === true &&
+            rRun.body?.maintenance &&
+            typeof rRun.body.maintenance.completed_events === 'number' &&
+            typeof rRun.body.maintenance.deactivated_ads === 'number' &&
+            rRun.body?.newsletters &&
+            typeof rRun.body.newsletters.processed_issues === 'number',
+          `Cron run failed: ${rRun.statusCode} ${JSON.stringify(rRun.body)}`
+        );
+        return `completed_events=${rRun.body.maintenance.completed_events}, deactivated_ads=${rRun.body.maintenance.deactivated_ads}, newsletters=${rRun.body.newsletters.processed_issues}`;
       });
     }
 
@@ -2299,6 +2432,43 @@ async function main() {
           try { await adminClient.from('event_waitlist').delete().eq('id', waitlistId); } catch {}
         }
       }
+    });
+
+    // 14. Public Company Newsletter Archive & Unauthenticated Admin Gate (/api/newsletters)
+    await runCheck('GET /api/newsletters?action=public_archive & POST unauth gate (401)', async () => {
+      const rPub = await invokeHandler(handlers.newsletters, {
+        method: 'GET',
+        query: { action: 'public_archive' },
+      });
+      assert(
+        rPub.statusCode === 200 &&
+          rPub.body?.ok === true &&
+          Array.isArray(rPub.body?.issues) &&
+          rPub.body.issues.length >= 1,
+        `GET /api/newsletters?action=public_archive failed: ${rPub.statusCode} ${JSON.stringify(rPub.body)}`
+      );
+      assert(
+        String(rPub.headers['cache-control'] || '').includes('public'),
+        `Expected public Cache-Control on archive, got ${rPub.headers['cache-control']}`
+      );
+      // Confirm private draft issue is strictly omitted and internal fields are absent
+      const slugs = rPub.body.issues.map((i) => i.slug);
+      assert(
+        slugs.includes('tsl-ghana-ifrs-s1-s2-q1-2027-readiness-briefing') &&
+          !slugs.includes('tsl-academy-2027-executive-training-digest-draft'),
+        `Unexpected public archive slugs: ${JSON.stringify(slugs)}`
+      );
+      assert(
+        !('created_by' in rPub.body.issues[0]) && !('send_cursor_index' in rPub.body.issues[0]),
+        'Internal columns leaked in public_archive'
+      );
+
+      const rUnauth = await invokeHandler(handlers.newsletters, {
+        method: 'POST',
+        body: { action: 'list' },
+      });
+      assert(rUnauth.statusCode === 401, `Expected 401 for unauthenticated POST /api/newsletters, got ${rUnauth.statusCode}`);
+      return `${rPub.body.issues.length} public edition(s) served (draft hidden), POST list 401 gated`;
     });
 
     const passed = results.filter((r) => r.ok).length;

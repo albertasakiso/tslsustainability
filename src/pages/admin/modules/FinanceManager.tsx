@@ -75,8 +75,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
   type AdminTone,
 } from '../../../components/admin/AdminPrimitives';
 import {
@@ -90,6 +92,47 @@ import {
 } from '../../../components/admin/adminUtils';
 
 type FinanceTab = 'invoices' | 'challenges' | 'credit-notes' | 'policies' | 'webhooks';
+type InvoiceSortOption =
+  | 'issued_desc'
+  | 'issued_asc'
+  | 'due_asc'
+  | 'total_desc'
+  | 'total_asc'
+  | 'balance_desc'
+  | 'number_asc';
+type ChallengeSortOption =
+  | 'created_desc'
+  | 'created_asc'
+  | 'priority_desc'
+  | 'amount_desc'
+  | 'amount_asc'
+  | 'case_asc';
+type CreditNoteSortOption =
+  | 'issued_desc'
+  | 'issued_asc'
+  | 'amount_desc'
+  | 'amount_asc'
+  | 'number_asc';
+type WebhookSortOption = 'created_desc' | 'created_asc' | 'provider_asc' | 'status_asc';
+
+const CHALLENGE_PRIORITY_WEIGHT: Record<PaymentChallengePriority, number> = {
+  urgent: 3,
+  high: 2,
+  normal: 1,
+};
+
+function matchesIsoDateRange(
+  iso: string | null | undefined,
+  from: string,
+  to: string
+): boolean {
+  if (!from && !to) return true;
+  if (!iso) return false;
+  const datePart = iso.slice(0, 10);
+  if (from && datePart < from) return false;
+  if (to && datePart > to) return false;
+  return true;
+}
 
 type InvoiceRow = TableRow<'invoices'> & {
   registration_code?: string | null;
@@ -435,26 +478,50 @@ export function FinanceManager() {
   });
   const [savingPolicy, setSavingPolicy] = useState(false);
 
-  // Filters: Tab 1 (Invoices)
+  // Filters, Sort & Pagination: Tab 1 (Invoices)
   const [invSearch, setInvSearch] = useState('');
   const [invStatusFilter, setInvStatusFilter] = useState<'all' | InvoiceStatus>('all');
+  const [invMethodFilter, setInvMethodFilter] = useState<string>('all');
+  const [invDateFrom, setInvDateFrom] = useState('');
+  const [invDateTo, setInvDateTo] = useState('');
+  const [invSort, setInvSort] = useState<InvoiceSortOption>('issued_desc');
+  const [invPage, setInvPage] = useState(1);
+  const [invPageSize, setInvPageSize] = useState(10);
 
-  // Filters: Tab 2 (Challenges)
+  // Filters, Sort & Pagination: Tab 2 (Challenges)
   const [chalSearch, setChalSearch] = useState('');
   const [chalStatusFilter, setChalStatusFilter] = useState<'all' | 'active' | PaymentChallengeStatus>('all');
   const [chalTypeFilter, setChalTypeFilter] = useState<'all' | PaymentChallengeType>('all');
   const [chalPriorityFilter, setChalPriorityFilter] = useState<'all' | PaymentChallengePriority>('all');
+  const [chalDateFrom, setChalDateFrom] = useState('');
+  const [chalDateTo, setChalDateTo] = useState('');
+  const [chalSort, setChalSort] = useState<ChallengeSortOption>('created_desc');
+  const [chalPage, setChalPage] = useState(1);
+  const [chalPageSize, setChalPageSize] = useState(10);
 
-  // Filters: Tab 3 (Credit Notes)
+  // Filters, Sort & Pagination: Tab 3 (Credit Notes)
   const [cnSearch, setCnSearch] = useState('');
+  const [cnStatusFilter, setCnStatusFilter] = useState<'all' | CreditNoteRow['status']>('all');
   const [cnTierFilter, setCnTierFilter] = useState<'all' | CreditNotePolicyTier>('all');
+  const [cnDateFrom, setCnDateFrom] = useState('');
+  const [cnDateTo, setCnDateTo] = useState('');
+  const [cnSort, setCnSort] = useState<CreditNoteSortOption>('issued_desc');
+  const [cnPage, setCnPage] = useState(1);
+  const [cnPageSize, setCnPageSize] = useState(10);
 
-  // Filters: Tab 5 (Webhooks & Reports)
+  // Filters, Sort & Pagination: Tab 5 (Webhooks & Reports)
+  const [whSearch, setWhSearch] = useState('');
   const [whProviderFilter, setWhProviderFilter] = useState('all');
   const [whStatusFilter, setWhStatusFilter] = useState('all');
+  const [whSigFilter, setWhSigFilter] = useState<'all' | 'valid' | 'invalid'>('all');
+  const [whDateFrom, setWhDateFrom] = useState('');
+  const [whDateTo, setWhDateTo] = useState('');
+  const [whSort, setWhSort] = useState<WebhookSortOption>('created_desc');
+  const [whPage, setWhPage] = useState(1);
+  const [whPageSize, setWhPageSize] = useState(10);
   const [reportFrom, setReportFrom] = useState('');
   const [reportTo, setReportTo] = useState('');
-  const [inspectWebhook, setInspectWebhook] = useState<WebhookEventRow | null>(null);
+  const [selectedWebhook, setSelectedWebhook] = useState<WebhookEventRow | null>(null);
 
   // Invoice Modal state
   const [viewInvoice, setViewInvoice] = useState<InvoiceRecord | null>(null);
@@ -506,7 +573,7 @@ export function FinanceManager() {
   });
   const [savingStaffChallenge, setSavingStaffChallenge] = useState(false);
 
-  // Case Inspection & Resolution Drawer/Modal
+  // Case Review & Resolution Drawer/Modal
   const [activeChallenge, setActiveChallenge] = useState<ChallengeRow | null>(null);
   const [caseStatusDraft, setCaseStatusDraft] = useState<PaymentChallengeStatus>('open');
   const [casePriorityDraft, setCasePriorityDraft] = useState<PaymentChallengePriority>('normal');
@@ -658,23 +725,68 @@ export function FinanceManager() {
     };
   }, [invoices, creditNotes, challenges]);
 
-  // Filtered Invoices
+  // Filtered & Sorted Invoices
   const filteredInvoices = useMemo(() => {
     const q = invSearch.trim().toLowerCase();
-    return invoices.filter((inv) => {
+    const matched = invoices.filter((inv) => {
       if (invStatusFilter !== 'all' && inv.status !== invStatusFilter) return false;
+      if (invMethodFilter !== 'all') {
+        const methodKey = (inv.payment_method ?? '').trim().toLowerCase();
+        if (invMethodFilter === 'unassigned') {
+          if (methodKey) return false;
+        } else if (methodKey !== invMethodFilter) {
+          return false;
+        }
+      }
+      if (!matchesIsoDateRange(inv.issued_at || inv.created_at, invDateFrom, invDateTo)) {
+        return false;
+      }
       if (!q) return true;
       const evTitle = inv.event_title ?? (inv.event_id ? eventMap.get(inv.event_id)?.title ?? '' : '');
-      return `${inv.invoice_number} ${inv.bill_to_name} ${inv.bill_to_email ?? ''} ${inv.bill_to_organization ?? ''} ${inv.payment_reference ?? ''} ${inv.registration_code ?? ''} ${evTitle}`
+      return `${inv.invoice_number} ${inv.bill_to_name} ${inv.bill_to_email ?? ''} ${inv.bill_to_organization ?? ''} ${inv.payment_reference ?? ''} ${inv.registration_code ?? ''} ${inv.payment_method ?? ''} ${evTitle}`
         .toLowerCase()
         .includes(q);
     });
-  }, [invoices, invSearch, invStatusFilter, eventMap]);
 
-  // Filtered Payment Challenges
+    return [...matched].sort((a, b) => {
+      const aIssued = Date.parse(a.issued_at || a.created_at || '') || 0;
+      const bIssued = Date.parse(b.issued_at || b.created_at || '') || 0;
+      const aDue = a.due_date ? Date.parse(a.due_date) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+      const bDue = b.due_date ? Date.parse(b.due_date) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+      const aTotal = Number(a.total_amount ?? 0);
+      const bTotal = Number(b.total_amount ?? 0);
+      const aBal = Math.max(0, aTotal - Number(a.amount_paid ?? 0));
+      const bBal = Math.max(0, bTotal - Number(b.amount_paid ?? 0));
+
+      switch (invSort) {
+        case 'issued_asc':
+          return aIssued - bIssued;
+        case 'due_asc':
+          return aDue - bDue;
+        case 'total_desc':
+          return bTotal - aTotal;
+        case 'total_asc':
+          return aTotal - bTotal;
+        case 'balance_desc':
+          return bBal - aBal;
+        case 'number_asc':
+          return a.invoice_number.localeCompare(b.invoice_number);
+        case 'issued_desc':
+        default:
+          return bIssued - aIssued;
+      }
+    });
+  }, [invoices, invSearch, invStatusFilter, invMethodFilter, invDateFrom, invDateTo, invSort, eventMap]);
+
+  const invSlice = useMemo(
+    () => paginateItems(filteredInvoices, invPage, invPageSize),
+    [filteredInvoices, invPage, invPageSize]
+  );
+
+  // Filtered & Sorted Payment Challenges
   const filteredChallenges = useMemo(() => {
     const q = chalSearch.trim().toLowerCase();
-    return challenges.filter((c) => {
+    const matched = challenges.filter((c) => {
       if (chalStatusFilter === 'active') {
         if (PAYMENT_CHALLENGE_STATUS_META[c.status]?.isTerminal) return false;
       } else if (chalStatusFilter !== 'all' && c.status !== chalStatusFilter) {
@@ -682,34 +794,132 @@ export function FinanceManager() {
       }
       if (chalTypeFilter !== 'all' && c.challenge_type !== chalTypeFilter) return false;
       if (chalPriorityFilter !== 'all' && c.priority !== chalPriorityFilter) return false;
+      if (!matchesIsoDateRange(c.created_at, chalDateFrom, chalDateTo)) return false;
       if (!q) return true;
-      return `${c.case_number} ${c.reporter_name} ${c.reporter_email} ${c.reporter_phone ?? ''} ${c.registration_code ?? ''} ${c.transaction_reference ?? ''} ${c.description}`
+      const linkedInvNo = c.invoice_id ? invoiceMap.get(c.invoice_id)?.invoice_number ?? '' : '';
+      return `${c.case_number} ${c.reporter_name} ${c.reporter_email} ${c.reporter_phone ?? ''} ${c.registration_code ?? ''} ${c.transaction_reference ?? ''} ${c.payment_provider ?? ''} ${c.invoice_number ?? ''} ${linkedInvNo} ${c.description}`
         .toLowerCase()
         .includes(q);
     });
-  }, [challenges, chalSearch, chalStatusFilter, chalTypeFilter, chalPriorityFilter]);
 
-  // Filtered Credit Notes
+    return [...matched].sort((a, b) => {
+      const aTime = Date.parse(a.created_at || '') || 0;
+      const bTime = Date.parse(b.created_at || '') || 0;
+      switch (chalSort) {
+        case 'created_asc':
+          return aTime - bTime;
+        case 'priority_desc': {
+          const pDiff =
+            (CHALLENGE_PRIORITY_WEIGHT[b.priority] ?? 0) -
+            (CHALLENGE_PRIORITY_WEIGHT[a.priority] ?? 0);
+          return pDiff !== 0 ? pDiff : bTime - aTime;
+        }
+        case 'amount_desc':
+          return Number(b.amount_claimed ?? 0) - Number(a.amount_claimed ?? 0);
+        case 'amount_asc':
+          return Number(a.amount_claimed ?? 0) - Number(b.amount_claimed ?? 0);
+        case 'case_asc':
+          return a.case_number.localeCompare(b.case_number);
+        case 'created_desc':
+        default:
+          return bTime - aTime;
+      }
+    });
+  }, [
+    challenges,
+    chalSearch,
+    chalStatusFilter,
+    chalTypeFilter,
+    chalPriorityFilter,
+    chalDateFrom,
+    chalDateTo,
+    chalSort,
+    invoiceMap,
+  ]);
+
+  const chalSlice = useMemo(
+    () => paginateItems(filteredChallenges, chalPage, chalPageSize),
+    [filteredChallenges, chalPage, chalPageSize]
+  );
+
+  // Filtered & Sorted Credit Notes
   const filteredCreditNotes = useMemo(() => {
     const q = cnSearch.trim().toLowerCase();
-    return creditNotes.filter((cn) => {
+    const matched = creditNotes.filter((cn) => {
+      if (cnStatusFilter !== 'all' && cn.status !== cnStatusFilter) return false;
       if (cnTierFilter !== 'all' && cn.policy_tier !== cnTierFilter) return false;
+      if (!matchesIsoDateRange(cn.issued_at || cn.created_at, cnDateFrom, cnDateTo)) return false;
       if (!q) return true;
       const inv = invoiceMap.get(cn.invoice_id);
-      return `${cn.credit_note_number} ${cn.invoice_number ?? inv?.invoice_number ?? ''} ${cn.bill_to_name ?? inv?.bill_to_name ?? ''} ${cn.bill_to_organization ?? inv?.bill_to_organization ?? ''} ${cn.reason} ${cn.gateway_refund_ref ?? ''}`
+      return `${cn.credit_note_number} ${cn.invoice_number ?? inv?.invoice_number ?? ''} ${cn.bill_to_name ?? inv?.bill_to_name ?? ''} ${cn.bill_to_organization ?? inv?.bill_to_organization ?? ''} ${cn.reason} ${cn.gateway_refund_ref ?? ''} ${cn.refund_method ?? ''}`
         .toLowerCase()
         .includes(q);
     });
-  }, [creditNotes, cnSearch, cnTierFilter, invoiceMap]);
 
-  // Filtered Webhooks
+    return [...matched].sort((a, b) => {
+      const aTime = Date.parse(a.issued_at || a.created_at || '') || 0;
+      const bTime = Date.parse(b.issued_at || b.created_at || '') || 0;
+      switch (cnSort) {
+        case 'issued_asc':
+          return aTime - bTime;
+        case 'amount_desc':
+          return Number(b.amount ?? 0) - Number(a.amount ?? 0);
+        case 'amount_asc':
+          return Number(a.amount ?? 0) - Number(b.amount ?? 0);
+        case 'number_asc':
+          return a.credit_note_number.localeCompare(b.credit_note_number);
+        case 'issued_desc':
+        default:
+          return bTime - aTime;
+      }
+    });
+  }, [creditNotes, cnSearch, cnStatusFilter, cnTierFilter, cnDateFrom, cnDateTo, cnSort, invoiceMap]);
+
+  const cnSlice = useMemo(
+    () => paginateItems(filteredCreditNotes, cnPage, cnPageSize),
+    [filteredCreditNotes, cnPage, cnPageSize]
+  );
+
+  // Filtered & Sorted Webhooks
   const filteredWebhooks = useMemo(() => {
-    return webhooks.filter((w) => {
+    const q = whSearch.trim().toLowerCase();
+    const matched = webhooks.filter((w) => {
       if (whProviderFilter !== 'all' && w.provider.toLowerCase() !== whProviderFilter) return false;
       if (whStatusFilter !== 'all' && w.status !== whStatusFilter) return false;
-      return true;
+      if (whSigFilter === 'valid' && !w.signature_valid) return false;
+      if (whSigFilter === 'invalid' && w.signature_valid) return false;
+      if (!matchesIsoDateRange(w.created_at, whDateFrom, whDateTo)) return false;
+      if (!q) return true;
+      return `${w.provider} ${w.event_type} ${w.reference ?? ''} ${w.external_event_id ?? ''} ${w.status} ${w.error_message ?? ''}`
+        .toLowerCase()
+        .includes(q);
     });
-  }, [webhooks, whProviderFilter, whStatusFilter]);
+
+    return [...matched].sort((a, b) => {
+      const aTime = Date.parse(a.created_at || '') || 0;
+      const bTime = Date.parse(b.created_at || '') || 0;
+      switch (whSort) {
+        case 'created_asc':
+          return aTime - bTime;
+        case 'provider_asc': {
+          const cmp = a.provider.localeCompare(b.provider);
+          return cmp !== 0 ? cmp : bTime - aTime;
+        }
+        case 'status_asc': {
+          const cmp = a.status.localeCompare(b.status);
+          return cmp !== 0 ? cmp : bTime - aTime;
+        }
+        case 'created_desc':
+        default:
+          return bTime - aTime;
+      }
+    });
+  }, [webhooks, whSearch, whProviderFilter, whStatusFilter, whSigFilter, whDateFrom, whDateTo, whSort]);
+
+  const whSlice = useMemo(
+    () => paginateItems(filteredWebhooks, whPage, whPageSize),
+    [filteredWebhooks, whPage, whPageSize]
+  );
 
   // Sample Ghana GRA Tax Preview (GHS 5,000)
   const sampleTaxPreview = useMemo(
@@ -993,7 +1203,7 @@ export function FinanceManager() {
     }
   };
 
-  // Open Challenge Inspection Drawer
+  // Open Challenge Review Drawer
   const openChallengeDrawer = (c: ChallengeRow) => {
     setActiveChallenge(c);
     setCaseStatusDraft(c.status);
@@ -1457,36 +1667,47 @@ export function FinanceManager() {
       {activeTab === 'invoices' && (
         <div role="tabpanel" aria-labelledby={`${fid}-tab-invoices`} className="space-y-4">
           <AdminSectionCard
-            title="Corporate Invoices & Partial Installments Ledger"
+            title={`Corporate Invoices & Partial Installments Ledger (${formatNumber(filteredInvoices.length)})`}
             description="Review issued proforma and tax invoices, print official A4 documents, allocate partial payments, and issue credit notes."
             padding="none"
-            actions={
-              <div className="flex flex-wrap items-center gap-2">
+          >
+            {/* Search, Filter, Date Range & Sort Toolbar */}
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+              <div className="relative flex-1 min-w-[200px]">
+                <label htmlFor={`${fid}-inv-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Search
+                </label>
                 <div className="relative">
                   <Search
                     className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
-                  <label htmlFor={`${fid}-inv-search`} className="sr-only">
-                    Search invoices
-                  </label>
                   <input
                     id={`${fid}-inv-search`}
                     type="search"
                     value={invSearch}
-                    onChange={(e) => setInvSearch(e.target.value)}
+                    onChange={(e) => {
+                      setInvSearch(e.target.value);
+                      setInvPage(1);
+                    }}
                     placeholder="Invoice #, client, org, ref…"
-                    className="min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   />
                 </div>
-                <label htmlFor={`${fid}-inv-status`} className="sr-only">
-                  Filter invoice status
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-inv-status`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Status
                 </label>
                 <select
                   id={`${fid}-inv-status`}
                   value={invStatusFilter}
-                  onChange={(e) => setInvStatusFilter(e.target.value as 'all' | InvoiceStatus)}
+                  onChange={(e) => {
+                    setInvStatusFilter(e.target.value as 'all' | InvoiceStatus);
+                    setInvPage(1);
+                  }}
                   className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Statuses</option>
@@ -1497,8 +1718,109 @@ export function FinanceManager() {
                   ))}
                 </select>
               </div>
-            }
-          >
+
+              <div>
+                <label htmlFor={`${fid}-inv-method`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Payment Method
+                </label>
+                <select
+                  id={`${fid}-inv-method`}
+                  value={invMethodFilter}
+                  onChange={(e) => {
+                    setInvMethodFilter(e.target.value);
+                    setInvPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Methods</option>
+                  {INSTALLMENT_METHOD_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value="unassigned">Unassigned</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-inv-from`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Issued From
+                </label>
+                <input
+                  id={`${fid}-inv-from`}
+                  type="date"
+                  value={invDateFrom}
+                  onChange={(e) => {
+                    setInvDateFrom(e.target.value);
+                    setInvPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-inv-to`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Issued To
+                </label>
+                <input
+                  id={`${fid}-inv-to`}
+                  type="date"
+                  value={invDateTo}
+                  onChange={(e) => {
+                    setInvDateTo(e.target.value);
+                    setInvPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-inv-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-inv-sort`}
+                  value={invSort}
+                  onChange={(e) => {
+                    setInvSort(e.target.value as InvoiceSortOption);
+                    setInvPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="issued_desc">Newest Issued</option>
+                  <option value="issued_asc">Oldest Issued</option>
+                  <option value="due_asc">Due Date (Soonest)</option>
+                  <option value="total_desc">Total Billed (High–Low)</option>
+                  <option value="total_asc">Total Billed (Low–High)</option>
+                  <option value="balance_desc">Balance Due (High–Low)</option>
+                  <option value="number_asc">Invoice # (A–Z)</option>
+                </select>
+              </div>
+
+              {(invSearch ||
+                invStatusFilter !== 'all' ||
+                invMethodFilter !== 'all' ||
+                invDateFrom ||
+                invDateTo ||
+                invSort !== 'issued_desc') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInvSearch('');
+                    setInvStatusFilter('all');
+                    setInvMethodFilter('all');
+                    setInvDateFrom('');
+                    setInvDateTo('');
+                    setInvSort('issued_desc');
+                    setInvPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
             {filteredInvoices.length === 0 && !loading ? (
               <AdminEmptyState
                 icon={<Receipt className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
@@ -1521,7 +1843,7 @@ export function FinanceManager() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                    {filteredInvoices.map((inv) => {
+                    {invSlice.items.map((inv) => {
                       const total = Number(inv.total_amount ?? 0);
                       const paid = Number(inv.amount_paid ?? 0);
                       const balance = Math.max(0, Math.round((total - paid) * 100) / 100);
@@ -1639,6 +1961,17 @@ export function FinanceManager() {
                 </table>
               </div>
             )}
+            <AdminPaginationBar
+              totalItems={filteredInvoices.length}
+              page={invSlice.page}
+              pageSize={invSlice.pageSize}
+              onPageChange={setInvPage}
+              onPageSizeChange={setInvPageSize}
+              pageSizeOptions={[10, 25, 50, 100]}
+              itemLabel="invoices"
+              ariaLabel="Invoices pagination"
+              className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+            />
           </AdminSectionCard>
         </div>
       )}
@@ -1675,6 +2008,7 @@ export function FinanceManager() {
                 onClick={() => {
                   setChalStatusFilter('active');
                   setChalPriorityFilter('urgent');
+                  setChalPage(1);
                 }}
                 className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
               >
@@ -1688,34 +2022,58 @@ export function FinanceManager() {
             description="Investigate deducted-not-reflected debits, duplicate charges, refund requests, bank transfer proofs, and chargebacks with 1-click reconciliation or Paystack refunds."
             padding="none"
             actions={
-              <div className="flex flex-wrap items-center gap-2">
+              canManage ? (
+                <button
+                  type="button"
+                  onClick={() => setLogChallengeOpen(true)}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Log Staff Challenge
+                </button>
+              ) : undefined
+            }
+          >
+            {/* Search, Filters, Date Range & Sort Toolbar */}
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+              <div className="flex-1 min-w-[200px]">
+                <label htmlFor={`${fid}-ch-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Search
+                </label>
                 <div className="relative">
                   <Search
                     className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
-                  <label htmlFor={`${fid}-ch-search`} className="sr-only">
-                    Search payment challenges
-                  </label>
                   <input
                     id={`${fid}-ch-search`}
                     type="search"
                     value={chalSearch}
-                    onChange={(e) => setChalSearch(e.target.value)}
+                    onChange={(e) => {
+                      setChalSearch(e.target.value);
+                      setChalPage(1);
+                    }}
                     placeholder="PC-TSL-…, reporter, ref…"
-                    className="min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-ch-status`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Status
+                </label>
                 <select
-                  aria-label="Filter challenge status"
+                  id={`${fid}-ch-status`}
                   value={chalStatusFilter}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setChalStatusFilter(
                       e.target.value as 'all' | 'active' | PaymentChallengeStatus
-                    )
-                  }
-                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                    );
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Statuses</option>
                   <option value="active">Active / Unresolved Only</option>
@@ -1725,13 +2083,20 @@ export function FinanceManager() {
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-ch-type`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Challenge Type
+                </label>
                 <select
-                  aria-label="Filter challenge type"
+                  id={`${fid}-ch-type`}
                   value={chalTypeFilter}
-                  onChange={(e) =>
-                    setChalTypeFilter(e.target.value as 'all' | PaymentChallengeType)
-                  }
-                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                  onChange={(e) => {
+                    setChalTypeFilter(e.target.value as 'all' | PaymentChallengeType);
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Challenge Types</option>
                   {PAYMENT_CHALLENGE_TYPES.map((ct) => (
@@ -1740,32 +2105,108 @@ export function FinanceManager() {
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-ch-prio`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Priority
+                </label>
                 <select
-                  aria-label="Filter challenge priority"
+                  id={`${fid}-ch-prio`}
                   value={chalPriorityFilter}
-                  onChange={(e) =>
-                    setChalPriorityFilter(e.target.value as 'all' | PaymentChallengePriority)
-                  }
-                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                  onChange={(e) => {
+                    setChalPriorityFilter(e.target.value as 'all' | PaymentChallengePriority);
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Priorities</option>
                   <option value="urgent">Urgent</option>
                   <option value="high">High</option>
                   <option value="normal">Normal</option>
                 </select>
-                {canManage && (
-                  <button
-                    type="button"
-                    onClick={() => setLogChallengeOpen(true)}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
-                  >
-                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Log Staff Challenge
-                  </button>
-                )}
               </div>
-            }
-          >
+
+              <div>
+                <label htmlFor={`${fid}-ch-from`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Logged From
+                </label>
+                <input
+                  id={`${fid}-ch-from`}
+                  type="date"
+                  value={chalDateFrom}
+                  onChange={(e) => {
+                    setChalDateFrom(e.target.value);
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-ch-to`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Logged To
+                </label>
+                <input
+                  id={`${fid}-ch-to`}
+                  type="date"
+                  value={chalDateTo}
+                  onChange={(e) => {
+                    setChalDateTo(e.target.value);
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-ch-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-ch-sort`}
+                  value={chalSort}
+                  onChange={(e) => {
+                    setChalSort(e.target.value as ChallengeSortOption);
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="created_desc">Newest Logged</option>
+                  <option value="created_asc">Oldest Logged</option>
+                  <option value="priority_desc">Highest Priority</option>
+                  <option value="amount_desc">Claimed Amount (High–Low)</option>
+                  <option value="amount_asc">Claimed Amount (Low–High)</option>
+                  <option value="case_asc">Case # (A–Z)</option>
+                </select>
+              </div>
+
+              {(chalSearch ||
+                chalStatusFilter !== 'all' ||
+                chalTypeFilter !== 'all' ||
+                chalPriorityFilter !== 'all' ||
+                chalDateFrom ||
+                chalDateTo ||
+                chalSort !== 'created_desc') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChalSearch('');
+                    setChalStatusFilter('all');
+                    setChalTypeFilter('all');
+                    setChalPriorityFilter('all');
+                    setChalDateFrom('');
+                    setChalDateTo('');
+                    setChalSort('created_desc');
+                    setChalPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
             {filteredChallenges.length === 0 && !loading ? (
               <AdminEmptyState
                 icon={<CheckCircle2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
@@ -1787,7 +2228,7 @@ export function FinanceManager() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                    {filteredChallenges.map((c) => {
+                    {chalSlice.items.map((c) => {
                       const typeMeta = PAYMENT_CHALLENGE_TYPE_LABELS[c.challenge_type];
                       const statusMeta = PAYMENT_CHALLENGE_STATUS_META[c.status];
                       const prioMeta = PAYMENT_CHALLENGE_PRIORITY_META[c.priority];
@@ -1850,6 +2291,17 @@ export function FinanceManager() {
                 </table>
               </div>
             )}
+            <AdminPaginationBar
+              totalItems={filteredChallenges.length}
+              page={chalSlice.page}
+              pageSize={chalSlice.pageSize}
+              onPageChange={setChalPage}
+              onPageSizeChange={setChalPageSize}
+              pageSizeOptions={[10, 25, 50, 100]}
+              itemLabel="challenges"
+              ariaLabel="Payment challenges pagination"
+              className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+            />
           </AdminSectionCard>
         </div>
       )}
@@ -1864,7 +2316,24 @@ export function FinanceManager() {
             description="Official CN-TSL-YYYY-NNNN credit notes linked to invoices, policy tiers, and Paystack or bank settlement references."
             padding="none"
             actions={
-              <div className="flex flex-wrap items-center gap-2">
+              canManage ? (
+                <button
+                  type="button"
+                  onClick={() => openCreditNoteModal({})}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Issue Credit Note
+                </button>
+              ) : undefined
+            }
+          >
+            {/* Search, Filters, Date Range & Sort Toolbar */}
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+              <div className="flex-1 min-w-[200px]">
+                <label htmlFor={`${fid}-cn-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Search
+                </label>
                 <div className="relative">
                   <Search
                     className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -1872,21 +2341,53 @@ export function FinanceManager() {
                     aria-hidden="true"
                   />
                   <input
+                    id={`${fid}-cn-search`}
                     type="search"
-                    aria-label="Search credit notes"
                     value={cnSearch}
-                    onChange={(e) => setCnSearch(e.target.value)}
-                    placeholder="CN-TSL-…, invoice, reason…"
-                    className="min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    onChange={(e) => {
+                      setCnSearch(e.target.value);
+                      setCnPage(1);
+                    }}
+                    placeholder="CN-TSL-…, invoice, client, reason…"
+                    className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-cn-status`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Status
+                </label>
                 <select
-                  aria-label="Filter credit note policy tier"
+                  id={`${fid}-cn-status`}
+                  value={cnStatusFilter}
+                  onChange={(e) => {
+                    setCnStatusFilter(e.target.value as 'all' | CreditNoteRow['status']);
+                    setCnPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Statuses</option>
+                  {(Object.keys(CREDIT_NOTE_STATUS_META) as CreditNoteRow['status'][]).map((st) => (
+                    <option key={st} value={st}>
+                      {CREDIT_NOTE_STATUS_META[st].label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-cn-tier-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Policy Tier
+                </label>
+                <select
+                  id={`${fid}-cn-tier-filter`}
                   value={cnTierFilter}
-                  onChange={(e) =>
-                    setCnTierFilter(e.target.value as 'all' | CreditNotePolicyTier)
-                  }
-                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                  onChange={(e) => {
+                    setCnTierFilter(e.target.value as 'all' | CreditNotePolicyTier);
+                    setCnPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Policy Tiers</option>
                   {CREDIT_NOTE_POLICY_TIERS.map((tier) => (
@@ -1895,23 +2396,89 @@ export function FinanceManager() {
                     </option>
                   ))}
                 </select>
-                {canManage && (
-                  <button
-                    type="button"
-                    onClick={() => openCreditNoteModal({})}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
-                  >
-                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Issue Credit Note
-                  </button>
-                )}
               </div>
-            }
-          >
+
+              <div>
+                <label htmlFor={`${fid}-cn-from`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Issued From
+                </label>
+                <input
+                  id={`${fid}-cn-from`}
+                  type="date"
+                  value={cnDateFrom}
+                  onChange={(e) => {
+                    setCnDateFrom(e.target.value);
+                    setCnPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-cn-to`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Issued To
+                </label>
+                <input
+                  id={`${fid}-cn-to`}
+                  type="date"
+                  value={cnDateTo}
+                  onChange={(e) => {
+                    setCnDateTo(e.target.value);
+                    setCnPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-cn-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-cn-sort`}
+                  value={cnSort}
+                  onChange={(e) => {
+                    setCnSort(e.target.value as CreditNoteSortOption);
+                    setCnPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="issued_desc">Newest Issued</option>
+                  <option value="issued_asc">Oldest Issued</option>
+                  <option value="amount_desc">Amount (High–Low)</option>
+                  <option value="amount_asc">Amount (Low–High)</option>
+                  <option value="number_asc">Credit Note # (A–Z)</option>
+                </select>
+              </div>
+
+              {(cnSearch ||
+                cnStatusFilter !== 'all' ||
+                cnTierFilter !== 'all' ||
+                cnDateFrom ||
+                cnDateTo ||
+                cnSort !== 'issued_desc') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCnSearch('');
+                    setCnStatusFilter('all');
+                    setCnTierFilter('all');
+                    setCnDateFrom('');
+                    setCnDateTo('');
+                    setCnSort('issued_desc');
+                    setCnPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
             {filteredCreditNotes.length === 0 && !loading ? (
               <AdminEmptyState
                 icon={<RotateCcw className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-                title="No credit notes issued yet"
+                title="No credit notes match the current filter"
                 description="Approved refunds and invoice adjustments appear here with printable A4 documentation."
               />
             ) : (
@@ -1929,7 +2496,7 @@ export function FinanceManager() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                    {filteredCreditNotes.map((cn) => {
+                    {cnSlice.items.map((cn) => {
                       const inv = invoiceMap.get(cn.invoice_id);
                       const statusMeta = CREDIT_NOTE_STATUS_META[cn.status];
                       return (
@@ -1985,6 +2552,17 @@ export function FinanceManager() {
                 </table>
               </div>
             )}
+            <AdminPaginationBar
+              totalItems={filteredCreditNotes.length}
+              page={cnSlice.page}
+              pageSize={cnSlice.pageSize}
+              onPageChange={setCnPage}
+              onPageSizeChange={setCnPageSize}
+              pageSizeOptions={[10, 25, 50, 100]}
+              itemLabel="credit notes"
+              ariaLabel="Credit notes pagination"
+              className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+            />
           </AdminSectionCard>
         </div>
       )}
@@ -2230,7 +2808,7 @@ export function FinanceManager() {
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-                  <label className="inline-flex items-center gap-2.5 min-h-[40px] text-sm font-semibold text-slate-900 cursor-pointer">
+                  <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-semibold text-slate-900 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={taxConfig.enabled}
@@ -2241,7 +2819,7 @@ export function FinanceManager() {
                     />
                     Enable Ghana GRA VAT &amp; Statutory Levies on Invoices
                   </label>
-                  <label className="inline-flex items-center gap-2.5 min-h-[40px] text-xs font-medium text-slate-700 cursor-pointer">
+                  <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-medium text-slate-700 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={taxConfig.tax_inclusive}
@@ -2651,13 +3229,45 @@ export function FinanceManager() {
             title={`Payment Gateway Webhook Audit Log (${formatNumber(filteredWebhooks.length)})`}
             description="Immutable idempotency log of incoming Paystack, Stripe, Flutterwave, and Hubtel server-to-server webhook deliveries."
             padding="none"
-            actions={
-              <div className="flex flex-wrap items-center gap-2">
+          >
+            {/* Search, Filters, Date Range & Sort Toolbar */}
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+              <div className="flex-1 min-w-[200px]">
+                <label htmlFor={`${fid}-wh-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Search
+                </label>
+                <div className="relative">
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <input
+                    id={`${fid}-wh-search`}
+                    type="search"
+                    value={whSearch}
+                    onChange={(e) => {
+                      setWhSearch(e.target.value);
+                      setWhPage(1);
+                    }}
+                    placeholder="Event type, reference, error…"
+                    className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-wh-prov`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Gateway
+                </label>
                 <select
-                  aria-label="Filter webhook provider"
+                  id={`${fid}-wh-prov`}
                   value={whProviderFilter}
-                  onChange={(e) => setWhProviderFilter(e.target.value)}
-                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                  onChange={(e) => {
+                    setWhProviderFilter(e.target.value);
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Gateways</option>
                   <option value="paystack">Paystack</option>
@@ -2665,11 +3275,20 @@ export function FinanceManager() {
                   <option value="flutterwave">Flutterwave</option>
                   <option value="hubtel">Hubtel</option>
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-wh-status`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Status
+                </label>
                 <select
-                  aria-label="Filter webhook processing status"
+                  id={`${fid}-wh-status`}
                   value={whStatusFilter}
-                  onChange={(e) => setWhStatusFilter(e.target.value)}
-                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                  onChange={(e) => {
+                    setWhStatusFilter(e.target.value);
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <option value="all">All Statuses</option>
                   <option value="processed">Processed</option>
@@ -2678,13 +3297,109 @@ export function FinanceManager() {
                   <option value="failed">Failed</option>
                 </select>
               </div>
-            }
-          >
+
+              <div>
+                <label htmlFor={`${fid}-wh-sig`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Signature
+                </label>
+                <select
+                  id={`${fid}-wh-sig`}
+                  value={whSigFilter}
+                  onChange={(e) => {
+                    setWhSigFilter(e.target.value as 'all' | 'valid' | 'invalid');
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Signatures</option>
+                  <option value="valid">Valid Signature</option>
+                  <option value="invalid">Invalid Signature</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-wh-from`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Received From
+                </label>
+                <input
+                  id={`${fid}-wh-from`}
+                  type="date"
+                  value={whDateFrom}
+                  onChange={(e) => {
+                    setWhDateFrom(e.target.value);
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-wh-to`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Received To
+                </label>
+                <input
+                  id={`${fid}-wh-to`}
+                  type="date"
+                  value={whDateTo}
+                  onChange={(e) => {
+                    setWhDateTo(e.target.value);
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-wh-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-wh-sort`}
+                  value={whSort}
+                  onChange={(e) => {
+                    setWhSort(e.target.value as WebhookSortOption);
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="created_desc">Newest First</option>
+                  <option value="created_asc">Oldest First</option>
+                  <option value="provider_asc">Gateway (A–Z)</option>
+                  <option value="status_asc">Status (A–Z)</option>
+                </select>
+              </div>
+
+              {(whSearch ||
+                whProviderFilter !== 'all' ||
+                whStatusFilter !== 'all' ||
+                whSigFilter !== 'all' ||
+                whDateFrom ||
+                whDateTo ||
+                whSort !== 'created_desc') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWhSearch('');
+                    setWhProviderFilter('all');
+                    setWhStatusFilter('all');
+                    setWhSigFilter('all');
+                    setWhDateFrom('');
+                    setWhDateTo('');
+                    setWhSort('created_desc');
+                    setWhPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
             {filteredWebhooks.length === 0 && !loading ? (
               <AdminEmptyState
                 icon={<Webhook className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-                title="No webhook events recorded yet"
-                description="Live Paystack, Stripe, Flutterwave, and Hubtel callbacks appear here automatically with HMAC verification status."
+                title="No webhook events match the current filter"
+                description="Live Paystack, Stripe, Flutterwave, and Hubtel callbacks appear here automatically with HMAC signature checks."
               />
             ) : (
               <div className="overflow-x-auto">
@@ -2701,7 +3416,7 @@ export function FinanceManager() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                    {filteredWebhooks.map((w) => (
+                    {whSlice.items.map((w) => (
                       <tr key={w.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
                           {formatDate(w.created_at, true)}
@@ -2743,8 +3458,8 @@ export function FinanceManager() {
                         <td className="px-4 py-3 text-right">
                           <button
                             type="button"
-                            onClick={() => setInspectWebhook(w)}
-                            className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                            onClick={() => setSelectedWebhook(w)}
+                            className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                           >
                             <Eye className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                             View
@@ -2756,6 +3471,17 @@ export function FinanceManager() {
                 </table>
               </div>
             )}
+            <AdminPaginationBar
+              totalItems={filteredWebhooks.length}
+              page={whSlice.page}
+              pageSize={whSlice.pageSize}
+              onPageChange={setWhPage}
+              onPageSizeChange={setWhPageSize}
+              pageSizeOptions={[10, 25, 50, 100]}
+              itemLabel="webhook events"
+              ariaLabel="Webhook events pagination"
+              className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+            />
           </AdminSectionCard>
         </div>
       )}
@@ -3048,7 +3774,7 @@ export function FinanceManager() {
 
           {selectedCreditInvoiceHasPaystack && (
             <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-1.5">
-              <label className="inline-flex items-center gap-2.5 min-h-[40px] text-xs font-bold text-amber-950 cursor-pointer">
+              <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-bold text-amber-950 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={creditForm.trigger_paystack_refund}
@@ -3341,7 +4067,7 @@ export function FinanceManager() {
       </AdminDialog>
 
       {/* =====================================================================
-          DIALOG 4: CASE INSPECTION & RESOLUTION DRAWER
+          DIALOG 4: CASE REVIEW & RESOLUTION DRAWER
          ===================================================================== */}
       <AdminDialog
         open={Boolean(activeChallenge)}
@@ -3635,40 +4361,40 @@ export function FinanceManager() {
       </AdminDialog>
 
       {/* =====================================================================
-          DIALOG 5: WEBHOOK JSON PAYLOAD INSPECTOR
+          DIALOG 5: WEBHOOK JSON PAYLOAD VIEWER
          ===================================================================== */}
       <AdminDialog
-        open={Boolean(inspectWebhook)}
-        onClose={() => setInspectWebhook(null)}
-        title={`Webhook Payload — ${inspectWebhook?.provider.toUpperCase() ?? ''} (${inspectWebhook?.event_type ?? ''})`}
+        open={Boolean(selectedWebhook)}
+        onClose={() => setSelectedWebhook(null)}
+        title={`Webhook Payload — ${selectedWebhook?.provider.toUpperCase() ?? ''} (${selectedWebhook?.event_type ?? ''})`}
         description={
-          inspectWebhook ? formatDate(inspectWebhook.created_at, true) : undefined
+          selectedWebhook ? formatDate(selectedWebhook.created_at, true) : undefined
         }
         size="lg"
         footer={
           <button
             type="button"
-            onClick={() => setInspectWebhook(null)}
-            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg"
+            onClick={() => setSelectedWebhook(null)}
+            className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             Close
           </button>
         }
       >
-        {inspectWebhook && (
+        {selectedWebhook && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <AdminStatusPill
-                label={inspectWebhook.signature_valid ? 'Valid Signature' : 'Invalid Signature'}
-                tone={inspectWebhook.signature_valid ? 'emerald' : 'rose'}
+                label={selectedWebhook.signature_valid ? 'Valid Signature' : 'Invalid Signature'}
+                tone={selectedWebhook.signature_valid ? 'emerald' : 'rose'}
               />
-              <AdminStatusPill label={`Status: ${inspectWebhook.status}`} tone="sky" />
-              {inspectWebhook.reference && (
-                <span className="font-mono text-slate-700">Ref: {inspectWebhook.reference}</span>
+              <AdminStatusPill label={`Status: ${selectedWebhook.status}`} tone="sky" />
+              {selectedWebhook.reference && (
+                <span className="font-mono text-slate-700">Ref: {selectedWebhook.reference}</span>
               )}
             </div>
             <pre className="p-4 rounded-xl bg-slate-950 text-emerald-100 text-xs font-mono overflow-x-auto max-h-[55dvh]">
-              {JSON.stringify((inspectWebhook.payload ?? {}) as Json, null, 2)}
+              {JSON.stringify((selectedWebhook.payload ?? {}) as Json, null, 2)}
             </pre>
           </div>
         )}

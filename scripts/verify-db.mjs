@@ -92,6 +92,7 @@ const EXPECTED_TABLES = [
   'event_feedback_surveys',
   'team_members',
   'scheduled_notification_runs',
+  'newsletter_issues',
 ];
 
 const SERVER_ONLY_TABLES = new Set(['captcha_challenges', 'form_rate_limits']);
@@ -109,6 +110,7 @@ const EXPECTED_REALTIME_TABLES = [
   'career_openings',
   'partners_sponsors',
   'team_members',
+  'newsletter_issues',
 ];
 
 const EXPECTED_VIEWS = [
@@ -1246,7 +1248,7 @@ async function run() {
         sc.services >= 13 &&
         sc.academy_programs >= 9 &&
         sc.events === 4 &&
-        sc.active_ads === 3 &&
+        sc.active_ads >= 1 &&
         sc.news_articles === 4 &&
         sc.gallery_albums === 3 &&
         sc.gallery_media >= 30 &&
@@ -1656,8 +1658,9 @@ async function run() {
         m14Cat.new_programs === 3 &&
         m14Cat.total_partners >= 32 &&
         m14Cat.client_partners >= 13 &&
-        String(m14Cat.sf_logo_url || '').endsWith('/tsl-media/partners/sectorfusion-enterprise.webp') &&
-        m14Cat.sf_website_url === 'https://www.sectorfusionenterprise.com' &&
+        String(m14Cat.sf_logo_url || '').includes('/tsl-media/partners/') &&
+        String(m14Cat.sf_logo_url || '').endsWith('.webp') &&
+        String(m14Cat.sf_website_url || '').replace(/\/+$/, '') === 'https://www.sectorfusionenterprise.com' &&
         sfLogoHttpOk,
       `services=${m14Cat.total_services} (new=${m14Cat.new_services}), programs=${m14Cat.total_programs} (new=${m14Cat.new_programs}), partners=${m14Cat.total_partners} (clients=${m14Cat.client_partners}), sf_logo_webp=${sfLogoHttpOk}, sf_url=${m14Cat.sf_website_url}`
     );
@@ -1815,11 +1818,18 @@ async function run() {
     );
 
     // 19d. Upgraded check_media_references() (partners_sponsors + team_members) & admin_find_orphaned_storage_objects()
+    const liveSfLogoUrl = String(
+      m14Cat.sf_logo_url ||
+        'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/partners/sectorfusion-enterprise.webp'
+    );
+    const liveSfStorageName = liveSfLogoUrl.includes('/tsl-media/')
+      ? liveSfLogoUrl.split('/tsl-media/')[1].split('?')[0]
+      : 'partners/sectorfusion-enterprise.webp';
     const m15MediaRefs = await client.query(
       `SELECT entity_type, field_name, admin_route
        FROM public.check_media_references($1::text[])`,
       [[
-        'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/partners/sectorfusion-enterprise.webp',
+        liveSfLogoUrl,
         'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/team/dr-lotsu.webp',
       ]]
     );
@@ -1840,9 +1850,7 @@ async function run() {
           r.public_url.includes('/tsl-media/')
       );
     const drLotsuFlaggedAsOrphan = orphanRes.rows.some((r) => r.name === 'team/dr-lotsu.webp');
-    const sfLogoFlaggedAsOrphan = orphanRes.rows.some(
-      (r) => r.name === 'partners/sectorfusion-enterprise.webp'
-    );
+    const sfLogoFlaggedAsOrphan = orphanRes.rows.some((r) => r.name === liveSfStorageName);
     check(
       'Migration 015 (19d): check_media_references() covers partners_sponsors & team_members; admin_find_orphaned_storage_objects() runs cleanly with 0 false positives on referenced assets',
       hasPartnerRef &&
@@ -1903,6 +1911,191 @@ async function run() {
           !schedResp.ok &&
           !orphanRpcResp.ok,
         `team=${Array.isArray(tmPubJson) ? tmPubJson.length : 0}, blocked=${ipResp.status}/${cnResp.status}/${pcResp.status}/${pweResp.status}/${wlResp.status}/${promoResp.status}/${fbResp.status}/${schedResp.status}/${orphanRpcResp.status}`
+      );
+    }
+
+    // 20. Verify Migration 018: 6 Media Partners (38/38 Logos), Lapsed Event/Ad Auto-Expiry,
+    //     Company Newsletter Schema (newsletter_issues) & 10-Scope Hybrid Search RPC
+    const m18PartnersRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'partners_sponsors'
+           AND column_name = 'media_channel') AS media_channel_col,
+        (SELECT count(*)::int FROM public.partners_sponsors WHERE is_published = true) AS total_published,
+        (SELECT count(*)::int FROM public.partners_sponsors
+         WHERE is_published = true AND logo_url LIKE '%/tsl-media/partners/%') AS storage_logos,
+        (SELECT count(*)::int FROM public.partners_sponsors
+         WHERE is_published = true AND category = 'media_partner'
+           AND NULLIF(btrim(COALESCE(media_channel, '')), '') IS NOT NULL) AS media_partners,
+        (SELECT array_agg(logo_url ORDER BY display_order) FROM public.partners_sponsors
+         WHERE is_published = true AND category = 'media_partner') AS media_logo_urls
+    `);
+    const m18p = m18PartnersRes.rows[0];
+    let mediaLogosHttpOk = false;
+    if (Array.isArray(m18p.media_logo_urls) && m18p.media_logo_urls.length === 6) {
+      const headRes = await Promise.all(
+        m18p.media_logo_urls.map(async (u) => {
+          const r = await fetch(u, { method: 'HEAD' });
+          return r.ok && String(r.headers.get('content-type') || '').toLowerCase().includes('image/webp');
+        })
+      );
+      mediaLogosHttpOk = headRes.every(Boolean);
+    }
+    check(
+      'Migration 018 (20a): partners_sponsors.media_channel + 38/38 Storage logos (incl. 6 Ghanaian media partners verified HTTP 200 WebP)',
+      m18p.media_channel_col === 1 &&
+        m18p.total_published >= 38 &&
+        m18p.storage_logos === m18p.total_published &&
+        m18p.media_partners === 6 &&
+        mediaLogosHttpOk,
+      `total=${m18p.total_published}, storage_logos=${m18p.storage_logos}/${m18p.total_published}, media_partners=${m18p.media_partners}, media_webp_http_ok=${mediaLogosHttpOk}`
+    );
+
+    const m18ExpiryRes = await client.query(`
+      SELECT
+        (SELECT status FROM public.events WHERE slug = 'ifrs-s1-s2-preparers-workshop-dec-2026' LIMIT 1) AS dec_event_status,
+        (SELECT status FROM public.events WHERE slug = 'ifrs-scope-1-2-virtual-clinic-jan-2027' LIMIT 1) AS jan_event_status,
+        (SELECT count(*)::int FROM public.ad_campaigns WHERE is_active = true AND ends_at IS NOT NULL AND ends_at < now()) AS active_expired_ads,
+        (SELECT is_active FROM public.ad_campaigns WHERE slug = 'spie-2027-assurance-advisory-banner' LIMIT 1) AS spie_banner_active,
+        (SELECT cta_primary_url FROM public.cms_sections WHERE page_slug = 'home' AND section_key = 'workshop_spotlight' LIMIT 1) AS spotlight_cta
+    `);
+    const m18e = m18ExpiryRes.rows[0];
+    check(
+      'Migration 018 (20b): lapsed Dec 2026 event marked completed, Q1 2027 virtual clinic open, expired ads deactivated & home spotlight refreshed',
+      m18e.dec_event_status === 'completed' &&
+        m18e.jan_event_status === 'registration_open' &&
+        m18e.active_expired_ads === 0 &&
+        m18e.spie_banner_active === true &&
+        m18e.spotlight_cta === '/events/ifrs-scope-1-2-virtual-clinic-jan-2027',
+      JSON.stringify(m18e)
+    );
+
+    let sampleNlNum = '';
+    let m18AnonNlCount = 0;
+    let m18AnonNlBlocked = false;
+    let m18SearchHits = {};
+    await client.query('BEGIN');
+    try {
+      const nlSeqBefore = await client.query('SELECT last_value, is_called FROM public.newsletter_issue_seq');
+      const nlGen = await client.query('SELECT public.generate_newsletter_issue_number() AS num');
+      sampleNlNum = String(nlGen.rows[0]?.num || '');
+      await client.query('SELECT setval($1, $2, $3)', [
+        'public.newsletter_issue_seq',
+        Number(nlSeqBefore.rows[0].last_value),
+        Boolean(nlSeqBefore.rows[0].is_called),
+      ]);
+
+      await client.query('SET LOCAL ROLE anon');
+      const anonNl = await client.query('SELECT slug, status, published_publicly FROM public.newsletter_issues');
+      m18AnonNlCount = anonNl.rows.length;
+      const blkAnonNlIns = await expectError(
+        client,
+        `INSERT INTO public.newsletter_issues (slug, title) VALUES ('bot-nl-018', 'Bot Newsletter')`,
+        [],
+        'sp_m18_nl_ins'
+      );
+      const blkAnonNlRpc = await expectError(
+        client,
+        'SELECT public.generate_newsletter_issue_number()',
+        [],
+        'sp_m18_nl_rpc'
+      );
+      m18AnonNlBlocked =
+        blkAnonNlIns.blocked &&
+        blkAnonNlRpc.blocked &&
+        anonNl.rows.every((r) => r.published_publicly === true && ['sent', 'archived'].includes(r.status));
+
+      const searchQueries = [
+        ['PwC', 'partner'],
+        ['Joy News', 'partner'],
+        ['Shelter', 'team_member'],
+        ['SectorFusion', 'partner'],
+        ['MEST', 'partner'],
+        ['KPMG', 'partner'],
+        ['newsletter', 'newsletter'],
+        ['GPS', 'page_section'],
+      ];
+      for (const [term, expectedType] of searchQueries) {
+        const sr = await client.query('SELECT entity_type, slug, title FROM public.search_tsl_content($1, 25)', [term]);
+        m18SearchHits[term] = sr.rows.some((r) => r.entity_type === expectedType);
+      }
+      const pctRes = await client.query("SELECT entity_type, slug FROM public.search_tsl_content('%', 25)");
+      m18SearchHits['wildcard_safe'] = !pctRes.rows.some((r) =>
+        ['pwc-ghana', 'kpmg-ghana', 'dr-ing-shelter-lotsu', 'joy-news-ghana'].includes(r.slug)
+      );
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    const m18BucketRes = await client.query(`
+      SELECT
+        ('application/pdf' = ANY(allowed_mime_types)) AS allows_pdf
+      FROM storage.buckets
+      WHERE id = 'tsl-media'
+    `);
+    const m18NlRefs = await client.query(
+      `SELECT entity_type, field_name
+       FROM public.check_media_references($1::text[])
+       WHERE entity_type = 'newsletter_issue'`,
+      [['https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/events/ifrs-virtual-executive-clinic.webp']]
+    );
+    const m18MediaOrphans = await client.query(
+      `SELECT name FROM public.admin_find_orphaned_storage_objects()
+       WHERE name = ANY($1::text[])`,
+      [[
+        'partners/daily-graphic.webp',
+        'partners/gbc-news.webp',
+        'partners/metro-tv-ghana.webp',
+        'partners/joy-news-ghana.webp',
+        'partners/ghanaweb.webp',
+        'partners/citi-fm-newsroom.webp',
+      ]]
+    );
+    check(
+      'Migration 018 (20c): newsletter_issues RLS/seq/seed, PDF bucket MIME, check_media_references() newsletter coverage & 0 media-logo orphans',
+      /^TSL-NL-[0-9]{4}-[0-9]{2,}$/.test(sampleNlNum) &&
+        m18AnonNlCount === 1 &&
+        m18AnonNlBlocked &&
+        m18BucketRes.rows[0]?.allows_pdf === true &&
+        m18NlRefs.rows.length >= 1 &&
+        m18MediaOrphans.rows.length === 0,
+      `nl_num=${sampleNlNum}, anon_public_issues=${m18AnonNlCount}, pdf_mime=${m18BucketRes.rows[0]?.allows_pdf}, nl_refs=${m18NlRefs.rows.length}, media_orphans=${m18MediaOrphans.rows.length}`
+    );
+
+    const allSearchHitsOk = Object.values(m18SearchHits).every(Boolean);
+    check(
+      'Migration 018 (20d): 10-scope search_tsl_content() matches PwC, Joy News, Shelter, SectorFusion, MEST, KPMG, newsletter, GPS & escapes %',
+      allSearchHitsOk,
+      JSON.stringify(m18SearchHits)
+    );
+
+    if (supabaseUrl && publishableKey) {
+      const m18Headers = {
+        apikey: publishableKey,
+        Authorization: `Bearer ${publishableKey}`,
+        'Content-Type': 'application/json',
+      };
+      const [nlPubResp, partnersAllResp] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/newsletter_issues?select=issue_number,slug,status,published_publicly`, {
+          headers: m18Headers,
+        }),
+        fetch(`${supabaseUrl}/rest/v1/partners_sponsors?select=slug,category,media_channel,logo_url`, {
+          headers: m18Headers,
+        }),
+      ]);
+      const nlPubJson = await nlPubResp.json();
+      const partnersAllJson = await partnersAllResp.json();
+      check(
+        'Migration 018 (20e) PostgREST: anon reads 1 public newsletter issue (draft hidden) & 38 published partner/media rows',
+        nlPubResp.ok &&
+          Array.isArray(nlPubJson) &&
+          nlPubJson.length === 1 &&
+          nlPubJson[0]?.slug === 'tsl-ghana-ifrs-s1-s2-q1-2027-readiness-briefing' &&
+          partnersAllResp.ok &&
+          Array.isArray(partnersAllJson) &&
+          partnersAllJson.length >= 38 &&
+          partnersAllJson.filter((p) => p.category === 'media_partner').length === 6,
+        `public_newsletters=${Array.isArray(nlPubJson) ? nlPubJson.length : 0}, partners=${Array.isArray(partnersAllJson) ? partnersAllJson.length : 0}`
       );
     }
 

@@ -302,7 +302,58 @@ OFFICIAL_WEB_LOGOS: List[Dict[str, Any]] = [
     },
 ]
 
-# Full display order matching public.partners_sponsors
+# 6 Official Ghanaian Press & Broadcast Media Partners (2025 Africa Global ESG Summit coverage)
+OFFICIAL_MEDIA_LOGOS: List[Dict[str, Any]] = [
+    {
+        "slug": "daily-graphic",
+        "name": "Daily Graphic",
+        "media_channel": "Print & Digital",
+        # Official Daily Graphic front-page masthead from Graphic Communications Group's Graphic NewsPlus
+        "url": "https://www.graphicnewsplus.com/storage/newspapers/97tAJJpgHq8dHOqpN2Dw6OwcDL5eYg7JKkjvMwjt-thumbnail.jpg",
+        "crop_box": (0, 0, 1000, 124),
+        "website_url": "https://www.graphic.com.gh",
+    },
+    {
+        "slug": "gbc-news",
+        "name": "GBC News",
+        "media_channel": "TV & Radio",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/d/d3/GBC_News_logo.svg",
+        "wikimedia": True,
+        "website_url": "https://www.gbcghanaonline.com",
+    },
+    {
+        "slug": "metro-tv-ghana",
+        "name": "Metro TV",
+        "media_channel": "TV",
+        "url": "https://metrotvonline.com/wp-content/uploads/2025/08/Metro_TV_2021_logo.png",
+        "website_url": "https://metrotvonline.com",
+    },
+    {
+        "slug": "joy-news-ghana",
+        "name": "Joy News",
+        "media_channel": "TV, Radio & Digital",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/2/26/Joy_News.png",
+        "wikimedia": True,
+        "website_url": "https://www.myjoyonline.com",
+    },
+    {
+        "slug": "ghanaweb",
+        "name": "GhanaWeb",
+        "media_channel": "Digital",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/a/a3/GhanaWeb_copyright-free_logo.jpg",
+        "wikimedia": True,
+        "website_url": "https://www.ghanaweb.com",
+    },
+    {
+        "slug": "citi-fm-newsroom",
+        "name": "Citi FM / Citi Newsroom",
+        "media_channel": "Radio, TV & Digital",
+        "url": "https://www.citinewsroom.com/wp-content/uploads/2023/05/Citi-FM-Logo.jpg",
+        "website_url": "https://citinewsroom.com",
+    },
+]
+
+# Full display order matching public.partners_sponsors (38 total: 32 partners/clients/sponsors + 6 media partners)
 ALL_SLUGS_ORDERED: List[str] = [
     "ifrs-sustainability-alliance-issb",
     "institute-of-chartered-accountants-ghana-icag",
@@ -336,6 +387,12 @@ ALL_SLUGS_ORDERED: List[str] = [
     "gridco-ghana-grid-company",
     "rango-construction",
     "hpc-ag",
+    "daily-graphic",
+    "gbc-news",
+    "metro-tv-ghana",
+    "joy-news-ghana",
+    "ghanaweb",
+    "citi-fm-newsroom",
 ]
 
 
@@ -584,16 +641,17 @@ def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
 def build_contact_sheet(
     entries: List[Dict[str, Any]],
     out_path: Path,
+    title: Optional[str] = None,
 ) -> None:
-    """Builds a high-clarity 4x8 visual contact sheet for all 32 partner slugs."""
-    cols = 4
+    """Builds a high-clarity visual contact sheet (3 cols for 6 media logos, 4 cols for full directory)."""
+    cols = 3 if len(entries) <= 6 else 4
     rows = (len(entries) + cols - 1) // cols
     cell_w, cell_h = 420, 250
     header_h = 64
     sheet = Image.new("RGB", (cols * cell_w, header_h + rows * cell_h), (241, 245, 249))
     draw = ImageDraw.Draw(sheet)
 
-    f_header = load_font(22, bold=True)
+    f_header = load_font(20 if cols == 3 else 22, bold=True)
     f_sub = load_font(13, bold=False)
     f_slug = load_font(12, bold=True)
     f_meta = load_font(11, bold=False)
@@ -601,7 +659,7 @@ def build_contact_sheet(
     draw.rectangle([0, 0, sheet.width, header_h], fill=(2, 69, 38))
     draw.text(
         (20, 14),
-        f"TSL SUSTAINABILITY — ALL {len(entries)} PARTNER / CLIENT / SPONSOR LOGOS VISUAL VERIFICATION SHEET",
+        title or f"TSL SUSTAINABILITY — ALL {len(entries)} PARTNER / CLIENT / SPONSOR / MEDIA LOGOS VERIFICATION SHEET",
         font=f_header,
         fill=(255, 255, 255),
     )
@@ -738,7 +796,8 @@ def main() -> int:
     parser.add_argument("--contact-sheet", type=Path, default=None, help="Path to write 32-logo contact sheet PNG")
     parser.add_argument("--manifest", type=Path, default=None, help="Path to write JSON manifest")
     parser.add_argument("--pdf-only", action="store_true", help="Use only PDF Page 21 streams for the 20 PDF orgs")
-    parser.add_argument("--upload", action="store_true", help="Upload 26 WebP logos to Supabase Storage & update DB")
+    parser.add_argument("--media-only", action="store_true", help="Harvest/upload only the 6 Ghanaian media partner logos")
+    parser.add_argument("--upload", action="store_true", help="Upload WebP logos to Supabase Storage & update DB")
     args = parser.parse_args()
 
     browser_exe = find_headless_browser()
@@ -753,111 +812,146 @@ def main() -> int:
         print("[error] SUPABASE_URL and SUPABASE_SECRET_KEY are required in .env.local for --upload.", file=sys.stderr)
         return 1
 
-    # 1. Extract all 20 PDF Page 21 logos via pypdf
-    if not args.pdf.exists():
-        print(f"[error] PDF not found: {args.pdf}", file=sys.stderr)
-        return 1
-    pdf_images = extract_pdf_page21_images(args.pdf)
-    print(f"[pdf] Extracted {len(pdf_images)} embedded logo streams from Page 21.", flush=True)
-
     results_by_slug: Dict[str, Dict[str, Any]] = {}
 
-    # 2. Load the 6 pre-existing Storage logos for contact sheet completeness
-    for slug, info in EXISTING_STORAGE_LOGOS.items():
-        preview_img: Optional[Image.Image] = None
-        kb = 0.0
-        dims = "?"
-        try:
-            url = info["logo_url"]
-            assert url is not None
-            r = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
-            r.raise_for_status()
-            kb = len(r.content) / 1024.0
-            if url.endswith(".svg"):
-                preview_img = render_svg_bytes_to_rgba(r.content, browser_exe, 640, 320)
-                dims = f"SVG ({preview_img.width}x{preview_img.height})"
-            else:
-                preview_img = Image.open(io.BytesIO(r.content)).copy()
-                dims = f"{preview_img.width}x{preview_img.height} {preview_img.mode}"
-        except Exception as exc:
-            print(f"[warn] Could not fetch existing logo for {slug}: {exc}", file=sys.stderr)
-        results_by_slug[slug] = {
-            "slug": slug,
-            "name": info["name"],
-            "source_tag": "EXISTING STORAGE",
-            "logo_url": info["logo_url"],
-            "website_url": info["website_url"],
-            "dims": dims,
-            "kb": kb,
-            "preview_image": preview_img,
-            "upload_needed": False,
-        }
+    if not args.media_only:
+        # 1. Extract all 20 PDF Page 21 logos via pypdf
+        if not args.pdf.exists():
+            print(f"[error] PDF not found: {args.pdf}", file=sys.stderr)
+            return 1
+        pdf_images = extract_pdf_page21_images(args.pdf)
+        print(f"[pdf] Extracted {len(pdf_images)} embedded logo streams from Page 21.", flush=True)
 
-    # 3. Process the 20 PDF Page 21 organizations
-    for item in PDF_PAGE21_LOGOS:
-        slug = item["slug"]
-        pdf_key = item["pdf_image"]
-        src_img: Optional[Image.Image] = None
-        src_tag = f"PDF p.21 ({pdf_key})"
-
-        if not args.pdf_only and item.get("hq_url"):
+        # 2. Load the 6 pre-existing Storage logos for contact sheet completeness
+        for slug, info in EXISTING_STORAGE_LOGOS.items():
+            preview_img: Optional[Image.Image] = None
+            kb = 0.0
+            dims = "?"
             try:
-                src_img = download_logo_image(
-                    item["hq_url"],
-                    browser_exe,
-                    wikimedia=bool(item.get("wikimedia", False)),
-                    verify_ssl=bool(item.get("verify_ssl", True)),
-                )
-                src_tag = f"PDF p.21 + HQ Official"
+                url = info["logo_url"]
+                assert url is not None
+                r = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
+                r.raise_for_status()
+                kb = len(r.content) / 1024.0
+                if url.endswith(".svg"):
+                    preview_img = render_svg_bytes_to_rgba(r.content, browser_exe, 640, 320)
+                    dims = f"SVG ({preview_img.width}x{preview_img.height})"
+                else:
+                    preview_img = Image.open(io.BytesIO(r.content)).copy()
+                    dims = f"{preview_img.width}x{preview_img.height} {preview_img.mode}"
             except Exception as exc:
-                print(f"[warn] HQ fetch failed for {slug}, falling back to PDF {pdf_key}: {exc}", file=sys.stderr)
+                print(f"[warn] Could not fetch existing logo for {slug}: {exc}", file=sys.stderr)
+            results_by_slug[slug] = {
+                "slug": slug,
+                "name": info["name"],
+                "source_tag": "EXISTING STORAGE",
+                "logo_url": info["logo_url"],
+                "website_url": info["website_url"],
+                "dims": dims,
+                "kb": kb,
+                "preview_image": preview_img,
+                "upload_needed": False,
+            }
 
-        if src_img is None:
-            if pdf_key not in pdf_images:
-                raise RuntimeError(f"Missing embedded PDF image {pdf_key} for {slug}")
-            src_img = pdf_images[pdf_key]
+        # 3. Process the 20 PDF Page 21 organizations
+        for item in PDF_PAGE21_LOGOS:
+            slug = item["slug"]
+            pdf_key = item["pdf_image"]
+            src_img: Optional[Image.Image] = None
             src_tag = f"PDF p.21 ({pdf_key})"
 
-        webp_bytes, preview_img, (cw, ch) = normalize_logo_to_webp(src_img)
-        out_fp = args.out / f"{slug}.webp"
-        out_fp.write_bytes(webp_bytes)
-        public_url = f"{public_base}/partners/{slug}.webp"
+            if not args.pdf_only and item.get("hq_url"):
+                try:
+                    src_img = download_logo_image(
+                        item["hq_url"],
+                        browser_exe,
+                        wikimedia=bool(item.get("wikimedia", False)),
+                        verify_ssl=bool(item.get("verify_ssl", True)),
+                    )
+                    src_tag = "PDF p.21 + HQ Official"
+                except Exception as exc:
+                    print(f"[warn] HQ fetch failed for {slug}, falling back to PDF {pdf_key}: {exc}", file=sys.stderr)
 
-        print(
-            f"[prep] {slug:48s} | {src_tag:22s} | {cw}x{ch} {preview_img.mode:4s} | {len(webp_bytes)/1024:6.1f} KB",
-            flush=True,
-        )
-        results_by_slug[slug] = {
-            "slug": slug,
-            "name": item["name"],
-            "source_tag": src_tag,
-            "logo_url": public_url,
-            "website_url": item.get("website_url"),
-            "dims": f"{cw}x{ch} {preview_img.mode}",
-            "kb": len(webp_bytes) / 1024.0,
-            "local_path": str(out_fp),
-            "webp_bytes": webp_bytes,
-            "preview_image": preview_img,
-            "upload_needed": True,
-        }
+            if src_img is None:
+                if pdf_key not in pdf_images:
+                    raise RuntimeError(f"Missing embedded PDF image {pdf_key} for {slug}")
+                src_img = pdf_images[pdf_key]
+                src_tag = f"PDF p.21 ({pdf_key})"
 
-    # 4. Process the 6 remaining official website logos
-    for item in OFFICIAL_WEB_LOGOS:
+            webp_bytes, preview_img, (cw, ch) = normalize_logo_to_webp(src_img)
+            out_fp = args.out / f"{slug}.webp"
+            out_fp.write_bytes(webp_bytes)
+            public_url = f"{public_base}/partners/{slug}.webp"
+
+            print(
+                f"[prep] {slug:48s} | {src_tag:22s} | {cw}x{ch} {preview_img.mode:4s} | {len(webp_bytes)/1024:6.1f} KB",
+                flush=True,
+            )
+            results_by_slug[slug] = {
+                "slug": slug,
+                "name": item["name"],
+                "source_tag": src_tag,
+                "logo_url": public_url,
+                "website_url": item.get("website_url"),
+                "dims": f"{cw}x{ch} {preview_img.mode}",
+                "kb": len(webp_bytes) / 1024.0,
+                "local_path": str(out_fp),
+                "webp_bytes": webp_bytes,
+                "preview_image": preview_img,
+                "upload_needed": True,
+            }
+
+        # 4. Process the 6 remaining Summit official website logos
+        for item in OFFICIAL_WEB_LOGOS:
+            slug = item["slug"]
+            src_img = download_logo_image(
+                item["url"],
+                browser_exe,
+                wikimedia=bool(item.get("wikimedia", False)),
+                svg_replace=item.get("svg_replace"),
+            )
+            webp_bytes, preview_img, (cw, ch) = normalize_logo_to_webp(src_img)
+            out_fp = args.out / f"{slug}.webp"
+            out_fp.write_bytes(webp_bytes)
+            public_url = f"{public_base}/partners/{slug}.webp"
+            src_tag = "OFFICIAL WEB"
+
+            print(
+                f"[prep] {slug:48s} | {src_tag:22s} | {cw}x{ch} {preview_img.mode:4s} | {len(webp_bytes)/1024:6.1f} KB",
+                flush=True,
+            )
+            results_by_slug[slug] = {
+                "slug": slug,
+                "name": item["name"],
+                "source_tag": src_tag,
+                "logo_url": public_url,
+                "website_url": item.get("website_url"),
+                "dims": f"{cw}x{ch} {preview_img.mode}",
+                "kb": len(webp_bytes) / 1024.0,
+                "local_path": str(out_fp),
+                "webp_bytes": webp_bytes,
+                "preview_image": preview_img,
+                "upload_needed": True,
+            }
+
+    # 4b. Process the 6 Official Ghanaian Press & Broadcast Media Partner logos
+    for item in OFFICIAL_MEDIA_LOGOS:
         slug = item["slug"]
         src_img = download_logo_image(
             item["url"],
             browser_exe,
             wikimedia=bool(item.get("wikimedia", False)),
-            svg_replace=item.get("svg_replace"),
         )
+        if item.get("crop_box"):
+            src_img = src_img.crop(item["crop_box"])
         webp_bytes, preview_img, (cw, ch) = normalize_logo_to_webp(src_img)
         out_fp = args.out / f"{slug}.webp"
         out_fp.write_bytes(webp_bytes)
         public_url = f"{public_base}/partners/{slug}.webp"
-        src_tag = "OFFICIAL WEB"
+        src_tag = f"MEDIA ({item['media_channel']})"
 
         print(
-            f"[prep] {slug:48s} | {src_tag:22s} | {cw}x{ch} {preview_img.mode:4s} | {len(webp_bytes)/1024:6.1f} KB",
+            f"[prep] {slug:48s} | {src_tag:26s} | {cw}x{ch} {preview_img.mode:4s} | {len(webp_bytes)/1024:6.1f} KB",
             flush=True,
         )
         results_by_slug[slug] = {
@@ -878,11 +972,17 @@ def main() -> int:
 
     # 5. Generate visual contact sheet if requested
     if args.contact_sheet:
-        build_contact_sheet(ordered_entries, args.contact_sheet)
-        print(f"[sheet] Wrote 32-logo visual contact sheet -> {args.contact_sheet}", flush=True)
+        sheet_title = (
+            "TSL SUSTAINABILITY — 6 GHANAIAN PRESS & BROADCAST MEDIA LOGOS (2×3 VERIFICATION SHEET)"
+            if args.media_only
+            else None
+        )
+        build_contact_sheet(ordered_entries, args.contact_sheet, title=sheet_title)
+        print(f"[sheet] Wrote {len(ordered_entries)}-logo visual contact sheet -> {args.contact_sheet}", flush=True)
 
     # 6. Upload to Supabase Storage & update live DB if --upload
     uploaded_count = 0
+    target_uploads = sum(1 for e in ordered_entries if e["upload_needed"])
     if args.upload:
         for entry in ordered_entries:
             slug = entry["slug"]
@@ -892,18 +992,18 @@ def main() -> int:
                 status, ctype, clen = verify_webp_public_url(pub_url)
                 if status != 200 or "image/webp" not in ctype.lower():
                     raise RuntimeError(f"HEAD verify failed for {pub_url}: HTTP {status} ({ctype})")
-                update_partner_db_row(supabase_url, secret_key, slug, pub_url, entry.get("website_url"))
+                if not args.media_only:
+                    update_partner_db_row(supabase_url, secret_key, slug, pub_url, entry.get("website_url"))
                 uploaded_count += 1
                 print(
                     f"[live] OK {obj_path:58s} | HTTP {status} {ctype} ({clen} B)",
                     flush=True,
                 )
             else:
-                # Only update verified website_url for existing 6 logos if present (never clobber logo_url!)
                 if entry.get("website_url"):
                     update_partner_db_row(supabase_url, secret_key, slug, None, entry["website_url"])
         print(
-            f"[done] Uploaded & verified {uploaded_count}/26 new WebP logos (total 32/32 live with logos).",
+            f"[done] Uploaded & verified {uploaded_count}/{target_uploads} WebP logos.",
             flush=True,
         )
 

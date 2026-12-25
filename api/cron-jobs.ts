@@ -20,6 +20,7 @@ import {
   sendGuardedSystemEmail,
   sendSystemSms,
 } from './notifications';
+import { dispatchNewsletterIssueChunk } from './newsletters';
 
 function verifyCronSecret(req: VercelRequest): boolean {
   const configured = (process.env.CRON_SECRET || '').trim();
@@ -471,6 +472,116 @@ async function runScheduledCampaigns(
   };
 }
 
+async function runLapsedEventsAndAdsMaintenance(): Promise<{
+  completed_events: number;
+  deactivated_ads: number;
+}> {
+  const supabase = getAdminSupabase();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // 1. Transition any open/published events whose end_date (or start_date) has lapsed
+  const { data: openEvents } = await supabase
+    .from('events')
+    .select('id, start_date, end_date, status')
+    .in('status', ['registration_open', 'published'])
+    .limit(200);
+
+  const lapsedEventIds = (openEvents ?? [])
+    .filter((ev) => {
+      const cutoffIso = ev.end_date || ev.start_date;
+      const cutoffMs = cutoffIso ? Date.parse(cutoffIso) : NaN;
+      return Number.isFinite(cutoffMs) && cutoffMs < nowMs;
+    })
+    .map((ev) => ev.id);
+
+  let completedEvents = 0;
+  if (lapsedEventIds.length > 0) {
+    const { data: updatedEvents } = await supabase
+      .from('events')
+      .update({ status: 'completed' })
+      .in('id', lapsedEventIds)
+      .in('status', ['registration_open', 'published'])
+      .select('id');
+    completedEvents = (updatedEvents ?? []).length;
+  }
+
+  // 2. Deactivate active ad_campaigns whose ends_at timestamp has passed
+  const { data: deactivatedAdsRows } = await supabase
+    .from('ad_campaigns')
+    .update({ is_active: false })
+    .eq('is_active', true)
+    .not('ends_at', 'is', null)
+    .lt('ends_at', nowIso)
+    .select('id');
+
+  return {
+    completed_events: completedEvents,
+    deactivated_ads: (deactivatedAdsRows ?? []).length,
+  };
+}
+
+async function runScheduledNewsletters(
+  budgetDeadlineMs: number,
+  actor: { id: string | null; email: string }
+): Promise<{
+  processed_issues: number;
+  completed_issues: number;
+  details: {
+    issue_id: string;
+    status: string;
+    batch_sent: number;
+    done: boolean;
+  }[];
+}> {
+  const supabase = getAdminSupabase();
+  const nowMs = Date.now();
+
+  const { data: candidates } = await supabase
+    .from('newsletter_issues')
+    .select('id, issue_number, status, scheduled_for')
+    .in('status', ['scheduled', 'sending'])
+    .order('created_at', { ascending: true })
+    .limit(10);
+
+  const dueIssues = (candidates ?? []).filter((item) => {
+    if (item.status === 'sending') return true;
+    if (!item.scheduled_for) return true;
+    const schedMs = Date.parse(item.scheduled_for);
+    return Number.isFinite(schedMs) && schedMs <= nowMs;
+  });
+
+  let completedIssues = 0;
+  const details: {
+    issue_id: string;
+    status: string;
+    batch_sent: number;
+    done: boolean;
+  }[] = [];
+
+  for (const item of dueIssues) {
+    if (budgetDeadlineMs - Date.now() < 2500) break;
+    const res = await dispatchNewsletterIssueChunk(item.id, {
+      batchSize: 25,
+      actorId: actor.id,
+      actorEmail: actor.email,
+    });
+    if (res.done && res.status === 'sent') completedIssues += 1;
+    details.push({
+      issue_id: item.id,
+      status: res.status,
+      batch_sent: res.batch_sent,
+      done: res.done,
+    });
+  }
+
+  return {
+    processed_issues: details.length,
+    completed_issues: completedIssues,
+    details,
+  };
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -510,8 +621,13 @@ export default async function handler(
   const budgetDeadlineMs = startedAt + 24_000;
 
   try {
-    const reminders = await runEventReminders(startedAt + 8_000);
-    const overdueInvoices = await runOverdueInvoiceChecks(startedAt + 15_000);
+    const maintenance = await runLapsedEventsAndAdsMaintenance();
+    const reminders = await runEventReminders(startedAt + 7_000);
+    const overdueInvoices = await runOverdueInvoiceChecks(startedAt + 13_000);
+    const newsletters = await runScheduledNewsletters(startedAt + 19_000, {
+      id: actor.id,
+      email: actor.email,
+    });
     const campaigns = await runScheduledCampaigns(budgetDeadlineMs, {
       id: actor.id,
       email: actor.email,
@@ -526,12 +642,14 @@ export default async function handler(
       action: 'cron_jobs.executed',
       entityType: 'scheduled_notification_runs',
       entityId: null,
-      summary: `Cron automation run (${actor.mode}): ${reminders.sent_email} reminder emails, ${overdueInvoices.transitioned_to_overdue} overdue invoices, ${campaigns.processed_campaigns} campaigns (${durationMs}ms)`,
+      summary: `Cron automation run (${actor.mode}): ${maintenance.completed_events} lapsed events closed, ${maintenance.deactivated_ads} expired ads paused, ${reminders.sent_email} reminder emails, ${overdueInvoices.transitioned_to_overdue} overdue invoices, ${newsletters.processed_issues} newsletters, ${campaigns.processed_campaigns} campaigns (${durationMs}ms)`,
       metadata: {
         mode: actor.mode,
         duration_ms: durationMs,
+        maintenance,
         reminders,
         overdue_invoices: overdueInvoices,
+        newsletters,
         campaigns,
       },
     });
@@ -541,8 +659,10 @@ export default async function handler(
       mode: actor.mode,
       executed_at: executedAt,
       duration_ms: durationMs,
+      maintenance,
       reminders,
       overdue_invoices: overdueInvoices,
+      newsletters,
       campaigns,
     });
   } catch (err) {

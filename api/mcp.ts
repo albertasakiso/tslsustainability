@@ -137,7 +137,7 @@ const MCP_TOOLS: McpToolSpec[] = [
   {
     name: 'search_tsl_content',
     description:
-      'Run hybrid PostgreSQL full-text + trigram fuzzy search across all published TSL services, TSL Academy programmes, events, insights articles, and careers.',
+      'Run hybrid PostgreSQL full-text + trigram fuzzy search across all 10 published scopes: TSL services, TSL Academy programmes, events, insights articles, partners and media outlets, leadership team, gallery, company newsletters, careers, and website sections.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -233,6 +233,12 @@ const MCP_RESOURCES = [
     uri: 'tsl://catalog/events',
     name: 'TSL Workshops & Events Schedule',
     description: 'Published cohorts, schedules, seat counts, and regular/early-bird/group pricing.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'tsl://catalog/newsletters',
+    name: 'TSL Company Newsletters Archive',
+    description: 'Publicly published TSL Sustainability newsletters, regulatory alerts, and Academy digests.',
     mimeType: 'application/json',
   },
 ];
@@ -847,6 +853,22 @@ async function readResource(uri: string): Promise<{
         )
         .in('status', ['published', 'registration_open', 'sold_out', 'completed'])
         .order('start_date', { ascending: true });
+      return {
+        ok: true,
+        mimeType: 'application/json',
+        text: JSON.stringify(data ?? [], null, 2),
+      };
+    }
+
+    case 'tsl://catalog/newsletters': {
+      const { data } = await supabase
+        .from('newsletter_issues')
+        .select(
+          'issue_number, slug, title, subtitle, edition_type, summary, pdf_url, sent_at'
+        )
+        .eq('published_publicly', true)
+        .in('status', ['sent', 'archived'])
+        .order('sent_at', { ascending: false });
       return {
         ok: true,
         mimeType: 'application/json',

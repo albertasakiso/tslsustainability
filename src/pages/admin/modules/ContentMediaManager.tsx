@@ -18,6 +18,7 @@ import {
   Edit3,
   ExternalLink,
   EyeOff,
+  Filter,
   FolderInput,
   Image as ImageIcon,
   Inbox,
@@ -30,6 +31,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   ShieldAlert,
   Star,
   Trash2,
@@ -52,8 +54,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
 } from '../../../components/admin/AdminPrimitives';
 import {
   asStringArray,
@@ -147,6 +151,23 @@ export function ContentMediaManager() {
   const [loading, setLoading] = useState(true);
   const [mediaViewMode, setMediaViewMode] = useState<'table' | 'grid'>('table');
   const [mediaAlbumFilter, setMediaAlbumFilter] = useState<string>('all');
+  const [mediaGridSearch, setMediaGridSearch] = useState('');
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<'all' | 'photo' | 'flyer'>('all');
+  const [mediaFeaturedFilter, setMediaFeaturedFilter] = useState<'all' | 'featured' | 'standard'>('all');
+  const [mediaUsageFilter, setMediaUsageFilter] = useState<'all' | 'in_use' | 'unused'>('all');
+  const [mediaGridSort, setMediaGridSort] = useState<
+    'order_asc' | 'newest' | 'oldest' | 'title_asc' | 'title_desc' | 'featured_first'
+  >('order_asc');
+  const [mediaGridPage, setMediaGridPage] = useState(1);
+  const [mediaGridPageSize, setMediaGridPageSize] = useState(24);
+
+  const [albumModalSearch, setAlbumModalSearch] = useState('');
+  const [albumModalTypeFilter, setAlbumModalTypeFilter] = useState<'all' | 'photo' | 'flyer'>('all');
+  const [albumModalSort, setAlbumModalSort] = useState<
+    'order_asc' | 'newest' | 'title_asc' | 'featured_first'
+  >('order_asc');
+  const [albumModalPage, setAlbumModalPage] = useState(1);
+  const [albumModalPageSize, setAlbumModalPageSize] = useState(12);
 
   const [articles, setArticles] = useState<NewsRow[]>([]);
   const [albums, setAlbums] = useState<AlbumRow[]>([]);
@@ -1142,10 +1163,157 @@ export function ContentMediaManager() {
   const albumMediaCount = (albumId: string) =>
     mediaItems.filter((m) => m.album_id === albumId).length;
 
+  useEffect(() => {
+    setMediaGridPage(1);
+  }, [
+    mediaGridSearch,
+    mediaAlbumFilter,
+    mediaTypeFilter,
+    mediaFeaturedFilter,
+    mediaUsageFilter,
+    mediaGridSort,
+  ]);
+
+  useEffect(() => {
+    setAlbumModalPage(1);
+  }, [photosAlbum?.id, albumModalSearch, albumModalTypeFilter, albumModalSort]);
+
+  useEffect(() => {
+    setAlbumModalSearch('');
+    setAlbumModalTypeFilter('all');
+    setAlbumModalSort('order_asc');
+    setAlbumModalPage(1);
+  }, [photosAlbum?.id]);
+
+  const activeMediaGridFilterCount = useMemo(() => {
+    let count = 0;
+    if (mediaGridSearch.trim()) count += 1;
+    if (mediaAlbumFilter !== 'all') count += 1;
+    if (mediaTypeFilter !== 'all') count += 1;
+    if (mediaFeaturedFilter !== 'all') count += 1;
+    if (mediaUsageFilter !== 'all') count += 1;
+    return count;
+  }, [
+    mediaGridSearch,
+    mediaAlbumFilter,
+    mediaTypeFilter,
+    mediaFeaturedFilter,
+    mediaUsageFilter,
+  ]);
+
+  const resetMediaGridFilters = () => {
+    setMediaGridSearch('');
+    setMediaAlbumFilter('all');
+    setMediaTypeFilter('all');
+    setMediaFeaturedFilter('all');
+    setMediaUsageFilter('all');
+    setMediaGridPage(1);
+  };
+
   const filteredGridMedia = useMemo(() => {
-    if (mediaAlbumFilter === 'all') return mediaItems;
-    return mediaItems.filter((m) => m.album_id === mediaAlbumFilter);
-  }, [mediaItems, mediaAlbumFilter]);
+    const q = mediaGridSearch.trim().toLowerCase();
+    const filtered = mediaItems.filter((m) => {
+      if (mediaAlbumFilter !== 'all' && m.album_id !== mediaAlbumFilter) return false;
+      const flyer = isFlyerMedia(m);
+      if (mediaTypeFilter === 'flyer' && !flyer) return false;
+      if (mediaTypeFilter === 'photo' && flyer) return false;
+      if (mediaFeaturedFilter === 'featured' && !m.is_featured) return false;
+      if (mediaFeaturedFilter === 'standard' && m.is_featured) return false;
+      if (mediaUsageFilter !== 'all') {
+        const inUse = getMediaExternalRefs(m).length > 0;
+        if (mediaUsageFilter === 'in_use' && !inUse) return false;
+        if (mediaUsageFilter === 'unused' && inUse) return false;
+      }
+      if (!q) return true;
+      const haystack = `${m.title ?? ''} ${m.alt_text ?? ''} ${m.caption ?? ''} ${(m.tags ?? []).join(' ')} ${albumTitleMap.get(m.album_id) ?? ''}`.toLowerCase();
+      return haystack.includes(q);
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      switch (mediaGridSort) {
+        case 'newest':
+          return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        case 'oldest':
+          return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+        case 'title_asc':
+          return (a.title || a.alt_text || 'Untitled').localeCompare(
+            b.title || b.alt_text || 'Untitled'
+          );
+        case 'title_desc':
+          return (b.title || b.alt_text || 'Untitled').localeCompare(
+            a.title || a.alt_text || 'Untitled'
+          );
+        case 'featured_first':
+          return (
+            Number(b.is_featured) - Number(a.is_featured) ||
+            (a.sort_order ?? 0) - (b.sort_order ?? 0)
+          );
+        case 'order_asc':
+        default:
+          return (
+            (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+            new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          );
+      }
+    });
+    return sorted;
+  }, [
+    mediaItems,
+    mediaGridSearch,
+    mediaAlbumFilter,
+    mediaTypeFilter,
+    mediaFeaturedFilter,
+    mediaUsageFilter,
+    mediaGridSort,
+    albumTitleMap,
+    getMediaExternalRefs,
+  ]);
+
+  const gridMediaSlice = useMemo(
+    () => paginateItems(filteredGridMedia, mediaGridPage, mediaGridPageSize),
+    [filteredGridMedia, mediaGridPage, mediaGridPageSize]
+  );
+
+  const filteredAlbumModalMedia = useMemo(() => {
+    if (!photosAlbum) return [];
+    const q = albumModalSearch.trim().toLowerCase();
+    const filtered = mediaItems.filter((m) => {
+      if (m.album_id !== photosAlbum.id) return false;
+      const flyer = isFlyerMedia(m);
+      if (albumModalTypeFilter === 'flyer' && !flyer) return false;
+      if (albumModalTypeFilter === 'photo' && flyer) return false;
+      if (!q) return true;
+      return `${m.title ?? ''} ${m.alt_text ?? ''} ${m.caption ?? ''} ${(m.tags ?? []).join(' ')}`
+        .toLowerCase()
+        .includes(q);
+    });
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      switch (albumModalSort) {
+        case 'newest':
+          return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        case 'title_asc':
+          return (a.title || a.alt_text || 'Untitled').localeCompare(
+            b.title || b.alt_text || 'Untitled'
+          );
+        case 'featured_first':
+          return (
+            Number(b.is_featured) - Number(a.is_featured) ||
+            (a.sort_order ?? 0) - (b.sort_order ?? 0)
+          );
+        case 'order_asc':
+        default:
+          return (a.sort_order ?? 0) - (b.sort_order ?? 0);
+      }
+    });
+    return sorted;
+  }, [mediaItems, photosAlbum, albumModalSearch, albumModalTypeFilter, albumModalSort]);
+
+  const albumModalSlice = useMemo(
+    () => paginateItems(filteredAlbumModalMedia, albumModalPage, albumModalPageSize),
+    [filteredAlbumModalMedia, albumModalPage, albumModalPageSize]
+  );
 
   const kpiStats = useMemo(
     () => ({
@@ -2578,6 +2746,7 @@ export function ContentMediaManager() {
                 <div className="inline-flex items-center gap-1.5" role="group" aria-label="Media view mode">
                   <button
                     type="button"
+                    aria-pressed={mediaViewMode === 'table'}
                     onClick={() => setMediaViewMode('table')}
                     className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                       mediaViewMode === 'table'
@@ -2590,6 +2759,7 @@ export function ContentMediaManager() {
                   </button>
                   <button
                     type="button"
+                    aria-pressed={mediaViewMode === 'grid'}
                     onClick={() => setMediaViewMode('grid')}
                     className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                       mediaViewMode === 'grid'
@@ -2618,9 +2788,18 @@ export function ContentMediaManager() {
                 filters={[
                   {
                     key: 'album',
-                    label: 'Album',
+                    label: 'Album / Folder',
                     options: albums.map((a) => ({ value: a.id, label: a.title })),
                     predicate: (r, v) => r.album_id === v,
+                  },
+                  {
+                    key: 'type',
+                    label: 'Asset Type',
+                    options: [
+                      { value: 'photo', label: 'Photography' },
+                      { value: 'flyer', label: 'Event Flyer / Poster' },
+                    ],
+                    predicate: (r, v) => (v === 'flyer' ? isFlyerMedia(r) : !isFlyerMedia(r)),
                   },
                   {
                     key: 'featured',
@@ -2651,126 +2830,318 @@ export function ContentMediaManager() {
               />
             ) : (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <label htmlFor={`${fid}-grid-album`} className="text-xs font-semibold text-slate-700">
-                    Filter by album:
-                  </label>
-                  <select
-                    id={`${fid}-grid-album`}
-                    value={mediaAlbumFilter}
-                    onChange={(e) => setMediaAlbumFilter(e.target.value)}
-                    className="min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <option value="all">All Albums ({formatNumber(mediaItems.length)})</option>
-                    {albums.map((alb) => (
-                      <option key={alb.id} value={alb.id}>
-                        {alb.title} ({formatNumber(albumMediaCount(alb.id))})
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <search className="bg-slate-50/70 border border-slate-200 rounded-xl p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="flex-1 min-w-[220px]">
+                      <label
+                        htmlFor={`${fid}-grid-search`}
+                        className="block text-xs font-semibold text-slate-600 mb-1"
+                      >
+                        Search Media
+                      </label>
+                      <div className="relative">
+                        <Search
+                          className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <input
+                          id={`${fid}-grid-search`}
+                          type="search"
+                          value={mediaGridSearch}
+                          onChange={(e) => {
+                            setMediaGridSearch(e.target.value);
+                            setMediaGridPage(1);
+                          }}
+                          placeholder="Search title, alt text, caption, tags, album…"
+                          autoComplete="off"
+                          className="w-full min-h-[44px] pl-9 pr-11 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                        {mediaGridSearch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMediaGridSearch('');
+                              setMediaGridPage(1);
+                            }}
+                            aria-label="Clear media search"
+                            className="absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-11 h-11 text-slate-500 hover:text-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="min-w-[175px]">
+                      <label
+                        htmlFor={`${fid}-grid-album`}
+                        className="block text-xs font-semibold text-slate-600 mb-1"
+                      >
+                        Album / Folder
+                      </label>
+                      <select
+                        id={`${fid}-grid-album`}
+                        value={mediaAlbumFilter}
+                        onChange={(e) => {
+                          setMediaAlbumFilter(e.target.value);
+                          setMediaGridPage(1);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Albums ({formatNumber(mediaItems.length)})</option>
+                        {albums.map((alb) => (
+                          <option key={alb.id} value={alb.id}>
+                            {alb.title} ({formatNumber(albumMediaCount(alb.id))})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="min-w-[155px]">
+                      <label
+                        htmlFor={`${fid}-grid-type`}
+                        className="block text-xs font-semibold text-slate-600 mb-1"
+                      >
+                        Asset Type
+                      </label>
+                      <select
+                        id={`${fid}-grid-type`}
+                        value={mediaTypeFilter}
+                        onChange={(e) => {
+                          setMediaTypeFilter(e.target.value as 'all' | 'photo' | 'flyer');
+                          setMediaGridPage(1);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Types</option>
+                        <option value="photo">Photography</option>
+                        <option value="flyer">Event Flyer / Poster</option>
+                      </select>
+                    </div>
+
+                    <div className="min-w-[140px]">
+                      <label
+                        htmlFor={`${fid}-grid-featured`}
+                        className="block text-xs font-semibold text-slate-600 mb-1"
+                      >
+                        Featured
+                      </label>
+                      <select
+                        id={`${fid}-grid-featured`}
+                        value={mediaFeaturedFilter}
+                        onChange={(e) => {
+                          setMediaFeaturedFilter(
+                            e.target.value as 'all' | 'featured' | 'standard'
+                          );
+                          setMediaGridPage(1);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Items</option>
+                        <option value="featured">Featured Only</option>
+                        <option value="standard">Standard</option>
+                      </select>
+                    </div>
+
+                    <div className="min-w-[155px]">
+                      <label
+                        htmlFor={`${fid}-grid-usage`}
+                        className="block text-xs font-semibold text-slate-600 mb-1"
+                      >
+                        Frontend Usage
+                      </label>
+                      <select
+                        id={`${fid}-grid-usage`}
+                        value={mediaUsageFilter}
+                        onChange={(e) => {
+                          setMediaUsageFilter(e.target.value as 'all' | 'in_use' | 'unused');
+                          setMediaGridPage(1);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Usage</option>
+                        <option value="in_use">In Use on Frontend</option>
+                        <option value="unused">Unused</option>
+                      </select>
+                    </div>
+
+                    <div className="min-w-[160px]">
+                      <label
+                        htmlFor={`${fid}-grid-sort`}
+                        className="block text-xs font-semibold text-slate-600 mb-1"
+                      >
+                        Sort By
+                      </label>
+                      <select
+                        id={`${fid}-grid-sort`}
+                        value={mediaGridSort}
+                        onChange={(e) => {
+                          setMediaGridSort(
+                            e.target.value as
+                              | 'order_asc'
+                              | 'newest'
+                              | 'oldest'
+                              | 'title_asc'
+                              | 'title_desc'
+                              | 'featured_first'
+                          );
+                          setMediaGridPage(1);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="order_asc">Gallery Order</option>
+                        <option value="newest">Newest Added</option>
+                        <option value="oldest">Oldest Added</option>
+                        <option value="title_asc">Title (A–Z)</option>
+                        <option value="title_desc">Title (Z–A)</option>
+                        <option value="featured_first">Featured First</option>
+                      </select>
+                    </div>
+
+                    {activeMediaGridFilterCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={resetMediaGridFilters}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <Filter className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        Reset ({activeMediaGridFilterCount})
+                      </button>
+                    )}
+                  </div>
+                </search>
 
                 {filteredGridMedia.length === 0 ? (
                   <AdminEmptyState
                     icon={<ImageIcon className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-                    title="No gallery media items"
-                    description="Open any album’s Photos dialog to add new photography or event flyers."
+                    title="No matching gallery media items"
+                    description={
+                      activeMediaGridFilterCount > 0
+                        ? 'Try clearing your search query or adjusting the album, asset type, or usage filters.'
+                        : 'Open any album’s Photos dialog to add new photography or event flyers.'
+                    }
+                    action={
+                      activeMediaGridFilterCount > 0 ? (
+                        <button
+                          type="button"
+                          onClick={resetMediaGridFilters}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          Reset Filters
+                        </button>
+                      ) : undefined
+                    }
                   />
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                    {filteredGridMedia.map((photo) => {
-                      const photoRefs = getMediaExternalRefs(photo);
-                      return (
-                        <article
-                          key={photo.id}
-                          className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
-                        >
-                          <img
-                            src={photo.image_url}
-                            alt={photo.alt_text || photo.title || 'Gallery photo'}
-                            width={320}
-                            height={200}
-                            loading="lazy"
-                            className={`w-full h-44 bg-slate-100 ${
-                              isFlyerMedia(photo) ? 'object-contain p-2' : 'object-cover'
-                            }`}
-                          />
-                          <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
-                            <div>
-                              <p className="text-xs font-semibold text-slate-900 truncate">
-                                {photo.title || 'Untitled Photo'}
-                              </p>
-                              <p className="text-[11px] text-[#0C6460] font-medium truncate mt-0.5">
-                                {albumTitleMap.get(photo.album_id) ?? 'Album'}
-                              </p>
-                              <p className="text-xs text-slate-600 line-clamp-2 mt-1">
-                                {photo.alt_text || photo.caption || 'No description'}
-                              </p>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setUsageInspect({
-                                    title: photo.title || 'Gallery Photo',
-                                    subtitle: albumTitleMap.get(photo.album_id) ?? 'Gallery Media',
-                                    thumbnailUrl: photo.image_url,
-                                    refs: photoRefs,
-                                  })
-                                }
-                                className={`mt-2 inline-flex items-center gap-1 min-h-[44px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                                  photoRefs.length > 0
-                                    ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
-                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                                }`}
-                              >
-                                <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                                <span className="tabular-nums">
-                                  {photoRefs.length > 0
-                                    ? `In Use · ${formatNumber(photoRefs.length)} ${photoRefs.length === 1 ? 'place' : 'places'}`
-                                    : 'Unused'}
-                                </span>
-                              </button>
-                            </div>
-                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                              <button
-                                type="button"
-                                disabled={!canManageMedia}
-                                onClick={() => void toggleMediaFeatured(photo)}
-                                className={`inline-flex items-center gap-1 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors ${
-                                  photo.is_featured
-                                    ? 'text-[#92400E] bg-amber-50 border-amber-200'
-                                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
-                                }`}
-                              >
-                                <Star
-                                  className="w-3.5 h-3.5"
-                                  strokeWidth={1.75}
-                                  fill={photo.is_featured ? 'currentColor' : 'none'}
-                                  aria-hidden="true"
-                                />
-                                {photo.is_featured ? 'Featured' : 'Feature'}
-                              </button>
-                              {canManageMedia && (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                      {gridMediaSlice.items.map((photo) => {
+                        const photoRefs = getMediaExternalRefs(photo);
+                        return (
+                          <article
+                            key={photo.id}
+                            className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
+                          >
+                            <img
+                              src={photo.image_url}
+                              alt={photo.alt_text || photo.title || 'Gallery photo'}
+                              width={320}
+                              height={200}
+                              loading="lazy"
+                              className={`w-full h-44 bg-slate-100 ${
+                                isFlyerMedia(photo) ? 'object-contain p-2' : 'object-cover'
+                              }`}
+                            />
+                            <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
+                              <div>
+                                <p className="text-xs font-semibold text-slate-900 truncate">
+                                  {photo.title || 'Untitled Photo'}
+                                </p>
+                                <p className="text-[11px] text-[#0C6460] font-medium truncate mt-0.5">
+                                  {albumTitleMap.get(photo.album_id) ?? 'Album'}
+                                </p>
+                                <p className="text-xs text-slate-600 line-clamp-2 mt-1">
+                                  {photo.alt_text || photo.caption || 'No description'}
+                                </p>
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    requestSingleDelete(
-                                      'gallery_media',
-                                      photo.id,
-                                      photo.title || 'Gallery photo'
-                                    )
+                                    setUsageInspect({
+                                      title: photo.title || 'Gallery Photo',
+                                      subtitle: albumTitleMap.get(photo.album_id) ?? 'Gallery Media',
+                                      thumbnailUrl: photo.image_url,
+                                      refs: photoRefs,
+                                    })
                                   }
-                                  aria-label={`Remove ${photo.title || 'photo'}`}
-                                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                                  className={`mt-2 inline-flex items-center gap-1 min-h-[44px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                    photoRefs.length > 0
+                                      ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
                                 >
-                                  <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                  <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                  <span className="tabular-nums">
+                                    {photoRefs.length > 0
+                                      ? `In Use · ${formatNumber(photoRefs.length)} ${photoRefs.length === 1 ? 'place' : 'places'}`
+                                      : 'Unused'}
+                                  </span>
                                 </button>
-                              )}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                                <button
+                                  type="button"
+                                  disabled={!canManageMedia}
+                                  onClick={() => void toggleMediaFeatured(photo)}
+                                  className={`inline-flex items-center gap-1 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                    photo.is_featured
+                                      ? 'text-[#92400E] bg-amber-50 border-amber-200'
+                                      : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <Star
+                                    className="w-3.5 h-3.5"
+                                    strokeWidth={1.75}
+                                    fill={photo.is_featured ? 'currentColor' : 'none'}
+                                    aria-hidden="true"
+                                  />
+                                  {photo.is_featured ? 'Featured' : 'Feature'}
+                                </button>
+                                {canManageMedia && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      requestSingleDelete(
+                                        'gallery_media',
+                                        photo.id,
+                                        photo.title || 'Gallery photo'
+                                      )
+                                    }
+                                    aria-label={`Remove ${photo.title || 'photo'}`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 hover:bg-red-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                                  >
+                                    <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+
+                    <AdminPaginationBar
+                      totalItems={filteredGridMedia.length}
+                      page={gridMediaSlice.page}
+                      pageSize={mediaGridPageSize}
+                      onPageChange={setMediaGridPage}
+                      onPageSizeChange={setMediaGridPageSize}
+                      pageSizeOptions={[12, 24, 48, 96]}
+                      itemLabel="media items"
+                      sizeLabel="Items per page"
+                      ariaLabel="Media gallery grid pagination"
+                    />
+                  </>
                 )}
               </div>
             )}
@@ -3316,96 +3687,208 @@ export function ContentMediaManager() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-            {mediaItems
-              .filter((m) => m.album_id === photosAlbum?.id)
-              .map((photo) => {
-                const photoRefs = getMediaExternalRefs(photo);
-                return (
-                  <div
-                    key={photo.id}
-                    className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
-                  >
-                    <img
-                      src={photo.image_url}
-                      alt={photo.alt_text || photo.title || 'Gallery image'}
-                      width={320}
-                      height={200}
-                      loading="lazy"
-                      className={`w-full h-40 bg-slate-100 ${
-                        isFlyerMedia(photo) ? 'object-contain p-1.5' : 'object-cover'
-                      }`}
-                    />
-                    <div className="p-3 flex-1 flex flex-col justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-semibold text-slate-900 truncate">
-                          {photo.title || 'Untitled Photo'}
-                        </p>
-                        <p className="text-xs text-slate-600 line-clamp-2">
-                          {photo.alt_text || photo.caption}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setUsageInspect({
-                              title: photo.title || 'Gallery Photo',
-                              subtitle: photosAlbum?.title ?? 'Gallery Album',
-                              thumbnailUrl: photo.image_url,
-                              refs: photoRefs,
-                            })
-                          }
-                          className={`mt-2 inline-flex items-center gap-1 min-h-[44px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                            photoRefs.length > 0
-                              ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
-                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+          <div className="space-y-4">
+            <search className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-end gap-2.5">
+              <div className="flex-1 min-w-[190px]">
+                <label
+                  htmlFor={`${fid}-modal-media-search`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Search Album Photos
+                </label>
+                <div className="relative">
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <input
+                    id={`${fid}-modal-media-search`}
+                    type="search"
+                    value={albumModalSearch}
+                    onChange={(e) => {
+                      setAlbumModalSearch(e.target.value);
+                      setAlbumModalPage(1);
+                    }}
+                    placeholder="Search title, alt text, tags…"
+                    autoComplete="off"
+                    className="w-full min-h-[44px] pl-9 pr-11 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                  {albumModalSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAlbumModalSearch('');
+                        setAlbumModalPage(1);
+                      }}
+                      aria-label="Clear album photo search"
+                      className="absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-11 h-11 text-slate-500 hover:text-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="min-w-[140px]">
+                <label
+                  htmlFor={`${fid}-modal-media-type`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Asset Type
+                </label>
+                <select
+                  id={`${fid}-modal-media-type`}
+                  value={albumModalTypeFilter}
+                  onChange={(e) => {
+                    setAlbumModalTypeFilter(e.target.value as 'all' | 'photo' | 'flyer');
+                    setAlbumModalPage(1);
+                  }}
+                  className="w-full min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Types</option>
+                  <option value="photo">Photography</option>
+                  <option value="flyer">Event Flyer / Poster</option>
+                </select>
+              </div>
+
+              <div className="min-w-[145px]">
+                <label
+                  htmlFor={`${fid}-modal-media-sort`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-modal-media-sort`}
+                  value={albumModalSort}
+                  onChange={(e) => {
+                    setAlbumModalSort(
+                      e.target.value as 'order_asc' | 'newest' | 'title_asc' | 'featured_first'
+                    );
+                    setAlbumModalPage(1);
+                  }}
+                  className="w-full min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="order_asc">Album Order</option>
+                  <option value="newest">Newest Added</option>
+                  <option value="title_asc">Title (A–Z)</option>
+                  <option value="featured_first">Featured First</option>
+                </select>
+              </div>
+            </search>
+
+            {filteredAlbumModalMedia.length === 0 ? (
+              <AdminEmptyState
+                icon={<ImageIcon className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                title="No photos match this filter"
+                description="Upload photos above or clear your search and asset type filter."
+              />
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                  {albumModalSlice.items.map((photo) => {
+                    const photoRefs = getMediaExternalRefs(photo);
+                    return (
+                      <div
+                        key={photo.id}
+                        className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col"
+                      >
+                        <img
+                          src={photo.image_url}
+                          alt={photo.alt_text || photo.title || 'Gallery image'}
+                          width={320}
+                          height={200}
+                          loading="lazy"
+                          className={`w-full h-40 bg-slate-100 ${
+                            isFlyerMedia(photo) ? 'object-contain p-1.5' : 'object-cover'
                           }`}
-                        >
-                          <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                          <span className="tabular-nums">
-                            {photoRefs.length > 0
-                              ? `In Use · ${formatNumber(photoRefs.length)} ${photoRefs.length === 1 ? 'place' : 'places'}`
-                              : 'Unused'}
-                          </span>
-                        </button>
+                        />
+                        <div className="p-3 flex-1 flex flex-col justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-slate-900 truncate">
+                              {photo.title || 'Untitled Photo'}
+                            </p>
+                            <p className="text-xs text-slate-600 line-clamp-2">
+                              {photo.alt_text || photo.caption}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setUsageInspect({
+                                  title: photo.title || 'Gallery Photo',
+                                  subtitle: photosAlbum?.title ?? 'Gallery Album',
+                                  thumbnailUrl: photo.image_url,
+                                  refs: photoRefs,
+                                })
+                              }
+                              className={`mt-2 inline-flex items-center gap-1 min-h-[44px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                photoRefs.length > 0
+                                  ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              <Link2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                              <span className="tabular-nums">
+                                {photoRefs.length > 0
+                                  ? `In Use · ${formatNumber(photoRefs.length)} ${photoRefs.length === 1 ? 'place' : 'places'}`
+                                  : 'Unused'}
+                              </span>
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                            <button
+                              type="button"
+                              disabled={!canManageMedia}
+                              onClick={() => void toggleMediaFeatured(photo)}
+                              className={`inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                photo.is_featured ? 'text-[#B45309]' : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              <Star
+                                className="w-3.5 h-3.5"
+                                strokeWidth={1.75}
+                                fill={photo.is_featured ? 'currentColor' : 'none'}
+                                aria-hidden="true"
+                              />
+                              {photo.is_featured ? 'Featured' : 'Feature'}
+                            </button>
+                            {canManageMedia && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  requestSingleDelete(
+                                    'gallery_media',
+                                    photo.id,
+                                    photo.title || 'Gallery photo'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-red-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700 rounded"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                        <button
-                          type="button"
-                          disabled={!canManageMedia}
-                          onClick={() => void toggleMediaFeatured(photo)}
-                          className={`inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold rounded ${
-                            photo.is_featured ? 'text-[#B45309]' : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          <Star
-                            className="w-3.5 h-3.5"
-                            strokeWidth={1.75}
-                            fill={photo.is_featured ? 'currentColor' : 'none'}
-                            aria-hidden="true"
-                          />
-                          {photo.is_featured ? 'Featured' : 'Feature'}
-                        </button>
-                        {canManageMedia && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              requestSingleDelete(
-                                'gallery_media',
-                                photo.id,
-                                photo.title || 'Gallery photo'
-                              )
-                            }
-                            className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-red-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700 rounded"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            Remove
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+
+                <AdminPaginationBar
+                  totalItems={filteredAlbumModalMedia.length}
+                  page={albumModalSlice.page}
+                  pageSize={albumModalPageSize}
+                  onPageChange={setAlbumModalPage}
+                  onPageSizeChange={setAlbumModalPageSize}
+                  pageSizeOptions={[12, 24, 48, 96]}
+                  itemLabel="photos"
+                  sizeLabel="Photos per page"
+                  ariaLabel="Album photos pagination"
+                />
+              </>
+            )}
           </div>
         </div>
       </AdminDialog>

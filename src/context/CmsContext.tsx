@@ -34,6 +34,7 @@ export type GalleryMediaRow = TableRow<'gallery_media'>;
 export type CareerOpeningRow = TableRow<'career_openings'>;
 export type PartnerSponsorRow = TableRow<'partners_sponsors'>;
 export type TeamMemberRow = TableRow<'team_members'>;
+export type NewsletterIssueRow = TableRow<'newsletter_issues'>;
 
 export interface NavItemConfig {
   label: string;
@@ -91,6 +92,7 @@ export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
       links: [
         { label: 'About TSL Sustainability', path: '/about' },
         { label: 'Insights & Technical Memos', path: '/news' },
+        { label: 'Company Newsletters', path: '/newsletters' },
         { label: 'Event & Summit Gallery', path: '/gallery' },
         { label: 'Careers', path: '/careers' },
       ],
@@ -143,6 +145,7 @@ interface CmsContextValue {
   careers: CareerOpeningRow[];
   partnersSponsors: PartnerSponsorRow[];
   teamMembers: TeamMemberRow[];
+  newsletters: NewsletterIssueRow[];
   loading: boolean;
   /** True once the initial live `site_settings` check has settled (or timed out). */
   settingsReady: boolean;
@@ -220,6 +223,7 @@ function requestLiveSiteSettings(): Promise<SiteSettingsRow | null> {
 const REALTIME_PUBLIC_TABLES: readonly PublicTableName[] = [
   ...REALTIME_CMS_TABLES,
   'team_members',
+  'newsletter_issues',
 ];
 
 function isStandaloneCheckinPathname(): boolean {
@@ -249,6 +253,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   const [careers, setCareers] = useState<CareerOpeningRow[]>([]);
   const [partnersSponsors, setPartnersSponsors] = useState<PartnerSponsorRow[]>([]);
   const [teamMembers, setTeamMembers] = useState<TeamMemberRow[]>([]);
+  const [newsletters, setNewsletters] = useState<NewsletterIssueRow[]>([]);
   const [fullCatalogLoaded, setFullCatalogLoaded] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [sectionsFetched, setSectionsFetched] = useState<boolean>(false);
@@ -391,6 +396,17 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     if (data) setTeamMembers(data);
   }, []);
 
+  const fetchNewsletters = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('newsletter_issues')
+      .select('*')
+      .eq('published_publicly', true)
+      .in('status', ['sent', 'archived'])
+      .order('sent_at', { ascending: false, nullsFirst: false });
+    if (data) setNewsletters(data);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     if (!isSupabaseConfigured) {
       setLoading(false);
@@ -409,6 +425,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
         fetchCareers(),
         fetchPartnersSponsors(),
         fetchTeamMembers(),
+        fetchNewsletters(),
       ]);
       setFullCatalogLoaded(true);
       setLastUpdatedAt(new Date().toISOString());
@@ -429,6 +446,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchCareers,
     fetchPartnersSponsors,
     fetchTeamMembers,
+    fetchNewsletters,
   ]);
 
   const ensurePublicCatalogLoaded = useCallback(async () => {
@@ -550,6 +568,9 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
             case 'team_members':
               void fetchTeamMembers();
               break;
+            case 'newsletter_issues':
+              void fetchNewsletters();
+              break;
             default:
               break;
           }
@@ -592,6 +613,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchCareers,
     fetchPartnersSponsors,
     fetchTeamMembers,
+    fetchNewsletters,
   ]);
 
   const cmsReady = !loading && sectionsFetched;
@@ -753,6 +775,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       careers,
       partnersSponsors,
       teamMembers,
+      newsletters,
       loading,
       settingsReady,
       cmsReady,
@@ -787,6 +810,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       careers,
       partnersSponsors,
       teamMembers,
+      newsletters,
       loading,
       settingsReady,
       cmsReady,

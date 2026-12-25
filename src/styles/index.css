@@ -609,9 +609,85 @@ dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 /* ==========================================================================
-   Accessible Scroll-Snap Partner Carousel (Modern Web Guidance)
-   Uses overscroll-behavior-x: contain (never shorthand) and preserves full focus rings.
+   Continuous Infinite Loop Partner Marquee + Reduced-Motion Scroll-Snap Fallback
+   Uses overflow-x: clip (keeps overflow-y: visible so hover pop-up cards never clip)
+   and overscroll-behavior-x: contain on the reduced-motion scroll fallback.
    ========================================================================== */
+@keyframes tsl-partner-marquee {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.tsl-partner-marquee-viewport {
+  position: relative;
+  overflow-x: clip;
+  overflow-y: visible;
+  padding-block: 1.5rem;
+}
+
+.tsl-partner-marquee-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-a11y-motion="reduce"]) .tsl-partner-marquee-track[data-marquee-active="true"] {
+    animation: tsl-partner-marquee var(--tsl-marquee-duration, 45s) linear infinite;
+  }
+
+  html:not([data-a11y-motion="reduce"])
+    .tsl-partner-marquee-viewport:hover
+    .tsl-partner-marquee-track[data-marquee-active="true"],
+  html:not([data-a11y-motion="reduce"])
+    .tsl-partner-marquee-viewport:focus-within
+    .tsl-partner-marquee-track[data-marquee-active="true"],
+  html:not([data-a11y-motion="reduce"])
+    .tsl-partner-marquee-track[data-marquee-active="true"][data-paused="true"] {
+    animation-play-state: paused;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tsl-partner-marquee-viewport {
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    touch-action: manipulation;
+    scrollbar-width: thin;
+  }
+
+  .tsl-partner-marquee-track {
+    animation: none !important;
+    transform: none !important;
+  }
+
+  .tsl-partner-marquee-clone {
+    display: none !important;
+  }
+}
+
+html[data-a11y-motion="reduce"] .tsl-partner-marquee-viewport {
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+  scrollbar-width: thin;
+}
+
+html[data-a11y-motion="reduce"] .tsl-partner-marquee-track {
+  animation: none !important;
+  transform: none !important;
+}
+
+html[data-a11y-motion="reduce"] .tsl-partner-marquee-clone {
+  display: none !important;
+}
+
 .tsl-partner-carousel-track {
   display: flex;
   gap: 1rem;
@@ -620,7 +696,7 @@ dialog[open]:where(:not([data-closing]))::backdrop {
   overscroll-behavior-x: contain;
   touch-action: manipulation;
   scrollbar-width: thin;
-  padding-block: 0.375rem;
+  padding-block: 1.5rem;
   padding-inline: 0.25rem;
 }
 
@@ -719,6 +795,23 @@ html[data-a11y-motion="reduce"] .tsl-back-to-top {
   dialog:not([data-printable="true"])::backdrop,
   .no-print,
   [data-no-print="true"] {
+    display: none !important;
+  }
+
+  dialog[data-printable="true"] {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  dialog[data-printable="true"]::backdrop {
     display: none !important;
   }
 

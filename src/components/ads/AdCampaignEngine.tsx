@@ -40,8 +40,14 @@ function matchesRoute(targetPages: string[] | null | undefined, pathname: string
 
 function isWithinSchedule(ad: AdCampaignRow, nowMs: number): boolean {
   if (!ad.is_active) return false;
-  if (ad.starts_at && new Date(ad.starts_at).getTime() > nowMs) return false;
-  if (ad.ends_at && new Date(ad.ends_at).getTime() < nowMs) return false;
+  if (ad.starts_at) {
+    const startMs = Date.parse(ad.starts_at);
+    if (Number.isFinite(startMs) && startMs > nowMs) return false;
+  }
+  if (ad.ends_at) {
+    const endMs = Date.parse(ad.ends_at);
+    if (Number.isFinite(endMs) && endMs < nowMs) return false;
+  }
   return true;
 }
 
@@ -488,15 +494,28 @@ export function AdCampaignEngine({ placement }: { placement: AdPlacement }) {
   const matchingAds = useMemo(() => {
     const nowMs = Date.now();
     return ads
-      .filter(
-        (ad) =>
-          ad.placement === placement &&
-          isWithinSchedule(ad, nowMs) &&
-          matchesRoute(ad.target_pages, location.pathname) &&
-          !dismissedIds.includes(ad.id)
-      )
+      .filter((ad) => {
+        if (ad.placement !== placement) return false;
+        if (!isWithinSchedule(ad, nowMs)) return false;
+        if (!matchesRoute(ad.target_pages, location.pathname)) return false;
+        if (dismissedIds.includes(ad.id)) return false;
+        if (ad.event_id) {
+          const ev = events.find((e) => e.id === ad.event_id);
+          if (ev) {
+            const evEnd = Date.parse(ev.end_date || ev.start_date);
+            if (
+              ev.status === 'completed' ||
+              ev.status === 'cancelled' ||
+              (Number.isFinite(evEnd) && evEnd < nowMs)
+            ) {
+              return false;
+            }
+          }
+        }
+        return true;
+      })
       .sort((a, b) => a.priority - b.priority);
-  }, [ads, placement, location.pathname, dismissedIds]);
+  }, [ads, events, placement, location.pathname, dismissedIds]);
 
   const activeAd = matchingAds[0] ?? null;
 

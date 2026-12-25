@@ -228,7 +228,13 @@ export function Footer() {
               </h2>
               <p className="mt-1.5 text-sm text-emerald-100/85">
                 Occasional technical memos from <span translate="no">TSL Sustainability</span> and
-                cohort schedules from <span translate="no">TSL Academy</span>.
+                cohort schedules from <span translate="no">TSL Academy</span>.{' '}
+                <Link
+                  to="/newsletters"
+                  className="font-semibold text-amber-200 underline underline-offset-4 transition-colors hover:text-white"
+                >
+                  Browse Newsletter Archive
+                </Link>
               </p>
             </div>
 

@@ -10,6 +10,7 @@ import {
   History,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Upload,
@@ -22,8 +23,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
 } from '../../../components/admin/AdminPrimitives';
 import {
   callAdminApi,
@@ -32,6 +35,13 @@ import {
 } from '../../../components/admin/adminUtils';
 
 type BackupRow = TableRow<'system_backups'>;
+type DiffFilterOption = 'all' | 'changed' | 'added' | 'removed' | 'unchanged';
+type DiffSortOption = 'table_asc' | 'delta_desc' | 'incoming_desc' | 'current_desc';
+type HistoryFilterOption = 'all' | 'restored' | 'never_restored';
+type HistorySortOption = 'created_desc' | 'created_asc' | 'rows_desc' | 'size_desc' | 'label_asc';
+
+const DEFAULT_SCHEMA_VERSION = '018';
+const EXPECTED_ALLOWLIST_TABLES = 37;
 
 interface SnapshotEnvelope {
   schema_version: string;
@@ -99,11 +109,25 @@ export function BackupRestoreManager() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [loading, setLoading] = useState(true);
-  const [schemaVersion, setSchemaVersion] = useState('015');
+  const [schemaVersion, setSchemaVersion] = useState(DEFAULT_SCHEMA_VERSION);
   const [allowlistedTables, setAllowlistedTables] = useState<string[]>([]);
   const [liveTableCounts, setLiveTableCounts] = useState<Record<string, number>>({});
   const [totalLiveRows, setTotalLiveRows] = useState(0);
   const [backups, setBackups] = useState<BackupRow[]>([]);
+
+  // Snapshot Table Diff search, filter, sort & pagination
+  const [diffSearch, setDiffSearch] = useState('');
+  const [diffFilter, setDiffFilter] = useState<DiffFilterOption>('all');
+  const [diffSort, setDiffSort] = useState<DiffSortOption>('table_asc');
+  const [diffPage, setDiffPage] = useState(1);
+  const [diffPageSize, setDiffPageSize] = useState(10);
+
+  // Backup & Restore History search, filter, sort & pagination
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilterOption>('all');
+  const [historySort, setHistorySort] = useState<HistorySortOption>('created_desc');
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(10);
 
   // Export state
   const [exportLabel, setExportLabel] = useState('');
@@ -141,14 +165,14 @@ export function BackupRestoreManager() {
           total_live_rows?: number;
           backups?: BackupRow[];
         }
-      >('/api/backup-restore', { action: 'list', limit: 30 });
+      >('/api/backup-restore', { action: 'list', limit: 100 });
 
       if (!res.ok || !res.data) {
         notify('error', res.error || 'Unable to load backup history.');
         return;
       }
 
-      setSchemaVersion(String(res.data.schema_version ?? '015'));
+      setSchemaVersion(String(res.data.schema_version ?? DEFAULT_SCHEMA_VERSION));
       setAllowlistedTables(Array.isArray(res.data.allowlisted_tables) ? res.data.allowlisted_tables : []);
       setLiveTableCounts((res.data.live_table_counts as Record<string, number>) ?? {});
       setTotalLiveRows(Number(res.data.total_live_rows ?? 0));
@@ -266,6 +290,7 @@ export function BackupRestoreManager() {
 
       const valData = res.data as unknown as ValidateResponse;
       setValidation(valData);
+      setDiffPage(1);
       if (valData.integrity_ok) {
         notify('success', 'SHA-256 cryptographic checksum confirmed. Review table diff before restoring.');
       } else {
@@ -330,6 +355,73 @@ export function BackupRestoreManager() {
     }));
   }, [allowlistedTables, liveTableCounts]);
 
+  const protectedTableCount = allowlistedTables.length || EXPECTED_ALLOWLIST_TABLES;
+
+  const filteredTableDiff = useMemo(() => {
+    const raw = validation?.table_diff ?? [];
+    const q = diffSearch.trim().toLowerCase();
+    const matched = raw.filter((row) => {
+      if (diffFilter === 'changed' && row.delta === 0) return false;
+      if (diffFilter === 'added' && row.delta <= 0) return false;
+      if (diffFilter === 'removed' && row.delta >= 0) return false;
+      if (diffFilter === 'unchanged' && row.delta !== 0) return false;
+      if (!q) return true;
+      return row.table.toLowerCase().includes(q);
+    });
+    return [...matched].sort((a, b) => {
+      switch (diffSort) {
+        case 'delta_desc':
+          return Math.abs(b.delta) - Math.abs(a.delta);
+        case 'incoming_desc':
+          return b.incoming_rows - a.incoming_rows;
+        case 'current_desc':
+          return b.current_rows - a.current_rows;
+        case 'table_asc':
+        default:
+          return a.table.localeCompare(b.table);
+      }
+    });
+  }, [validation?.table_diff, diffSearch, diffFilter, diffSort]);
+
+  const diffSlice = useMemo(
+    () => paginateItems(filteredTableDiff, diffPage, diffPageSize),
+    [filteredTableDiff, diffPage, diffPageSize]
+  );
+
+  const filteredBackups = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    const matched = backups.filter((row) => {
+      if (historyFilter === 'restored' && !row.restored_at) return false;
+      if (historyFilter === 'never_restored' && Boolean(row.restored_at)) return false;
+      if (!q) return true;
+      return `${row.label} ${row.notes ?? ''} ${row.schema_version} ${row.sha256_hash}`
+        .toLowerCase()
+        .includes(q);
+    });
+    return [...matched].sort((a, b) => {
+      const aTime = Date.parse(a.created_at || '') || 0;
+      const bTime = Date.parse(b.created_at || '') || 0;
+      switch (historySort) {
+        case 'created_asc':
+          return aTime - bTime;
+        case 'rows_desc':
+          return Number(b.total_rows ?? 0) - Number(a.total_rows ?? 0);
+        case 'size_desc':
+          return Number(b.byte_size ?? 0) - Number(a.byte_size ?? 0);
+        case 'label_asc':
+          return a.label.localeCompare(b.label);
+        case 'created_desc':
+        default:
+          return bTime - aTime;
+      }
+    });
+  }, [backups, historySearch, historyFilter, historySort]);
+
+  const historySlice = useMemo(
+    () => paginateItems(filteredBackups, historyPage, historyPageSize),
+    [filteredBackups, historyPage, historyPageSize]
+  );
+
   if (!isSuperAdmin) {
     return (
       <div className="max-w-xl mx-auto my-12 rounded-2xl border border-slate-200 bg-white p-8 shadow-xs text-center space-y-4">
@@ -354,14 +446,14 @@ export function BackupRestoreManager() {
         ]}
         eyebrow="Disaster Recovery & Continuity"
         title="Enterprise Backup & Integrity Restore"
-        description="Export SHA-256 signed JSON snapshots across allowlisted application tables and run dry-run checksum and row-diff validation before executing chunked FK-ordered upserts."
+        description={`Export SHA-256 signed JSON snapshots across ${protectedTableCount} allowlisted application tables and run dry-run checksum and row-diff validation before executing chunked FK-ordered upserts.`}
         badge={<AdminStatusPill label={`Schema v${schemaVersion}`} tone="forest" />}
         actions={
           <button
             type="button"
             disabled={loading}
             onClick={() => void loadList()}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <RefreshCw
               className={`w-4 h-4 ${loading ? 'motion-safe:animate-spin' : ''}`}
@@ -376,8 +468,8 @@ export function BackupRestoreManager() {
       <AdminKpiGrid columns={4} ariaLabel="Backup and restore summary metrics">
         <AdminKpiCard
           label="Protected Tables"
-          value={formatNumber(allowlistedTables.length)}
-          hint="FK-ordered allowlist (auth & secrets excluded)"
+          value={formatNumber(protectedTableCount)}
+          hint={`${protectedTableCount}-table FK-ordered allowlist (auth & secrets excluded)`}
           icon={<Database className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           tone="teal"
           loading={loading}
@@ -467,7 +559,7 @@ export function BackupRestoreManager() {
                   <button
                     type="button"
                     onClick={() => downloadSnapshotFile(lastExport.snapshot, lastExport.filename)}
-                    className="font-semibold text-[#0C6460] hover:underline"
+                    className="inline-flex items-center min-h-[44px] px-2 font-semibold text-[#0C6460] hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   >
                     Re-download
                   </button>
@@ -565,7 +657,7 @@ export function BackupRestoreManager() {
                 type="button"
                 disabled={validating || restoring}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60 shrink-0"
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60 shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
                 <Upload className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                 {validating ? 'Validating…' : 'Upload & Dry-Run Validate'}
@@ -638,46 +730,150 @@ export function BackupRestoreManager() {
                   </div>
                 )}
 
-                {/* Side-by-Side Table Diff */}
-                <div className="overflow-x-auto rounded-xl border border-slate-200">
-                  <table className="w-full text-xs text-left">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                        <th scope="col" className="px-3.5 py-2.5">Table</th>
-                        <th scope="col" className="px-3 py-2.5 text-right">Snapshot Rows</th>
-                        <th scope="col" className="px-3 py-2.5 text-right">Current Live Rows</th>
-                        <th scope="col" className="px-3.5 py-2.5 text-right">Delta</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                      {validation.table_diff.map((row) => (
-                        <tr key={row.table} className="hover:bg-slate-50/80">
-                          <th scope="row" className="px-3.5 py-2 font-mono font-medium text-slate-900">
-                            {row.table}
-                          </th>
-                          <td className="px-3 py-2 text-right font-semibold text-slate-900">
-                            {formatNumber(row.incoming_rows)}
-                          </td>
-                          <td className="px-3 py-2 text-right text-slate-700">
-                            {formatNumber(row.current_rows)}
-                          </td>
-                          <td className="px-3.5 py-2 text-right font-mono font-semibold">
-                            <span
-                              className={
-                                row.delta > 0
-                                  ? 'text-emerald-800'
-                                  : row.delta < 0
-                                    ? 'text-[#B45309]'
-                                    : 'text-slate-500'
-                              }
-                            >
-                              {row.delta > 0 ? `+${formatNumber(row.delta)}` : formatNumber(row.delta)}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                {/* Side-by-Side Table Diff Search, Filter, Sort & Pagination */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-end gap-2 p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <div className="flex-1 min-w-[160px]">
+                      <label htmlFor={`${fid}-diff-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Search Table Diff ({formatNumber(filteredTableDiff.length)})
+                      </label>
+                      <div className="relative">
+                        <Search
+                          className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <input
+                          id={`${fid}-diff-search`}
+                          type="search"
+                          value={diffSearch}
+                          onChange={(e) => {
+                            setDiffSearch(e.target.value);
+                            setDiffPage(1);
+                          }}
+                          placeholder="Filter table name…"
+                          className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor={`${fid}-diff-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Delta Filter
+                      </label>
+                      <select
+                        id={`${fid}-diff-filter`}
+                        value={diffFilter}
+                        onChange={(e) => {
+                          setDiffFilter(e.target.value as DiffFilterOption);
+                          setDiffPage(1);
+                        }}
+                        className="min-h-[44px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Tables</option>
+                        <option value="changed">Changed Only</option>
+                        <option value="added">Net Increase (+)</option>
+                        <option value="removed">Net Decrease (−)</option>
+                        <option value="unchanged">Unchanged (0)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor={`${fid}-diff-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Sort By
+                      </label>
+                      <select
+                        id={`${fid}-diff-sort`}
+                        value={diffSort}
+                        onChange={(e) => {
+                          setDiffSort(e.target.value as DiffSortOption);
+                          setDiffPage(1);
+                        }}
+                        className="min-h-[44px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="table_asc">Table Name (A–Z)</option>
+                        <option value="delta_desc">Largest Delta</option>
+                        <option value="incoming_desc">Snapshot Rows (High–Low)</option>
+                        <option value="current_desc">Live Rows (High–Low)</option>
+                      </select>
+                    </div>
+
+                    {(diffSearch || diffFilter !== 'all' || diffSort !== 'table_asc') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDiffSearch('');
+                          setDiffFilter('all');
+                          setDiffSort('table_asc');
+                          setDiffPage(1);
+                        }}
+                        className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+
+                  {filteredTableDiff.length === 0 ? (
+                    <AdminEmptyState
+                      icon={<Database className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                      title="No tables match your diff filter"
+                      description="Clear the search or delta filter to view all snapshot tables."
+                    />
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200">
+                      <table className="w-full text-xs text-left">
+                        <caption className="visually-hidden">Snapshot Table Diff Summary</caption>
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                            <th scope="col" className="px-3.5 py-2.5">Table</th>
+                            <th scope="col" className="px-3 py-2.5 text-right">Snapshot Rows</th>
+                            <th scope="col" className="px-3 py-2.5 text-right">Current Live Rows</th>
+                            <th scope="col" className="px-3.5 py-2.5 text-right">Delta</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                          {diffSlice.items.map((row) => (
+                            <tr key={row.table} className="hover:bg-slate-50/80">
+                              <th scope="row" className="px-3.5 py-2 font-mono font-medium text-slate-900">
+                                {row.table}
+                              </th>
+                              <td className="px-3 py-2 text-right font-semibold text-slate-900">
+                                {formatNumber(row.incoming_rows)}
+                              </td>
+                              <td className="px-3 py-2 text-right text-slate-700">
+                                {formatNumber(row.current_rows)}
+                              </td>
+                              <td className="px-3.5 py-2 text-right font-mono font-semibold">
+                                <span
+                                  className={
+                                    row.delta > 0
+                                      ? 'text-emerald-800'
+                                      : row.delta < 0
+                                        ? 'text-[#B45309]'
+                                        : 'text-slate-500'
+                                  }
+                                >
+                                  {row.delta > 0 ? `+${formatNumber(row.delta)}` : formatNumber(row.delta)}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <AdminPaginationBar
+                    totalItems={filteredTableDiff.length}
+                    page={diffSlice.page}
+                    pageSize={diffSlice.pageSize}
+                    onPageChange={setDiffPage}
+                    onPageSizeChange={setDiffPageSize}
+                    pageSizeOptions={[10, 25, 50, 100]}
+                    itemLabel="tables"
+                    ariaLabel="Snapshot table diff pagination"
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-2">
@@ -750,20 +946,107 @@ export function BackupRestoreManager() {
 
       {/* CHRONOLOGICAL SYSTEM BACKUPS LEDGER */}
       <AdminSectionCard
-        title={`Snapshot History Ledger (${formatNumber(backups.length)})`}
+        title={`Backup & Restore History Ledger (${formatNumber(filteredBackups.length)})`}
         description="Immutable record of exported snapshots, SHA-256 fingerprints, row counts, and restore timestamps."
         icon={<History className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
         padding="none"
       >
-        {backups.length === 0 && !loading ? (
+        {/* History Search, Filter & Sort Toolbar */}
+        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+          <div className="flex-1 min-w-[200px]">
+            <label htmlFor={`${fid}-hist-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Search History
+            </label>
+            <div className="relative">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <input
+                id={`${fid}-hist-search`}
+                type="search"
+                value={historySearch}
+                onChange={(e) => {
+                  setHistorySearch(e.target.value);
+                  setHistoryPage(1);
+                }}
+                placeholder="Label, notes, schema version, checksum…"
+                className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor={`${fid}-hist-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Restore Status
+            </label>
+            <select
+              id={`${fid}-hist-filter`}
+              value={historyFilter}
+              onChange={(e) => {
+                setHistoryFilter(e.target.value as HistoryFilterOption);
+                setHistoryPage(1);
+              }}
+              className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <option value="all">All Snapshots</option>
+              <option value="restored">Restored Before</option>
+              <option value="never_restored">Exported Only</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor={`${fid}-hist-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Sort By
+            </label>
+            <select
+              id={`${fid}-hist-sort`}
+              value={historySort}
+              onChange={(e) => {
+                setHistorySort(e.target.value as HistorySortOption);
+                setHistoryPage(1);
+              }}
+              className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <option value="created_desc">Newest Exported</option>
+              <option value="created_asc">Oldest Exported</option>
+              <option value="rows_desc">Most Rows</option>
+              <option value="size_desc">Largest Size</option>
+              <option value="label_asc">Label (A–Z)</option>
+            </select>
+          </div>
+
+          {(historySearch || historyFilter !== 'all' || historySort !== 'created_desc') && (
+            <button
+              type="button"
+              onClick={() => {
+                setHistorySearch('');
+                setHistoryFilter('all');
+                setHistorySort('created_desc');
+                setHistoryPage(1);
+              }}
+              className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+
+        {filteredBackups.length === 0 && !loading ? (
           <AdminEmptyState
             icon={<Database className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
-            title="No snapshots recorded yet"
-            description="Export your first full JSON snapshot above to populate the continuity ledger."
+            title={backups.length === 0 ? 'No snapshots recorded yet' : 'No snapshots match your filter'}
+            description={
+              backups.length === 0
+                ? 'Export your first full JSON snapshot above to populate the continuity ledger.'
+                : 'Clear the history search or status filter to view all recorded snapshots.'
+            }
           />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left">
+              <caption className="visually-hidden">Backup and Restore History Ledger</caption>
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                   <th scope="col" className="px-4 py-3">Snapshot Label</th>
@@ -776,7 +1059,7 @@ export function BackupRestoreManager() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                {backups.map((row) => (
+                {historySlice.items.map((row) => (
                   <tr key={row.id} className="hover:bg-slate-50/80">
                     <th scope="row" className="px-4 py-3 font-semibold text-slate-900">
                       <p>{row.label}</p>
@@ -814,6 +1097,18 @@ export function BackupRestoreManager() {
             </table>
           </div>
         )}
+
+        <AdminPaginationBar
+          totalItems={filteredBackups.length}
+          page={historySlice.page}
+          pageSize={historySlice.pageSize}
+          onPageChange={setHistoryPage}
+          onPageSizeChange={setHistoryPageSize}
+          pageSizeOptions={[10, 25, 50, 100]}
+          itemLabel="snapshots"
+          ariaLabel="Backup and restore history pagination"
+          className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+        />
       </AdminSectionCard>
 
       {/* RESTORE CONFIRMATION DIALOG */}

@@ -8,7 +8,16 @@ import {
   type RefObject,
 } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowUp, ChevronRight, CornerDownLeft, Search, X } from 'lucide-react';
+import {
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+  CornerDownLeft,
+  Search,
+  X,
+} from 'lucide-react';
 
 /* ============================================================================
    1. AdminPageHeader — Institutional page heading, breadcrumbs & action bar
@@ -595,5 +604,155 @@ export function AdminCommandPalette({
         <span className="font-mono">Ctrl&nbsp;K</span>
       </div>
     </dialog>
+  );
+}
+
+/* ============================================================================
+   8. AdminPaginationBar & paginateItems — Reusable pagination + page size bar
+   ============================================================================ */
+export interface PaginatedSlice<T> {
+  items: T[];
+  page: number;
+  pageSize: number;
+  totalItems: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+export function paginateItems<T>(
+  items: readonly T[],
+  page: number,
+  pageSize: number
+): PaginatedSlice<T> {
+  const safeSize = Math.max(1, Math.floor(pageSize) || 10);
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / safeSize));
+  const safePage = Math.min(Math.max(1, Math.floor(page) || 1), totalPages);
+  const startIndex = (safePage - 1) * safeSize;
+  const endIndex = Math.min(startIndex + safeSize, totalItems);
+  return {
+    items: items.slice(startIndex, endIndex),
+    page: safePage,
+    pageSize: safeSize,
+    totalItems,
+    totalPages,
+    startIndex,
+    endIndex,
+  };
+}
+
+export interface AdminPaginationBarProps {
+  totalItems: number;
+  page: number;
+  pageSize: number;
+  onPageChange: (nextPage: number) => void;
+  onPageSizeChange: (nextPageSize: number) => void;
+  pageSizeOptions?: number[];
+  itemLabel?: string;
+  sizeLabel?: string;
+  ariaLabel?: string;
+  className?: string;
+}
+
+export function AdminPaginationBar({
+  totalItems,
+  page,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = [10, 25, 50, 100],
+  itemLabel = 'records',
+  sizeLabel = 'Rows per page',
+  ariaLabel = 'Pagination',
+  className = '',
+}: AdminPaginationBarProps) {
+  const pageSizeId = useId();
+  const safeSize = Math.max(1, Math.floor(pageSize) || 10);
+  const totalPages = Math.max(1, Math.ceil(totalItems / safeSize));
+  const safePage = Math.min(Math.max(1, Math.floor(page) || 1), totalPages);
+  const startIdx = totalItems === 0 ? 0 : (safePage - 1) * safeSize + 1;
+  const endIdx = Math.min(safePage * safeSize, totalItems);
+  const fmt = (n: number) => n.toLocaleString('en-GH');
+
+  const options = pageSizeOptions.includes(safeSize)
+    ? pageSizeOptions
+    : [...pageSizeOptions, safeSize].sort((a, b) => a - b);
+
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-4 bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-xs ${className}`}
+    >
+      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 tabular-nums">
+        <span>
+          {totalItems === 0
+            ? `Showing 0 of 0 ${itemLabel}`
+            : `Showing ${fmt(startIdx)}–${fmt(endIdx)} of ${fmt(totalItems)} ${itemLabel}`}
+        </span>
+
+        <div className="flex items-center gap-2">
+          <label htmlFor={pageSizeId} className="font-medium text-slate-600">
+            {sizeLabel}
+          </label>
+          <select
+            id={pageSizeId}
+            value={safeSize}
+            onChange={(e) => {
+              onPageSizeChange(Number(e.target.value));
+              onPageChange(1);
+            }}
+            className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900 min-h-[44px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            {options.map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <nav aria-label={ariaLabel} className="flex items-center gap-1">
+        <button
+          type="button"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(1)}
+          aria-label="First page"
+          className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <ChevronsLeft className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(Math.max(1, safePage - 1))}
+          aria-label="Previous page"
+          className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <ChevronLeft className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+        <span className="px-3 text-xs font-semibold text-slate-700 tabular-nums">
+          Page {fmt(safePage)} of {fmt(totalPages)}
+        </span>
+        <button
+          type="button"
+          disabled={safePage >= totalPages}
+          onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+          aria-label="Next page"
+          className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <ChevronRight className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          disabled={safePage >= totalPages}
+          onClick={() => onPageChange(totalPages)}
+          aria-label="Last page"
+          className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <ChevronsRight className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      </nav>
+    </div>
   );
 }

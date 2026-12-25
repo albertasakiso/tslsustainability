@@ -6,7 +6,6 @@ import {
   ButtonLink,
   Card,
   CardSkeleton,
-  EmptyState,
   MediaFrame,
   Section,
   SectionHeader,
@@ -53,26 +52,152 @@ function DateBlock({ startDate }: { startDate: string }) {
   );
 }
 
+function extractEventSlugFromHref(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(/\/events\/([a-z0-9-]+)/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function isEventLapsed(ev: EventRow, nowMs: number): boolean {
+  if (ev.status === 'completed' || ev.status === 'cancelled') return true;
+  const endTs = Date.parse(ev.end_date || ev.start_date);
+  return Number.isFinite(endTs) && endTs < nowMs;
+}
+
+function spotlightMentionsPastDate(spotlight: CmsSectionRow, nowMs: number): boolean {
+  const combined = [
+    spotlight.title ?? '',
+    spotlight.subtitle ?? '',
+    spotlight.body ?? '',
+    JSON.stringify(spotlight.items ?? []),
+  ].join(' ');
+  // Detect explicit past calendar dates like "16–17 December 2026" or "Dec 16, 2026"
+  const monthMatch = combined.match(
+    /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:\d{1,2}\s*[-–]\s*)?(\d{1,2})?,?\s*(20\d{2})\b/i
+  );
+  if (monthMatch) {
+    const parsed = Date.parse(`${monthMatch[0].replace(/[-–]\s*\d{1,2}/, '')}`);
+    if (Number.isFinite(parsed) && parsed + 86_400_000 < nowMs) return true;
+  }
+  const dayFirstMatch = combined.match(
+    /\b(?:\d{1,2}\s*[-–]\s*)?(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(20\d{2})\b/i
+  );
+  if (dayFirstMatch) {
+    const parsed = Date.parse(`${dayFirstMatch[1]} ${dayFirstMatch[2]} ${dayFirstMatch[3]}`);
+    if (Number.isFinite(parsed) && parsed + 86_400_000 < nowMs) return true;
+  }
+  return false;
+}
+
 export function HomeEventsSection({
   spotlight,
   eventsHeader,
   upcomingEvents,
+  allEvents = [],
   loading,
   onRegister,
 }: {
   spotlight?: CmsSectionRow;
   eventsHeader?: CmsSectionRow;
   upcomingEvents: EventRow[];
+  allEvents?: EventRow[];
   loading: boolean;
   onRegister: (event: EventRow) => void;
 }) {
-  const spotlightFacts = asRecordArray<{ label?: string; value?: string }>(spotlight?.items);
-  const flagshipEvent = upcomingEvents[0];
-  const spotlightPrimaryUrl = safeCmsHref(spotlight?.cta_primary_url, '/events') || '/events';
-  const spotlightSecondaryCta = resolveCmsCta(spotlight, 'secondary', {
-    label: 'View Programme & Fees',
-    url: spotlightPrimaryUrl,
-  });
+  // Auto-hide the entire upcoming events section cleanly when no future events are scheduled
+  if (!loading && upcomingEvents.length === 0) {
+    return null;
+  }
+
+  const nowMs = Date.now();
+  const flagshipEvent = upcomingEvents[0] ?? null;
+
+  // Determine whether CMS spotlight references a lapsed event or past calendar date
+  const spotlightSlug =
+    extractEventSlugFromHref(spotlight?.cta_primary_url) ||
+    extractEventSlugFromHref(spotlight?.cta_secondary_url);
+  const matchedUpcomingFromSpotlight = spotlightSlug
+    ? upcomingEvents.find((ev) => ev.slug.toLowerCase() === spotlightSlug) ?? null
+    : null;
+  const matchedAnyFromSpotlight = spotlightSlug
+    ? allEvents.find((ev) => ev.slug.toLowerCase() === spotlightSlug) ?? null
+    : null;
+
+  const isCmsSpotlightLapsed = Boolean(
+    spotlight &&
+      ((matchedAnyFromSpotlight && isEventLapsed(matchedAnyFromSpotlight, nowMs)) ||
+        (spotlightSlug && !matchedUpcomingFromSpotlight && !matchedAnyFromSpotlight) ||
+        spotlightMentionsPastDate(spotlight, nowMs))
+  );
+
+  const activeSpotlightEvent = matchedUpcomingFromSpotlight ?? flagshipEvent;
+  const useCmsSpotlightCopy = Boolean(spotlight && !isCmsSpotlightLapsed);
+
+  const flagshipQuote = activeSpotlightEvent ? calculateEventPricing(activeSpotlightEvent, 1) : null;
+  const liveEventFacts: { label: string; value: string }[] = activeSpotlightEvent
+    ? [
+        {
+          label: 'Schedule',
+          value: formatDateRange(activeSpotlightEvent.start_date, activeSpotlightEvent.end_date),
+        },
+        {
+          label: 'Format & Venue',
+          value: [
+            formatDeliveryMode(activeSpotlightEvent.delivery_mode),
+            activeSpotlightEvent.location_name,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        },
+        ...(flagshipQuote
+          ? [
+              {
+                label: flagshipQuote.isEarlyBirdActive ? 'Early-Bird Fee' : 'Standard Fee',
+                value:
+                  flagshipQuote.unitPrice > 0
+                    ? formatCurrency(flagshipQuote.unitPrice, flagshipQuote.currency)
+                    : 'Complimentary',
+              },
+            ]
+          : []),
+        ...(activeSpotlightEvent.group_discount_percent > 0
+          ? [
+              {
+                label: 'Corporate Teams',
+                value: `${formatNumber(activeSpotlightEvent.group_discount_percent)}% savings for ${formatNumber(activeSpotlightEvent.group_discount_min_qty)}+ delegates`,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
+  const cmsSpotlightFacts = useCmsSpotlightCopy
+    ? asRecordArray<{ label?: string; value?: string }>(spotlight?.items)
+    : [];
+  const spotlightFacts = cmsSpotlightFacts.length > 0 ? cmsSpotlightFacts : liveEventFacts;
+
+  const spotlightMediaUrl =
+    (useCmsSpotlightCopy && spotlight?.media_url) ||
+    activeSpotlightEvent?.cover_image_url ||
+    `${TSL_STORAGE_PUBLIC_BASE}/events/ifrs-s1-s2-preparers-banner.webp`;
+  const spotlightTitle =
+    (useCmsSpotlightCopy && spotlight?.title?.trim()) || activeSpotlightEvent?.title || '';
+  const spotlightSubtitle =
+    (useCmsSpotlightCopy && spotlight?.subtitle?.trim()) ||
+    activeSpotlightEvent?.subtitle ||
+    (activeSpotlightEvent
+      ? `${formatDateRange(activeSpotlightEvent.start_date, activeSpotlightEvent.end_date)}${
+          activeSpotlightEvent.location_name ? ` · ${activeSpotlightEvent.location_name}` : ''
+        }`
+      : '');
+  const spotlightBody =
+    (useCmsSpotlightCopy && spotlight?.body?.trim()) || activeSpotlightEvent?.summary || '';
+  const spotlightEyebrow =
+    (useCmsSpotlightCopy && spotlight?.eyebrow?.trim()) || 'Flagship Upcoming Cohort';
+  const spotlightDetailsUrl = activeSpotlightEvent
+    ? `/events/${activeSpotlightEvent.slug}`
+    : safeCmsHref(spotlight?.cta_secondary_url, '/events') || '/events';
+
   const eventsHeaderCta = resolveCmsCta(eventsHeader, 'primary', {
     label: 'View All Events',
     url: '/events',
@@ -80,16 +205,17 @@ export function HomeEventsSection({
 
   return (
     <Section tone="tint" padding="md" border="bottom" container="default">
-      {spotlight ? (
+      {activeSpotlightEvent ? (
         <article className="mb-14 overflow-hidden rounded-2xl border border-[#0C6460]/25 bg-white shadow-[var(--shadow-sm)]">
           <div className="grid lg:grid-cols-12">
             <div className="flex items-center justify-center bg-slate-900/5 p-4 sm:p-6 lg:col-span-5">
               <MediaFrame
-                src={
-                  spotlight.media_url ||
-                  `${TSL_STORAGE_PUBLIC_BASE}/events/ifrs-s1-s2-preparers-banner.webp`
+                src={spotlightMediaUrl}
+                alt={
+                  (useCmsSpotlightCopy && spotlight?.media_alt) ||
+                  spotlightTitle ||
+                  'Flagship workshop programme banner'
                 }
-                alt={spotlight.media_alt || spotlight.title || 'Flagship workshop programme banner'}
                 kind="poster"
                 ratio="4/3"
                 width={720}
@@ -100,23 +226,23 @@ export function HomeEventsSection({
 
             <div className="flex min-w-0 flex-col justify-center p-6 sm:p-8 lg:col-span-7 lg:p-10">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge label={spotlight.eyebrow || 'Flagship Upcoming Cohort'} tone="amber" />
+                <Badge label={spotlightEyebrow} tone="amber" />
                 <Badge label="ISSB Training Partner" tone="teal" />
               </div>
 
               <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 break-words [overflow-wrap:anywhere] sm:text-3xl">
-                {spotlight.title}
+                {spotlightTitle}
               </h2>
 
-              {spotlight.subtitle ? (
+              {spotlightSubtitle ? (
                 <p className="mt-2 text-sm font-semibold text-[#0C6460] break-words [overflow-wrap:anywhere]">
-                  {spotlight.subtitle}
+                  {spotlightSubtitle}
                 </p>
               ) : null}
 
-              {spotlight.body ? (
+              {spotlightBody ? (
                 <p className="mt-3 text-sm leading-relaxed text-slate-700 break-words [overflow-wrap:anywhere] sm:text-base">
-                  {spotlight.body}
+                  {spotlightBody}
                 </p>
               ) : null}
 
@@ -136,40 +262,22 @@ export function HomeEventsSection({
               ) : null}
 
               <div className="mt-7 flex flex-wrap items-center gap-3">
-                {flagshipEvent ? (
-                  <Button
-                    variant="primary"
-                    size="lg"
-                    onClick={() => onRegister(flagshipEvent)}
-                    iconRight={
-                      <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                    }
-                  >
-                    {spotlight.cta_primary_label?.trim() || 'Book Individual or Group Seats'}
-                  </Button>
-                ) : spotlight.cta_primary_label?.trim() ? (
-                  <ButtonLink
-                    to={spotlightPrimaryUrl}
-                    variant="primary"
-                    size="lg"
-                    iconRight={
-                      <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                    }
-                  >
-                    {spotlight.cta_primary_label.trim()}
-                  </ButtonLink>
-                ) : null}
+                <Button
+                  variant="primary"
+                  size="lg"
+                  onClick={() => onRegister(activeSpotlightEvent)}
+                  iconRight={
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  }
+                >
+                  {(useCmsSpotlightCopy && spotlight?.cta_primary_label?.trim()) ||
+                    'Book Individual or Group Seats'}
+                </Button>
 
-                {spotlightSecondaryCta ? (
-                  <ButtonLink
-                    to={spotlightSecondaryCta.url}
-                    external={spotlightSecondaryCta.external}
-                    variant="secondary"
-                    size="lg"
-                  >
-                    {spotlightSecondaryCta.label}
-                  </ButtonLink>
-                ) : null}
+                <ButtonLink to={spotlightDetailsUrl} variant="secondary" size="lg">
+                  {(useCmsSpotlightCopy && spotlight?.cta_secondary_label?.trim()) ||
+                    'View Programme & Fees'}
+                </ButtonLink>
               </div>
             </div>
           </div>
@@ -201,14 +309,6 @@ export function HomeEventsSection({
       <div className="mt-8">
         {loading && upcomingEvents.length === 0 ? (
           <CardSkeleton count={3} />
-        ) : upcomingEvents.length === 0 ? (
-          <EmptyState
-            icon={<Calendar className="h-6 w-6" strokeWidth={1.75} aria-hidden="true" />}
-            title="Upcoming Workshop Schedule"
-            description="New open-enrolment cohorts and executive roundtables are announced here as dates are confirmed. Contact our Accra desk for custom in-house cohorts."
-            actionLabel="Browse Event Archive"
-            actionTo="/events"
-          />
         ) : (
           <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
             {upcomingEvents.map((ev) => {

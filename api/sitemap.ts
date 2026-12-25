@@ -70,6 +70,7 @@ export default async function handler(
     { loc: `${siteUrl}/academy`, changefreq: 'weekly', priority: '0.95' },
     { loc: `${siteUrl}/events`, changefreq: 'daily', priority: '0.95' },
     { loc: `${siteUrl}/insights`, changefreq: 'weekly', priority: '0.85' },
+    { loc: `${siteUrl}/newsletters`, changefreq: 'weekly', priority: '0.8' },
     { loc: `${siteUrl}/gallery`, changefreq: 'monthly', priority: '0.65' },
     { loc: `${siteUrl}/careers`, changefreq: 'weekly', priority: '0.75' },
     { loc: `${siteUrl}/verify`, changefreq: 'monthly', priority: '0.7' },
@@ -91,6 +92,7 @@ export default async function handler(
       programsRes,
       eventsRes,
       newsRes,
+      newslettersRes,
       galleryRes,
       careersRes,
     ] = await Promise.all([
@@ -119,6 +121,12 @@ export default async function handler(
         .select('slug, updated_at, published_at')
         .eq('is_published', true)
         .order('published_at', { ascending: false }),
+      supabase
+        .from('newsletter_issues')
+        .select('slug, updated_at, sent_at')
+        .eq('published_publicly', true)
+        .in('status', ['sent', 'archived'])
+        .order('sent_at', { ascending: false }),
       supabase
         .from('gallery_albums')
         .select('slug, created_at')
@@ -205,6 +213,25 @@ export default async function handler(
       });
     }
 
+    const newsletters = newslettersRes.data ?? [];
+    const latestNewsletter = maxIsoDate(...newsletters.map((r) => r.updated_at ?? r.sent_at));
+    if (latestNewsletter) {
+      upsertEntry({
+        loc: `${siteUrl}/newsletters`,
+        lastmod: latestNewsletter,
+        changefreq: 'weekly',
+        priority: '0.8',
+      });
+    }
+    for (const row of newsletters) {
+      upsertEntry({
+        loc: `${siteUrl}/newsletters?issue=${encodeURIComponent(row.slug)}`,
+        lastmod: toIsoDate(row.updated_at ?? row.sent_at),
+        changefreq: 'monthly',
+        priority: '0.7',
+      });
+    }
+
     const albums = galleryRes.data ?? [];
     const latestAlbum = maxIsoDate(...albums.map((r) => r.created_at));
     if (latestAlbum) {
@@ -240,6 +267,7 @@ export default async function handler(
       latestProgram,
       latestEvent,
       latestArticle,
+      latestNewsletter,
       latestAlbum,
       latestCareer
     );

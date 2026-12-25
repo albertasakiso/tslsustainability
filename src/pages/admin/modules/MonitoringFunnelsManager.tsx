@@ -46,8 +46,10 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminSectionCard,
   AdminStatusPill,
+  paginateItems,
   type AdminTone,
 } from '../../../components/admin/AdminPrimitives';
 import {
@@ -351,7 +353,32 @@ function shortenPgVersion(raw: string): string {
   return match ? match[0] : raw.slice(0, 28) || 'PostgreSQL';
 }
 
+function evaluateRouteVitalHealth(row: RouteVitalRow): 'good' | 'needs-improvement' | 'poor' {
+  const checks: Array<[number | null, number, number]> = [
+    [row.lcp_p75, 2500, 4000],
+    [row.inp_p75, 200, 500],
+    [row.cls_p75, 0.1, 0.25],
+    [row.fcp_p75, 1800, 3000],
+    [row.ttfb_p75, 800, 1800],
+  ];
+  let worst: 'good' | 'needs-improvement' | 'poor' = 'good';
+  for (const [val, good, poor] of checks) {
+    if (val === null || !Number.isFinite(val)) continue;
+    if (val > poor) return 'poor';
+    if (val > good) worst = 'needs-improvement';
+  }
+  return worst;
+}
+
 type TableSortField = 'table_name' | 'row_estimate' | 'total_bytes' | 'index_bytes' | 'dead_tuples';
+type DbTableFilterOption = 'all' | 'non_empty' | 'has_dead_tuples' | 'high_dead_tuples';
+type OrphanMimeFilterOption = 'all' | 'image' | 'document' | 'other';
+type OrphanSortOption = 'size_desc' | 'size_asc' | 'created_desc' | 'path_asc';
+type VitalsHealthFilter = 'all' | 'good' | 'needs-improvement' | 'poor';
+type VitalsSortOption = 'samples_desc' | 'lcp_desc' | 'inp_desc' | 'cls_desc' | 'ttfb_desc' | 'path_asc';
+type CtaSortOption = 'clicks_desc' | 'clicks_asc' | 'share_desc' | 'label_asc';
+type LandingPageFilter = 'all' | 'organic_ai' | 'with_cta';
+type LandingPageSortOption = 'views_desc' | 'organic_desc' | 'ctr_desc' | 'clicks_desc' | 'path_asc';
 
 export function MonitoringFunnelsManager() {
   const { isSuperAdmin, notify } = useAdmin();
@@ -368,12 +395,15 @@ export function MonitoringFunnelsManager() {
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<MonitoringPayload | null>(null);
 
-  // DB table sorting & filter
+  // DB table sorting, filter & pagination
   const [dbSortField, setDbSortField] = useState<TableSortField>('total_bytes');
   const [dbSortDir, setDbSortDir] = useState<'asc' | 'desc'>('desc');
   const [dbTableSearch, setDbTableSearch] = useState('');
+  const [dbFilter, setDbFilter] = useState<DbTableFilterOption>('all');
+  const [dbPage, setDbPage] = useState(1);
+  const [dbPageSize, setDbPageSize] = useState(10);
 
-  // Storage Hygiene & Orphan Cleanup state
+  // Storage Hygiene & Orphan Cleanup state + search/filter/pagination
   const [scanningOrphans, setScanningOrphans] = useState(false);
   const [orphanScanCompleted, setOrphanScanCompleted] = useState(false);
   const [orphanScanError, setOrphanScanError] = useState<string | null>(null);
@@ -388,6 +418,39 @@ export function MonitoringFunnelsManager() {
     timestamp: string;
   } | null>(null);
   const [brokenOrphanThumbs, setBrokenOrphanThumbs] = useState<Set<string>>(() => new Set());
+  const [orphanSearch, setOrphanSearch] = useState('');
+  const [orphanMimeFilter, setOrphanMimeFilter] = useState<OrphanMimeFilterOption>('all');
+  const [orphanSort, setOrphanSort] = useState<OrphanSortOption>('size_desc');
+  const [orphanPage, setOrphanPage] = useState(1);
+  const [orphanPageSize, setOrphanPageSize] = useState(10);
+
+  // SEO Checklist search, filter & pagination
+  const [seoSearch, setSeoSearch] = useState('');
+  const [seoSeverityFilter, setSeoSeverityFilter] = useState<'all' | 'warning' | 'info'>('all');
+  const [seoEntityFilter, setSeoEntityFilter] = useState<string>('all');
+  const [seoPage, setSeoPage] = useState(1);
+  const [seoPageSize, setSeoPageSize] = useState(10);
+
+  // Per-Route Core Web Vitals search, filter, sort & pagination
+  const [vitalsSearch, setVitalsSearch] = useState('');
+  const [vitalsHealthFilter, setVitalsHealthFilter] = useState<VitalsHealthFilter>('all');
+  const [vitalsSort, setVitalsSort] = useState<VitalsSortOption>('samples_desc');
+  const [vitalsPage, setVitalsPage] = useState(1);
+  const [vitalsPageSize, setVitalsPageSize] = useState(10);
+
+  // Top CTAs search, filter, sort & pagination
+  const [ctaSearch, setCtaSearch] = useState('');
+  const [ctaPathFilter, setCtaPathFilter] = useState<string>('all');
+  const [ctaSort, setCtaSort] = useState<CtaSortOption>('clicks_desc');
+  const [ctaPage, setCtaPage] = useState(1);
+  const [ctaPageSize, setCtaPageSize] = useState(10);
+
+  // Top Landing Pages search, filter, sort & pagination
+  const [lpSearch, setLpSearch] = useState('');
+  const [lpFilter, setLpFilter] = useState<LandingPageFilter>('all');
+  const [lpSort, setLpSort] = useState<LandingPageSortOption>('views_desc');
+  const [lpPage, setLpPage] = useState(1);
+  const [lpPageSize, setLpPageSize] = useState(10);
 
   const loadMonitoring = useCallback(
     async (targetRange: RangeKey) => {
@@ -464,6 +527,7 @@ export function MonitoringFunnelsManager() {
         setOrphans(normalized);
         setSelectedOrphanPaths(new Set());
         setBrokenOrphanThumbs(new Set());
+        setOrphanPage(1);
         setOrphanScanCompleted(true);
         setOrphanScannedAt(new Date().toISOString());
 
@@ -490,20 +554,66 @@ export function MonitoringFunnelsManager() {
     [notify]
   );
 
+  const filteredOrphans = useMemo(() => {
+    const q = orphanSearch.trim().toLowerCase();
+    const matched = orphans.filter((item) => {
+      const mime = item.mime_type.toLowerCase();
+      if (orphanMimeFilter === 'image' && !mime.startsWith('image/')) return false;
+      if (
+        orphanMimeFilter === 'document' &&
+        !(mime.includes('pdf') || mime.startsWith('text/') || mime.includes('document') || mime.includes('sheet'))
+      ) {
+        return false;
+      }
+      if (
+        orphanMimeFilter === 'other' &&
+        (mime.startsWith('image/') ||
+          mime.includes('pdf') ||
+          mime.startsWith('text/') ||
+          mime.includes('document') ||
+          mime.includes('sheet'))
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return `${item.path} ${item.mime_type}`.toLowerCase().includes(q);
+    });
+
+    return [...matched].sort((a, b) => {
+      switch (orphanSort) {
+        case 'size_asc':
+          return a.size_bytes - b.size_bytes;
+        case 'created_desc':
+          return (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0);
+        case 'path_asc':
+          return a.path.localeCompare(b.path);
+        case 'size_desc':
+        default:
+          return b.size_bytes - a.size_bytes;
+      }
+    });
+  }, [orphans, orphanSearch, orphanMimeFilter, orphanSort]);
+
+  const orphanSlice = useMemo(
+    () => paginateItems(filteredOrphans, orphanPage, orphanPageSize),
+    [filteredOrphans, orphanPage, orphanPageSize]
+  );
+
   const orphanMetrics = useMemo(() => {
     const totalBytes = orphans.reduce((acc, item) => acc + item.size_bytes, 0);
     const selectedItems = orphans.filter((item) => selectedOrphanPaths.has(item.path));
     const selectedBytes = selectedItems.reduce((acc, item) => acc + item.size_bytes, 0);
-    const allSelected = orphans.length > 0 && selectedItems.length === orphans.length;
+    const allFilteredSelected =
+      filteredOrphans.length > 0 && filteredOrphans.every((o) => selectedOrphanPaths.has(o.path));
     return {
       totalCount: orphans.length,
       totalBytes,
       selectedItems,
       selectedCount: selectedItems.length,
       selectedBytes,
-      allSelected,
+      allSelected: allFilteredSelected,
     };
-  }, [orphans, selectedOrphanPaths]);
+  }, [orphans, filteredOrphans, selectedOrphanPaths]);
 
   const toggleOrphanSelect = (path: string) => {
     setSelectedOrphanPaths((prev) => {
@@ -515,11 +625,15 @@ export function MonitoringFunnelsManager() {
   };
 
   const toggleSelectAllOrphans = () => {
-    if (orphanMetrics.allSelected) {
-      setSelectedOrphanPaths(new Set());
-    } else {
-      setSelectedOrphanPaths(new Set(orphans.map((o) => o.path)));
-    }
+    setSelectedOrphanPaths((prev) => {
+      const next = new Set(prev);
+      if (orphanMetrics.allSelected) {
+        for (const o of filteredOrphans) next.delete(o.path);
+      } else {
+        for (const o of filteredOrphans) next.add(o.path);
+      }
+      return next;
+    });
   };
 
   const handlePurgeSelectedOrphans = async () => {
@@ -595,7 +709,13 @@ export function MonitoringFunnelsManager() {
   const sortedDbTables = useMemo(() => {
     const raw = data?.db_storage.tables ?? [];
     const q = dbTableSearch.trim().toLowerCase();
-    const filtered = q ? raw.filter((t) => t.table_name.toLowerCase().includes(q)) : raw;
+    const filtered = raw.filter((t) => {
+      if (dbFilter === 'non_empty' && Number(t.row_estimate ?? 0) <= 0) return false;
+      if (dbFilter === 'has_dead_tuples' && Number(t.dead_tuples ?? 0) <= 0) return false;
+      if (dbFilter === 'high_dead_tuples' && Number(t.dead_tuples ?? 0) <= 500) return false;
+      if (q && !t.table_name.toLowerCase().includes(q)) return false;
+      return true;
+    });
     return [...filtered].sort((a, b) => {
       let cmp = 0;
       if (dbSortField === 'table_name') {
@@ -605,7 +725,12 @@ export function MonitoringFunnelsManager() {
       }
       return dbSortDir === 'asc' ? cmp : -cmp;
     });
-  }, [data?.db_storage.tables, dbTableSearch, dbSortField, dbSortDir]);
+  }, [data?.db_storage.tables, dbTableSearch, dbFilter, dbSortField, dbSortDir]);
+
+  const dbTableSlice = useMemo(
+    () => paginateItems(sortedDbTables, dbPage, dbPageSize),
+    [sortedDbTables, dbPage, dbPageSize]
+  );
 
   const toggleDbSort = (field: TableSortField) => {
     if (dbSortField === field) {
@@ -614,7 +739,133 @@ export function MonitoringFunnelsManager() {
       setDbSortField(field);
       setDbSortDir(field === 'table_name' ? 'asc' : 'desc');
     }
+    setDbPage(1);
   };
+
+  const seoEntityTypes = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of data?.seo.gaps ?? []) {
+      set.add(g.entity_type);
+    }
+    return Array.from(set).sort();
+  }, [data?.seo.gaps]);
+
+  const filteredSeoGaps = useMemo(() => {
+    const raw = data?.seo.gaps ?? [];
+    const q = seoSearch.trim().toLowerCase();
+    return raw.filter((gap) => {
+      if (seoSeverityFilter !== 'all' && gap.severity !== seoSeverityFilter) return false;
+      if (seoEntityFilter !== 'all' && gap.entity_type !== seoEntityFilter) return false;
+      if (!q) return true;
+      return `${gap.entity_type} ${gap.title} ${gap.issue} ${gap.admin_route}`.toLowerCase().includes(q);
+    });
+  }, [data?.seo.gaps, seoSearch, seoSeverityFilter, seoEntityFilter]);
+
+  const seoSlice = useMemo(
+    () => paginateItems(filteredSeoGaps, seoPage, seoPageSize),
+    [filteredSeoGaps, seoPage, seoPageSize]
+  );
+
+  const filteredRouteVitals = useMemo(() => {
+    const raw = data?.performance.per_route ?? [];
+    const q = vitalsSearch.trim().toLowerCase();
+    const matched = raw.filter((row) => {
+      if (vitalsHealthFilter !== 'all' && evaluateRouteVitalHealth(row) !== vitalsHealthFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return row.path.toLowerCase().includes(q);
+    });
+    return [...matched].sort((a, b) => {
+      switch (vitalsSort) {
+        case 'lcp_desc':
+          return (b.lcp_p75 ?? -1) - (a.lcp_p75 ?? -1);
+        case 'inp_desc':
+          return (b.inp_p75 ?? -1) - (a.inp_p75 ?? -1);
+        case 'cls_desc':
+          return (b.cls_p75 ?? -1) - (a.cls_p75 ?? -1);
+        case 'ttfb_desc':
+          return (b.ttfb_p75 ?? -1) - (a.ttfb_p75 ?? -1);
+        case 'path_asc':
+          return a.path.localeCompare(b.path);
+        case 'samples_desc':
+        default:
+          return b.samples - a.samples;
+      }
+    });
+  }, [data?.performance.per_route, vitalsSearch, vitalsHealthFilter, vitalsSort]);
+
+  const vitalsSlice = useMemo(
+    () => paginateItems(filteredRouteVitals, vitalsPage, vitalsPageSize),
+    [filteredRouteVitals, vitalsPage, vitalsPageSize]
+  );
+
+  const ctaPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of data?.funnels.cta_registration_funnel.top_ctas ?? []) {
+      if (c.sample_path) set.add(c.sample_path);
+    }
+    return Array.from(set).sort();
+  }, [data?.funnels.cta_registration_funnel.top_ctas]);
+
+  const filteredTopCtas = useMemo(() => {
+    const raw = data?.funnels.cta_registration_funnel.top_ctas ?? [];
+    const q = ctaSearch.trim().toLowerCase();
+    const matched = raw.filter((cta) => {
+      if (ctaPathFilter !== 'all' && cta.sample_path !== ctaPathFilter) return false;
+      if (!q) return true;
+      return `${cta.cta_label} ${cta.cta_id} ${cta.sample_path}`.toLowerCase().includes(q);
+    });
+    return [...matched].sort((a, b) => {
+      switch (ctaSort) {
+        case 'clicks_asc':
+          return a.clicks - b.clicks;
+        case 'share_desc':
+          return b.share_pct - a.share_pct;
+        case 'label_asc':
+          return a.cta_label.localeCompare(b.cta_label);
+        case 'clicks_desc':
+        default:
+          return b.clicks - a.clicks;
+      }
+    });
+  }, [data?.funnels.cta_registration_funnel.top_ctas, ctaSearch, ctaPathFilter, ctaSort]);
+
+  const ctaSlice = useMemo(
+    () => paginateItems(filteredTopCtas, ctaPage, ctaPageSize),
+    [filteredTopCtas, ctaPage, ctaPageSize]
+  );
+
+  const filteredLandingPages = useMemo(() => {
+    const raw = data?.funnels.seo_discovery_funnel.top_landing_pages ?? [];
+    const q = lpSearch.trim().toLowerCase();
+    const matched = raw.filter((lp) => {
+      if (lpFilter === 'organic_ai' && lp.organic_ai_views <= 0) return false;
+      if (lpFilter === 'with_cta' && lp.cta_clicks <= 0) return false;
+      if (!q) return true;
+      return lp.path.toLowerCase().includes(q);
+    });
+    return [...matched].sort((a, b) => {
+      switch (lpSort) {
+        case 'organic_desc':
+          return b.organic_ai_views - a.organic_ai_views;
+        case 'ctr_desc':
+          return b.ctr_pct - a.ctr_pct;
+        case 'clicks_desc':
+          return b.cta_clicks - a.cta_clicks;
+        case 'path_asc':
+          return a.path.localeCompare(b.path);
+        case 'views_desc':
+        default:
+          return b.page_views - a.page_views;
+      }
+    });
+  }, [data?.funnels.seo_discovery_funnel.top_landing_pages, lpSearch, lpFilter, lpSort]);
+
+  const lpSlice = useMemo(
+    () => paginateItems(filteredLandingPages, lpPage, lpPageSize),
+    [filteredLandingPages, lpPage, lpPageSize]
+  );
 
   const totalDeviceSamples = useMemo(() => {
     const split = data?.performance.device_split ?? {};
@@ -652,8 +903,13 @@ export function MonitoringFunnelsManager() {
                   key={r}
                   type="button"
                   aria-pressed={range === r}
-                  onClick={() => setRange(r)}
-                  className={`min-h-[40px] px-3 text-xs font-semibold rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                  onClick={() => {
+                    setRange(r);
+                    setVitalsPage(1);
+                    setCtaPage(1);
+                    setLpPage(1);
+                  }}
+                  className={`min-h-[44px] px-3 text-xs font-semibold rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                     range === r
                       ? 'bg-[#0C6460] text-white'
                       : 'text-slate-700 hover:bg-slate-100'
@@ -667,7 +923,7 @@ export function MonitoringFunnelsManager() {
               type="button"
               disabled={loading}
               onClick={() => void loadMonitoring(range)}
-              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               <RefreshCw
                 className={`w-4 h-4 ${loading ? 'motion-safe:animate-spin' : ''}`}
@@ -904,109 +1160,163 @@ export function MonitoringFunnelsManager() {
             description="Sortable relation storage footprint, row estimates, index footprint, dead tuples, and autovacuum telemetry."
             padding="none"
             actions={
-              <div className="relative">
-                <Search
-                  className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <label htmlFor={`${fid}-db-search`} className="sr-only">
-                  Filter PostgreSQL tables
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <label htmlFor={`${fid}-db-search`} className="sr-only">
+                    Filter PostgreSQL tables
+                  </label>
+                  <input
+                    id={`${fid}-db-search`}
+                    type="search"
+                    value={dbTableSearch}
+                    onChange={(e) => {
+                      setDbTableSearch(e.target.value);
+                      setDbPage(1);
+                    }}
+                    placeholder="Filter table name…"
+                    className="min-h-[44px] pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+                <label htmlFor={`${fid}-db-filter`} className="sr-only">
+                  Filter tables by health
                 </label>
-                <input
-                  id={`${fid}-db-search`}
-                  type="search"
-                  value={dbTableSearch}
-                  onChange={(e) => setDbTableSearch(e.target.value)}
-                  placeholder="Filter table name…"
-                  className="min-h-[40px] pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                />
+                <select
+                  id={`${fid}-db-filter`}
+                  value={dbFilter}
+                  onChange={(e) => {
+                    setDbFilter(e.target.value as DbTableFilterOption);
+                    setDbPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Tables</option>
+                  <option value="non_empty">Populated Tables (&gt; 0 Rows)</option>
+                  <option value="has_dead_tuples">Has Dead Tuples (&gt; 0)</option>
+                  <option value="high_dead_tuples">Needs Vacuum (&gt; 500 Dead)</option>
+                </select>
+                {(dbTableSearch || dbFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDbTableSearch('');
+                      setDbFilter('all');
+                      setDbPage(1);
+                    }}
+                    className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    Reset
+                  </button>
+                )}
               </div>
             }
           >
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                    {(
-                      [
-                        { key: 'table_name', label: 'Table Name', align: 'left' },
-                        { key: 'row_estimate', label: 'Est. Rows', align: 'right' },
-                        { key: 'total_bytes', label: 'Total Size', align: 'right' },
-                        { key: 'index_bytes', label: 'Index Size', align: 'right' },
-                        { key: 'dead_tuples', label: 'Dead Tuples', align: 'right' },
-                      ] as const
-                    ).map((col) => {
-                      const active = dbSortField === col.key;
-                      return (
-                        <th
-                          key={col.key}
-                          scope="col"
-                          aria-sort={
-                            active ? (dbSortDir === 'asc' ? 'ascending' : 'descending') : 'none'
-                          }
-                          className={`px-4 py-3 ${col.align === 'right' ? 'text-right' : 'text-left'}`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => toggleDbSort(col.key)}
-                            className={`inline-flex items-center gap-1 font-semibold uppercase hover:text-[#0C6460] ${
-                              col.align === 'right' ? 'flex-row-reverse' : ''
-                            }`}
+            {sortedDbTables.length === 0 && !loading ? (
+              <AdminEmptyState
+                icon={<Database className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                title="No database tables match the current filter"
+                description="Clear the table search or filter dropdown to view the full public schema inventory."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      {(
+                        [
+                          { key: 'table_name', label: 'Table Name', align: 'left' },
+                          { key: 'row_estimate', label: 'Est. Rows', align: 'right' },
+                          { key: 'total_bytes', label: 'Total Size', align: 'right' },
+                          { key: 'index_bytes', label: 'Index Size', align: 'right' },
+                          { key: 'dead_tuples', label: 'Dead Tuples', align: 'right' },
+                        ] as const
+                      ).map((col) => {
+                        const active = dbSortField === col.key;
+                        return (
+                          <th
+                            key={col.key}
+                            scope="col"
+                            aria-sort={
+                              active ? (dbSortDir === 'asc' ? 'ascending' : 'descending') : 'none'
+                            }
+                            className={`px-4 py-1.5 ${col.align === 'right' ? 'text-right' : 'text-left'}`}
                           >
-                            <span>{col.label}</span>
-                            {active ? (
-                              dbSortDir === 'asc' ? (
-                                <ArrowUp className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                            <button
+                              type="button"
+                              onClick={() => toggleDbSort(col.key)}
+                              className={`inline-flex items-center gap-1 min-h-[44px] font-semibold uppercase hover:text-[#0C6460] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                col.align === 'right' ? 'flex-row-reverse' : ''
+                              }`}
+                            >
+                              <span>{col.label}</span>
+                              {active ? (
+                                dbSortDir === 'asc' ? (
+                                  <ArrowUp className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                                ) : (
+                                  <ArrowDown className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                                )
                               ) : (
-                                <ArrowDown className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-                              )
-                            ) : (
-                              <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" strokeWidth={1.75} aria-hidden="true" />
-                            )}
-                          </button>
-                        </th>
-                      );
-                    })}
-                    <th scope="col" className="px-4 py-3 text-right">
-                      Last Autovacuum
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                  {sortedDbTables.map((t) => (
-                    <tr key={t.table_name} className="hover:bg-slate-50/80">
-                      <th scope="row" className="px-4 py-2.5 font-mono font-semibold text-slate-900">
-                        {t.table_name}
+                                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" strokeWidth={1.75} aria-hidden="true" />
+                              )}
+                            </button>
+                          </th>
+                        );
+                      })}
+                      <th scope="col" className="px-4 py-3 text-right">
+                        Last Autovacuum
                       </th>
-                      <td className="px-4 py-2.5 text-right text-slate-800">
-                        {formatNumber(t.row_estimate)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-semibold text-slate-900">
-                        {formatBytes(t.total_bytes)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right text-slate-600">
-                        {formatBytes(t.index_bytes)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        <span
-                          className={
-                            t.dead_tuples > 500
-                              ? 'font-bold text-[#B45309]'
-                              : 'text-slate-600'
-                          }
-                        >
-                          {formatNumber(t.dead_tuples)}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-right text-slate-600 whitespace-nowrap">
-                        {t.last_autovacuum ? formatDate(t.last_autovacuum, true) : '—'}
-                      </td>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                    {dbTableSlice.items.map((t) => (
+                      <tr key={t.table_name} className="hover:bg-slate-50/80">
+                        <th scope="row" className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                          {t.table_name}
+                        </th>
+                        <td className="px-4 py-2.5 text-right text-slate-800">
+                          {formatNumber(t.row_estimate)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-semibold text-slate-900">
+                          {formatBytes(t.total_bytes)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-slate-600">
+                          {formatBytes(t.index_bytes)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <span
+                            className={
+                              t.dead_tuples > 500
+                                ? 'font-bold text-[#B45309]'
+                                : 'text-slate-600'
+                            }
+                          >
+                            {formatNumber(t.dead_tuples)}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-slate-600 whitespace-nowrap">
+                          {t.last_autovacuum ? formatDate(t.last_autovacuum, true) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <AdminPaginationBar
+              totalItems={sortedDbTables.length}
+              page={dbTableSlice.page}
+              pageSize={dbTableSlice.pageSize}
+              onPageChange={setDbPage}
+              onPageSizeChange={setDbPageSize}
+              pageSizeOptions={[10, 25, 50, 100]}
+              itemLabel="tables"
+              ariaLabel="Database table inventory pagination"
+              className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+            />
           </AdminSectionCard>
 
           {/* Storage Hygiene & Orphan Cleanup */}
@@ -1153,136 +1463,239 @@ export function MonitoringFunnelsManager() {
                       description="Every object in tsl-media is currently referenced by an active database record. Zero orphaned files detected."
                     />
                   ) : (
-                    <div className="overflow-x-auto rounded-xl border border-slate-200">
-                      <table className="w-full text-xs text-left">
-                        <thead>
-                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                            {isSuperAdmin && (
-                              <th scope="col" className="px-3 py-2.5 w-12">
-                                <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={orphanMetrics.allSelected}
-                                    onChange={toggleSelectAllOrphans}
-                                    aria-label="Select all orphaned storage files"
-                                    className="w-4 h-4 accent-[#0C6460] rounded"
-                                  />
-                                </label>
-                              </th>
-                            )}
-                            <th scope="col" className="px-3 py-2.5">Preview</th>
-                            <th scope="col" className="px-3 py-2.5">File Path (tsl-media)</th>
-                            <th scope="col" className="px-3 py-2.5">MIME Type</th>
-                            <th scope="col" className="px-3 py-2.5 text-right">Size</th>
-                            <th scope="col" className="px-4 py-2.5 text-right">Created</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                          {orphans.map((item) => {
-                            const checked = selectedOrphanPaths.has(item.path);
-                            const isImage =
-                              item.mime_type.toLowerCase().startsWith('image/') &&
-                              Boolean(item.public_url) &&
-                              !brokenOrphanThumbs.has(item.path);
-                            return (
-                              <tr
-                                key={item.path}
-                                className={
-                                  checked ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50/80'
-                                }
-                              >
+                    <div className="space-y-3">
+                      {/* Orphan Search, Filter & Sort Toolbar */}
+                      <div className="flex flex-wrap items-end gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                        <div className="flex-1 min-w-[200px]">
+                          <label htmlFor={`${fid}-orphan-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Search Orphaned Files
+                          </label>
+                          <div className="relative">
+                            <Search
+                              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <input
+                              id={`${fid}-orphan-search`}
+                              type="search"
+                              value={orphanSearch}
+                              onChange={(e) => {
+                                setOrphanSearch(e.target.value);
+                                setOrphanPage(1);
+                              }}
+                              placeholder="File path or MIME type…"
+                              className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${fid}-orphan-mime`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            File Type
+                          </label>
+                          <select
+                            id={`${fid}-orphan-mime`}
+                            value={orphanMimeFilter}
+                            onChange={(e) => {
+                              setOrphanMimeFilter(e.target.value as OrphanMimeFilterOption);
+                              setOrphanPage(1);
+                            }}
+                            className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="all">All File Types</option>
+                            <option value="image">Images Only</option>
+                            <option value="document">Documents (PDF / Text)</option>
+                            <option value="other">Other Objects</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${fid}-orphan-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Sort By
+                          </label>
+                          <select
+                            id={`${fid}-orphan-sort`}
+                            value={orphanSort}
+                            onChange={(e) => {
+                              setOrphanSort(e.target.value as OrphanSortOption);
+                              setOrphanPage(1);
+                            }}
+                            className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="size_desc">Largest First</option>
+                            <option value="size_asc">Smallest First</option>
+                            <option value="created_desc">Newest Uploaded</option>
+                            <option value="path_asc">Path (A–Z)</option>
+                          </select>
+                        </div>
+
+                        {(orphanSearch || orphanMimeFilter !== 'all' || orphanSort !== 'size_desc') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOrphanSearch('');
+                              setOrphanMimeFilter('all');
+                              setOrphanSort('size_desc');
+                              setOrphanPage(1);
+                            }}
+                            className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      {filteredOrphans.length === 0 ? (
+                        <AdminEmptyState
+                          icon={<FileSearch className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                          title="No orphaned files match your filter"
+                          description="Clear the file path search or MIME filter to view all scanned orphan objects."
+                        />
+                      ) : (
+                        <div className="overflow-x-auto rounded-xl border border-slate-200">
+                          <table className="w-full text-xs text-left">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                                 {isSuperAdmin && (
-                                  <td className="px-3 py-2">
+                                  <th scope="col" className="px-3 py-2.5 w-12">
                                     <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] cursor-pointer">
                                       <input
                                         type="checkbox"
-                                        checked={checked}
-                                        onChange={() => toggleOrphanSelect(item.path)}
-                                        aria-label={`Select orphaned file ${item.path}`}
+                                        checked={orphanMetrics.allSelected}
+                                        onChange={toggleSelectAllOrphans}
+                                        aria-label="Select all matching orphaned storage files"
                                         className="w-4 h-4 accent-[#0C6460] rounded"
                                       />
                                     </label>
-                                  </td>
+                                  </th>
                                 )}
-                                <td className="px-3 py-2">
-                                  {isImage && item.public_url ? (
-                                    <a
-                                      href={item.public_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      aria-label={`Preview ${item.path} in new tab`}
-                                      className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden hover:border-[#0C6460] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                                    >
-                                      <img
-                                        src={item.public_url}
-                                        alt=""
-                                        loading="lazy"
-                                        decoding="async"
-                                        onError={() =>
-                                          setBrokenOrphanThumbs((prev) => {
-                                            const next = new Set(prev);
-                                            next.add(item.path);
-                                            return next;
-                                          })
-                                        }
-                                        className="w-full h-full object-cover"
-                                      />
-                                    </a>
-                                  ) : item.public_url ? (
-                                    <a
-                                      href={item.public_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      aria-label={`Open ${item.path} in new tab`}
-                                      className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 text-[#0C6460] hover:bg-[#EFFDFC] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                                    >
-                                      {item.mime_type.toLowerCase().includes('image') ? (
-                                        <ImageIcon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                                      ) : (
-                                        <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                                      )}
-                                    </a>
-                                  ) : (
-                                    <span className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 text-slate-400">
-                                      <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                                    </span>
-                                  )}
-                                </td>
-                                <th
-                                  scope="row"
-                                  className="px-3 py-2 font-mono text-[11px] font-medium text-slate-900 max-w-[300px]"
-                                >
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <span className="truncate" title={item.path}>
-                                      {item.path}
-                                    </span>
-                                    {item.public_url && (
-                                      <a
-                                        href={item.public_url}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        aria-label={`Open ${item.path}`}
-                                        className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 text-[#0C6460] hover:text-[#024526] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
-                                      >
-                                        <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                      </a>
-                                    )}
-                                  </div>
-                                </th>
-                                <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
-                                  {item.mime_type}
-                                </td>
-                                <td className="px-3 py-2 text-right font-semibold text-slate-900 whitespace-nowrap">
-                                  {formatBytes(item.size_bytes)}
-                                </td>
-                                <td className="px-4 py-2 text-right text-slate-600 whitespace-nowrap">
-                                  {item.created_at ? formatDate(item.created_at, true) : '—'}
-                                </td>
+                                <th scope="col" className="px-3 py-2.5">Preview</th>
+                                <th scope="col" className="px-3 py-2.5">File Path (tsl-media)</th>
+                                <th scope="col" className="px-3 py-2.5">MIME Type</th>
+                                <th scope="col" className="px-3 py-2.5 text-right">Size</th>
+                                <th scope="col" className="px-4 py-2.5 text-right">Created</th>
                               </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                              {orphanSlice.items.map((item) => {
+                                const checked = selectedOrphanPaths.has(item.path);
+                                const isImage =
+                                  item.mime_type.toLowerCase().startsWith('image/') &&
+                                  Boolean(item.public_url) &&
+                                  !brokenOrphanThumbs.has(item.path);
+                                return (
+                                  <tr
+                                    key={item.path}
+                                    className={
+                                      checked ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50/80'
+                                    }
+                                  >
+                                    {isSuperAdmin && (
+                                      <td className="px-3 py-2">
+                                        <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={() => toggleOrphanSelect(item.path)}
+                                            aria-label={`Select orphaned file ${item.path}`}
+                                            className="w-4 h-4 accent-[#0C6460] rounded"
+                                          />
+                                        </label>
+                                      </td>
+                                    )}
+                                    <td className="px-3 py-2">
+                                      {isImage && item.public_url ? (
+                                        <a
+                                          href={item.public_url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          aria-label={`Preview ${item.path} in new tab`}
+                                          className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden hover:border-[#0C6460] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                        >
+                                          <img
+                                            src={item.public_url}
+                                            alt=""
+                                            loading="lazy"
+                                            decoding="async"
+                                            onError={() =>
+                                              setBrokenOrphanThumbs((prev) => {
+                                                const next = new Set(prev);
+                                                next.add(item.path);
+                                                return next;
+                                              })
+                                            }
+                                            className="w-full h-full object-cover"
+                                          />
+                                        </a>
+                                      ) : item.public_url ? (
+                                        <a
+                                          href={item.public_url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          aria-label={`Open ${item.path} in new tab`}
+                                          className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 text-[#0C6460] hover:bg-[#EFFDFC] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                        >
+                                          {item.mime_type.toLowerCase().includes('image') ? (
+                                            <ImageIcon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                          ) : (
+                                            <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                          )}
+                                        </a>
+                                      ) : (
+                                        <span className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 text-slate-400">
+                                          <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                        </span>
+                                      )}
+                                    </td>
+                                    <th
+                                      scope="row"
+                                      className="px-3 py-2 font-mono text-[11px] font-medium text-slate-900 max-w-[300px]"
+                                    >
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="truncate" title={item.path}>
+                                          {item.path}
+                                        </span>
+                                        {item.public_url && (
+                                          <a
+                                            href={item.public_url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            aria-label={`Open ${item.path}`}
+                                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 text-[#0C6460] hover:text-[#024526] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
+                                          >
+                                            <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                          </a>
+                                        )}
+                                      </div>
+                                    </th>
+                                    <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                                      {item.mime_type}
+                                    </td>
+                                    <td className="px-3 py-2 text-right font-semibold text-slate-900 whitespace-nowrap">
+                                      {formatBytes(item.size_bytes)}
+                                    </td>
+                                    <td className="px-4 py-2 text-right text-slate-600 whitespace-nowrap">
+                                      {item.created_at ? formatDate(item.created_at, true) : '—'}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      <AdminPaginationBar
+                        totalItems={filteredOrphans.length}
+                        page={orphanSlice.page}
+                        pageSize={orphanSlice.pageSize}
+                        onPageChange={setOrphanPage}
+                        onPageSizeChange={setOrphanPageSize}
+                        pageSizeOptions={[10, 25, 50, 100]}
+                        itemLabel="orphaned objects"
+                        ariaLabel="Storage orphan objects pagination"
+                      />
                     </div>
                   )}
                 </div>
@@ -1462,9 +1875,9 @@ export function MonitoringFunnelsManager() {
                 </div>
               </AdminSectionCard>
 
-              {/* Actionable SEO Checklist */}
+              {/* Actionable SEO Route Audit & Checklist */}
               <AdminSectionCard
-                title={`Actionable SEO Checklist (${formatNumber(data.seo.total_gaps)} Item${data.seo.total_gaps === 1 ? '' : 's'})`}
+                title={`Actionable SEO Route Audit & Checklist (${formatNumber(filteredSeoGaps.length)} of ${formatNumber(data.seo.total_gaps)} Item${data.seo.total_gaps === 1 ? '' : 's'})`}
                 description="Automatically detected missing meta summaries, short excerpts, or unoptimized OpenGraph images across published content."
                 padding="none"
               >
@@ -1477,36 +1890,154 @@ export function MonitoringFunnelsManager() {
                     </p>
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-100">
-                    {data.seo.gaps.map((gap, idx) => (
-                      <div
-                        key={`${gap.entity_type}-${gap.title}-${idx}`}
-                        className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/70"
-                      >
-                        <div className="space-y-0.5 min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <AdminStatusPill
-                              label={gap.severity === 'warning' ? 'Action Needed' : 'Recommendation'}
-                              tone={gap.severity === 'warning' ? 'amber' : 'sky'}
-                            />
-                            <span className="text-[11px] font-mono uppercase text-slate-500">
-                              {gap.entity_type.replace(/_/g, ' ')}
-                            </span>
-                            <span className="text-xs font-semibold text-slate-900 truncate">
-                              {gap.title}
-                            </span>
-                          </div>
-                          <p className="text-xs text-slate-600">{gap.issue}</p>
+                  <>
+                    {/* Search & Filters Toolbar */}
+                    <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+                      <div className="flex-1 min-w-[200px]">
+                        <label htmlFor={`${fid}-seo-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Search Audit Items
+                        </label>
+                        <div className="relative">
+                          <Search
+                            className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id={`${fid}-seo-search`}
+                            type="search"
+                            value={seoSearch}
+                            onChange={(e) => {
+                              setSeoSearch(e.target.value);
+                              setSeoPage(1);
+                            }}
+                            placeholder="Title, issue, entity type, route…"
+                            className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
                         </div>
-                        <Link
-                          to={gap.admin_route}
-                          className="inline-flex items-center gap-1 min-h-[40px] px-3 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 shrink-0"
-                        >
-                          Resolve
-                        </Link>
                       </div>
-                    ))}
-                  </div>
+
+                      <div>
+                        <label htmlFor={`${fid}-seo-sev`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Severity
+                        </label>
+                        <select
+                          id={`${fid}-seo-sev`}
+                          value={seoSeverityFilter}
+                          onChange={(e) => {
+                            setSeoSeverityFilter(e.target.value as 'all' | 'warning' | 'info');
+                            setSeoPage(1);
+                          }}
+                          className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <option value="all">All Severities</option>
+                          <option value="warning">Action Needed</option>
+                          <option value="info">Recommendation</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label htmlFor={`${fid}-seo-entity`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Content Type
+                        </label>
+                        <select
+                          id={`${fid}-seo-entity`}
+                          value={seoEntityFilter}
+                          onChange={(e) => {
+                            setSeoEntityFilter(e.target.value);
+                            setSeoPage(1);
+                          }}
+                          className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <option value="all">All Content Types</option>
+                          {seoEntityTypes.map((et) => (
+                            <option key={et} value={et}>
+                              {et.replace(/_/g, ' ')}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {(seoSearch || seoSeverityFilter !== 'all' || seoEntityFilter !== 'all') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSeoSearch('');
+                            setSeoSeverityFilter('all');
+                            setSeoEntityFilter('all');
+                            setSeoPage(1);
+                          }}
+                          className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    {filteredSeoGaps.length === 0 ? (
+                      <AdminEmptyState
+                        icon={<Globe className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                        title="No SEO audit items match your filter"
+                        description="Adjust the search query, severity, or content type filter."
+                      />
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <caption className="visually-hidden">Actionable SEO Route Audit Checklist</caption>
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                              <th scope="col" className="px-4 py-3">Severity</th>
+                              <th scope="col" className="px-3 py-3">Content Type</th>
+                              <th scope="col" className="px-3 py-3">Title &amp; Finding</th>
+                              <th scope="col" className="px-4 py-3 text-right">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 bg-white">
+                            {seoSlice.items.map((gap, idx) => (
+                              <tr
+                                key={`${gap.entity_type}-${gap.title}-${idx}`}
+                                className="hover:bg-slate-50/70"
+                              >
+                                <td className="px-4 py-3 whitespace-nowrap align-top">
+                                  <AdminStatusPill
+                                    label={gap.severity === 'warning' ? 'Action Needed' : 'Recommendation'}
+                                    tone={gap.severity === 'warning' ? 'amber' : 'sky'}
+                                  />
+                                </td>
+                                <td className="px-3 py-3 font-mono text-[11px] uppercase text-slate-600 whitespace-nowrap align-top">
+                                  {gap.entity_type.replace(/_/g, ' ')}
+                                </td>
+                                <th scope="row" className="px-3 py-3 font-normal align-top">
+                                  <p className="font-semibold text-slate-900">{gap.title}</p>
+                                  <p className="text-slate-600 mt-0.5">{gap.issue}</p>
+                                </th>
+                                <td className="px-4 py-3 text-right whitespace-nowrap align-top">
+                                  <Link
+                                    to={gap.admin_route}
+                                    className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                  >
+                                    Resolve
+                                  </Link>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    <AdminPaginationBar
+                      totalItems={filteredSeoGaps.length}
+                      page={seoSlice.page}
+                      pageSize={seoSlice.pageSize}
+                      onPageChange={setSeoPage}
+                      onPageSizeChange={setSeoPageSize}
+                      pageSizeOptions={[10, 25, 50, 100]}
+                      itemLabel="SEO audit items"
+                      ariaLabel="SEO checklist pagination"
+                      className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+                    />
+                  </>
                 )}
               </AdminSectionCard>
             </>
@@ -1636,7 +2167,7 @@ export function MonitoringFunnelsManager() {
 
             <AdminSectionCard
               className="lg:col-span-8"
-              title="Per-Route Core Web Vitals (p75)"
+              title={`Per-Route Core Web Vitals (p75) (${formatNumber(filteredRouteVitals.length)})`}
               description="Field performance grouped by route path and color-coded against Google CWV thresholds."
               padding="none"
             >
@@ -1647,48 +2178,153 @@ export function MonitoringFunnelsManager() {
                   description="First-party PerformanceObserver telemetry posts anonymous LCP, INP, CLS, FCP, and TTFB readings automatically as visitors navigate the public website."
                 />
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-left">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                        <th scope="col" className="px-4 py-3">Route Path</th>
-                        <th scope="col" className="px-3 py-3 text-right">Samples</th>
-                        <th scope="col" className="px-3 py-3 text-right">LCP p75</th>
-                        <th scope="col" className="px-3 py-3 text-right">INP p75</th>
-                        <th scope="col" className="px-3 py-3 text-right">CLS p75</th>
-                        <th scope="col" className="px-3 py-3 text-right">FCP p75</th>
-                        <th scope="col" className="px-4 py-3 text-right">TTFB p75</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                      {data.performance.per_route.map((row) => (
-                        <tr key={row.path} className="hover:bg-slate-50/80">
-                          <th scope="row" className="px-4 py-2.5 font-mono font-semibold text-slate-900">
-                            {row.path}
-                          </th>
-                          <td className="px-3 py-2.5 text-right text-slate-700">
-                            {formatNumber(row.samples)}
-                          </td>
-                          <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('LCP', row.lcp_p75)}`}>
-                            {formatVitalValue('LCP', row.lcp_p75)}
-                          </td>
-                          <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('INP', row.inp_p75)}`}>
-                            {formatVitalValue('INP', row.inp_p75)}
-                          </td>
-                          <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('CLS', row.cls_p75)}`}>
-                            {formatVitalValue('CLS', row.cls_p75)}
-                          </td>
-                          <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('FCP', row.fcp_p75)}`}>
-                            {formatVitalValue('FCP', row.fcp_p75)}
-                          </td>
-                          <td className={`px-4 py-2.5 text-right ${routeVitalCellClass('TTFB', row.ttfb_p75)}`}>
-                            {formatVitalValue('TTFB', row.ttfb_p75)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <>
+                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+                    <div className="flex-1 min-w-[180px]">
+                      <label htmlFor={`${fid}-vitals-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Search Route
+                      </label>
+                      <div className="relative">
+                        <Search
+                          className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <input
+                          id={`${fid}-vitals-search`}
+                          type="search"
+                          value={vitalsSearch}
+                          onChange={(e) => {
+                            setVitalsSearch(e.target.value);
+                            setVitalsPage(1);
+                          }}
+                          placeholder="Filter path (e.g. /events)…"
+                          className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor={`${fid}-vitals-health`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Health Status
+                      </label>
+                      <select
+                        id={`${fid}-vitals-health`}
+                        value={vitalsHealthFilter}
+                        onChange={(e) => {
+                          setVitalsHealthFilter(e.target.value as VitalsHealthFilter);
+                          setVitalsPage(1);
+                        }}
+                        className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Statuses</option>
+                        <option value="good">Good</option>
+                        <option value="needs-improvement">Needs Improvement</option>
+                        <option value="poor">Poor</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor={`${fid}-vitals-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Sort By
+                      </label>
+                      <select
+                        id={`${fid}-vitals-sort`}
+                        value={vitalsSort}
+                        onChange={(e) => {
+                          setVitalsSort(e.target.value as VitalsSortOption);
+                          setVitalsPage(1);
+                        }}
+                        className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="samples_desc">Most Samples</option>
+                        <option value="lcp_desc">Slowest LCP</option>
+                        <option value="inp_desc">Slowest INP</option>
+                        <option value="cls_desc">Highest CLS</option>
+                        <option value="ttfb_desc">Slowest TTFB</option>
+                        <option value="path_asc">Route Path (A–Z)</option>
+                      </select>
+                    </div>
+
+                    {(vitalsSearch || vitalsHealthFilter !== 'all' || vitalsSort !== 'samples_desc') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVitalsSearch('');
+                          setVitalsHealthFilter('all');
+                          setVitalsSort('samples_desc');
+                          setVitalsPage(1);
+                        }}
+                        className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+
+                  {filteredRouteVitals.length === 0 ? (
+                    <AdminEmptyState
+                      icon={<Gauge className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                      title="No routes match your filter"
+                      description="Clear the path search or health status filter to view all sampled routes."
+                    />
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                            <th scope="col" className="px-4 py-3">Route Path</th>
+                            <th scope="col" className="px-3 py-3 text-right">Samples</th>
+                            <th scope="col" className="px-3 py-3 text-right">LCP p75</th>
+                            <th scope="col" className="px-3 py-3 text-right">INP p75</th>
+                            <th scope="col" className="px-3 py-3 text-right">CLS p75</th>
+                            <th scope="col" className="px-3 py-3 text-right">FCP p75</th>
+                            <th scope="col" className="px-4 py-3 text-right">TTFB p75</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                          {vitalsSlice.items.map((row) => (
+                            <tr key={row.path} className="hover:bg-slate-50/80">
+                              <th scope="row" className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                                {row.path}
+                              </th>
+                              <td className="px-3 py-2.5 text-right text-slate-700">
+                                {formatNumber(row.samples)}
+                              </td>
+                              <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('LCP', row.lcp_p75)}`}>
+                                {formatVitalValue('LCP', row.lcp_p75)}
+                              </td>
+                              <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('INP', row.inp_p75)}`}>
+                                {formatVitalValue('INP', row.inp_p75)}
+                              </td>
+                              <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('CLS', row.cls_p75)}`}>
+                                {formatVitalValue('CLS', row.cls_p75)}
+                              </td>
+                              <td className={`px-3 py-2.5 text-right ${routeVitalCellClass('FCP', row.fcp_p75)}`}>
+                                {formatVitalValue('FCP', row.fcp_p75)}
+                              </td>
+                              <td className={`px-4 py-2.5 text-right ${routeVitalCellClass('TTFB', row.ttfb_p75)}`}>
+                                {formatVitalValue('TTFB', row.ttfb_p75)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <AdminPaginationBar
+                    totalItems={filteredRouteVitals.length}
+                    page={vitalsSlice.page}
+                    pageSize={vitalsSlice.pageSize}
+                    onPageChange={setVitalsPage}
+                    onPageSizeChange={setVitalsPageSize}
+                    pageSizeOptions={[10, 25, 50, 100]}
+                    itemLabel="routes"
+                    ariaLabel="Route vitals pagination"
+                    className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+                  />
+                </>
               )}
             </AdminSectionCard>
           </div>
@@ -1852,7 +2488,7 @@ export function MonitoringFunnelsManager() {
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                 <AdminSectionCard
                   className="xl:col-span-6"
-                  title="Top Performing CTAs"
+                  title={`Top Performing CTAs (${formatNumber(filteredTopCtas.length)})`}
                   description="Highest-clicked buttons and links instrumented with data-cta attributes."
                   padding="none"
                 >
@@ -1863,43 +2499,148 @@ export function MonitoringFunnelsManager() {
                       description="Clicks on hero buttons, event registration buttons, ads, and inquiry CTAs appear here in real time."
                     />
                   ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs text-left">
-                        <thead>
-                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                            <th scope="col" className="px-4 py-3">CTA Label &amp; ID</th>
-                            <th scope="col" className="px-3 py-3">Page</th>
-                            <th scope="col" className="px-3 py-3 text-right">Clicks</th>
-                            <th scope="col" className="px-4 py-3 text-right">Share</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                          {data.funnels.cta_registration_funnel.top_ctas.map((cta) => (
-                            <tr key={`${cta.cta_id}-${cta.cta_label}`} className="hover:bg-slate-50/80">
-                              <th scope="row" className="px-4 py-2.5">
-                                <p className="font-semibold text-slate-900">{cta.cta_label}</p>
-                                <p className="text-[11px] font-mono text-slate-500">{cta.cta_id}</p>
-                              </th>
-                              <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600">
-                                {cta.sample_path}
-                              </td>
-                              <td className="px-3 py-2.5 text-right font-bold text-slate-900">
-                                {formatNumber(cta.clicks)}
-                              </td>
-                              <td className="px-4 py-2.5 text-right font-semibold text-[#0C6460]">
-                                {cta.share_pct}%
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <>
+                      <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2">
+                        <div className="flex-1 min-w-[160px]">
+                          <label htmlFor={`${fid}-cta-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Search CTAs
+                          </label>
+                          <div className="relative">
+                            <Search
+                              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <input
+                              id={`${fid}-cta-search`}
+                              type="search"
+                              value={ctaSearch}
+                              onChange={(e) => {
+                                setCtaSearch(e.target.value);
+                                setCtaPage(1);
+                              }}
+                              placeholder="CTA label, ID, page…"
+                              className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${fid}-cta-path`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Page
+                          </label>
+                          <select
+                            id={`${fid}-cta-path`}
+                            value={ctaPathFilter}
+                            onChange={(e) => {
+                              setCtaPathFilter(e.target.value);
+                              setCtaPage(1);
+                            }}
+                            className="min-h-[44px] max-w-[160px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="all">All Pages</option>
+                            {ctaPaths.map((p) => (
+                              <option key={p} value={p}>
+                                {p}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${fid}-cta-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Sort By
+                          </label>
+                          <select
+                            id={`${fid}-cta-sort`}
+                            value={ctaSort}
+                            onChange={(e) => {
+                              setCtaSort(e.target.value as CtaSortOption);
+                              setCtaPage(1);
+                            }}
+                            className="min-h-[44px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="clicks_desc">Clicks (High–Low)</option>
+                            <option value="clicks_asc">Clicks (Low–High)</option>
+                            <option value="share_desc">Share % (High–Low)</option>
+                            <option value="label_asc">Label (A–Z)</option>
+                          </select>
+                        </div>
+
+                        {(ctaSearch || ctaPathFilter !== 'all' || ctaSort !== 'clicks_desc') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCtaSearch('');
+                              setCtaPathFilter('all');
+                              setCtaSort('clicks_desc');
+                              setCtaPage(1);
+                            }}
+                            className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      {filteredTopCtas.length === 0 ? (
+                        <AdminEmptyState
+                          icon={<MousePointerClick className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                          title="No CTAs match your filter"
+                          description="Clear the CTA search or page filter to see all tracked CTA clicks."
+                        />
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs text-left">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                <th scope="col" className="px-4 py-3">CTA Label &amp; ID</th>
+                                <th scope="col" className="px-3 py-3">Page</th>
+                                <th scope="col" className="px-3 py-3 text-right">Clicks</th>
+                                <th scope="col" className="px-4 py-3 text-right">Share</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                              {ctaSlice.items.map((cta) => (
+                                <tr key={`${cta.cta_id}-${cta.cta_label}`} className="hover:bg-slate-50/80">
+                                  <th scope="row" className="px-4 py-2.5">
+                                    <p className="font-semibold text-slate-900">{cta.cta_label}</p>
+                                    <p className="text-[11px] font-mono text-slate-500">{cta.cta_id}</p>
+                                  </th>
+                                  <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600">
+                                    {cta.sample_path}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right font-bold text-slate-900">
+                                    {formatNumber(cta.clicks)}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right font-semibold text-[#0C6460]">
+                                    {cta.share_pct}%
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      <AdminPaginationBar
+                        totalItems={filteredTopCtas.length}
+                        page={ctaSlice.page}
+                        pageSize={ctaSlice.pageSize}
+                        onPageChange={setCtaPage}
+                        onPageSizeChange={setCtaPageSize}
+                        pageSizeOptions={[10, 25, 50, 100]}
+                        itemLabel="CTAs"
+                        ariaLabel="Top CTAs pagination"
+                        className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+                      />
+                    </>
                   )}
                 </AdminSectionCard>
 
                 <AdminSectionCard
                   className="xl:col-span-6"
-                  title="Top SEO & Discovery Landing Pages"
+                  title={`Top SEO & Discovery Landing Pages (${formatNumber(filteredLandingPages.length)})`}
                   description="Most-visited public routes ranked by total page views, organic/AI search landings, and CTA CTR."
                   padding="none"
                 >
@@ -1910,40 +2651,143 @@ export function MonitoringFunnelsManager() {
                       description="Consent-aware route views from organic search, AI citations, and direct visits populate this table."
                     />
                   ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs text-left">
-                        <thead>
-                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                            <th scope="col" className="px-4 py-3">Landing Route</th>
-                            <th scope="col" className="px-3 py-3 text-right">Views</th>
-                            <th scope="col" className="px-3 py-3 text-right">Organic / AI</th>
-                            <th scope="col" className="px-3 py-3 text-right">CTA Clicks</th>
-                            <th scope="col" className="px-4 py-3 text-right">CTR</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
-                          {data.funnels.seo_discovery_funnel.top_landing_pages.map((lp) => (
-                            <tr key={lp.path} className="hover:bg-slate-50/80">
-                              <th scope="row" className="px-4 py-2.5 font-mono font-semibold text-slate-900">
-                                {lp.path}
-                              </th>
-                              <td className="px-3 py-2.5 text-right font-semibold text-slate-900">
-                                {formatNumber(lp.page_views)}
-                              </td>
-                              <td className="px-3 py-2.5 text-right text-[#024526] font-semibold">
-                                {formatNumber(lp.organic_ai_views)}
-                              </td>
-                              <td className="px-3 py-2.5 text-right text-slate-700">
-                                {formatNumber(lp.cta_clicks)}
-                              </td>
-                              <td className="px-4 py-2.5 text-right font-semibold text-[#0C6460]">
-                                {lp.ctr_pct}%
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <>
+                      <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2">
+                        <div className="flex-1 min-w-[160px]">
+                          <label htmlFor={`${fid}-lp-search`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Search Route
+                          </label>
+                          <div className="relative">
+                            <Search
+                              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <input
+                              id={`${fid}-lp-search`}
+                              type="search"
+                              value={lpSearch}
+                              onChange={(e) => {
+                                setLpSearch(e.target.value);
+                                setLpPage(1);
+                              }}
+                              placeholder="Filter landing route…"
+                              className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${fid}-lp-filter`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Traffic Filter
+                          </label>
+                          <select
+                            id={`${fid}-lp-filter`}
+                            value={lpFilter}
+                            onChange={(e) => {
+                              setLpFilter(e.target.value as LandingPageFilter);
+                              setLpPage(1);
+                            }}
+                            className="min-h-[44px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="all">All Routes</option>
+                            <option value="organic_ai">With Organic / AI Views</option>
+                            <option value="with_cta">With CTA Clicks</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${fid}-lp-sort`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Sort By
+                          </label>
+                          <select
+                            id={`${fid}-lp-sort`}
+                            value={lpSort}
+                            onChange={(e) => {
+                              setLpSort(e.target.value as LandingPageSortOption);
+                              setLpPage(1);
+                            }}
+                            className="min-h-[44px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <option value="views_desc">Total Views (High–Low)</option>
+                            <option value="organic_desc">Organic / AI (High–Low)</option>
+                            <option value="ctr_desc">CTR % (High–Low)</option>
+                            <option value="clicks_desc">CTA Clicks (High–Low)</option>
+                            <option value="path_asc">Route Path (A–Z)</option>
+                          </select>
+                        </div>
+
+                        {(lpSearch || lpFilter !== 'all' || lpSort !== 'views_desc') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLpSearch('');
+                              setLpFilter('all');
+                              setLpSort('views_desc');
+                              setLpPage(1);
+                            }}
+                            className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      {filteredLandingPages.length === 0 ? (
+                        <AdminEmptyState
+                          icon={<Globe className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                          title="No landing pages match your filter"
+                          description="Clear the route search or traffic filter to see all discovery landing pages."
+                        />
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs text-left">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                <th scope="col" className="px-4 py-3">Landing Route</th>
+                                <th scope="col" className="px-3 py-3 text-right">Views</th>
+                                <th scope="col" className="px-3 py-3 text-right">Organic / AI</th>
+                                <th scope="col" className="px-3 py-3 text-right">CTA Clicks</th>
+                                <th scope="col" className="px-4 py-3 text-right">CTR</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                              {lpSlice.items.map((lp) => (
+                                <tr key={lp.path} className="hover:bg-slate-50/80">
+                                  <th scope="row" className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                                    {lp.path}
+                                  </th>
+                                  <td className="px-3 py-2.5 text-right font-semibold text-slate-900">
+                                    {formatNumber(lp.page_views)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-[#024526] font-semibold">
+                                    {formatNumber(lp.organic_ai_views)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-slate-700">
+                                    {formatNumber(lp.cta_clicks)}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right font-semibold text-[#0C6460]">
+                                    {lp.ctr_pct}%
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      <AdminPaginationBar
+                        totalItems={filteredLandingPages.length}
+                        page={lpSlice.page}
+                        pageSize={lpSlice.pageSize}
+                        onPageChange={setLpPage}
+                        onPageSizeChange={setLpPageSize}
+                        pageSizeOptions={[10, 25, 50, 100]}
+                        itemLabel="landing pages"
+                        ariaLabel="Top landing pages pagination"
+                        className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+                      />
+                    </>
                   )}
                 </AdminSectionCard>
               </div>

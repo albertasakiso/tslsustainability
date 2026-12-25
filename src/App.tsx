@@ -38,6 +38,9 @@ const NewsPage = lazy(() =>
 const ArticleDetailPage = lazy(() =>
   import('./pages/public/ArticleDetailPage').then((m) => ({ default: m.ArticleDetailPage }))
 );
+const NewslettersPage = lazy(() =>
+  import('./pages/public/NewslettersPage').then((m) => ({ default: m.NewslettersPage }))
+);
 const GalleryPage = lazy(() =>
   import('./pages/public/GalleryPage').then((m) => ({ default: m.GalleryPage }))
 );
@@ -217,6 +220,8 @@ export function App() {
               <Route path="/insights/:slug" element={<LazyPublic><ArticleDetailPage /></LazyPublic>} />
               <Route path="/news" element={<LazyPublic><NewsPage /></LazyPublic>} />
               <Route path="/news/:slug" element={<LazyPublic><ArticleDetailPage /></LazyPublic>} />
+              <Route path="/newsletters" element={<LazyPublic><NewslettersPage /></LazyPublic>} />
+              <Route path="/newsletters/:slug" element={<LazyPublic><NewslettersPage /></LazyPublic>} />
               <Route path="/blog" element={<Navigate to="/insights" replace />} />
               <Route path="/gallery" element={<LazyPublic><GalleryPage /></LazyPublic>} />
               <Route path="/gallery/:slug" element={<LazyPublic><GalleryPage /></LazyPublic>} />

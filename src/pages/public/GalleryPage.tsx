@@ -34,7 +34,7 @@ import { formatDate, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { usePageSeo } from '../../lib/seo';
 
-const ALBUM_PAGE_SIZE_OPTIONS = [6, 12] as const;
+const ALBUM_PAGE_SIZE_OPTIONS = [6, 12, 24] as const;
 const DEFAULT_ALBUM_PAGE_SIZE = 6;
 const PHOTO_PAGE_SIZE_OPTIONS = [12, 24, 48] as const;
 const DEFAULT_PHOTO_PAGE_SIZE = 12;

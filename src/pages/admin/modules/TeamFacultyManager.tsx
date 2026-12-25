@@ -16,6 +16,7 @@ import {
   CheckCircle2,
   Edit3,
   ExternalLink,
+  Filter,
   GraduationCap,
   LayoutGrid,
   Loader2,
@@ -30,6 +31,7 @@ import {
   Upload,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { Json, TableRow } from '../../../lib/database.types';
@@ -44,13 +46,24 @@ import {
   AdminKpiCard,
   AdminKpiGrid,
   AdminPageHeader,
+  AdminPaginationBar,
   AdminStatusPill,
+  paginateItems,
 } from '../../../components/admin/AdminPrimitives';
 import { formatNumber, logAudit, slugify } from '../../../components/admin/adminUtils';
 
 type TeamMemberRow = TableRow<'team_members'>;
 type ViewMode = 'grid' | 'table';
-type RoleFilter = 'all' | 'executive' | 'faculty' | 'signatory' | 'missing_photo';
+type RoleFilter = 'all' | 'executive' | 'faculty' | 'signatory';
+type StatusFilter = 'all' | 'published' | 'hidden';
+type PortraitFilter = 'all' | 'has_portrait' | 'missing_portrait';
+type TeamSortKey =
+  | 'order_asc'
+  | 'order_desc'
+  | 'name_asc'
+  | 'name_desc'
+  | 'role_asc'
+  | 'department_asc';
 
 interface TeamFormState {
   id?: string;
@@ -168,7 +181,13 @@ export function TeamFacultyManager() {
   const [members, setMembers] = useState<TeamMemberRow[]>([]);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
+  const [departmentFilter, setDepartmentFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [portraitFilter, setPortraitFilter] = useState<PortraitFilter>('all');
+  const [sortBy, setSortBy] = useState<TeamSortKey>('order_asc');
   const [searchQuery, setSearchQuery] = useState('');
+  const [gridPage, setGridPage] = useState(1);
+  const [gridPageSize, setGridPageSize] = useState(8);
   const [syncingCms, setSyncingCms] = useState(false);
 
   // Add/Edit Modal
@@ -313,19 +332,87 @@ export function TeamFacultyManager() {
     return { published, executives, faculty, withPhoto, missingPhoto, signatories };
   }, [members]);
 
+  const departmentOptions = useMemo(
+    () =>
+      Array.from(
+        new Set(members.map((m) => (m.department ?? '').trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b)),
+    [members]
+  );
+
+  const activeGridFilterCount = useMemo(() => {
+    let count = 0;
+    if (searchQuery.trim()) count += 1;
+    if (roleFilter !== 'all') count += 1;
+    if (departmentFilter !== 'all') count += 1;
+    if (statusFilter !== 'all') count += 1;
+    if (portraitFilter !== 'all') count += 1;
+    return count;
+  }, [searchQuery, roleFilter, departmentFilter, statusFilter, portraitFilter]);
+
+  const resetGridFilters = () => {
+    setSearchQuery('');
+    setRoleFilter('all');
+    setDepartmentFilter('all');
+    setStatusFilter('all');
+    setPortraitFilter('all');
+    setGridPage(1);
+  };
+
+  useEffect(() => {
+    setGridPage(1);
+  }, [searchQuery, roleFilter, departmentFilter, statusFilter, portraitFilter, sortBy]);
+
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return members.filter((m) => {
       if (roleFilter === 'executive' && !m.is_executive) return false;
       if (roleFilter === 'faculty' && !m.is_faculty) return false;
       if (roleFilter === 'signatory' && !m.is_signatory) return false;
-      if (roleFilter === 'missing_photo' && Boolean(m.photo_url && m.photo_url.trim())) return false;
+      if (departmentFilter !== 'all' && (m.department ?? '').trim() !== departmentFilter) {
+        return false;
+      }
+      if (statusFilter === 'published' && !m.is_published) return false;
+      if (statusFilter === 'hidden' && m.is_published) return false;
+      const hasPortrait = Boolean(m.photo_url && m.photo_url.trim());
+      if (portraitFilter === 'has_portrait' && !hasPortrait) return false;
+      if (portraitFilter === 'missing_portrait' && hasPortrait) return false;
       if (!q) return true;
       return `${m.full_name} ${m.slug} ${m.role_title} ${m.department ?? ''} ${m.credentials ?? ''} ${m.email ?? ''} ${m.bio ?? ''}`
         .toLowerCase()
         .includes(q);
     });
-  }, [members, roleFilter, searchQuery]);
+  }, [members, roleFilter, departmentFilter, statusFilter, portraitFilter, searchQuery]);
+
+  const sortedMembers = useMemo(() => {
+    const copy = [...filteredMembers];
+    copy.sort((a, b) => {
+      switch (sortBy) {
+        case 'order_desc':
+          return (b.display_order ?? 0) - (a.display_order ?? 0) || a.full_name.localeCompare(b.full_name);
+        case 'name_asc':
+          return a.full_name.localeCompare(b.full_name);
+        case 'name_desc':
+          return b.full_name.localeCompare(a.full_name);
+        case 'role_asc':
+          return a.role_title.localeCompare(b.role_title) || a.full_name.localeCompare(b.full_name);
+        case 'department_asc':
+          return (
+            (a.department ?? 'zzz').localeCompare(b.department ?? 'zzz') ||
+            a.full_name.localeCompare(b.full_name)
+          );
+        case 'order_asc':
+        default:
+          return (a.display_order ?? 0) - (b.display_order ?? 0) || a.full_name.localeCompare(b.full_name);
+      }
+    });
+    return copy;
+  }, [filteredMembers, sortBy]);
+
+  const gridSlice = useMemo(
+    () => paginateItems(sortedMembers, gridPage, gridPageSize),
+    [sortedMembers, gridPage, gridPageSize]
+  );
 
   const openCreateModal = () => {
     if (!canManage) return;
@@ -639,6 +726,14 @@ export function TeamFacultyManager() {
     {
       key: 'slug',
       label: 'Roles & Badges',
+      exportValue: (m) =>
+        [
+          m.is_executive ? 'Executive' : null,
+          m.is_faculty ? 'Faculty' : null,
+          m.is_signatory ? 'Signatory' : null,
+        ]
+          .filter(Boolean)
+          .join(', ') || 'Team',
       render: (m) => (
         <div className="flex flex-wrap gap-1">
           {m.is_executive && <AdminStatusPill label="Executive" tone="forest" />}
@@ -650,6 +745,9 @@ export function TeamFacultyManager() {
     {
       key: 'photo_url',
       label: 'Portrait',
+      sortable: true,
+      sortValue: (m) => (m.photo_url && m.photo_url.trim() ? 1 : 0),
+      exportValue: (m) => (m.photo_url && m.photo_url.trim() ? 'Portrait Ready' : 'Missing Portrait'),
       render: (m) => (
         <AdminStatusPill
           label={m.photo_url ? 'Portrait Ready' : 'Pending Portrait'}
@@ -662,6 +760,7 @@ export function TeamFacultyManager() {
       key: 'is_published',
       label: 'Visibility',
       sortable: true,
+      exportValue: (m) => (m.is_published ? 'Published' : 'Hidden'),
       render: (m) => (
         <AdminStatusPill
           label={m.is_published ? 'Published' : 'Hidden'}
@@ -688,7 +787,7 @@ export function TeamFacultyManager() {
               type="button"
               onClick={() => openEditModal(m)}
               aria-label={`Edit ${m.full_name}`}
-              className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+              className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
               Edit
@@ -697,7 +796,7 @@ export function TeamFacultyManager() {
               type="button"
               onClick={() => setDeleteTarget(m)}
               aria-label={`Delete ${m.full_name}`}
-              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
             >
               <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             </button>
@@ -808,279 +907,497 @@ export function TeamFacultyManager() {
       </AdminKpiGrid>
 
       {/* Filter & View Switch Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search
-              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <label htmlFor={`${fid}-search`} className="sr-only">
-              Search team members
-            </label>
-            <input
-              id={`${fid}-search`}
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search name, role, credentials…"
-              className="min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            />
-          </div>
+      {viewMode === 'grid' ? (
+        <search className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div role="group" aria-label="Filter team roles" className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { key: 'all', label: `All (${formatNumber(members.length)})` },
+                  { key: 'executive', label: `Executive (${formatNumber(kpis.executives)})` },
+                  { key: 'faculty', label: `Faculty (${formatNumber(kpis.faculty)})` },
+                  { key: 'signatory', label: `Signatories (${formatNumber(kpis.signatories)})` },
+                ] as const
+              ).map((pill) => (
+                <button
+                  key={pill.key}
+                  type="button"
+                  aria-pressed={roleFilter === pill.key}
+                  onClick={() => {
+                    setRoleFilter(pill.key);
+                    setGridPage(1);
+                  }}
+                  className={`min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                    roleFilter === pill.key
+                      ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
 
-          <div role="group" aria-label="Filter team roles" className="flex flex-wrap gap-1.5">
-            {(
-              [
-                { key: 'all', label: `All (${members.length})` },
-                { key: 'executive', label: `Executive (${kpis.executives})` },
-                { key: 'faculty', label: `Faculty (${kpis.faculty})` },
-                { key: 'signatory', label: `Signatories (${kpis.signatories})` },
-                { key: 'missing_photo', label: `Pending Portrait (${kpis.missingPhoto})` },
-              ] as const
-            ).map((pill) => (
+            <div
+              role="group"
+              aria-label="Layout view mode"
+              className="inline-flex rounded-lg border border-slate-300 bg-slate-50 p-0.5"
+            >
               <button
-                key={pill.key}
                 type="button"
-                aria-pressed={roleFilter === pill.key}
-                onClick={() => setRoleFilter(pill.key)}
-                className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                  roleFilter === pill.key
-                    ? 'bg-[#0C6460] text-white border-[#0C6460]'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                }`}
+                aria-pressed={true}
+                onClick={() => setViewMode('grid')}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold rounded-md transition-colors bg-white text-[#0C6460] shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
-                {pill.label}
+                <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Cards
               </button>
-            ))}
+              <button
+                type="button"
+                aria-pressed={false}
+                onClick={() => setViewMode('table')}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold rounded-md transition-colors text-slate-600 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Table2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Table
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3 pt-2 border-t border-slate-100">
+            <div className="flex-1 min-w-[220px]">
+              <label htmlFor={`${fid}-search`} className="block text-xs font-semibold text-slate-600 mb-1">
+                Search
+              </label>
+              <div className="relative">
+                <Search
+                  className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <input
+                  id={`${fid}-search`}
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setGridPage(1);
+                  }}
+                  placeholder="Search name, role, department, credentials, email…"
+                  autoComplete="off"
+                  className="w-full min-h-[44px] pl-9 pr-11 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setGridPage(1);
+                    }}
+                    aria-label="Clear search query"
+                    className="absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-11 h-11 text-slate-500 hover:text-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="min-w-[165px]">
+              <label htmlFor={`${fid}-dept-filter`} className="block text-xs font-semibold text-slate-600 mb-1">
+                Department
+              </label>
+              <select
+                id={`${fid}-dept-filter`}
+                value={departmentFilter}
+                onChange={(e) => {
+                  setDepartmentFilter(e.target.value);
+                  setGridPage(1);
+                }}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="all">All Departments</option>
+                {departmentOptions.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="min-w-[140px]">
+              <label htmlFor={`${fid}-status-filter`} className="block text-xs font-semibold text-slate-600 mb-1">
+                Status
+              </label>
+              <select
+                id={`${fid}-status-filter`}
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value as StatusFilter);
+                  setGridPage(1);
+                }}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="all">All Statuses</option>
+                <option value="published">Published</option>
+                <option value="hidden">Hidden</option>
+              </select>
+            </div>
+
+            <div className="min-w-[155px]">
+              <label htmlFor={`${fid}-portrait-filter`} className="block text-xs font-semibold text-slate-600 mb-1">
+                Portrait
+              </label>
+              <select
+                id={`${fid}-portrait-filter`}
+                value={portraitFilter}
+                onChange={(e) => {
+                  setPortraitFilter(e.target.value as PortraitFilter);
+                  setGridPage(1);
+                }}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="all">All Portraits</option>
+                <option value="has_portrait">Has Portrait ({formatNumber(kpis.withPhoto)})</option>
+                <option value="missing_portrait">Missing Portrait ({formatNumber(kpis.missingPhoto)})</option>
+              </select>
+            </div>
+
+            <div className="min-w-[175px]">
+              <label htmlFor={`${fid}-sort`} className="block text-xs font-semibold text-slate-600 mb-1">
+                Sort By
+              </label>
+              <select
+                id={`${fid}-sort`}
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value as TeamSortKey);
+                  setGridPage(1);
+                }}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="order_asc">Display Order (Low–High)</option>
+                <option value="order_desc">Display Order (High–Low)</option>
+                <option value="name_asc">Name (A–Z)</option>
+                <option value="name_desc">Name (Z–A)</option>
+                <option value="role_asc">Role Title (A–Z)</option>
+                <option value="department_asc">Department (A–Z)</option>
+              </select>
+            </div>
+
+            {activeGridFilterCount > 0 && (
+              <button
+                type="button"
+                onClick={resetGridFilters}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Filter className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                Reset ({activeGridFilterCount})
+              </button>
+            )}
+          </div>
+        </search>
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs font-semibold text-slate-600 tabular-nums">
+            Showing table directory ({formatNumber(members.length)} total profiles)
+          </p>
+          <div
+            role="group"
+            aria-label="Layout view mode"
+            className="inline-flex rounded-lg border border-slate-300 bg-slate-50 p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={false}
+              onClick={() => setViewMode('grid')}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold rounded-md transition-colors text-slate-600 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Cards
+            </button>
+            <button
+              type="button"
+              aria-pressed={true}
+              onClick={() => setViewMode('table')}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold rounded-md transition-colors bg-white text-[#0C6460] shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Table2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Table
+            </button>
           </div>
         </div>
-
-        <div
-          role="group"
-          aria-label="Layout view mode"
-          className="inline-flex rounded-lg border border-slate-300 bg-slate-50 p-0.5"
-        >
-          <button
-            type="button"
-            aria-pressed={viewMode === 'grid'}
-            onClick={() => setViewMode('grid')}
-            className={`inline-flex items-center gap-1.5 min-h-[40px] px-3 text-xs font-semibold rounded-md transition-colors ${
-              viewMode === 'grid' ? 'bg-white text-[#0C6460] shadow-xs' : 'text-slate-600'
-            }`}
-          >
-            <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Cards
-          </button>
-          <button
-            type="button"
-            aria-pressed={viewMode === 'table'}
-            onClick={() => setViewMode('table')}
-            className={`inline-flex items-center gap-1.5 min-h-[40px] px-3 text-xs font-semibold rounded-md transition-colors ${
-              viewMode === 'table' ? 'bg-white text-[#0C6460] shadow-xs' : 'text-slate-600'
-            }`}
-          >
-            <Table2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Table
-          </button>
-        </div>
-      </div>
+      )}
 
       {/* CARD GRID VIEW */}
       {viewMode === 'grid' ? (
-        filteredMembers.length === 0 && !loading ? (
+        sortedMembers.length === 0 && !loading ? (
           <div className="bg-white border border-slate-200 rounded-xl">
             <AdminEmptyState
               icon={<Users className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
               title="No matching team or faculty profiles"
               description="Adjust your filters or add a new executive or TSL Academy faculty profile."
+              action={
+                activeGridFilterCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={resetGridFilters}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    Reset Filters
+                  </button>
+                ) : undefined
+              }
             />
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {filteredMembers.map((m) => {
-              const safeLinkedin = m.linkedin_url ? safeCmsHref(m.linkedin_url, null) : null;
-              return (
-                <article
-                  key={m.id}
-                  className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex flex-col justify-between gap-4 hover:border-slate-300 transition-colors"
-                >
-                  <div className="space-y-3.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        {m.photo_url ? (
-                          <img
-                            src={m.photo_url}
-                            alt={m.full_name}
-                            width={60}
-                            height={60}
-                            loading="lazy"
-                            className="w-15 h-15 rounded-xl object-cover border border-slate-200 shrink-0"
-                          />
-                        ) : (
-                          <span className="inline-flex items-center justify-center w-15 h-15 rounded-xl bg-amber-50 border-2 border-dashed border-amber-300 text-[#92400E] font-bold text-base shrink-0">
-                            {getInitials(m.full_name)}
-                          </span>
-                        )}
-                        <div className="min-w-0">
-                          <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
-                            #{m.display_order} · {m.slug}
-                          </span>
-                          <h3 className="text-sm font-bold text-slate-900 leading-snug">
-                            {m.full_name}
-                          </h3>
-                          <p className="text-xs font-medium text-[#0C6460]">{m.role_title}</p>
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {gridSlice.items.map((m) => {
+                const safeLinkedin = m.linkedin_url ? safeCmsHref(m.linkedin_url, null) : null;
+                return (
+                  <article
+                    key={m.id}
+                    className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex flex-col justify-between gap-4 hover:border-slate-300 transition-colors"
+                  >
+                    <div className="space-y-3.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          {m.photo_url ? (
+                            <img
+                              src={m.photo_url}
+                              alt={m.full_name}
+                              width={60}
+                              height={60}
+                              loading="lazy"
+                              className="w-15 h-15 rounded-xl object-cover border border-slate-200 shrink-0"
+                            />
+                          ) : (
+                            <span className="inline-flex items-center justify-center w-15 h-15 rounded-xl bg-amber-50 border-2 border-dashed border-amber-300 text-[#92400E] font-bold text-base shrink-0">
+                              {getInitials(m.full_name)}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                              #{m.display_order} · {m.slug}
+                            </span>
+                            <h3 className="text-sm font-bold text-slate-900 leading-snug">
+                              {m.full_name}
+                            </h3>
+                            <p className="text-xs font-medium text-[#0C6460]">{m.role_title}</p>
+                          </div>
                         </div>
+
+                        {canManage && (
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleAdjustOrder(m, -10)}
+                              aria-label={`Move ${m.full_name} earlier`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleAdjustOrder(m, 10)}
+                              aria-label={`Move ${m.full_name} later`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          </div>
+                        )}
                       </div>
 
-                      {canManage && (
-                        <div className="inline-flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => void handleAdjustOrder(m, -10)}
-                            aria-label={`Move ${m.full_name} earlier`}
-                            className="inline-flex items-center justify-center min-w-[40px] min-h-[40px] rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleAdjustOrder(m, 10)}
-                            aria-label={`Move ${m.full_name} later`}
-                            className="inline-flex items-center justify-center min-w-[40px] min-h-[40px] rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          </button>
+                      {(m.department || m.credentials) && (
+                        <div className="text-xs text-slate-600 space-y-0.5">
+                          {m.department && <p className="font-medium text-slate-700">{m.department}</p>}
+                          {m.credentials && (
+                            <p className="inline-flex items-center gap-1 text-[11px] text-slate-600">
+                              <Award className="w-3.5 h-3.5 text-[#B45309] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                              <span>{m.credentials}</span>
+                            </p>
+                          )}
                         </div>
                       )}
+
+                      {m.bio && (
+                        <p className="text-xs text-slate-600 leading-relaxed line-clamp-3">{m.bio}</p>
+                      )}
+
+                      {(m.email || safeLinkedin) && (
+                        <div className="flex flex-wrap items-center gap-3 text-xs">
+                          {m.email && (
+                            <span className="inline-flex items-center gap-1 text-slate-600 truncate">
+                              <Mail className="w-3.5 h-3.5 shrink-0 text-slate-400" strokeWidth={1.75} aria-hidden="true" />
+                              {m.email}
+                            </span>
+                          )}
+                          {safeLinkedin && (
+                            <a
+                              href={safeLinkedin}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 font-semibold text-[#0C6460] hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              LinkedIn
+                              <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Quick Role & Publish Toggle Pills */}
+                      <div className="flex flex-wrap items-center gap-1 pt-1">
+                        <button
+                          type="button"
+                          disabled={!canManage}
+                          aria-pressed={m.is_published}
+                          onClick={() => void handleToggleFlag(m, 'is_published')}
+                          className="inline-flex items-center justify-center min-h-[44px] px-0.5 rounded-lg disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <AdminStatusPill
+                            label={m.is_published ? 'Published' : 'Hidden'}
+                            tone={m.is_published ? 'emerald' : 'slate'}
+                            dot={m.is_published}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canManage}
+                          aria-pressed={m.is_executive}
+                          onClick={() => void handleToggleFlag(m, 'is_executive')}
+                          className="inline-flex items-center justify-center min-h-[44px] px-0.5 rounded-lg disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <AdminStatusPill
+                            label={m.is_executive ? 'Executive' : 'Non-Exec'}
+                            tone={m.is_executive ? 'forest' : 'slate'}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canManage}
+                          aria-pressed={m.is_faculty}
+                          onClick={() => void handleToggleFlag(m, 'is_faculty')}
+                          className="inline-flex items-center justify-center min-h-[44px] px-0.5 rounded-lg disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <AdminStatusPill
+                            label={m.is_faculty ? 'Academy Faculty' : 'No Faculty Tag'}
+                            tone={m.is_faculty ? 'teal' : 'slate'}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canManage}
+                          aria-pressed={m.is_signatory}
+                          onClick={() => void handleToggleFlag(m, 'is_signatory')}
+                          className="inline-flex items-center justify-center min-h-[44px] px-0.5 rounded-lg disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <AdminStatusPill
+                            label={m.is_signatory ? 'Signatory' : 'Non-Signatory'}
+                            tone={m.is_signatory ? 'amber' : 'slate'}
+                          />
+                        </button>
+                      </div>
                     </div>
 
-                    {(m.department || m.credentials) && (
-                      <div className="text-xs text-slate-600 space-y-0.5">
-                        {m.department && <p className="font-medium text-slate-700">{m.department}</p>}
-                        {m.credentials && (
-                          <p className="inline-flex items-center gap-1 text-[11px] text-slate-600">
-                            <Award className="w-3.5 h-3.5 text-[#B45309] shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                            <span>{m.credentials}</span>
-                          </p>
-                        )}
+                    {canManage && (
+                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(m)}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          Edit Profile &amp; Portrait
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(m)}
+                          aria-label={`Delete ${m.full_name}`}
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                        >
+                          <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
                       </div>
                     )}
+                  </article>
+                );
+              })}
+            </div>
 
-                    {m.bio && (
-                      <p className="text-xs text-slate-600 leading-relaxed line-clamp-3">{m.bio}</p>
-                    )}
-
-                    {(m.email || safeLinkedin) && (
-                      <div className="flex flex-wrap items-center gap-3 text-xs">
-                        {m.email && (
-                          <span className="inline-flex items-center gap-1 text-slate-600 truncate">
-                            <Mail className="w-3.5 h-3.5 shrink-0 text-slate-400" strokeWidth={1.75} aria-hidden="true" />
-                            {m.email}
-                          </span>
-                        )}
-                        {safeLinkedin && (
-                          <a
-                            href={safeLinkedin}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-semibold text-[#0C6460] hover:underline"
-                          >
-                            LinkedIn
-                            <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
-                          </a>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Quick Role & Publish Toggle Pills */}
-                    <div className="flex flex-wrap items-center gap-1 pt-1">
-                      <button
-                        type="button"
-                        disabled={!canManage}
-                        aria-pressed={m.is_published}
-                        onClick={() => void handleToggleFlag(m, 'is_published')}
-                        className="inline-flex items-center justify-center min-h-[40px] px-0.5 rounded-lg disabled:cursor-default"
-                      >
-                        <AdminStatusPill
-                          label={m.is_published ? 'Published' : 'Hidden'}
-                          tone={m.is_published ? 'emerald' : 'slate'}
-                          dot={m.is_published}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!canManage}
-                        aria-pressed={m.is_executive}
-                        onClick={() => void handleToggleFlag(m, 'is_executive')}
-                        className="inline-flex items-center justify-center min-h-[40px] px-0.5 rounded-lg disabled:cursor-default"
-                      >
-                        <AdminStatusPill
-                          label={m.is_executive ? 'Executive' : 'Non-Exec'}
-                          tone={m.is_executive ? 'forest' : 'slate'}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!canManage}
-                        aria-pressed={m.is_faculty}
-                        onClick={() => void handleToggleFlag(m, 'is_faculty')}
-                        className="inline-flex items-center justify-center min-h-[40px] px-0.5 rounded-lg disabled:cursor-default"
-                      >
-                        <AdminStatusPill
-                          label={m.is_faculty ? 'Academy Faculty' : 'No Faculty Tag'}
-                          tone={m.is_faculty ? 'teal' : 'slate'}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!canManage}
-                        aria-pressed={m.is_signatory}
-                        onClick={() => void handleToggleFlag(m, 'is_signatory')}
-                        className="inline-flex items-center justify-center min-h-[40px] px-0.5 rounded-lg disabled:cursor-default"
-                      >
-                        <AdminStatusPill
-                          label={m.is_signatory ? 'Signatory' : 'Non-Signatory'}
-                          tone={m.is_signatory ? 'amber' : 'slate'}
-                        />
-                      </button>
-                    </div>
-                  </div>
-
-                  {canManage && (
-                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(m)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        Edit Profile &amp; Portrait
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(m)}
-                        aria-label={`Delete ${m.full_name}`}
-                        className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50"
-                      >
-                        <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                      </button>
-                    </div>
-                  )}
-                </article>
-              );
-            })}
+            <AdminPaginationBar
+              totalItems={sortedMembers.length}
+              page={gridSlice.page}
+              pageSize={gridPageSize}
+              onPageChange={setGridPage}
+              onPageSizeChange={setGridPageSize}
+              pageSizeOptions={[8, 16, 32]}
+              itemLabel="profiles"
+              sizeLabel="Profiles per page"
+              ariaLabel="Team and faculty card grid pagination"
+            />
           </div>
         )
       ) : (
         <AdminDataTable
           caption="TSL Leadership and Faculty Directory"
-          data={filteredMembers}
+          data={members}
           columns={columns}
           getRowId={(m) => m.id}
           loading={loading}
+          searchPlaceholder="Search name, role, department, credentials, email…"
+          searchAccessor={(m) =>
+            `${m.full_name} ${m.slug} ${m.role_title} ${m.department ?? ''} ${m.credentials ?? ''} ${m.email ?? ''} ${m.bio ?? ''}`
+          }
+          filters={[
+            {
+              key: 'role',
+              label: 'Role',
+              options: [
+                { value: 'executive', label: 'Executive' },
+                { value: 'faculty', label: 'Academy Faculty' },
+                { value: 'signatory', label: 'Certificate Signatory' },
+              ],
+              predicate: (m, v) =>
+                v === 'executive'
+                  ? m.is_executive
+                  : v === 'faculty'
+                    ? m.is_faculty
+                    : m.is_signatory,
+            },
+            {
+              key: 'department',
+              label: 'Department',
+              options: departmentOptions.map((dept) => ({ value: dept, label: dept })),
+              predicate: (m, v) => (m.department ?? '').trim() === v,
+            },
+            {
+              key: 'status',
+              label: 'Status',
+              options: [
+                { value: 'published', label: 'Published' },
+                { value: 'hidden', label: 'Hidden' },
+              ],
+              predicate: (m, v) => (v === 'published' ? m.is_published : !m.is_published),
+            },
+            {
+              key: 'portrait',
+              label: 'Portrait',
+              options: [
+                { value: 'has_portrait', label: 'Has Portrait' },
+                { value: 'missing_portrait', label: 'Missing Portrait' },
+              ],
+              predicate: (m, v) => {
+                const hasPortrait = Boolean(m.photo_url && m.photo_url.trim());
+                return v === 'has_portrait' ? hasPortrait : !hasPortrait;
+              },
+            },
+          ]}
           defaultSortKey="display_order"
           defaultSortDir="asc"
+          defaultPageSize={10}
           enableSelection={false}
           csvFilename="tsl-team-faculty.csv"
         />
