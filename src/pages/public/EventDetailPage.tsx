@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Calculator,
   Calendar,
   CheckCircle2,
   Clock,
@@ -35,11 +37,18 @@ import {
   EmptyState,
   MediaFrame,
   PageHero,
+  PublicFormGuard,
   Section,
   Skeleton,
+  usePublicFormGuard,
   type AccordionItem,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
+import {
+  convertGhsToUsd,
+  DEFAULT_FX_USD_RATE,
+  formatDualCurrency,
+} from '../../lib/financePolicy';
 import {
   asRecordArray,
   asStringArray,
@@ -71,20 +80,143 @@ interface PartnerItem extends Record<string, unknown> {
 export function EventDetailPage() {
   const { slug } = useParams<{ slug: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { events, programs, loading, openEventRegistration } = useCms();
+  const { events, programs, settings, loading, openEventRegistration } = useCms();
   const consumedRegisterRef = useRef<string | null>(null);
 
   const [selectedSpeaker, setSelectedSpeaker] = useState<EventSpeakerProfile | null>(null);
+  const [displayCurrency, setDisplayCurrency] = useState<'GHS' | 'USD'>('GHS');
+  const [estimatorDelegates, setEstimatorDelegates] = useState<number>(3);
   const [callbackStatus, setCallbackStatus] = useState<{
     checked: boolean;
     ok?: boolean;
     message?: string;
   }>({ checked: false });
 
+  // Inline Cohort Waitlist form state (active when event is full or past registration deadline)
+  const wlNameId = useId();
+  const wlEmailId = useId();
+  const wlPhoneId = useId();
+  const wlOrgId = useId();
+  const wlSeatsId = useId();
+  const estimatorRangeId = useId();
+  const [wlName, setWlName] = useState('');
+  const [wlEmail, setWlEmail] = useState('');
+  const [wlPhone, setWlPhone] = useState('');
+  const [wlOrg, setWlOrg] = useState('');
+  const [wlSeats, setWlSeats] = useState(1);
+  const [wlSubmitting, setWlSubmitting] = useState(false);
+  const [wlError, setWlError] = useState<string | null>(null);
+  const [wlGuardError, setWlGuardError] = useState<string | null>(null);
+  const [wlSubmitted, setWlSubmitted] = useState(false);
+
   const event = events.find((e) => e.slug === slug);
   const linkedProgram = event?.program_id
     ? programs.find((p) => p.id === event.program_id)
     : undefined;
+
+  const fxUsdRate =
+    typeof settings.fx_usd_rate === 'number' && settings.fx_usd_rate > 0
+      ? settings.fx_usd_rate
+      : DEFAULT_FX_USD_RATE;
+
+  const nowMs = Date.now();
+  const eventEndTs = event ? Date.parse(event.end_date || event.start_date) : 0;
+  const isEventInFuture = event ? (Number.isFinite(eventEndTs) ? eventEndTs >= nowMs : true) : false;
+  const isEventFull = Boolean(
+    event &&
+      (event.status === 'sold_out' ||
+        (event.capacity !== null && (event.registered_count ?? 0) >= event.capacity))
+  );
+  const isPastDeadline = Boolean(
+    event?.registration_deadline &&
+      Number.isFinite(Date.parse(event.registration_deadline)) &&
+      Date.parse(event.registration_deadline) < nowMs
+  );
+  const isRegistrationOpenNow = Boolean(
+    event &&
+      (event.status === 'registration_open' || event.status === 'published') &&
+      isEventInFuture &&
+      !isEventFull &&
+      !isPastDeadline
+  );
+  const showWaitlistCard = Boolean(
+    event &&
+      event.status !== 'cancelled' &&
+      !isRegistrationOpenNow &&
+      (isEventFull || isPastDeadline || !isEventInFuture)
+  );
+
+  const waitlistGuard = usePublicFormGuard({ active: showWaitlistCard && !wlSubmitted });
+
+  function formatDisplayAmount(amount: number | null | undefined, currency = 'GHS'): string {
+    if (amount === null || amount === undefined || Number.isNaN(amount)) return 'Upon Request';
+    if (amount === 0) return 'Complimentary';
+    if (displayCurrency === 'USD' && (currency || 'GHS').toUpperCase() === 'GHS') {
+      const usd = convertGhsToUsd(amount, fxUsdRate);
+      return `~USD ${usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+    return formatCurrency(amount, currency);
+  }
+
+  async function handleInlineWaitlistSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!event || wlSubmitting) return;
+    setWlError(null);
+    setWlGuardError(null);
+    if (wlName.trim().length < 2) {
+      setWlError('Enter your full name.');
+      return;
+    }
+    const cleanEmail = wlEmail.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+      setWlError('Enter a valid work email address.');
+      return;
+    }
+    const captchaErr = waitlistGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setWlGuardError(captchaErr);
+      return;
+    }
+    setWlSubmitting(true);
+    try {
+      const res = await fetch('/api/my-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'join_waitlist',
+          event_id: event.id,
+          full_name: wlName.trim(),
+          email: cleanEmail,
+          phone: wlPhone.trim() || undefined,
+          organization: wlOrg.trim() || undefined,
+          seats_requested: Math.max(1, Math.min(50, wlSeats)),
+          guard: waitlistGuard.getGuardPayload(),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        code?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !json || json.ok === false) {
+        const msg = json?.error || 'Unable to record your waitlist request right now.';
+        if (json?.code === 'captcha_failed') {
+          setWlGuardError(msg);
+          void waitlistGuard.resetChallenge(true);
+        } else {
+          setWlError(msg);
+          if (json?.code !== 'rate_limited') void waitlistGuard.resetChallenge(true);
+        }
+        return;
+      }
+      setWlSubmitted(true);
+      void waitlistGuard.resetChallenge(false);
+    } catch {
+      setWlError('Network error while joining the waitlist. Please try again.');
+    } finally {
+      setWlSubmitting(false);
+    }
+  }
 
   // Auto-open registration modal once when navigated with ?register=1 (from WebMCP or Ad links)
   useEffect(() => {
@@ -92,7 +224,7 @@ export function EventDetailPage() {
       event &&
       searchParams.get('register') === '1' &&
       consumedRegisterRef.current !== event.id &&
-      (event.status === 'registration_open' || event.status === 'published')
+      isRegistrationOpenNow
     ) {
       consumedRegisterRef.current = event.id;
       openEventRegistration(event);
@@ -100,7 +232,7 @@ export function EventDetailPage() {
       next.delete('register');
       setSearchParams(next, { replace: true });
     }
-  }, [event, searchParams, setSearchParams, openEventRegistration]);
+  }, [event, searchParams, setSearchParams, openEventRegistration, isRegistrationOpenNow]);
 
   // Verify returning payment gateway callback if payment params present
   useEffect(() => {
@@ -177,6 +309,7 @@ export function EventDetailPage() {
   const quoteSingle = event ? calculateEventPricing(event, 1) : null;
   const groupMinQty = event ? Math.max(3, event.group_discount_min_qty || 3) : 3;
   const quoteGroup = event ? calculateEventPricing(event, groupMinQty) : null;
+  const estimatorQuote = event ? calculateEventPricing(event, estimatorDelegates) : null;
 
   const agenda = asRecordArray<AgendaItem>(event?.agenda);
   const speakers = asRecordArray<EventSpeakerProfile & Record<string, unknown>>(event?.speakers);
@@ -309,62 +442,89 @@ export function EventDetailPage() {
     type: 'event',
     noIndex: !loading && !event,
     jsonLd: event
-      ? {
-          '@context': 'https://schema.org',
-          '@type': 'Event',
-          name: event.title,
-          description: event.summary || event.description,
-          startDate: event.start_date,
-          endDate: event.end_date,
-          eventAttendanceMode:
-            event.delivery_mode === 'virtual'
-              ? 'https://schema.org/OnlineEventAttendanceMode'
-              : event.delivery_mode === 'hybrid'
-                ? 'https://schema.org/MixedEventAttendanceMode'
-                : 'https://schema.org/OfflineEventAttendanceMode',
-          eventStatus:
-            event.status === 'cancelled'
-              ? 'https://schema.org/EventCancelled'
-              : 'https://schema.org/EventScheduled',
-          image: event.cover_image_url ? [event.cover_image_url] : undefined,
-          location:
-            event.delivery_mode === 'virtual'
-              ? {
-                  '@type': 'VirtualLocation',
-                  url: `https://tslsustainability.com/events/${event.slug}`,
-                }
-              : {
-                  '@type': 'Place',
-                  name: event.location_name || 'Accra, Ghana',
-                  address: event.location_address || 'Accra, Ghana',
-                },
-          performer:
-            speakers.length > 0
-              ? speakers.map((sp) => ({
-                  '@type': 'Person',
-                  name: sp.name,
-                  jobTitle: sp.role || undefined,
-                }))
-              : undefined,
-          organizer: {
-            '@type': 'Organization',
-            name: 'TSL Sustainability & TSL Academy',
-            url: 'https://tslsustainability.com',
-          },
-          offers:
-            quoteSingle && event.regular_price !== null
-              ? {
-                  '@type': 'Offer',
-                  price: quoteSingle.unitPrice,
-                  priceCurrency: quoteSingle.currency,
-                  url: `https://tslsustainability.com/events/${event.slug}`,
-                  availability:
-                    event.status === 'registration_open' || event.status === 'published'
+      ? [
+          {
+            '@context': 'https://schema.org',
+            '@type': 'Event',
+            name: event.title,
+            description: event.summary || event.description,
+            startDate: event.start_date,
+            endDate: event.end_date,
+            eventAttendanceMode:
+              event.delivery_mode === 'virtual'
+                ? 'https://schema.org/OnlineEventAttendanceMode'
+                : event.delivery_mode === 'hybrid'
+                  ? 'https://schema.org/MixedEventAttendanceMode'
+                  : 'https://schema.org/OfflineEventAttendanceMode',
+            eventStatus:
+              event.status === 'cancelled'
+                ? 'https://schema.org/EventCancelled'
+                : event.status === 'completed' || !isEventInFuture
+                  ? 'https://schema.org/EventCompleted'
+                  : 'https://schema.org/EventScheduled',
+            image: event.cover_image_url ? [event.cover_image_url] : undefined,
+            location:
+              event.delivery_mode === 'virtual'
+                ? {
+                    '@type': 'VirtualLocation',
+                    url: `https://tslsustainability.com/events/${event.slug}`,
+                  }
+                : {
+                    '@type': 'Place',
+                    name: event.location_name || 'Accra, Ghana',
+                    address: event.location_address || 'Accra, Ghana',
+                  },
+            performer:
+              speakers.length > 0
+                ? speakers.map((sp) => ({
+                    '@type': 'Person',
+                    name: sp.name,
+                    jobTitle: sp.role || undefined,
+                  }))
+                : undefined,
+            organizer: {
+              '@type': 'Organization',
+              name: 'TSL Sustainability & TSL Academy',
+              url: 'https://tslsustainability.com',
+            },
+            offers:
+              quoteSingle && event.regular_price !== null
+                ? {
+                    '@type': 'Offer',
+                    price: quoteSingle.unitPrice,
+                    priceCurrency: quoteSingle.currency,
+                    url: `https://tslsustainability.com/events/${event.slug}`,
+                    availability: isRegistrationOpenNow
                       ? 'https://schema.org/InStock'
                       : 'https://schema.org/SoldOut',
-                }
-              : undefined,
-        }
+                  }
+                : undefined,
+          },
+          {
+            '@context': 'https://schema.org',
+            '@type': 'BreadcrumbList',
+            itemListElement: [
+              {
+                '@type': 'ListItem',
+                position: 1,
+                name: 'Home',
+                item: 'https://tslsustainability.com/',
+              },
+              {
+                '@type': 'ListItem',
+                position: 2,
+                name: 'Events',
+                item: 'https://tslsustainability.com/events',
+              },
+              {
+                '@type': 'ListItem',
+                position: 3,
+                name: event.title,
+                item: `https://tslsustainability.com/events/${event.slug}`,
+              },
+            ],
+          },
+        ]
       : undefined,
   });
 
@@ -416,8 +576,8 @@ export function EventDetailPage() {
     );
   }
 
-  const statusMeta = formatEventStatus(event.status);
-  const canRegister = event.status === 'registration_open' || event.status === 'published';
+  const statusMeta = formatEventStatus(!isEventInFuture && event.status !== 'cancelled' ? 'completed' : event.status);
+  const canRegister = isRegistrationOpenNow;
   const requirePayment = event.require_payment !== false;
   const onlinePaymentEnabled = requirePayment && event.online_payment_enabled !== false;
   const customPaymentInstructions = event.payment_instructions?.trim() || null;
@@ -762,7 +922,7 @@ export function EventDetailPage() {
             </div>
 
             {/* Sticky Registration & Pricing Sidebar */}
-            <aside className="min-w-0 lg:col-span-4">
+            <aside className="print-keep min-w-0 lg:col-span-4">
               <div className="sticky top-28 space-y-5">
                 <Card tone="plain" padding="md" className="border-[#0C6460]/30 shadow-[var(--shadow-sm)]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -865,50 +1025,295 @@ export function EventDetailPage() {
                       </p>
                     </div>
                   ) : event.regular_price !== null && canRegister ? (
-                    <div className="mt-5 rounded-xl border border-[#0C6460]/20 bg-[#EFFDFC]/85 p-4">
-                      <h3 className="text-xs font-bold tracking-wider text-[#024526] uppercase">
-                        Pricing Tiers
-                      </h3>
-                      <dl className="mt-3 space-y-2.5 text-sm">
-                        <div className="flex items-center justify-between gap-2">
-                          <dt className="text-slate-700">Regular Individual Fee</dt>
-                          <dd
-                            className={`font-semibold tabular-nums ${
-                              quoteSingle.isEarlyBirdActive
-                                ? 'text-slate-600 line-through'
-                                : 'text-slate-900'
-                            }`}
-                          >
-                            {formatCurrency(event.regular_price, event.currency)}
-                          </dd>
+                    <div className="mt-5 space-y-4">
+                      {/* Multi-Currency Toggle */}
+                      {(event.currency || 'GHS').toUpperCase() === 'GHS' ? (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                          <span className="text-[11px] font-semibold text-slate-700">
+                            Display Currency
+                          </span>
+                          <div role="group" aria-label="Toggle display currency" className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
+                            {(['GHS', 'USD'] as const).map((cur) => (
+                              <button
+                                key={cur}
+                                type="button"
+                                aria-pressed={displayCurrency === cur}
+                                onClick={() => setDisplayCurrency(cur)}
+                                className={`min-h-9 rounded-md px-2.5 text-xs font-bold transition-colors ${
+                                  displayCurrency === cur
+                                    ? 'bg-[#024526] text-white'
+                                    : 'text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {cur}
+                              </button>
+                            ))}
+                          </div>
                         </div>
-
-                        {quoteSingle.isEarlyBirdActive && event.early_bird_price !== null ? (
-                          <div className="flex items-center justify-between gap-2">
-                            <dt className="font-semibold text-[#024526]">
-                              Early-Bird / Seasonal Rate
-                            </dt>
-                            <dd className="text-base font-extrabold text-[#024526] tabular-nums">
-                              {formatCurrency(event.early_bird_price, event.currency)}
-                            </dd>
-                          </div>
-                        ) : null}
-
-                        {event.group_discount_percent > 0 && event.regular_price > 0 ? (
-                          <div className="flex items-center justify-between gap-2 border-t border-[#0C6460]/15 pt-2.5">
-                            <dt className="text-xs font-semibold text-[#92400E]">
-                              Group ({groupMinQty}+ delegates · {event.group_discount_percent}% off)
-                            </dt>
-                            <dd className="font-extrabold text-[#92400E] tabular-nums">
-                              {formatCurrency(quoteGroup.effectivePerSeat, event.currency)} / seat
-                            </dd>
-                          </div>
-                        ) : null}
-                      </dl>
-
-                      {quoteSingle.isEarlyBirdActive && event.early_bird_deadline ? (
-                        <EarlyBirdCountdown deadlineIso={event.early_bird_deadline} />
                       ) : null}
+
+                      <div className="rounded-xl border border-[#0C6460]/20 bg-[#EFFDFC]/85 p-4">
+                        <h3 className="text-xs font-bold tracking-wider text-[#024526] uppercase">
+                          Pricing Tiers
+                        </h3>
+                        <dl className="mt-3 space-y-2.5 text-sm">
+                          <div className="flex items-center justify-between gap-2">
+                            <dt className="text-slate-700">Regular Individual Fee</dt>
+                            <dd
+                              className={`font-semibold tabular-nums ${
+                                quoteSingle.isEarlyBirdActive
+                                  ? 'text-slate-600 line-through'
+                                  : 'text-slate-900'
+                              }`}
+                            >
+                              {formatDisplayAmount(event.regular_price, event.currency)}
+                            </dd>
+                          </div>
+
+                          {quoteSingle.isEarlyBirdActive && event.early_bird_price !== null ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <dt className="font-semibold text-[#024526]">
+                                Early-Bird / Seasonal Rate
+                              </dt>
+                              <dd className="text-base font-extrabold text-[#024526] tabular-nums">
+                                {formatDisplayAmount(event.early_bird_price, event.currency)}
+                              </dd>
+                            </div>
+                          ) : null}
+
+                          {event.group_discount_percent > 0 && event.regular_price > 0 ? (
+                            <div className="flex items-center justify-between gap-2 border-t border-[#0C6460]/15 pt-2.5">
+                              <dt className="text-xs font-semibold text-[#92400E]">
+                                Group ({groupMinQty}+ delegates · {event.group_discount_percent}% off)
+                              </dt>
+                              <dd className="font-extrabold text-[#92400E] tabular-nums">
+                                {formatDisplayAmount(quoteGroup.effectivePerSeat, event.currency)} / seat
+                              </dd>
+                            </div>
+                          ) : null}
+                        </dl>
+
+                        {displayCurrency === 'USD' ? (
+                          <p className="mt-2 text-[11px] leading-snug text-slate-600">
+                            Indicative USD equivalent at GHS {fxUsdRate.toFixed(2)}/USD. Binding
+                            invoice settlement is in GHS.
+                          </p>
+                        ) : null}
+
+                        {quoteSingle.isEarlyBirdActive && event.early_bird_deadline ? (
+                          <EarlyBirdCountdown deadlineIso={event.early_bird_deadline} />
+                        ) : null}
+                      </div>
+
+                      {/* Corporate Group Quote Estimator (1–50 Delegates) */}
+                      {estimatorQuote && event.regular_price > 0 ? (
+                        <div className="no-print rounded-xl border border-slate-200 bg-white p-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="flex items-center gap-1.5 text-xs font-bold tracking-wider text-[#024526] uppercase">
+                              <Calculator className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              Group Quote Estimator
+                            </h3>
+                            <span className="font-mono text-xs font-bold text-[#0C6460] tabular-nums">
+                              {estimatorDelegates} {estimatorDelegates === 1 ? 'delegate' : 'delegates'}
+                            </span>
+                          </div>
+
+                          <div className="mt-3 flex items-center gap-3">
+                            <label htmlFor={estimatorRangeId} className="visually-hidden">
+                              Number of corporate delegates (1 to 50)
+                            </label>
+                            <input
+                              id={estimatorRangeId}
+                              type="range"
+                              min={1}
+                              max={50}
+                              value={estimatorDelegates}
+                              onChange={(e) => setEstimatorDelegates(Number(e.target.value))}
+                              className="h-2 flex-1 cursor-pointer accent-[#0C6460]"
+                            />
+                            <input
+                              type="number"
+                              min={1}
+                              max={50}
+                              aria-label="Delegate count"
+                              value={estimatorDelegates}
+                              onChange={(e) =>
+                                setEstimatorDelegates(
+                                  Math.max(1, Math.min(50, Number(e.target.value) || 1))
+                                )
+                              }
+                              className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs font-bold tabular-nums text-slate-900"
+                            />
+                          </div>
+
+                          <dl className="mt-3 space-y-1.5 border-t border-slate-100 pt-2.5 text-xs">
+                            {estimatorQuote.isEarlyBirdActive ? (
+                              <div className="flex justify-between gap-2 text-emerald-800">
+                                <dt>Early-Bird Savings</dt>
+                                <dd className="font-semibold tabular-nums">
+                                  -{formatDisplayAmount(estimatorQuote.earlyBirdSavingsPerSeat * estimatorDelegates, estimatorQuote.currency)}
+                                </dd>
+                              </div>
+                            ) : null}
+                            {estimatorQuote.groupDiscountApplied ? (
+                              <div className="flex justify-between gap-2 text-[#92400E]">
+                                <dt>Group Savings ({estimatorQuote.groupDiscountPercent}%)</dt>
+                                <dd className="font-semibold tabular-nums">
+                                  -{formatDisplayAmount(estimatorQuote.groupDiscountAmount, estimatorQuote.currency)}
+                                </dd>
+                              </div>
+                            ) : null}
+                            <div className="flex items-baseline justify-between gap-2 pt-1 text-sm font-extrabold text-[#024526]">
+                              <dt>Estimated Total</dt>
+                              <dd className="text-right tabular-nums">
+                                {displayCurrency === 'USD'
+                                  ? formatDualCurrency(
+                                      estimatorQuote.totalAmount,
+                                      estimatorQuote.currency,
+                                      fxUsdRate
+                                    )
+                                  : formatCurrency(estimatorQuote.totalAmount, estimatorQuote.currency)}
+                              </dd>
+                            </div>
+                          </dl>
+
+                          <div className="mt-3 flex flex-col gap-2">
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="sm"
+                              onClick={() => openEventRegistration(event)}
+                              className="w-full"
+                            >
+                              Book {estimatorDelegates} {estimatorDelegates === 1 ? 'Seat' : 'Seats'} Online
+                            </Button>
+                            <ButtonLink
+                              to={`/contact?tab=rfp&subject=${encodeURIComponent(`Corporate Group Quote (${estimatorDelegates} delegates): ${event.title}`)}`}
+                              variant="secondary"
+                              size="sm"
+                              className="w-full justify-center"
+                            >
+                              Request Formal Corporate Quote
+                            </ButtonLink>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* Cohort Waitlist Card when Full or Past Registration Cutoff */}
+                  {showWaitlistCard ? (
+                    <div className="no-print mt-5 rounded-xl border border-amber-300 bg-amber-50/75 p-4">
+                      <h3 className="text-xs font-bold tracking-wider text-amber-950 uppercase">
+                        {isEventFull
+                          ? 'Cohort Full — Join Priority Waitlist'
+                          : isPastDeadline
+                            ? 'Registration Cutoff Passed — Join Waitlist'
+                            : 'Cohort Concluded — Notify Me of Next Intake'}
+                      </h3>
+                      {wlSubmitted ? (
+                        <div role="status" className="mt-3 rounded-lg border border-emerald-200 bg-white p-3 text-xs text-[#024526]">
+                          <p className="font-bold">Waitlist Request Confirmed</p>
+                          <p className="mt-1 text-slate-700">
+                            We have registered <strong>{wlSeats}</strong>{' '}
+                            {wlSeats === 1 ? 'seat' : 'seats'} on our priority list for{' '}
+                            <strong>{wlEmail.trim().toLowerCase()}</strong>.
+                          </p>
+                        </div>
+                      ) : (
+                        <form onSubmit={(e) => void handleInlineWaitlistSubmit(e)} noValidate className="mt-3 space-y-2.5 text-xs">
+                          {wlError ? (
+                            <p role="alert" className="flex items-start gap-1.5 font-medium text-rose-800">
+                              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                              <span>{wlError}</span>
+                            </p>
+                          ) : null}
+                          <div>
+                            <label htmlFor={wlNameId} className="block font-semibold text-slate-800">
+                              Full Name <span className="text-rose-700">*</span>
+                            </label>
+                            <input
+                              id={wlNameId}
+                              type="text"
+                              required
+                              value={wlName}
+                              onChange={(e) => setWlName(e.target.value)}
+                              placeholder="Full name"
+                              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor={wlEmailId} className="block font-semibold text-slate-800">
+                              Work Email <span className="text-rose-700">*</span>
+                            </label>
+                            <input
+                              id={wlEmailId}
+                              type="email"
+                              inputMode="email"
+                              required
+                              value={wlEmail}
+                              onChange={(e) => setWlEmail(e.target.value)}
+                              placeholder="name@organization.com"
+                              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                            />
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label htmlFor={wlPhoneId} className="block font-semibold text-slate-800">
+                                Phone
+                              </label>
+                              <input
+                                id={wlPhoneId}
+                                type="tel"
+                                value={wlPhone}
+                                onChange={(e) => setWlPhone(e.target.value)}
+                                placeholder="+233..."
+                                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
+                              />
+                            </div>
+                            <div>
+                              <label htmlFor={wlSeatsId} className="block font-semibold text-slate-800">
+                                Seats
+                              </label>
+                              <input
+                                id={wlSeatsId}
+                                type="number"
+                                min={1}
+                                max={50}
+                                value={wlSeats}
+                                onChange={(e) =>
+                                  setWlSeats(Math.max(1, Math.min(50, Number(e.target.value) || 1)))
+                                }
+                                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm tabular-nums text-slate-900"
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <label htmlFor={wlOrgId} className="block font-semibold text-slate-800">
+                              Organization
+                            </label>
+                            <input
+                              id={wlOrgId}
+                              type="text"
+                              value={wlOrg}
+                              onChange={(e) => setWlOrg(e.target.value)}
+                              placeholder="Institution name"
+                              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                            />
+                          </div>
+                          <PublicFormGuard guard={waitlistGuard} compact error={wlGuardError} />
+                          <Button
+                            type="submit"
+                            variant="primary"
+                            size="md"
+                            loading={wlSubmitting}
+                            loadingText="Joining Waitlist…"
+                            className="w-full"
+                          >
+                            Join Cohort Waitlist
+                          </Button>
+                        </form>
+                      )}
                     </div>
                   ) : null}
 

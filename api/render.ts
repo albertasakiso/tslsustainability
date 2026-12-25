@@ -110,6 +110,12 @@ const PAGE_METADATA_DEFAULTS: Record<
       'Independently verify official TSL Academy workshop and programme completion certificates online.',
     cmsSlug: 'verify',
   },
+  'my-pass': {
+    heading: 'Delegate Self-Service Pass, Receipts & Payment Support',
+    description:
+      'Retrieve your event QR pass, 6-digit check-in PIN, official A4 invoice, certificates, course evaluation, or submit and track a payment challenge.',
+    cmsSlug: 'events',
+  },
 };
 
 function prefersMarkdown(req: VercelRequest): boolean {
@@ -554,6 +560,11 @@ export default async function handler(
               image: ogImage,
               startDate: ev.start_date,
               endDate: ev.end_date,
+              eventStatus:
+                ev.status === 'completed' ||
+                (ev.end_date && Date.parse(ev.end_date) < Date.now())
+                  ? 'https://schema.org/EventCompleted'
+                  : 'https://schema.org/EventScheduled',
               eventAttendanceMode:
                 ev.delivery_mode === 'virtual'
                   ? 'https://schema.org/OnlineEventAttendanceMode'
@@ -785,13 +796,13 @@ export default async function handler(
             .select('slug, title, summary, category, cover_image_url')
             .eq('is_published', true)
             .order('sort_order', { ascending: true })
-            .limit(12),
+            .limit(50),
           supabase
             .from('academy_programs')
             .select('slug, title, summary, delivery_mode, standard_fee, currency, cover_image_url')
             .eq('is_published', true)
             .order('sort_order', { ascending: true })
-            .limit(12),
+            .limit(30),
           supabase
             .from('events')
             .select(

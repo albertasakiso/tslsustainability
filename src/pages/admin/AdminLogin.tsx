@@ -1,11 +1,13 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
   Eye,
   EyeOff,
+  KeyRound,
   Lock,
+  LogOut,
   ShieldCheck,
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
@@ -24,6 +26,9 @@ interface AdminLoginProps {
   onSignOutUnauthorized?: () => Promise<void>;
   onAuthDenied?: (message: string) => void;
   onClearExternalError?: () => void;
+  mfaChallengeRequired?: boolean;
+  onMfaVerified?: () => Promise<void> | void;
+  onCancelMfa?: () => Promise<void>;
 }
 
 export function AdminLogin({
@@ -32,12 +37,16 @@ export function AdminLogin({
   onSignOutUnauthorized,
   onAuthDenied,
   onClearExternalError,
+  mfaChallengeRequired = false,
+  onMfaVerified,
+  onCancelMfa,
 }: AdminLoginProps) {
   const { settings } = useCms();
   const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
   const brandName = settings.org_name || 'TSL Sustainability';
   const emailId = useId();
   const passwordId = useId();
+  const totpId = useId();
   const errorId = useId();
 
   const [email, setEmail] = useState('');
@@ -45,6 +54,38 @@ export function AdminLogin({
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // TOTP 2FA verification step state
+  const [mfaStep, setMfaStep] = useState(mfaChallengeRequired);
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState('');
+  const [verifyingMfa, setVerifyingMfa] = useState(false);
+  const [pendingRole, setPendingRole] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!mfaChallengeRequired) return;
+    setMfaStep(true);
+    let active = true;
+    void (async () => {
+      const { data, error } = await supabase.auth.mfa.listFactors();
+      if (!active) return;
+      if (error) {
+        setErrorMessage(error.message);
+        return;
+      }
+      const verified = (data?.totp ?? []).find((f) => f.status === 'verified');
+      if (verified) {
+        setMfaFactorId(verified.id);
+      } else {
+        setErrorMessage(
+          'No verified authenticator app factor was found for this account. Sign out and try again.'
+        );
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [mfaChallengeRequired]);
 
   const displayedError = errorMessage || externalError;
 
@@ -108,6 +149,25 @@ export function AdminLogin({
         return;
       }
 
+      // Check whether this account requires TOTP 2FA verification (AAL2)
+      const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2') {
+        const { data: factorsData, error: factorsErr } = await supabase.auth.mfa.listFactors();
+        const verifiedTotp = (factorsData?.totp ?? []).find((f) => f.status === 'verified');
+        if (factorsErr || !verifiedTotp) {
+          setErrorMessage(
+            factorsErr?.message ||
+              'Two-factor authentication is required, but no verified authenticator factor could be loaded.'
+          );
+          return;
+        }
+        setPendingRole(profile.role);
+        setMfaFactorId(verifiedTotp.id);
+        setMfaCode('');
+        setMfaStep(true);
+        return;
+      }
+
       await logAuthEvent('sign_in', `Signed in to TSL Admin Console (${profile.role})`, {
         role: profile.role,
       });
@@ -115,6 +175,73 @@ export function AdminLogin({
       setErrorMessage(err instanceof Error ? err.message : 'Unexpected authentication error.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleVerifyMfa = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (verifyingMfa) return;
+    setErrorMessage(null);
+    onClearExternalError?.();
+
+    const cleanedCode = mfaCode.replace(/\D+/g, '').trim();
+    if (cleanedCode.length !== 6) {
+      setErrorMessage('Enter the 6-digit verification code from your authenticator app.');
+      return;
+    }
+
+    setVerifyingMfa(true);
+    try {
+      let factorId = mfaFactorId;
+      if (!factorId) {
+        const { data: factorsData } = await supabase.auth.mfa.listFactors();
+        factorId = (factorsData?.totp ?? []).find((f) => f.status === 'verified')?.id ?? null;
+        if (factorId) setMfaFactorId(factorId);
+      }
+
+      if (!factorId) {
+        setErrorMessage('Authenticator factor unavailable. Sign out and sign in again.');
+        return;
+      }
+
+      const { error } = await supabase.auth.mfa.challengeAndVerify({
+        factorId,
+        code: cleanedCode,
+      });
+
+      if (error) {
+        setErrorMessage(
+          error.message || 'Invalid verification code. Check your authenticator app and try again.'
+        );
+        return;
+      }
+
+      await logAuthEvent(
+        'sign_in',
+        `Signed in to TSL Admin Console with TOTP 2FA${pendingRole ? ` (${pendingRole})` : ''}`,
+        { mfa: 'totp', aal: 'aal2', ...(pendingRole ? { role: pendingRole } : {}) }
+      );
+      setMfaCode('');
+      setMfaStep(false);
+      await onMfaVerified?.();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to verify two-factor authentication code.'
+      );
+    } finally {
+      setVerifyingMfa(false);
+    }
+  };
+
+  const handleAbortMfa = async () => {
+    setErrorMessage(null);
+    setMfaCode('');
+    setMfaStep(false);
+    setMfaFactorId(null);
+    if (onCancelMfa) {
+      await onCancelMfa();
+    } else {
+      await supabase.auth.signOut();
     }
   };
 
@@ -186,13 +313,15 @@ export function AdminLogin({
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-7 sm:p-9 space-y-6">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-[#0C6460]">
-              Staff Authentication
+              {mfaStep ? 'Two-Factor Verification' : 'Staff Authentication'}
             </p>
             <h2 className="text-2xl font-bold text-slate-900 tracking-tight mt-1">
-              Sign in to Admin Console
+              {mfaStep ? 'Authenticator App Verification' : 'Sign in to Admin Console'}
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              Use your authorized TSL Sustainability staff email and password.
+              {mfaStep
+                ? 'Enter the 6-digit TOTP code generated by your authenticator app to complete sign-in.'
+                : 'Use your authorized TSL Sustainability staff email and password.'}
             </p>
           </div>
 
@@ -253,7 +382,65 @@ export function AdminLogin({
             </div>
           )}
 
-          <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-4">
+          {mfaStep ? (
+            <form onSubmit={(e) => void handleVerifyMfa(e)} noValidate className="space-y-4">
+              <div className="p-3.5 rounded-xl bg-[#EFFDFC] border border-[#0C6460]/25 text-xs text-[#024526] flex items-start gap-2.5">
+                <KeyRound
+                  className="w-4 h-4 text-[#0C6460] shrink-0 mt-0.5"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <span>
+                  Open Google Authenticator, Microsoft Authenticator, Authy, or 1Password and enter the current 6-digit security code for TSL Admin.
+                </span>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={totpId}
+                  className="block text-sm font-semibold text-slate-800 mb-1.5"
+                >
+                  6-Digit Authenticator Code
+                </label>
+                <input
+                  id={totpId}
+                  name="totp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  autoFocus
+                  required
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D+/g, '').slice(0, 6))}
+                  aria-invalid={Boolean(displayedError)}
+                  aria-describedby={displayedError ? errorId : undefined}
+                  placeholder="000000"
+                  className="w-full min-h-[48px] px-4 py-2.5 text-center font-mono text-xl font-bold tracking-[0.4em] bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={verifyingMfa || mfaCode.length !== 6}
+                className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg shadow-xs transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+              >
+                <ShieldCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                {verifyingMfa ? 'Verifying Code…' : 'Verify & Enter Console'}
+              </button>
+
+              <button
+                type="button"
+                disabled={verifyingMfa}
+                onClick={() => void handleAbortMfa()}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <LogOut className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                Sign Out &amp; Use Another Account
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-4">
             <div>
               <label
                 htmlFor={emailId}
@@ -328,6 +515,7 @@ export function AdminLogin({
               {submitting ? 'Signing In…' : 'Sign In to Console'}
             </button>
           </form>
+          )}
         </div>
       </main>
     </div>

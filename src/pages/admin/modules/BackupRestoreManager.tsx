@@ -99,7 +99,7 @@ export function BackupRestoreManager() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [loading, setLoading] = useState(true);
-  const [schemaVersion, setSchemaVersion] = useState('011');
+  const [schemaVersion, setSchemaVersion] = useState('015');
   const [allowlistedTables, setAllowlistedTables] = useState<string[]>([]);
   const [liveTableCounts, setLiveTableCounts] = useState<Record<string, number>>({});
   const [totalLiveRows, setTotalLiveRows] = useState(0);
@@ -148,7 +148,7 @@ export function BackupRestoreManager() {
         return;
       }
 
-      setSchemaVersion(String(res.data.schema_version ?? '011'));
+      setSchemaVersion(String(res.data.schema_version ?? '015'));
       setAllowlistedTables(Array.isArray(res.data.allowlisted_tables) ? res.data.allowlisted_tables : []);
       setLiveTableCounts((res.data.live_table_counts as Record<string, number>) ?? {});
       setTotalLiveRows(Number(res.data.total_live_rows ?? 0));

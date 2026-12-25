@@ -12,6 +12,14 @@ import {
 } from 'lucide-react';
 import { useOptionalCms } from '../../context/CmsContext';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
+import {
+  CREDIT_NOTE_POLICY_TIER_LABELS,
+  CREDIT_NOTE_STATUS_META,
+  parseRefundPolicyConfig,
+  type CreditNotePolicyTier,
+  type CreditNoteStatus,
+  type GhanaTaxBreakdown,
+} from '../../lib/financePolicy';
 import { formatCurrency, formatDate } from '../../lib/format';
 import {
   DEFAULT_CONTACT_DISPLAY_CONFIG,
@@ -49,6 +57,29 @@ export interface InvoiceBankDetails {
   [key: string]: unknown;
 }
 
+export interface InvoicePaymentEntry {
+  id?: string;
+  amount: number;
+  currency?: string;
+  payment_method?: string | null;
+  reference?: string | null;
+  received_at?: string | null;
+  notes?: string | null;
+}
+
+export interface InvoiceCreditNoteEntry {
+  id?: string;
+  credit_note_number: string;
+  amount: number;
+  currency?: string;
+  reason?: string | null;
+  policy_tier?: CreditNotePolicyTier | string | null;
+  refund_method?: string | null;
+  status?: CreditNoteStatus | string | null;
+  issued_at?: string | null;
+  refunded_at?: string | null;
+}
+
 export interface InvoiceRecord {
   id?: string;
   invoice_number: string;
@@ -70,6 +101,7 @@ export interface InvoiceRecord {
   discount_total: number;
   tax_rate?: number;
   tax_amount?: number;
+  tax_breakdown?: Partial<GhanaTaxBreakdown> | Record<string, unknown> | null;
   total_amount: number;
   amount_paid?: number;
   status: InvoiceStatus | string;
@@ -80,6 +112,10 @@ export interface InvoiceRecord {
   paid_at?: string | null;
   notes?: string | null;
   bank_details?: InvoiceBankDetails | null;
+  payments?: InvoicePaymentEntry[] | null;
+  credit_notes?: InvoiceCreditNoteEntry[] | null;
+  org_tin?: string | null;
+  refund_policy_summary?: string | null;
 }
 
 export interface InvoiceDocumentProps {
@@ -93,6 +129,7 @@ export interface InvoiceDocumentProps {
   orgTertiaryPhone?: string | null;
   orgLogoUrl?: string | null;
   orgTin?: string | null;
+  refundPolicySummary?: string | null;
   contactVisibility?: ContactDisplayConfig;
   sheetId?: string;
 }
@@ -112,6 +149,7 @@ export interface InvoiceModalProps {
   orgTertiaryPhone?: string | null;
   orgLogoUrl?: string | null;
   orgTin?: string | null;
+  refundPolicySummary?: string | null;
   contactVisibility?: ContactDisplayConfig;
   /** Optional admin callback to dispatch the official invoice email to the billing contact. */
   onEmailInvoice?: () => void | Promise<void>;
@@ -278,6 +316,7 @@ export function InvoiceDocument({
   orgTertiaryPhone,
   orgLogoUrl,
   orgTin,
+  refundPolicySummary,
   contactVisibility: contactVisibilityProp,
   sheetId,
 }: InvoiceDocumentProps) {
@@ -287,6 +326,73 @@ export function InvoiceDocument({
 
   const visibility =
     contactVisibilityProp ?? cms?.contactVisibility ?? DEFAULT_CONTACT_DISPLAY_CONFIG;
+
+  const resolvedOrgTin =
+    (orgTin ?? invoice.org_tin ?? cms?.settings.org_tin ?? '')?.trim() || null;
+
+  const resolvedRefundPolicy = useMemo(() => {
+    const explicit = (refundPolicySummary ?? invoice.refund_policy_summary ?? '')?.trim();
+    if (explicit) return explicit;
+    return parseRefundPolicyConfig(cms?.settings.refund_policy_config).policy_summary;
+  }, [refundPolicySummary, invoice.refund_policy_summary, cms?.settings.refund_policy_config]);
+
+  const parsedTaxBreakdown = useMemo<GhanaTaxBreakdown | null>(() => {
+    const raw = invoice.tax_breakdown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rec = raw as Record<string, unknown>;
+    const enabled = Boolean(rec.enabled);
+    const totalTax = Number(rec.total_tax ?? 0);
+    const vatAmt = Number(rec.vat_amount ?? 0);
+    const nhilAmt = Number(rec.nhil_amount ?? 0);
+    const getfundAmt = Number(rec.getfund_amount ?? 0);
+    const covidAmt = Number(rec.covid_levy_amount ?? 0);
+    if (!enabled && totalTax <= 0 && vatAmt <= 0 && nhilAmt <= 0 && getfundAmt <= 0 && covidAmt <= 0) {
+      return null;
+    }
+    return {
+      enabled: true,
+      tax_inclusive: Boolean(rec.tax_inclusive),
+      label:
+        typeof rec.label === 'string' && rec.label.trim()
+          ? rec.label.trim()
+          : 'Ghana GRA VAT & Statutory Levies',
+      base_amount: Number(rec.base_amount ?? 0),
+      nhil_rate: Number(rec.nhil_rate ?? 2.5),
+      nhil_amount: nhilAmt,
+      getfund_rate: Number(rec.getfund_rate ?? 2.5),
+      getfund_amount: getfundAmt,
+      covid_levy_rate: Number(rec.covid_levy_rate ?? 1),
+      covid_levy_amount: covidAmt,
+      levies_total: Number(rec.levies_total ?? nhilAmt + getfundAmt + covidAmt),
+      vat_taxable_base: Number(rec.vat_taxable_base ?? 0),
+      vat_rate: Number(rec.vat_rate ?? 15),
+      vat_amount: vatAmt,
+      total_tax: totalTax > 0 ? totalTax : nhilAmt + getfundAmt + covidAmt + vatAmt,
+      effective_tax_rate: Number(rec.effective_tax_rate ?? 0),
+      gross_total: Number(rec.gross_total ?? invoice.total_amount ?? 0),
+    };
+  }, [invoice.tax_breakdown, invoice.total_amount]);
+
+  const paymentHistory = useMemo<InvoicePaymentEntry[]>(
+    () => (Array.isArray(invoice.payments) ? invoice.payments : []),
+    [invoice.payments]
+  );
+
+  const creditNotes = useMemo<InvoiceCreditNoteEntry[]>(
+    () =>
+      Array.isArray(invoice.credit_notes)
+        ? invoice.credit_notes.filter((cn) => (cn.status || '').toLowerCase() !== 'void')
+        : [],
+    [invoice.credit_notes]
+  );
+
+  const totalCredited = useMemo(
+    () =>
+      Math.round(
+        creditNotes.reduce((acc, cn) => acc + Math.max(0, Number(cn.amount || 0)), 0) * 100
+      ) / 100,
+    [creditNotes]
+  );
 
   const resolvedAddress = visibility.show_address
     ? (
@@ -356,7 +462,10 @@ export function InvoiceDocument({
       : invoice.status?.toLowerCase() === 'paid'
         ? totalAmount
         : 0;
-  const balanceDue = Math.max(0, Math.round((totalAmount - amountPaid) * 100) / 100);
+  const balanceDue = Math.max(
+    0,
+    Math.round((totalAmount - amountPaid - totalCredited) * 100) / 100
+  );
 
   const bank = invoice.bank_details ?? {};
   const hasBankFields = Boolean(
@@ -445,9 +554,9 @@ export function InvoiceDocument({
                   {[resolvedEmail, ...resolvedPhones].filter(Boolean).join(' · ')}
                 </p>
               ) : null}
-              {orgTin ? (
-                <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                  GRA TIN / Reg: {orgTin}
+              {resolvedOrgTin ? (
+                <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-600">
+                  GRA TIN: {resolvedOrgTin}
                 </p>
               ) : null}
             </div>
@@ -684,13 +793,67 @@ export function InvoiceDocument({
               </div>
               {discountTotal > 0 ? (
                 <div className="flex items-center justify-between gap-3 text-[#024526]">
-                  <dt className="font-medium">Group / Early-Bird Reduction</dt>
+                  <dt className="font-medium">Group / Early-Bird / Promo Reduction</dt>
                   <dd className="font-semibold tabular-nums">
                     -{formatCurrency(discountTotal, currency)}
                   </dd>
                 </div>
               ) : null}
-              {taxAmount > 0 ? (
+              {parsedTaxBreakdown ? (
+                <div className="space-y-1.5 border-t border-slate-100 pt-2 text-xs">
+                  <div className="flex items-center justify-between gap-3 text-slate-500">
+                    <dt className="font-semibold uppercase tracking-wide text-[10px]">
+                      {parsedTaxBreakdown.label}
+                      {parsedTaxBreakdown.tax_inclusive ? ' (Inclusive)' : ''}
+                    </dt>
+                    <dd className="font-mono text-[10px] tabular-nums">
+                      {parsedTaxBreakdown.effective_tax_rate > 0
+                        ? `${parsedTaxBreakdown.effective_tax_rate}%`
+                        : ''}
+                    </dd>
+                  </div>
+                  {parsedTaxBreakdown.tax_inclusive && parsedTaxBreakdown.base_amount > 0 ? (
+                    <div className="flex items-center justify-between gap-3 text-slate-600">
+                      <dt>Net Taxable Supply</dt>
+                      <dd className="font-medium tabular-nums">
+                        {formatCurrency(parsedTaxBreakdown.base_amount, currency)}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {parsedTaxBreakdown.nhil_amount > 0 ? (
+                    <div className="flex items-center justify-between gap-3 text-slate-600">
+                      <dt>NHIL ({parsedTaxBreakdown.nhil_rate}%)</dt>
+                      <dd className="font-medium tabular-nums">
+                        {formatCurrency(parsedTaxBreakdown.nhil_amount, currency)}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {parsedTaxBreakdown.getfund_amount > 0 ? (
+                    <div className="flex items-center justify-between gap-3 text-slate-600">
+                      <dt>GETFund Levy ({parsedTaxBreakdown.getfund_rate}%)</dt>
+                      <dd className="font-medium tabular-nums">
+                        {formatCurrency(parsedTaxBreakdown.getfund_amount, currency)}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {parsedTaxBreakdown.covid_levy_amount > 0 ? (
+                    <div className="flex items-center justify-between gap-3 text-slate-600">
+                      <dt>COVID-19 Health Levy ({parsedTaxBreakdown.covid_levy_rate}%)</dt>
+                      <dd className="font-medium tabular-nums">
+                        {formatCurrency(parsedTaxBreakdown.covid_levy_amount, currency)}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {parsedTaxBreakdown.vat_amount > 0 ? (
+                    <div className="flex items-center justify-between gap-3 text-slate-600">
+                      <dt>GRA VAT ({parsedTaxBreakdown.vat_rate}%)</dt>
+                      <dd className="font-medium tabular-nums">
+                        {formatCurrency(parsedTaxBreakdown.vat_amount, currency)}
+                      </dd>
+                    </div>
+                  ) : null}
+                </div>
+              ) : taxAmount > 0 ? (
                 <div className="flex items-center justify-between gap-3">
                   <dt className="text-slate-600">
                     Tax / Levies{taxRate > 0 ? ` (${taxRate}%)` : ''}
@@ -712,6 +875,14 @@ export function InvoiceDocument({
                   </dd>
                 </div>
               ) : null}
+              {totalCredited > 0 ? (
+                <div className="flex items-center justify-between gap-3 text-amber-900">
+                  <dt className="font-medium">Credit Notes / Refunds</dt>
+                  <dd className="font-semibold tabular-nums">
+                    -{formatCurrency(totalCredited, currency)}
+                  </dd>
+                </div>
+              ) : null}
               <div className="flex items-center justify-between gap-3 rounded-lg bg-[#EFFDFC] px-3 py-2 text-sm font-extrabold text-[#024526]">
                 <dt>{balanceDue === 0 ? 'Balance Due' : `Balance Payable (${currency})`}</dt>
                 <dd className="tabular-nums">
@@ -721,6 +892,106 @@ export function InvoiceDocument({
             </dl>
           </div>
         </div>
+
+        {/* Partial Installment Payment History */}
+        {paymentHistory.length > 0 ? (
+          <section className="mt-5 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <h3 className="text-[11px] font-bold tracking-[0.12em] text-[#024526] uppercase">
+              Payment &amp; Installment History
+            </h3>
+            <div className="mt-2.5 overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-[10px] font-bold tracking-wider text-slate-600 uppercase">
+                    <th scope="col" className="py-1.5 pr-3">Date</th>
+                    <th scope="col" className="py-1.5 pr-3">Method</th>
+                    <th scope="col" className="py-1.5 pr-3">Reference</th>
+                    <th scope="col" className="py-1.5 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70">
+                  {paymentHistory.map((pmt, idx) => (
+                    <tr key={pmt.id || `${pmt.reference}-${idx}`}>
+                      <td className="py-2 pr-3 whitespace-nowrap text-slate-700 tabular-nums">
+                        {pmt.received_at ? formatDate(pmt.received_at) : '—'}
+                      </td>
+                      <td className="py-2 pr-3 font-medium text-slate-800">
+                        {formatPaymentMethod(pmt.payment_method)}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-slate-600">
+                        {pmt.reference || pmt.notes || 'Allocated payment'}
+                      </td>
+                      <td className="py-2 text-right font-semibold text-emerald-800 tabular-nums">
+                        {formatCurrency(Number(pmt.amount || 0), pmt.currency || currency)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ) : null}
+
+        {/* Credit Note & Refund Adjustments */}
+        {creditNotes.length > 0 ? (
+          <section className="mt-4 rounded-xl border border-amber-200 bg-amber-50/70 p-4">
+            <h3 className="text-[11px] font-bold tracking-[0.12em] text-amber-950 uppercase">
+              Credit Notes &amp; Refund Adjustments
+            </h3>
+            <ul role="list" className="mt-2.5 space-y-2 text-xs">
+              {creditNotes.map((cn, idx) => {
+                const tierKey = cn.policy_tier as CreditNotePolicyTier | undefined;
+                const tierLabel =
+                  tierKey && tierKey in CREDIT_NOTE_POLICY_TIER_LABELS
+                    ? CREDIT_NOTE_POLICY_TIER_LABELS[tierKey]
+                    : null;
+                const statusKey = (cn.status || 'issued') as CreditNoteStatus;
+                const cnStatusLabel =
+                  CREDIT_NOTE_STATUS_META[statusKey]?.label ?? String(cn.status || 'Issued');
+                return (
+                  <li
+                    key={cn.id || `${cn.credit_note_number}-${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-white px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-slate-900">
+                        {cn.credit_note_number}
+                      </span>
+                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-950 uppercase">
+                        {cnStatusLabel}
+                      </span>
+                      {tierLabel ? (
+                        <span className="ml-2 text-slate-600">{tierLabel}</span>
+                      ) : null}
+                      {cn.reason ? (
+                        <p className="mt-0.5 text-[11px] text-slate-600">{cn.reason}</p>
+                      ) : null}
+                    </div>
+                    <span className="font-bold text-amber-950 tabular-nums">
+                      -{formatCurrency(Number(cn.amount || 0), cn.currency || currency)}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ) : null}
+
+        {/* Concise Refund & Payment Dispute Policy Footer */}
+        <section className="mt-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 text-[11px] leading-relaxed text-slate-600">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-bold tracking-wider text-[#024526] uppercase">
+              Refund &amp; Payment Dispute Policy
+            </h3>
+            <a
+              href="/my-pass?tab=dispute"
+              className="font-semibold text-[#0C6460] underline underline-offset-2 hover:text-[#024526]"
+            >
+              Report a Payment Challenge or Request Refund (tslsustainability.com/my-pass?tab=dispute)
+            </a>
+          </div>
+          <p className="mt-1.5">{resolvedRefundPolicy}</p>
+        </section>
 
         {/* Footer Authentication & QR Verification Strip */}
         <footer className="mt-6 flex flex-col justify-between gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-center">
@@ -782,6 +1053,7 @@ export function InvoiceModal({
   orgTertiaryPhone,
   orgLogoUrl,
   orgTin,
+  refundPolicySummary,
   contactVisibility,
   onEmailInvoice,
   emailing = false,
@@ -871,7 +1143,7 @@ export function InvoiceModal({
         <div className="flex-1 overflow-y-auto p-4 sm:p-6">
           {loading ? (
             <div className="mx-auto max-w-[210mm] rounded-xl border border-slate-200 bg-white p-10 text-center">
-              <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-slate-200 border-t-[#0C6460]" />
+              <div className="mx-auto h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-slate-200 border-t-[#0C6460]" />
               <p className="mt-3 text-sm font-medium text-slate-600">
                 Preparing official A4 invoice…
               </p>
@@ -896,6 +1168,7 @@ export function InvoiceModal({
               orgTertiaryPhone={orgTertiaryPhone}
               orgLogoUrl={orgLogoUrl}
               orgTin={orgTin}
+              refundPolicySummary={refundPolicySummary}
               contactVisibility={contactVisibility}
               sheetId={sheetId}
             />

@@ -18,6 +18,8 @@ import {
   CheckCircle2,
   ClipboardList,
   Copy,
+  Download,
+  FileSpreadsheet,
   IdCard,
   KeyRound,
   Maximize2,
@@ -42,7 +44,13 @@ import {
   VenueEntranceQrModal,
 } from '../../../components/admin/VenueEntranceQrModal';
 import { useCms } from '../../../context/CmsContext';
-import type { PaymentStatus, RegistrationStatus, TableRow } from '../../../lib/database.types';
+import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
+import type {
+  AttendanceMode,
+  PaymentStatus,
+  RegistrationStatus,
+  TableRow,
+} from '../../../lib/database.types';
 import {
   BADGE_PRESET_STANDARDS,
   BadgePrintCard,
@@ -78,6 +86,7 @@ import {
 } from '../../../components/admin/AdminPrimitives';
 import {
   callAdminApi,
+  exportToCsv,
   formatDate,
   formatNumber,
   logAudit,
@@ -89,7 +98,14 @@ type EventRow = Pick<
 >;
 type RegistrationRow = Pick<
   TableRow<'event_registrations'>,
-  'id' | 'event_id' | 'registration_code' | 'payment_status' | 'status' | 'primary_contact_name' | 'primary_contact_phone'
+  | 'id'
+  | 'event_id'
+  | 'registration_code'
+  | 'payment_status'
+  | 'status'
+  | 'attendance_mode'
+  | 'primary_contact_name'
+  | 'primary_contact_phone'
 >;
 type AttendeeRow = TableRow<'registration_attendees'>;
 type BadgeTemplateRow = TableRow<'badge_templates'>;
@@ -97,11 +113,19 @@ type AttendanceLogRow = TableRow<'attendance_logs'>;
 
 type AttendanceTab = 'passes' | 'scanner' | 'tags' | 'register';
 
+interface ActiveSessionAttendance {
+  sessionKey: string;
+  sessionLabel: string;
+  recordedAt: string;
+  method: string;
+}
+
 interface EnrichedAttendee extends AttendeeRow {
   event_title: string;
   registration_code: string;
   payment_status: PaymentStatus;
   registration_status: RegistrationStatus;
+  attendance_mode: AttendanceMode;
   phone_digits: string;
 }
 
@@ -191,6 +215,50 @@ function formatStatusLabel(raw: string): string {
 
 function normalizeDigits(value: string | null | undefined): string {
   return (value ?? '').replace(/\D+/g, '');
+}
+
+function normalizeSessionKey(label: string): string {
+  return label.trim().toLowerCase();
+}
+
+function formatShortTimeAccra(iso: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Accra',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(iso));
+  } catch {
+    return formatDate(iso, true);
+  }
+}
+
+function buildActiveSessionsByAttendee(
+  logs: AttendanceLogRow[]
+): Map<string, Map<string, ActiveSessionAttendance>> {
+  const byAttendee = new Map<string, Map<string, ActiveSessionAttendance>>();
+  // Logs arrive descending by recorded_at; iterate reverse for chronological replay
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const log = logs[i];
+    const key = normalizeSessionKey(log.session_label || 'General Session');
+    let sessMap = byAttendee.get(log.attendee_id);
+    if (!sessMap) {
+      sessMap = new Map<string, ActiveSessionAttendance>();
+      byAttendee.set(log.attendee_id, sessMap);
+    }
+    if (log.action === 'check_in') {
+      sessMap.set(key, {
+        sessionKey: key,
+        sessionLabel: log.session_label || 'General Session',
+        recordedAt: log.recorded_at,
+        method: log.method,
+      });
+    } else if (log.action === 'check_out') {
+      sessMap.delete(key);
+    }
+  }
+  return byAttendee;
 }
 
 function playFeedbackChime(kind: 'success' | 'warning' | 'error', muted: boolean) {
@@ -283,8 +351,12 @@ export function AttendancePassManager() {
   const [viewPassAttendee, setViewPassAttendee] = useState<EnrichedAttendee | null>(null);
   const [viewPassQrUrl, setViewPassQrUrl] = useState<string>('');
   const [copiedPassKey, setCopiedPassKey] = useState<string | null>(null);
-  const [undoTarget, setUndoTarget] = useState<EnrichedAttendee | null>(null);
+  const [undoTarget, setUndoTarget] = useState<{
+    attendee: EnrichedAttendee;
+    sessionLabel: string;
+  } | null>(null);
   const [undoing, setUndoing] = useState(false);
+  const [matrixSearch, setMatrixSearch] = useState('');
   const [markAllPrintedConfirmOpen, setMarkAllPrintedConfirmOpen] = useState(false);
   const [markingPrinted, setMarkingPrinted] = useState(false);
 
@@ -343,13 +415,15 @@ export function AttendancePassManager() {
             .order('start_date', { ascending: false }),
           supabase
             .from('event_registrations')
-            .select('id, event_id, registration_code, payment_status, status, primary_contact_name, primary_contact_phone'),
+            .select(
+              'id, event_id, registration_code, payment_status, status, attendance_mode, primary_contact_name, primary_contact_phone'
+            ),
           supabase.from('registration_attendees').select('*').order('created_at', { ascending: false }),
           supabase
             .from('attendance_logs')
             .select('*')
             .order('recorded_at', { ascending: false })
-            .limit(500),
+            .limit(5000),
           supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
         ]);
 
@@ -426,6 +500,7 @@ export function AttendancePassManager() {
         registration_code: reg?.registration_code ?? '—',
         payment_status: reg?.payment_status ?? 'pending',
         registration_status: reg?.status ?? 'pending',
+        attendance_mode: reg?.attendance_mode ?? 'in_person',
         phone_digits: normalizeDigits(effectivePhone),
       };
     });
@@ -462,6 +537,30 @@ export function AttendancePassManager() {
     });
   }, [attendanceLogs, selectedEventId, enrichedAttendeeMap, eventMap]);
 
+  const activeSessionsMap = useMemo(
+    () => buildActiveSessionsByAttendee(attendanceLogs),
+    [attendanceLogs]
+  );
+
+  const currentSessionKey = useMemo(
+    () => normalizeSessionKey(effectiveSessionLabel),
+    [effectiveSessionLabel]
+  );
+
+  const getAttendeeSessions = useCallback(
+    (attendeeId: string): ActiveSessionAttendance[] => {
+      const map = activeSessionsMap.get(attendeeId);
+      return map ? Array.from(map.values()) : [];
+    },
+    [activeSessionsMap]
+  );
+
+  const isCheckedInForCurrentSession = useCallback(
+    (attendeeId: string): boolean =>
+      Boolean(activeSessionsMap.get(attendeeId)?.has(currentSessionKey)),
+    [activeSessionsMap, currentSessionKey]
+  );
+
   const distinctSessions = useMemo(() => {
     const set = new Set<string>();
     enrichedLogs.forEach((l) => {
@@ -470,15 +569,75 @@ export function AttendancePassManager() {
     return Array.from(set).sort();
   }, [enrichedLogs]);
 
+  // Ordered session columns for the Per-Session Attendance Matrix (chronological by first check-in)
+  const matrixSessions = useMemo(() => {
+    const earliestByKey = new Map<string, { key: string; label: string; firstAt: number }>();
+    for (const log of enrichedLogs) {
+      if (log.action !== 'check_in') continue;
+      const label = (log.session_label || 'General Session').trim();
+      const key = normalizeSessionKey(label);
+      const ts = new Date(log.recorded_at).getTime();
+      const existing = earliestByKey.get(key);
+      if (!existing || ts < existing.firstAt) {
+        earliestByKey.set(key, { key, label, firstAt: ts });
+      }
+    }
+    const list = Array.from(earliestByKey.values()).sort((a, b) => a.firstAt - b.firstAt);
+    if (list.length === 0) {
+      return [
+        {
+          key: currentSessionKey,
+          label: effectiveSessionLabel,
+          firstAt: Date.now(),
+        },
+      ];
+    }
+    return list;
+  }, [enrichedLogs, currentSessionKey, effectiveSessionLabel]);
+
+  const matrixDelegates = useMemo(() => {
+    const active = scopedAttendees
+      .filter((a) => a.registration_status !== 'cancelled')
+      .slice()
+      .sort((a, b) => a.full_name.localeCompare(b.full_name));
+    return active.map((att) => {
+      const sessMap = activeSessionsMap.get(att.id);
+      let attendedCount = 0;
+      for (const s of matrixSessions) {
+        if (sessMap?.has(s.key)) attendedCount += 1;
+      }
+      return {
+        attendee: att,
+        sessMap: sessMap ?? new Map<string, ActiveSessionAttendance>(),
+        attendedCount,
+      };
+    });
+  }, [scopedAttendees, activeSessionsMap, matrixSessions]);
+
+  const filteredMatrixDelegates = useMemo(() => {
+    const q = matrixSearch.trim().toLowerCase();
+    if (!q) return matrixDelegates;
+    return matrixDelegates.filter(({ attendee }) =>
+      `${attendee.full_name} ${attendee.organization ?? ''} ${attendee.checkin_pin} ${attendee.registration_code} ${attendee.email ?? ''} ${attendee.attendee_role}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [matrixDelegates, matrixSearch]);
+
   const stats = useMemo(() => {
     const total = scopedAttendees.length;
-    const checked = scopedAttendees.filter((a) => a.checked_in).length;
+    const checkedSession = scopedAttendees.filter((a) =>
+      isCheckedInForCurrentSession(a.id)
+    ).length;
+    const checked = scopedAttendees.filter(
+      (a) => a.checked_in || (activeSessionsMap.get(a.id)?.size ?? 0) > 0
+    ).length;
     const printed = scopedAttendees.filter((a) => a.badge_printed).length;
-    const remaining = Math.max(0, total - checked);
+    const remaining = Math.max(0, total - checkedSession);
     const unprinted = Math.max(0, total - printed);
-    const checkedPct = total > 0 ? Math.round((checked / total) * 100) : 0;
-    return { total, checked, printed, remaining, unprinted, checkedPct };
-  }, [scopedAttendees]);
+    const checkedPct = total > 0 ? Math.round((checkedSession / total) * 100) : 0;
+    return { total, checkedSession, checked, printed, remaining, unprinted, checkedPct };
+  }, [scopedAttendees, isCheckedInForCurrentSession, activeSessionsMap]);
 
   const activeBadgeTemplate = useMemo(() => {
     return (
@@ -628,37 +787,46 @@ export function AttendancePassManager() {
         return;
       }
 
-      if (att.checked_in) {
+      const attendeeSessionMap = activeSessionsMap.get(att.id);
+      const existingSessionLog = attendeeSessionMap?.get(currentSessionKey);
+      if (existingSessionLog) {
         playFeedbackChime('warning', soundMuted);
         if (showBanner) {
+          const allLabels = Array.from(attendeeSessionMap?.values() ?? [])
+            .map((s) => s.sessionLabel)
+            .join(', ');
           setExpressBanner({
             status: 'already_checked_in',
-            title: `ALREADY CHECKED IN — ${att.full_name}`,
-            detail: `${att.organization || att.event_title} · PIN ${att.checkin_pin} · Originally checked in ${formatDate(att.checked_in_at, true)}`,
+            title: `ALREADY CHECKED IN (${effectiveSessionLabel}) — ${att.full_name}`,
+            detail: `${att.organization || att.event_title} · PIN ${att.checkin_pin} · Checked into ${effectiveSessionLabel} at ${formatDate(existingSessionLog.recordedAt, true)}${allLabels ? ` · Sessions: ${allLabels}` : ''}`,
             attendee: att,
-            timestamp: att.checked_in_at ?? undefined,
+            timestamp: existingSessionLog.recordedAt,
           });
         }
-        notify('info', `${att.full_name} is already checked in.`);
+        notify('info', `${att.full_name} is already checked in for ${effectiveSessionLabel}.`);
         return;
       }
 
       const nowIso = new Date().toISOString();
+      const hadEarlierSessions = att.checked_in || (attendeeSessionMap?.size ?? 0) > 0;
+      const nextCheckedInAt = att.checked_in_at || nowIso;
 
-      // Step 1: Update attendee check-in status and verify updated row
-      const { data: updRows, error: attErr } = await supabase
-        .from('registration_attendees')
-        .update({ checked_in: true, checked_in_at: nowIso })
-        .eq('id', att.id)
-        .select('id');
+      // Step 1: Set registration_attendees.checked_in on first check-in (preserve earliest timestamp)
+      if (!att.checked_in) {
+        const { data: updRows, error: attErr } = await supabase
+          .from('registration_attendees')
+          .update({ checked_in: true, checked_in_at: nextCheckedInAt })
+          .eq('id', att.id)
+          .select('id');
 
-      if (attErr || !updRows || updRows.length === 0) {
-        playFeedbackChime('error', soundMuted);
-        notify('error', attErr?.message || 'Check-in failed: unable to update delegate record.');
-        return;
+        if (attErr || !updRows || updRows.length === 0) {
+          playFeedbackChime('error', soundMuted);
+          notify('error', attErr?.message || 'Check-in failed: unable to update delegate record.');
+          return;
+        }
       }
 
-      // Step 2: Insert attendance log and return full row; rollback attendee on failure
+      // Step 2: Insert attendance log for current session; rollback only if no earlier session logs existed
       const { data: insertedLog, error: logErr } = await supabase
         .from('attendance_logs')
         .insert({
@@ -674,24 +842,34 @@ export function AttendancePassManager() {
         .single();
 
       if (logErr) {
-        await supabase
-          .from('registration_attendees')
-          .update({ checked_in: false, checked_in_at: null })
-          .eq('id', att.id);
+        if (!hadEarlierSessions) {
+          await supabase
+            .from('registration_attendees')
+            .update({ checked_in: false, checked_in_at: null })
+            .eq('id', att.id);
+        }
         playFeedbackChime('error', soundMuted);
         notify('error', logErr.message || 'Check-in failed while recording attendance log.');
         return;
       }
 
-      const updated: EnrichedAttendee = { ...att, checked_in: true, checked_in_at: nowIso };
+      const updated: EnrichedAttendee = {
+        ...att,
+        checked_in: true,
+        checked_in_at: nextCheckedInAt,
+      };
       setAttendees((prev) =>
         prev.map((row) =>
-          row.id === att.id ? { ...row, checked_in: true, checked_in_at: nowIso } : row
+          row.id === att.id
+            ? { ...row, checked_in: true, checked_in_at: nextCheckedInAt }
+            : row
         )
       );
       if (insertedLog) {
         setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
       }
+
+      const totalSessionsNow = (attendeeSessionMap?.size ?? 0) + 1;
 
       await logAudit(actor, {
         action: 'attendance.check_in',
@@ -703,6 +881,7 @@ export function AttendancePassManager() {
           session_label: effectiveSessionLabel,
           method,
           checkin_pin: att.checkin_pin,
+          sessions_attended_count: totalSessionsNow,
         },
       });
 
@@ -711,7 +890,7 @@ export function AttendancePassManager() {
         setExpressBanner({
           status: 'checked_in',
           title: `CHECKED IN — ${att.full_name}`,
-          detail: `${att.organization || att.event_title} · PIN ${att.checkin_pin} · ${effectiveSessionLabel}`,
+          detail: `${att.organization || att.event_title} · PIN ${att.checkin_pin} · ${effectiveSessionLabel} (${totalSessionsNow} session${totalSessionsNow === 1 ? '' : 's'})`,
           attendee: updated,
           timestamp: nowIso,
         });
@@ -719,7 +898,16 @@ export function AttendancePassManager() {
       notify('success', `Checked in ${att.full_name} (${effectiveSessionLabel}).`);
       await loadData({ silent: true });
     },
-    [actor, canCheckIn, effectiveSessionLabel, loadData, notify, soundMuted]
+    [
+      activeSessionsMap,
+      actor,
+      canCheckIn,
+      currentSessionKey,
+      effectiveSessionLabel,
+      loadData,
+      notify,
+      soundMuted,
+    ]
   );
 
   // Express Lookup (QR Code, 6-Digit PIN, Registration Code, Phone Number)
@@ -914,7 +1102,7 @@ export function AttendancePassManager() {
       .slice(0, 6);
   }, [expressQuery, groupCandidates, scopedAttendees]);
 
-  // Undo Check-In (<ConfirmDialog>) — Sequential, Atomic, Clears Stale Banner
+  // Undo Check-In (<ConfirmDialog>) — Session-Scoped, Preserves Earlier Sessions
   const handleConfirmUndoCheckIn = async () => {
     if (!canCheckIn) {
       notify('error', 'You do not have permission to revert check-ins.');
@@ -923,24 +1111,29 @@ export function AttendancePassManager() {
     if (!undoTarget) return;
     setUndoing(true);
     try {
+      const { attendee: targetAtt, sessionLabel: targetSession } = undoTarget;
       const nowIso = new Date().toISOString();
-      const prevCheckedInAt = undoTarget.checked_in_at;
+      const targetKey = normalizeSessionKey(targetSession);
+      const currentSessMap = activeSessionsMap.get(targetAtt.id);
+      const remainingSessions = Array.from(currentSessMap?.values() ?? []).filter(
+        (s) => s.sessionKey !== targetKey
+      );
+      const stillHasOtherSessions = remainingSessions.length > 0;
+      const nextCheckedIn = stillHasOtherSessions;
+      const nextCheckedInAt = stillHasOtherSessions
+        ? remainingSessions
+            .map((s) => s.recordedAt)
+            .sort((a, b) => new Date(a).getTime() - new Date(b).getTime())[0] ??
+          targetAtt.checked_in_at
+        : null;
 
-      const { data: updRows, error: updErr } = await supabase
-        .from('registration_attendees')
-        .update({ checked_in: false, checked_in_at: null })
-        .eq('id', undoTarget.id)
-        .select('id');
-      if (updErr || !updRows || updRows.length === 0) {
-        throw new Error(updErr?.message || 'Unable to revert delegate check-in status.');
-      }
-
+      // Step 1: Log session check_out
       const { data: insertedLog, error: logErr } = await supabase
         .from('attendance_logs')
         .insert({
-          event_id: undoTarget.event_id,
-          attendee_id: undoTarget.id,
-          session_label: effectiveSessionLabel,
+          event_id: targetAtt.event_id,
+          attendee_id: targetAtt.id,
+          session_label: targetSession,
           action: 'check_out',
           method: 'manual',
           scanned_by: actor.id,
@@ -950,34 +1143,54 @@ export function AttendancePassManager() {
         .single();
 
       if (logErr) {
-        // Rollback attendee checked_in state if log insert fails
-        await supabase
-          .from('registration_attendees')
-          .update({ checked_in: true, checked_in_at: prevCheckedInAt })
-          .eq('id', undoTarget.id);
         throw new Error(logErr.message || 'Unable to record check-out log.');
+      }
+
+      // Step 2: Update registration_attendees only if no other active sessions remain (never wipe earlier sessions)
+      if (!stillHasOtherSessions || nextCheckedInAt !== targetAtt.checked_in_at) {
+        const { error: updErr } = await supabase
+          .from('registration_attendees')
+          .update({ checked_in: nextCheckedIn, checked_in_at: nextCheckedInAt })
+          .eq('id', targetAtt.id);
+        if (updErr) {
+          throw new Error(updErr.message || 'Unable to sync delegate check-in flag.');
+        }
       }
 
       setAttendees((prev) =>
         prev.map((row) =>
-          row.id === undoTarget.id ? { ...row, checked_in: false, checked_in_at: null } : row
+          row.id === targetAtt.id
+            ? { ...row, checked_in: nextCheckedIn, checked_in_at: nextCheckedInAt }
+            : row
         )
       );
       if (insertedLog) {
         setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
       }
 
-      // Clear stale express banner if it references the reverted delegate
-      setExpressBanner((prev) => (prev?.attendee?.id === undoTarget.id ? null : prev));
+      setExpressBanner((prev) => (prev?.attendee?.id === targetAtt.id ? null : prev));
 
       await logAudit(actor, {
         action: 'attendance.undo_check_in',
         entityType: 'registration_attendees',
-        entityId: undoTarget.id,
-        summary: `Reverted check-in for ${undoTarget.full_name} (PIN ${undoTarget.checkin_pin})`,
-        metadata: { event_id: undoTarget.event_id, session_label: effectiveSessionLabel },
+        entityId: targetAtt.id,
+        summary: `Reverted check-in for ${targetAtt.full_name} (PIN ${targetAtt.checkin_pin}) in ${targetSession}`,
+        metadata: {
+          event_id: targetAtt.event_id,
+          session_label: targetSession,
+          remaining_sessions: remainingSessions.length,
+        },
       });
-      notify('success', `Reverted check-in for ${undoTarget.full_name}.`);
+      notify(
+        'success',
+        `Reverted ${targetSession} check-in for ${targetAtt.full_name}${
+          stillHasOtherSessions
+            ? ` (${remainingSessions.length} earlier session${
+                remainingSessions.length === 1 ? '' : 's'
+              } preserved)`
+            : ''
+        }.`
+      );
       setUndoTarget(null);
       await loadData({ silent: true });
     } catch (err) {
@@ -1039,36 +1252,41 @@ export function AttendancePassManager() {
     }
   };
 
-  // Bulk Check-In (Sequential, Atomic, Blocks Cancelled Delegates)
+  // Bulk Check-In (Multi-Day Session-Scoped, Preserves Earliest Timestamps & Prior Logs)
   const handleBulkCheckIn = async (rows: EnrichedAttendee[], clearSelection: () => void) => {
     if (!canCheckIn) {
       notify('error', 'You do not have permission to perform bulk check-ins.');
       return;
     }
     const cancelledCount = rows.filter((r) => r.registration_status === 'cancelled').length;
-    const unchecked = rows.filter((r) => !r.checked_in && r.registration_status !== 'cancelled');
+    const unchecked = rows.filter(
+      (r) => !isCheckedInForCurrentSession(r.id) && r.registration_status !== 'cancelled'
+    );
     if (unchecked.length === 0) {
       notify(
         cancelledCount > 0 ? 'error' : 'info',
         cancelledCount > 0
           ? `Blocked: ${cancelledCount} selected delegate(s) have cancelled registrations.`
-          : 'All selected delegates are already checked in.'
+          : `All selected delegates are already checked in for ${effectiveSessionLabel}.`
       );
       clearSelection();
       return;
     }
     const nowIso = new Date().toISOString();
-    const ids = unchecked.map((r) => r.id);
+    const firstTimeIds = unchecked.filter((r) => !r.checked_in).map((r) => r.id);
+    const allIds = unchecked.map((r) => r.id);
 
-    const { data: updRows, error: updErr } = await supabase
-      .from('registration_attendees')
-      .update({ checked_in: true, checked_in_at: nowIso })
-      .in('id', ids)
-      .select('id');
+    if (firstTimeIds.length > 0) {
+      const { data: updRows, error: updErr } = await supabase
+        .from('registration_attendees')
+        .update({ checked_in: true, checked_in_at: nowIso })
+        .in('id', firstTimeIds)
+        .select('id');
 
-    if (updErr || !updRows || updRows.length === 0) {
-      notify('error', updErr?.message || 'Bulk check-in failed.');
-      return;
+      if (updErr || !updRows || updRows.length === 0) {
+        notify('error', updErr?.message || 'Bulk check-in failed.');
+        return;
+      }
     }
 
     const { data: insertedLogs, error: logErr } = await supabase
@@ -1087,17 +1305,23 @@ export function AttendancePassManager() {
       .select('*');
 
     if (logErr) {
-      await supabase
-        .from('registration_attendees')
-        .update({ checked_in: false, checked_in_at: null })
-        .in('id', ids);
+      if (firstTimeIds.length > 0) {
+        await supabase
+          .from('registration_attendees')
+          .update({ checked_in: false, checked_in_at: null })
+          .in('id', firstTimeIds);
+      }
       notify('error', logErr.message || 'Bulk check-in failed while recording attendance logs.');
       return;
     }
 
-    const idSet = new Set(ids);
+    const firstTimeSet = new Set(firstTimeIds);
     setAttendees((prev) =>
-      prev.map((row) => (idSet.has(row.id) ? { ...row, checked_in: true, checked_in_at: nowIso } : row))
+      prev.map((row) =>
+        firstTimeSet.has(row.id)
+          ? { ...row, checked_in: true, checked_in_at: row.checked_in_at || nowIso }
+          : row
+      )
     );
     if (insertedLogs && insertedLogs.length > 0) {
       setAttendanceLogs((prev) => [...(insertedLogs as AttendanceLogRow[]), ...prev]);
@@ -1107,12 +1331,17 @@ export function AttendancePassManager() {
       action: 'attendance.bulk_check_in',
       entityType: 'registration_attendees',
       summary: `Bulk checked in ${unchecked.length} delegates for ${effectiveSessionLabel}`,
-      metadata: { count: unchecked.length, skipped_cancelled: cancelledCount, session_label: effectiveSessionLabel, ids },
+      metadata: {
+        count: unchecked.length,
+        skipped_cancelled: cancelledCount,
+        session_label: effectiveSessionLabel,
+        ids: allIds,
+      },
     });
     playFeedbackChime('success', soundMuted);
     notify(
       'success',
-      `Checked in ${unchecked.length} delegate${unchecked.length === 1 ? '' : 's'}${
+      `Checked in ${unchecked.length} delegate${unchecked.length === 1 ? '' : 's'} for ${effectiveSessionLabel}${
         cancelledCount > 0 ? ` (${cancelledCount} cancelled skipped)` : ''
       }.`
     );
@@ -1232,6 +1461,331 @@ export function AttendancePassManager() {
     }
   };
 
+  // --- ICAG / CPD Regulator Sign-In Sheet: CSV Export & Official A4 Print Portal ---
+  const handleExportIcagCsv = () => {
+    if (matrixDelegates.length === 0) {
+      notify('info', 'No active delegates available to export for this event.');
+      return;
+    }
+    const evSlug = selectedEventObj?.slug || 'all-events';
+    const headers = [
+      'No.',
+      'Delegate Name',
+      'Email',
+      'Phone',
+      'Organization',
+      'Job Title',
+      'Role',
+      'Registration Code',
+      'Verification PIN',
+      'Attendance Mode',
+      ...matrixSessions.map((s) => `${s.label} (Check-In)`),
+      'Sessions Attended',
+      'Total Event Sessions',
+      'Attendance Rate (%)',
+      'CPD Status',
+    ];
+    const rows = matrixDelegates.map(({ attendee, sessMap, attendedCount }, idx) => {
+      const totalSess = matrixSessions.length;
+      const pct = totalSess > 0 ? Math.round((attendedCount / totalSess) * 100) : 0;
+      const cpdStatus =
+        attendedCount === totalSess && totalSess > 0
+          ? 'Full Attendance'
+          : attendedCount > 0
+            ? 'Partial Attendance'
+            : 'Absent';
+      return [
+        idx + 1,
+        attendee.full_name,
+        attendee.email ?? '',
+        attendee.phone ?? '',
+        attendee.organization ?? '',
+        attendee.job_title ?? '',
+        formatStatusLabel(attendee.attendee_role || 'delegate'),
+        attendee.registration_code,
+        attendee.checkin_pin,
+        formatStatusLabel(attendee.attendance_mode),
+        ...matrixSessions.map((s) => {
+          const hit = sessMap.get(s.key);
+          return hit ? formatDate(hit.recordedAt, true) : 'Absent';
+        }),
+        attendedCount,
+        totalSess,
+        pct,
+        cpdStatus,
+      ];
+    });
+    exportToCsv(`tsl-icag-cpd-signin-${evSlug}.csv`, headers, rows);
+    void logAudit(actor, {
+      action: 'attendance.export_icag_cpd_csv',
+      entityType: 'attendance_logs',
+      entityId: selectedEventId || null,
+      summary: `Exported ICAG/CPD Regulator Sign-In CSV (${matrixDelegates.length} delegates, ${matrixSessions.length} sessions)`,
+      metadata: {
+        event_id: selectedEventId || null,
+        delegate_count: matrixDelegates.length,
+        session_count: matrixSessions.length,
+      },
+    });
+    notify(
+      'success',
+      `Exported ICAG/CPD CSV for ${matrixDelegates.length} delegate(s) across ${matrixSessions.length} session(s).`
+    );
+  };
+
+  const handlePrintIcagSignInSheet = () => {
+    if (matrixDelegates.length === 0) {
+      notify('info', 'No active delegates available to print for this event.');
+      return;
+    }
+    const portalId = 'tsl-cpd-signin-print-portal';
+    const styleId = 'tsl-cpd-signin-print-style';
+    document.getElementById(portalId)?.remove();
+    document.getElementById(styleId)?.remove();
+
+    const orgName = settings.org_name || 'TSL Sustainability & TSL Academy';
+    const orgLogo = settings.logo_url || TSL_DEFAULT_LOGO_URL;
+    const evTitle = selectedEventObj?.title || 'All Scheduled TSL Academy Events';
+    const evDates = selectedEventObj
+      ? `${formatDate(selectedEventObj.start_date)}${
+          selectedEventObj.end_date &&
+          selectedEventObj.end_date.slice(0, 10) !== selectedEventObj.start_date.slice(0, 10)
+            ? ` – ${formatDate(selectedEventObj.end_date)}`
+            : ''
+        }`
+      : 'Multiple Cohort Dates';
+    const evVenue = selectedEventObj?.location_name || 'Accra, Ghana / Hybrid';
+    const generatedAt = formatDate(new Date().toISOString(), true);
+
+    const el = <K extends keyof HTMLElementTagNameMap>(
+      tag: K,
+      className?: string,
+      text?: string
+    ): HTMLElementTagNameMap[K] => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+
+    const portal = el('div');
+    portal.id = portalId;
+    portal.setAttribute('aria-hidden', 'true');
+
+    // Letterhead Header
+    const header = el('div', 'cpd-header');
+    const brandBox = el('div', 'cpd-brand');
+    const logo = el('img', 'cpd-logo');
+    logo.src = orgLogo;
+    logo.alt = orgName;
+    brandBox.appendChild(logo);
+
+    const orgMeta = el('div', 'cpd-org-meta');
+    orgMeta.appendChild(el('div', 'cpd-org-name', orgName));
+    orgMeta.appendChild(
+      el(
+        'div',
+        'cpd-org-sub',
+        [settings.address || 'Accra, Ghana', settings.primary_email || 'info@tslsustainability.com', settings.support_phone]
+          .filter(Boolean)
+          .join('  |  ')
+      )
+    );
+    brandBox.appendChild(orgMeta);
+    header.appendChild(brandBox);
+
+    const docBadge = el('div', 'cpd-doc-badge');
+    docBadge.appendChild(el('div', 'cpd-doc-eyebrow', 'OFFICIAL CPD ATTENDANCE REGISTER'));
+    docBadge.appendChild(el('div', 'cpd-doc-title', 'ICAG / Corporate Regulator Sign-In Sheet'));
+    header.appendChild(docBadge);
+    portal.appendChild(header);
+
+    // Event Metadata Summary Strip
+    const metaGrid = el('div', 'cpd-meta-grid');
+    const addMeta = (label: string, value: string) => {
+      const box = el('div', 'cpd-meta-item');
+      box.appendChild(el('span', 'cpd-meta-label', label));
+      box.appendChild(el('span', 'cpd-meta-value', value));
+      metaGrid.appendChild(box);
+    };
+    addMeta('Programme / Event', evTitle);
+    addMeta('Date(s)', evDates);
+    addMeta('Venue / Delivery', evVenue);
+    addMeta(
+      'Attendance Summary',
+      `${matrixDelegates.filter((d) => d.attendedCount > 0).length} Attended / ${matrixDelegates.length} Registered · ${matrixSessions.length} Session(s)`
+    );
+    portal.appendChild(metaGrid);
+
+    // Attendance Table
+    const table = el('table', 'cpd-table');
+    const thead = el('thead');
+    const headRow = el('tr');
+    const colHeaders = [
+      '#',
+      'Delegate Name',
+      'Organization',
+      'Mode',
+      'Verification PIN / Reg',
+      ...matrixSessions.map((s) => s.label),
+      'Total',
+      'Delegate Signature',
+    ];
+    for (const h of colHeaders) {
+      headRow.appendChild(el('th', undefined, h));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el('tbody');
+    matrixDelegates.forEach(({ attendee, sessMap, attendedCount }, idx) => {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'cpd-num', String(idx + 1)));
+
+      const nameTd = el('td', 'cpd-name');
+      nameTd.appendChild(el('div', 'cpd-strong', attendee.full_name));
+      if (attendee.job_title || attendee.attendee_role !== 'delegate') {
+        nameTd.appendChild(
+          el(
+            'div',
+            'cpd-muted',
+            [attendee.job_title, formatStatusLabel(attendee.attendee_role || 'delegate')]
+              .filter(Boolean)
+              .join(' · ')
+          )
+        );
+      }
+      tr.appendChild(nameTd);
+
+      tr.appendChild(el('td', undefined, attendee.organization || 'Individual'));
+      tr.appendChild(el('td', 'cpd-center', formatStatusLabel(attendee.attendance_mode)));
+
+      const pinTd = el('td', 'cpd-mono');
+      pinTd.appendChild(el('div', 'cpd-strong', `PIN ${attendee.checkin_pin}`));
+      pinTd.appendChild(el('div', 'cpd-muted', attendee.registration_code));
+      tr.appendChild(pinTd);
+
+      for (const s of matrixSessions) {
+        const hit = sessMap.get(s.key);
+        const cell = el('td', hit ? 'cpd-present' : 'cpd-absent');
+        cell.textContent = hit ? formatShortTimeAccra(hit.recordedAt) : '—';
+        tr.appendChild(cell);
+      }
+
+      tr.appendChild(el('td', 'cpd-center cpd-strong', `${attendedCount}/${matrixSessions.length}`));
+      const sigTd = el('td', 'cpd-sig-cell');
+      sigTd.appendChild(el('div', 'cpd-sig-line'));
+      tr.appendChild(sigTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    portal.appendChild(table);
+
+    // Institutional Sign-Off Footer
+    const footer = el('div', 'cpd-signoff');
+    const makeSignBox = (title: string, sub: string) => {
+      const box = el('div', 'cpd-signoff-box');
+      box.appendChild(el('div', 'cpd-signoff-rule'));
+      box.appendChild(el('div', 'cpd-strong', title));
+      box.appendChild(el('div', 'cpd-muted', sub));
+      return box;
+    };
+    footer.appendChild(
+      makeSignBox('Lead Facilitator / Programme Director', 'Name, Signature & Date')
+    );
+    footer.appendChild(
+      makeSignBox(`Prepared By: ${actor.full_name}`, `Generated ${generatedAt} GMT · TSL Academy`)
+    );
+    footer.appendChild(makeSignBox('Official TSL Academy Stamp', 'ICAG / CPD Compliance Verification'));
+    portal.appendChild(footer);
+
+    const style = el('style');
+    style.id = styleId;
+    style.textContent = `
+      #${portalId} { display: none; }
+      @media print {
+        @page { size: A4 landscape; margin: 11mm; }
+        html, body {
+          margin: 0 !important;
+          padding: 0 !important;
+          background: #FFFFFF !important;
+          color: #0F172A !important;
+          font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif !important;
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+        }
+        body > *:not(#${portalId}) { display: none !important; }
+        #${portalId} { display: block !important; width: 100% !important; }
+        #${portalId} .cpd-header {
+          display: flex; justify-content: space-between; align-items: center;
+          border-bottom: 2.5px solid #024526; padding-bottom: 10px; margin-bottom: 12px; gap: 16px;
+        }
+        #${portalId} .cpd-brand { display: flex; align-items: center; gap: 12px; }
+        #${portalId} .cpd-logo { width: 46px; height: 46px; object-fit: contain; }
+        #${portalId} .cpd-org-name { font-size: 14px; font-weight: 800; color: #024526; text-transform: uppercase; letter-spacing: 0.04em; }
+        #${portalId} .cpd-org-sub { font-size: 9.5px; color: #475569; margin-top: 2px; }
+        #${portalId} .cpd-doc-badge { text-align: right; }
+        #${portalId} .cpd-doc-eyebrow { font-size: 9px; font-weight: 700; color: #0C6460; letter-spacing: 0.1em; }
+        #${portalId} .cpd-doc-title { font-size: 14px; font-weight: 800; color: #0F172A; margin-top: 2px; }
+        #${portalId} .cpd-meta-grid {
+          display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+          background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 6px;
+          padding: 8px 10px; margin-bottom: 12px;
+        }
+        #${portalId} .cpd-meta-label { display: block; font-size: 8.5px; font-weight: 700; color: #64748B; text-transform: uppercase; letter-spacing: 0.05em; }
+        #${portalId} .cpd-meta-value { display: block; font-size: 10.5px; font-weight: 600; color: #0F172A; margin-top: 2px; }
+        #${portalId} .cpd-table { width: 100%; border-collapse: collapse; font-size: 9.5px; }
+        #${portalId} .cpd-table thead { display: table-header-group; }
+        #${portalId} .cpd-table th {
+          background: #024526; color: #FFFFFF; font-weight: 700; text-align: left;
+          padding: 6px 6px; border: 1px solid #024526; font-size: 9px;
+        }
+        #${portalId} .cpd-table td {
+          padding: 6px 6px; border: 1px solid #CBD5E1; vertical-align: middle; color: #0F172A;
+        }
+        #${portalId} .cpd-table tbody tr { break-inside: avoid; page-break-inside: avoid; }
+        #${portalId} .cpd-table tbody tr:nth-child(even) { background: #F8FAFC; }
+        #${portalId} .cpd-num { text-align: center; width: 24px; font-weight: 600; }
+        #${portalId} .cpd-center { text-align: center; white-space: nowrap; }
+        #${portalId} .cpd-mono { font-family: ui-monospace, Consolas, monospace; font-size: 8.5px; white-space: nowrap; }
+        #${portalId} .cpd-strong { font-weight: 700; color: #0F172A; }
+        #${portalId} .cpd-muted { font-size: 8.5px; color: #475569; margin-top: 1px; }
+        #${portalId} .cpd-present { text-align: center; font-weight: 700; color: #065F46; background: #ECFDF5; white-space: nowrap; }
+        #${portalId} .cpd-absent { text-align: center; color: #94A3B8; }
+        #${portalId} .cpd-sig-cell { min-width: 110px; }
+        #${portalId} .cpd-sig-line { border-bottom: 1px solid #64748B; height: 18px; }
+        #${portalId} .cpd-signoff {
+          display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px;
+          margin-top: 22px; break-inside: avoid; page-break-inside: avoid;
+        }
+        #${portalId} .cpd-signoff-box { padding-top: 26px; }
+        #${portalId} .cpd-signoff-rule { border-top: 1px solid #334155; margin-bottom: 5px; }
+      }
+    `;
+
+    document.head.appendChild(style);
+    document.body.appendChild(portal);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      portal.remove();
+      style.remove();
+      window.removeEventListener('afterprint', cleanup);
+    };
+
+    window.addEventListener('afterprint', cleanup);
+    void logAudit(actor, {
+      action: 'attendance.print_icag_cpd_sheet',
+      entityType: 'attendance_logs',
+      entityId: selectedEventId || null,
+      summary: `Opened Official A4 ICAG/CPD Sign-In Sheet (${matrixDelegates.length} delegates, ${matrixSessions.length} sessions)`,
+    });
+    window.setTimeout(() => window.print(), 80);
+    window.setTimeout(cleanup, 60_000);
+  };
+
   // --- Tab 1 Columns: Event Passes & Feature-Phone Desk ---
   const passColumns: TableColumn<EnrichedAttendee>[] = [
     {
@@ -1291,33 +1845,55 @@ export function AttendancePassManager() {
     },
     {
       key: 'checked_in',
-      label: 'Check-In & Tag',
+      label: 'Check-In & Sessions',
       sortable: true,
       className: 'px-3',
-      sortValue: (a) => (a.checked_in ? 1 : 0),
-      exportValue: (a) =>
-        `${a.checked_in ? 'Checked In' : 'Pending'} | ${a.badge_printed ? 'Printed' : 'Unprinted'} | ${formatStatusLabel(a.payment_status)}`,
-      render: (a) => (
-        <div className="flex flex-wrap items-center gap-1 max-w-[190px]">
-          {a.registration_status === 'cancelled' ? (
-            <AdminStatusPill label="Cancelled" tone="rose" />
-          ) : (
-            <AdminStatusPill
-              label={a.checked_in ? 'Checked In' : 'Awaiting'}
-              tone={a.checked_in ? 'emerald' : 'amber'}
-              dot={a.checked_in}
-            />
-          )}
-          <AdminStatusPill
-            label={a.badge_printed ? 'Tag Printed' : 'Unprinted'}
-            tone={a.badge_printed ? 'sky' : 'slate'}
-          />
-          <AdminStatusPill
-            label={formatStatusLabel(a.payment_status)}
-            tone={PAYMENT_TONES[a.payment_status]}
-          />
-        </div>
-      ),
+      sortValue: (a) => (isCheckedInForCurrentSession(a.id) ? 2 : a.checked_in ? 1 : 0),
+      exportValue: (a) => {
+        const sessions = getAttendeeSessions(a.id).map((s) => s.sessionLabel).join('; ');
+        return `${isCheckedInForCurrentSession(a.id) ? `Checked In (${effectiveSessionLabel})` : 'Awaiting'} | Sessions: ${sessions || 'None'} | ${a.badge_printed ? 'Printed' : 'Unprinted'} | ${formatStatusLabel(a.payment_status)}`;
+      },
+      render: (a) => {
+        const attendedSessions = getAttendeeSessions(a.id);
+        const inCurrentSession = isCheckedInForCurrentSession(a.id);
+        return (
+          <div className="space-y-1 max-w-[225px]">
+            <div className="flex flex-wrap items-center gap-1">
+              {a.registration_status === 'cancelled' ? (
+                <AdminStatusPill label="Cancelled" tone="rose" />
+              ) : (
+                <AdminStatusPill
+                  label={inCurrentSession ? 'In Session' : 'Awaiting'}
+                  tone={inCurrentSession ? 'emerald' : 'amber'}
+                  dot={inCurrentSession}
+                />
+              )}
+              {attendedSessions.length > 0 && (
+                <AdminStatusPill
+                  label={`${attendedSessions.length} Session${attendedSessions.length === 1 ? '' : 's'}`}
+                  tone="teal"
+                />
+              )}
+              <AdminStatusPill
+                label={a.badge_printed ? 'Printed' : 'Unprinted'}
+                tone={a.badge_printed ? 'sky' : 'slate'}
+              />
+              <AdminStatusPill
+                label={formatStatusLabel(a.payment_status)}
+                tone={PAYMENT_TONES[a.payment_status]}
+              />
+            </div>
+            {attendedSessions.length > 0 && (
+              <p
+                className="text-[11px] text-slate-600 truncate"
+                title={attendedSessions.map((s) => s.sessionLabel).join(', ')}
+              >
+                {attendedSessions.map((s) => s.sessionLabel).join(' · ')}
+              </p>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: 'actions',
@@ -1326,6 +1902,7 @@ export function AttendancePassManager() {
       className: 'px-3',
       render: (a) => {
         const isCancelled = a.registration_status === 'cancelled';
+        const inCurrentSession = isCheckedInForCurrentSession(a.id);
         return (
           <div className="inline-flex items-center justify-end gap-1">
             {canCheckIn &&
@@ -1333,10 +1910,12 @@ export function AttendancePassManager() {
                 <span className="inline-flex items-center min-h-[44px] px-2.5 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg">
                   Cancelled
                 </span>
-              ) : a.checked_in ? (
+              ) : inCurrentSession ? (
                 <button
                   type="button"
-                  onClick={() => setUndoTarget(a)}
+                  onClick={() =>
+                    setUndoTarget({ attendee: a, sessionLabel: effectiveSessionLabel })
+                  }
                   className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                 >
                   <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -1488,11 +2067,18 @@ export function AttendancePassManager() {
       label: 'Actions',
       align: 'right',
       className: 'px-3',
-      render: (l) =>
-        canCheckIn && l.attendee_row && l.attendee_checked_in && l.action === 'check_in' ? (
+      render: (l) => {
+        const sessActive =
+          l.action === 'check_in' &&
+          Boolean(
+            activeSessionsMap.get(l.attendee_id)?.has(normalizeSessionKey(l.session_label))
+          );
+        return canCheckIn && l.attendee_row && sessActive ? (
           <button
             type="button"
-            onClick={() => setUndoTarget(l.attendee_row)}
+            onClick={() =>
+              setUndoTarget({ attendee: l.attendee_row!, sessionLabel: l.session_label })
+            }
             className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -1500,7 +2086,8 @@ export function AttendancePassManager() {
           </button>
         ) : (
           <span className="text-xs text-slate-400">—</span>
-        ),
+        );
+      },
     },
   ];
 
@@ -1766,9 +2353,9 @@ export function AttendancePassManager() {
             tone="teal"
           />
           <AdminKpiCard
-            label="Checked In"
-            value={`${formatNumber(stats.checked)} (${stats.checkedPct}%)`}
-            hint={`Active session: ${effectiveSessionLabel}`}
+            label={`Checked In (${effectiveSessionLabel})`}
+            value={`${formatNumber(stats.checkedSession)} (${stats.checkedPct}%)`}
+            hint={`${formatNumber(stats.checked)} unique across all sessions`}
             icon={<UserCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
             tone="emerald"
           />
@@ -1862,10 +2449,16 @@ export function AttendancePassManager() {
                   key: 'checkin',
                   label: 'Check-In Status',
                   options: [
-                    { value: 'checked_in', label: 'Checked In' },
-                    { value: 'awaiting', label: 'Not Checked In' },
+                    { value: 'checked_in_session', label: `In ${effectiveSessionLabel}` },
+                    { value: 'awaiting_session', label: `Awaiting ${effectiveSessionLabel}` },
+                    { value: 'checked_in_any', label: 'Checked In (Any Session)' },
                   ],
-                  predicate: (a, v) => (v === 'checked_in' ? a.checked_in : !a.checked_in),
+                  predicate: (a, v) =>
+                    v === 'checked_in_session'
+                      ? isCheckedInForCurrentSession(a.id)
+                      : v === 'awaiting_session'
+                        ? !isCheckedInForCurrentSession(a.id)
+                        : a.checked_in || (activeSessionsMap.get(a.id)?.size ?? 0) > 0,
                 },
                 {
                   key: 'printed',
@@ -1964,11 +2557,16 @@ export function AttendancePassManager() {
                       {expressBanner.status === 'already_checked_in' && (
                         <button
                           type="button"
-                          onClick={() => setUndoTarget(expressBanner.attendee!)}
+                          onClick={() =>
+                            setUndoTarget({
+                              attendee: expressBanner.attendee!,
+                              sessionLabel: effectiveSessionLabel,
+                            })
+                          }
                           className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-amber-950 bg-white border border-amber-400 rounded-lg hover:bg-amber-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                         >
                           <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                          Undo Check-In
+                          Undo {effectiveSessionLabel}
                         </button>
                       )}
                     </div>
@@ -2089,6 +2687,8 @@ export function AttendancePassManager() {
                       <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
                         {expressQuickMatches.map((att) => {
                           const isCancelled = att.registration_status === 'cancelled';
+                          const inSession = isCheckedInForCurrentSession(att.id);
+                          const attendedSessions = getAttendeeSessions(att.id);
                           return (
                             <div
                               key={att.id}
@@ -2107,8 +2707,14 @@ export function AttendancePassManager() {
                                     <AdminStatusPill label="Cancelled" tone="rose" />
                                   ) : (
                                     <AdminStatusPill
-                                      label={att.checked_in ? 'Checked In' : 'Awaiting'}
-                                      tone={att.checked_in ? 'emerald' : 'amber'}
+                                      label={inSession ? `In ${effectiveSessionLabel}` : 'Awaiting Session'}
+                                      tone={inSession ? 'emerald' : 'amber'}
+                                    />
+                                  )}
+                                  {attendedSessions.length > 0 && (
+                                    <AdminStatusPill
+                                      label={`${attendedSessions.length} session${attendedSessions.length === 1 ? '' : 's'}`}
+                                      tone="teal"
                                     />
                                   )}
                                 </div>
@@ -2129,7 +2735,7 @@ export function AttendancePassManager() {
                                   </span>
                                 ) : canCheckIn ? (
                                   <>
-                                    {!att.checked_in && (
+                                    {!inSession && (
                                       <button
                                         type="button"
                                         onClick={() => void performCheckIn(att, 'manual')}
@@ -2400,9 +3006,213 @@ export function AttendancePassManager() {
           </div>
         )}
 
-        {/* TAB 4: SESSION ATTENDANCE REGISTER */}
+        {/* TAB 4: SESSION ATTENDANCE REGISTER + PER-SESSION MATRIX & ICAG/CPD SIGN-IN SHEET */}
         {activeTab === 'register' && (
-          <div role="tabpanel" aria-labelledby={`${fid}-tab-register`}>
+          <div role="tabpanel" aria-labelledby={`${fid}-tab-register`} className="space-y-6">
+            {/* Per-Session Attendance Matrix & ICAG/CPD Regulator Sign-In Sheet */}
+            <AdminSectionCard
+              title="Per-Session Attendance Matrix & ICAG/CPD Regulator Sign-In Sheet"
+              description={
+                selectedEventObj
+                  ? `${selectedEventObj.title} · ${formatNumber(matrixDelegates.length)} registered delegate(s) across ${formatNumber(matrixSessions.length)} session(s).`
+                  : `Showing ${formatNumber(matrixDelegates.length)} delegate(s) across ${formatNumber(matrixSessions.length)} distinct session(s). Select a specific event above for a cohort-scoped regulator sheet.`
+              }
+              icon={<FileSpreadsheet className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={matrixDelegates.length === 0}
+                    onClick={handlePrintIcagSignInSheet}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01361E] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Printer className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Print Official A4 Sign-In Sheet
+                  </button>
+                  <button
+                    type="button"
+                    disabled={matrixDelegates.length === 0}
+                    onClick={handleExportIcagCsv}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Export ICAG/CPD CSV
+                  </button>
+                </div>
+              }
+            >
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="relative flex-1 min-w-[220px] max-w-md">
+                    <Search
+                      className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <label htmlFor={`${fid}-matrix-search`} className="sr-only">
+                      Filter attendance matrix by delegate, organization, or PIN
+                    </label>
+                    <input
+                      id={`${fid}-matrix-search`}
+                      type="search"
+                      autoComplete="off"
+                      value={matrixSearch}
+                      onChange={(e) => setMatrixSearch(e.target.value)}
+                      placeholder="Filter matrix by delegate, organization, role, or PIN…"
+                      className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
+                    <AdminStatusPill
+                      label={`${formatNumber(
+                        matrixDelegates.filter(
+                          (d) =>
+                            d.attendedCount === matrixSessions.length && matrixSessions.length > 0
+                        ).length
+                      )} Full Attendance`}
+                      tone="emerald"
+                    />
+                    <AdminStatusPill
+                      label={`${formatNumber(
+                        matrixDelegates.filter(
+                          (d) =>
+                            d.attendedCount > 0 && d.attendedCount < matrixSessions.length
+                        ).length
+                      )} Partial`}
+                      tone="amber"
+                    />
+                    <AdminStatusPill
+                      label={`${formatNumber(matrixSessions.length)} Session${
+                        matrixSessions.length === 1 ? '' : 's'
+                      }`}
+                      tone="teal"
+                    />
+                  </div>
+                </div>
+
+                {filteredMatrixDelegates.length === 0 ? (
+                  <AdminEmptyState
+                    icon={<ClipboardList className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />}
+                    title="No delegates in attendance matrix"
+                    description="Register delegates for this event or clear your search filter to view per-session attendance."
+                  />
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="min-w-full divide-y divide-slate-200 text-xs">
+                      <caption className="sr-only">
+                        Per-Session Delegate Attendance Matrix
+                      </caption>
+                      <thead className="bg-slate-50">
+                        <tr>
+                          <th
+                            scope="col"
+                            className="px-3.5 py-3 text-left font-bold text-slate-700 uppercase tracking-wide whitespace-nowrap"
+                          >
+                            Delegate
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3.5 py-3 text-left font-bold text-slate-700 uppercase tracking-wide whitespace-nowrap"
+                          >
+                            Organization
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3.5 py-3 text-left font-bold text-slate-700 uppercase tracking-wide whitespace-nowrap"
+                          >
+                            Role / PIN
+                          </th>
+                          {matrixSessions.map((sess) => (
+                            <th
+                              key={sess.key}
+                              scope="col"
+                              className="px-3 py-3 text-center font-bold text-[#024526] uppercase tracking-wide whitespace-nowrap"
+                            >
+                              {sess.label}
+                            </th>
+                          ))}
+                          <th
+                            scope="col"
+                            className="px-3.5 py-3 text-right font-bold text-slate-700 uppercase tracking-wide whitespace-nowrap"
+                          >
+                            Total Sessions
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 bg-white">
+                        {filteredMatrixDelegates.map(({ attendee, sessMap, attendedCount }) => {
+                          const isFull =
+                            attendedCount === matrixSessions.length && matrixSessions.length > 0;
+                          return (
+                            <tr key={attendee.id} className="hover:bg-slate-50/70">
+                              <th scope="row" className="px-3.5 py-3 text-left font-normal">
+                                <p className="font-semibold text-slate-900 whitespace-nowrap">
+                                  {attendee.full_name}
+                                </p>
+                                <p className="text-[11px] text-slate-500 truncate max-w-[200px]">
+                                  {attendee.job_title || attendee.email || attendee.registration_code}
+                                </p>
+                              </th>
+                              <td className="px-3.5 py-3 text-slate-700 max-w-[180px] truncate">
+                                {attendee.organization || 'Individual'}
+                              </td>
+                              <td className="px-3.5 py-3 whitespace-nowrap">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className="font-mono font-bold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/25 px-1.5 py-0.5 rounded tabular-nums"
+                                    translate="no"
+                                  >
+                                    {attendee.checkin_pin}
+                                  </span>
+                                  <span className="text-[11px] text-slate-600">
+                                    {formatStatusLabel(attendee.attendee_role || 'delegate')}
+                                  </span>
+                                </div>
+                              </td>
+                              {matrixSessions.map((sess) => {
+                                const hit = sessMap.get(sess.key);
+                                return (
+                                  <td
+                                    key={sess.key}
+                                    className="px-3 py-3 text-center whitespace-nowrap tabular-nums"
+                                  >
+                                    {hit ? (
+                                      <span
+                                        title={`Checked in at ${formatDate(hit.recordedAt, true)}`}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold"
+                                      >
+                                        <Check
+                                          className="w-3.5 h-3.5 text-emerald-700"
+                                          strokeWidth={2.25}
+                                          aria-hidden="true"
+                                        />
+                                        {formatShortTimeAccra(hit.recordedAt)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400" aria-label="Absent">
+                                        —
+                                      </span>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                              <td className="px-3.5 py-3 text-right whitespace-nowrap tabular-nums">
+                                <AdminStatusPill
+                                  label={`${attendedCount} / ${matrixSessions.length}`}
+                                  tone={isFull ? 'emerald' : attendedCount > 0 ? 'amber' : 'slate'}
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </AdminSectionCard>
+
+            {/* Raw Auditable Check-In / Check-Out Event Log */}
             {enrichedLogs.length === 0 && !loading ? (
               <AdminEmptyState
                 icon={<ClipboardList className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />}
@@ -2433,6 +3243,8 @@ export function AttendancePassManager() {
                     options: [
                       { value: 'qr_scan', label: 'QR Scan' },
                       { value: 'manual', label: 'Manual / PIN Desk' },
+                      { value: 'self_qr', label: 'Venue Entrance QR' },
+                      { value: 'self_qr_walkin', label: 'Venue QR Walk-In' },
                     ],
                     predicate: (l, v) => l.method === v,
                   },
@@ -2728,13 +3540,13 @@ export function AttendancePassManager() {
         onConfirm={handleConfirmUndoCheckIn}
         busy={undoing}
         variant="warning"
-        title="Undo Delegate Check-In"
+        title="Undo Session Check-In"
         message={
           undoTarget
-            ? `Record a check-out and revert check-in status for ${undoTarget.full_name} (PIN ${undoTarget.checkin_pin})? This change is logged in the session attendance register and audit trail.`
+            ? `Record a check-out for ${undoTarget.attendee.full_name} (PIN ${undoTarget.attendee.checkin_pin}) in "${undoTarget.sessionLabel}"? Any earlier session check-ins remain preserved.`
             : ''
         }
-        confirmLabel="Undo Check-In"
+        confirmLabel="Undo Session Check-In"
       />
 
       {/* BATCH MARK ALL UNPRINTED AS PRINTED CONFIRMATION */}
@@ -2777,6 +3589,7 @@ export function AttendancePassManager() {
                 created_at: created.checked_in_at || new Date().toISOString(),
                 payment_status: 'pending',
                 registration_status: 'confirmed',
+                attendance_mode: 'in_person',
                 phone_digits: normalizeDigits(created.phone),
               };
               void openBatchPrintTags([row]);

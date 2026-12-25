@@ -24,6 +24,7 @@ import {
   Handshake,
   Inbox,
   KeyRound,
+  Landmark,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -37,7 +38,9 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldCheck,
+  UserCheck,
   UserCog,
   Users,
   X,
@@ -138,6 +141,12 @@ const MonitoringFunnelsManager = lazy(() =>
 const BackupRestoreManager = lazy(() =>
   import('./modules/BackupRestoreManager').then((m) => ({ default: m.BackupRestoreManager }))
 );
+const FinanceManager = lazy(() =>
+  import('./modules/FinanceManager').then((m) => ({ default: m.FinanceManager }))
+);
+const TeamFacultyManager = lazy(() =>
+  import('./modules/TeamFacultyManager').then((m) => ({ default: m.TeamFacultyManager }))
+);
 
 interface NavItem {
   to: string;
@@ -177,6 +186,14 @@ const NAV_GROUPS: NavGroup[] = [
         permission: 'cms.view',
         anyPermissions: ['cms.view', 'cms.edit'],
         keywords: 'sections settings socials seo',
+      },
+      {
+        to: '/admin/team',
+        label: 'Team & Faculty',
+        icon: UserCheck,
+        permission: 'cms.view',
+        anyPermissions: ['cms.view', 'cms.edit'],
+        keywords: 'team leadership executives faculty signatories portraits about',
       },
     ],
   },
@@ -224,6 +241,20 @@ const NAV_GROUPS: NavGroup[] = [
         icon: Award,
         permission: 'certificates.manage',
         keywords: 'pdf template bulk issue revoke',
+      },
+    ],
+  },
+  {
+    group: 'Finance & Billing',
+    items: [
+      {
+        to: '/admin/finance',
+        label: 'Finance & Disputes',
+        icon: Landmark,
+        permission: 'finance.view',
+        anyPermissions: ['finance.view', 'finance.manage'],
+        keywords:
+          'invoices installments payments credit notes refunds payment challenges disputes gra tax webhooks cfo',
       },
     ],
   },
@@ -326,12 +357,14 @@ const NAV_GROUPS: NavGroup[] = [
 const ROUTE_TITLES: Record<string, string> = {
   '/admin': 'Operations Overview',
   '/admin/cms': 'Real-Time CMS',
+  '/admin/team': 'Team & Faculty',
   '/admin/services': 'Advisory Services',
   '/admin/academy': 'TSL Academy',
   '/admin/events': 'Events, Calendar & Badges',
   '/admin/attendance': 'Event Passes & Attendance',
   '/admin/kiosk': 'Front-Desk Attendance Kiosk',
   '/admin/certificates': 'Certificates & Verification',
+  '/admin/finance': 'Finance & Disputes',
   '/admin/marketing': 'Participant CRM & Campaigns',
   '/admin/templates': 'Email & SMS Templates',
   '/admin/partners': 'Partners & Sponsors',
@@ -363,6 +396,12 @@ const ADMIN_MODULES: readonly AdminModuleSpec[] = [
     render: () => <CmsManager />,
   },
   {
+    path: '/admin/team',
+    label: 'Team & Faculty',
+    required: ['cms.view', 'cms.edit'],
+    render: () => <TeamFacultyManager />,
+  },
+  {
     path: '/admin/services',
     label: 'Advisory Services',
     required: 'services.manage',
@@ -391,6 +430,12 @@ const ADMIN_MODULES: readonly AdminModuleSpec[] = [
     label: 'Certificates & Verification',
     required: 'certificates.manage',
     render: () => <CertificatesManager />,
+  },
+  {
+    path: '/admin/finance',
+    label: 'Finance & Disputes',
+    required: ['finance.view', 'finance.manage'],
+    render: () => <FinanceManager />,
   },
   {
     path: '/admin/marketing',
@@ -508,6 +553,9 @@ export default function AdminRouter() {
   );
   const [authError, setAuthError] = useState<string | null>(null);
   const [loginNoticeError, setLoginNoticeError] = useState<string | null>(null);
+  const [mfaChallengePending, setMfaChallengePending] = useState(false);
+  const [currentAal, setCurrentAal] = useState<'aal1' | 'aal2' | null>(null);
+  const [mfaRequiredRoles, setMfaRequiredRoles] = useState<string[]>([]);
 
   const hasBootstrappedAuthRef = useRef(false);
   const actorRef = useRef<AdminActor | null>(null);
@@ -556,7 +604,11 @@ export default function AdminRouter() {
   const refreshMaintenance = useCallback(async () => {
     if (!isSupabaseConfigured) return;
     const [settingsRes, inqRes, a11yRes] = await Promise.all([
-      supabase.from('site_settings').select('maintenance_mode').limit(1).maybeSingle(),
+      supabase
+        .from('site_settings')
+        .select('maintenance_mode, mfa_required_roles')
+        .limit(1)
+        .maybeSingle(),
       supabase.from('inquiries').select('id', { count: 'exact', head: true }).eq('status', 'new'),
       supabase
         .from('accessibility_feedback')
@@ -565,6 +617,8 @@ export default function AdminRouter() {
     ]);
     if (settingsRes.data) {
       setMaintenanceMode(Boolean(settingsRes.data.maintenance_mode));
+      const rawRoles = settingsRes.data.mfa_required_roles;
+      setMfaRequiredRoles(Array.isArray(rawRoles) ? rawRoles.map(String) : []);
     }
     setPendingAttentionCount((inqRes.count ?? 0) + (a11yRes.count ?? 0));
   }, []);
@@ -607,8 +661,32 @@ export default function AdminRouter() {
           setActor(null);
           setPermissions([]);
           setUnauthorizedUser(null);
+          setMfaChallengePending(false);
+          setCurrentAal(null);
           return;
         }
+
+        // Check Supabase MFA assurance level before mounting the Admin Console
+        const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+        if (requestSeq !== authRequestSeqRef.current) return;
+        const resolvedAal =
+          aalData?.currentLevel === 'aal2'
+            ? 'aal2'
+            : aalData?.currentLevel === 'aal1'
+              ? 'aal1'
+              : null;
+        setCurrentAal(resolvedAal);
+
+        if (aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2') {
+          actorRef.current = null;
+          permissionsRef.current = [];
+          setActor(null);
+          setPermissions([]);
+          setUnauthorizedUser(null);
+          setMfaChallengePending(true);
+          return;
+        }
+        setMfaChallengePending(false);
 
         const { data: profile, error } = await supabase
           .from('user_profiles')
@@ -993,6 +1071,8 @@ export default function AdminRouter() {
     setActor(null);
     setPermissions([]);
     setUnauthorizedUser(null);
+    setMfaChallengePending(false);
+    setCurrentAal(null);
     setVisitedRoutes([]);
     setLastSearchByRoute({});
     scrollPositionsRef.current = {};
@@ -1062,7 +1142,7 @@ export default function AdminRouter() {
     );
   }
 
-  if (!actor || !adminContextValue) {
+  if (mfaChallengePending || !actor || !adminContextValue) {
     return (
       <AdminLogin
         externalError={authError || loginNoticeError}
@@ -1073,6 +1153,9 @@ export default function AdminRouter() {
           setAuthError(null);
           setLoginNoticeError(null);
         }}
+        mfaChallengeRequired={mfaChallengePending}
+        onMfaVerified={() => resolveSession({ silent: false })}
+        onCancelMfa={handleSignOut}
       />
     );
   }
@@ -1432,6 +1515,35 @@ export default function AdminRouter() {
             </div>
           )}
 
+          {/* Mandatory Role-Based TOTP 2FA Enforcement Banner */}
+          {mfaRequiredRoles.includes(actor.role) &&
+            (!actor.mfa_enrolled || currentAal !== 'aal2') &&
+            normalizedPath !== '/admin/account' && (
+              <div
+                role="alert"
+                className="shrink-0 bg-red-50 border-b border-red-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-red-950 no-print"
+              >
+                <div className="flex items-center gap-2">
+                  <ShieldAlert
+                    className="w-4 h-4 text-red-700 shrink-0"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium">
+                    Two-Factor Authentication (TOTP 2FA) is mandatory for{' '}
+                    <strong>{ROLE_LABELS[actor.role]}</strong> accounts. Enroll an authenticator app
+                    to unlock full administrative access.
+                  </span>
+                </div>
+                <Link
+                  to="/admin/account"
+                  className="inline-flex items-center min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                >
+                  Configure 2FA Now
+                </Link>
+              </div>
+            )}
+
           {/* Independently Scrollable Module Content Area */}
           <div
             ref={setScrollContainerNode}
@@ -1442,7 +1554,36 @@ export default function AdminRouter() {
               tabIndex={-1}
               className="p-4 sm:p-6 lg:p-8 pb-20 max-w-[1600px] w-full mx-auto min-w-0"
             >
-            {!activeModuleSpec ? (
+            {mfaRequiredRoles.includes(actor.role) &&
+            !actor.mfa_enrolled &&
+            normalizedPath !== '/admin/account' ? (
+              <div
+                role="alert"
+                className="max-w-xl mx-auto my-12 rounded-2xl border border-red-200 bg-white p-8 shadow-sm text-center space-y-4"
+              >
+                <span className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-red-50 text-red-700 mx-auto">
+                  <ShieldAlert className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                </span>
+                <div className="space-y-1.5">
+                  <h1 className="text-lg font-bold text-slate-900 tracking-tight">
+                    Two-Factor Authentication Setup Required
+                  </h1>
+                  <p className="text-sm text-slate-600 leading-relaxed">
+                    TSL Sustainability security policy requires{' '}
+                    <strong>{ROLE_LABELS[actor.role]}</strong> staff to enroll an authenticator app
+                    (TOTP 2FA) before accessing operational modules.
+                  </p>
+                </div>
+                <div className="pt-2">
+                  <Link
+                    to="/admin/account"
+                    className="inline-flex items-center justify-center min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                  >
+                    Set Up Authenticator App in My Account
+                  </Link>
+                </div>
+              </div>
+            ) : !activeModuleSpec ? (
               <Navigate to="/admin" replace />
             ) : (
               mountedModulePaths.map((modulePath) => {

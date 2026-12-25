@@ -25,11 +25,6 @@ import {
   type CertificateData,
   type CertificateTemplateConfig,
 } from '../../components/shared/CertificateRenderer';
-import {
-  downloadCertificateImage300Dpi,
-  downloadCertificatePdf,
-  printCertificateExact,
-} from '../../lib/certificateExport';
 import { CertificateQrScannerDialog } from '../../components/sections/engage/CertificateQrScannerDialog';
 import {
   CertificateVerificationCard,
@@ -240,6 +235,11 @@ export function VerifyCertificatePage() {
     setCertExportBusy(mode);
     setCertExportNotice(null);
     try {
+      const {
+        printCertificateExact,
+        downloadCertificatePdf,
+        downloadCertificateImage300Dpi,
+      } = await import('../../lib/certificateExport');
       const opts = {
         orgName: settings.org_name || 'TSL Sustainability & TSL Academy',
         orgLogoUrl: settings.logo_url,

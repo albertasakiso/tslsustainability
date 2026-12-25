@@ -3,10 +3,14 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import {
   ensureInvoiceForRegistration,
+  loadInvoiceFinancialRecords,
   loadInvoiceSiteSummary,
   normalizeInvoiceRecord,
+  type InvoiceCreditNoteRecord,
   type InvoiceEventSummary,
+  type InvoicePaymentRecord,
   type InvoiceRecord,
+  type InvoiceSiteSummary,
 } from './_lib/invoiceHelpers';
 import {
   applyCors,
@@ -86,7 +90,12 @@ const invoiceRequestSchema = z.discriminatedUnion('action', [
 function enrichInvoiceForUi(
   invoice: InvoiceRecord,
   event: InvoiceEventSummary | null,
-  registrationCode?: string | null
+  registrationCode?: string | null,
+  extras?: {
+    payments?: InvoicePaymentRecord[];
+    credit_notes?: InvoiceCreditNoteRecord[];
+    site?: InvoiceSiteSummary;
+  }
 ) {
   const eventDates =
     event?.start_date
@@ -104,6 +113,15 @@ function enrichInvoiceForUi(
     event_dates: eventDates,
     event_location:
       event?.location_name ?? (event?.delivery_mode === 'virtual' ? 'Online' : null),
+    ...(extras?.payments ? { payments: extras.payments } : {}),
+    ...(extras?.credit_notes ? { credit_notes: extras.credit_notes } : {}),
+    ...(extras?.site
+      ? {
+          org_tin: extras.site.org_tin,
+          refund_policy_summary: extras.site.refund_policy.policy_summary,
+          fx_usd_rate: extras.site.fx_usd_rate,
+        }
+      : {}),
   };
 }
 
@@ -124,6 +142,7 @@ async function handleList(
   res: VercelResponse
 ): Promise<void> {
   const auth = await verifyAnyPermissionRequest(req, [
+    'finance.view',
     'finance.manage',
     'events.manage',
     'events.view',
@@ -228,6 +247,7 @@ async function handleGet(
   res: VercelResponse
 ): Promise<void> {
   const auth = await verifyAnyPermissionRequest(req, [
+    'finance.view',
     'finance.manage',
     'events.manage',
     'events.view',
@@ -271,10 +291,22 @@ async function handleGet(
     event = await fetchEventSummary(invoice.event_id);
   }
 
-  const site = await loadInvoiceSiteSummary();
+  const [site, financial] = await Promise.all([
+    loadInvoiceSiteSummary(),
+    loadInvoiceFinancialRecords(invoice.id),
+  ]);
   sendJson(res, 200, {
     ok: true,
-    invoice: enrichInvoiceForUi(invoice, event),
+    invoice: enrichInvoiceForUi(invoice, event, undefined, {
+      payments: financial.payments,
+      credit_notes: financial.credit_notes,
+      site,
+    }),
+    payments: financial.payments,
+    credit_notes: financial.credit_notes,
+    org_tin: site.org_tin,
+    refund_policy: site.refund_policy,
+    fx_usd_rate: site.fx_usd_rate,
     event,
     site,
   });
@@ -319,11 +351,23 @@ async function handleCreateFromRegistration(
       },
     });
 
-    const site = await loadInvoiceSiteSummary();
+    const [site, financial] = await Promise.all([
+      loadInvoiceSiteSummary(),
+      loadInvoiceFinancialRecords(ensured.invoice.id),
+    ]);
     sendJson(res, ensured.created ? 201 : 200, {
       ok: true,
       created: ensured.created,
-      invoice: enrichInvoiceForUi(ensured.invoice, ensured.event),
+      invoice: enrichInvoiceForUi(ensured.invoice, ensured.event, undefined, {
+        payments: financial.payments,
+        credit_notes: financial.credit_notes,
+        site,
+      }),
+      payments: financial.payments,
+      credit_notes: financial.credit_notes,
+      org_tin: site.org_tin,
+      refund_policy: site.refund_policy,
+      fx_usd_rate: site.fx_usd_rate,
       event: ensured.event,
       site,
     });
@@ -473,19 +517,32 @@ async function handlePublicGet(
 
   try {
     const ensured = await ensureInvoiceForRegistration(reg.id);
-    const site = await loadInvoiceSiteSummary();
+    const [site, financial] = await Promise.all([
+      loadInvoiceSiteSummary(),
+      loadInvoiceFinancialRecords(ensured.invoice.id, { publicSanitized: true }),
+    ]);
 
     // Return clean, non-sensitive invoice object (omit internal staff created_by)
     const { created_by: _omitted, ...publicInvoice } = enrichInvoiceForUi(
       ensured.invoice,
       ensured.event,
-      reg.registration_code
+      reg.registration_code,
+      {
+        payments: financial.payments,
+        credit_notes: financial.credit_notes,
+        site,
+      }
     );
 
     sendJson(res, 200, {
       ok: true,
       registration_code: reg.registration_code,
       invoice: publicInvoice,
+      payments: financial.payments,
+      credit_notes: financial.credit_notes,
+      org_tin: site.org_tin,
+      refund_policy: site.refund_policy,
+      fx_usd_rate: site.fx_usd_rate,
       event: ensured.event,
       site,
     });

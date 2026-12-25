@@ -68,31 +68,77 @@ function asPlainSentence(text: string): string {
   return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
+const SERVICE_ACADEMY_KEYWORDS = [
+  'ifrs',
+  's1',
+  's2',
+  'issb',
+  'gri',
+  'tcfd',
+  'sasb',
+  'taxonomy',
+  'ghg',
+  'scope',
+  'emissions',
+  'carbon',
+  'climate',
+  'assurance',
+  'issa',
+  '5000',
+  'audit',
+  'board',
+  'governance',
+  'strategy',
+  'materiality',
+  'finance',
+  'green',
+  'impact',
+  'supply',
+  'procurement',
+  'diligence',
+  'stakeholder',
+  'social',
+  'circular',
+  'waste',
+  'biodiversity',
+  'energy',
+  'power',
+  'agriculture',
+  'mining',
+  'banking',
+  'policy',
+  'regulatory',
+  'risk',
+  'resilience',
+  'esg',
+  'reporting',
+  'training',
+] as const;
+
 function selectRelatedPrograms(
   service: ServiceRow | undefined,
   programs: AcademyProgramRow[]
 ): AcademyProgramRow[] {
   if (!service || programs.length === 0) return programs.slice(0, 3);
-  const haystack = `${service.title} ${service.category ?? ''} ${service.standard_framework ?? ''}`.toLowerCase();
+  const haystack = `${service.slug} ${service.title} ${service.category ?? ''} ${service.standard_framework ?? ''} ${service.summary ?? ''}`.toLowerCase();
+  const serviceTokens = new Set(
+    haystack
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4)
+  );
 
   const scored = programs.map((prog) => {
-    const target = `${prog.title} ${prog.category ?? ''} ${prog.summary ?? ''}`.toLowerCase();
+    const target = `${prog.slug} ${prog.title} ${prog.category ?? ''} ${prog.summary ?? ''} ${prog.overview ?? ''}`.toLowerCase();
     let score = prog.is_featured ? 1 : 0;
-    const keywords = [
-      'ifrs',
-      'ghg',
-      'scope',
-      'assurance',
-      'issa',
-      'board',
-      'governance',
-      'finance',
-      'green',
-      'supply',
-    ];
-    for (const kw of keywords) {
+    for (const kw of SERVICE_ACADEMY_KEYWORDS) {
       if (haystack.includes(kw) && target.includes(kw)) {
         score += 3;
+      }
+    }
+    for (const token of serviceTokens) {
+      if (target.includes(token)) {
+        score += 1;
       }
     }
     return { prog, score };
@@ -385,7 +431,7 @@ export function ServiceDetailPage() {
           </div>
 
           {/* Sticky Reference Sidebar */}
-          <aside className="min-w-0 space-y-6 lg:sticky lg:top-24 lg:col-span-4">
+          <aside className="print-keep min-w-0 space-y-6 lg:sticky lg:top-24 lg:col-span-4">
             <Card tone="tint" padding="md" as="div">
               <h2 className="text-base font-bold text-[#024526]">
                 Frameworks &amp; Audience

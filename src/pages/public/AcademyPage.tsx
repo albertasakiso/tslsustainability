@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
@@ -6,6 +6,7 @@ import {
   BarChart3,
   BookOpen,
   Building2,
+  Calculator,
   Calendar,
   Clock,
   FileCheck2,
@@ -15,8 +16,13 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { AdCampaignEngine } from '../../components/ads/AdCampaignEngine';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
+
+const AdCampaignEngine = lazy(() =>
+  import('../../components/ads/AdCampaignEngine').then((m) => ({
+    default: m.AdCampaignEngine,
+  }))
+);
 import { AcademyInquiryDialog } from '../../components/sections/programs/AcademyInquiryDialog';
 import {
   Badge,
@@ -42,6 +48,11 @@ import { useCms, type AcademyProgramRow, type EventRow } from '../../context/Cms
 import { prefersReducedMotion } from '../../lib/a11y';
 import { resolveCmsCta } from '../../lib/cmsSafety';
 import {
+  convertGhsToUsd,
+  DEFAULT_FX_USD_RATE,
+  formatDualCurrency,
+} from '../../lib/financePolicy';
+import {
   asRecordArray,
   calculateEventPricing,
   formatCurrency,
@@ -57,7 +68,7 @@ import { WEBMCP_EVENTS, type AcademyFilterArgs } from '../../lib/webmcp';
 export const AcademyInquiryModal = AcademyInquiryDialog;
 
 type AcademyModeFilter = 'all' | 'in_person' | 'virtual' | 'hybrid';
-type AcademyFeeFilter = 'all' | 'under_5000' | '5000_plus';
+type AcademyFeeFilter = 'all' | 'under_5000' | '5000_plus' | 'custom';
 type AcademySortKey = 'featured' | 'fee_asc' | 'fee_desc' | 'title_asc';
 
 const ACADEMY_PAGE_SIZES = [6, 9, 18];
@@ -74,6 +85,7 @@ const FEE_BAND_OPTIONS = [
   { value: 'all', label: 'All Fee Bands' },
   { value: 'under_5000', label: 'Under GHS 5,000' },
   { value: '5000_plus', label: 'GHS 5,000 & Above' },
+  { value: 'custom', label: 'Upon Request / Custom' },
 ] as const;
 
 const ACADEMY_SORT_OPTIONS: ListSortOption[] = [
@@ -128,7 +140,7 @@ function parseAcademyMode(raw: string | null): AcademyModeFilter {
 }
 
 function parseAcademyFee(raw: string | null): AcademyFeeFilter {
-  if (raw === 'under_5000' || raw === '5000_plus') return raw;
+  if (raw === 'under_5000' || raw === '5000_plus' || raw === 'custom') return raw;
   return 'all';
 }
 
@@ -179,11 +191,32 @@ function getEffectiveProgramFee(
 }
 
 export function AcademyPage() {
-  const { programs, events, loading, getSection, isSectionVisible, openEventRegistration } = useCms();
+  const { programs, events, settings, loading, getSection, isSectionVisible, openEventRegistration } =
+    useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const resultsTopRef = useRef<HTMLDivElement>(null);
   const [inquiryProgram, setInquiryProgram] = useState<AcademyProgramRow | null>(null);
   const [inquiryOpen, setInquiryOpen] = useState(false);
+  const [displayCurrency, setDisplayCurrency] = useState<'GHS' | 'USD'>('GHS');
+  const [estimatorProgramSlug, setEstimatorProgramSlug] = useState<string>('');
+  const [estimatorDelegates, setEstimatorDelegates] = useState<number>(5);
+  const estimatorProgSelectId = useId();
+  const estimatorRangeId = useId();
+
+  const fxUsdRate =
+    typeof settings.fx_usd_rate === 'number' && settings.fx_usd_rate > 0
+      ? settings.fx_usd_rate
+      : DEFAULT_FX_USD_RATE;
+
+  function formatTuition(amount: number | null | undefined, currency = 'GHS'): string {
+    if (amount === null || amount === undefined || Number.isNaN(amount)) return 'Upon Request';
+    if (amount === 0) return 'Complimentary';
+    if (displayCurrency === 'USD' && (currency || 'GHS').toUpperCase() === 'GHS') {
+      const usd = convertGhsToUsd(amount, fxUsdRate);
+      return `~USD ${usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+    return formatCurrency(amount, currency);
+  }
 
   const selectedMode = parseAcademyMode(searchParams.get('mode'));
   const selectedCategory = searchParams.get('category') || 'all';
@@ -253,11 +286,18 @@ export function AcademyPage() {
     return counts;
   }, [programs]);
 
-  // Map each programme to its earliest upcoming open/published event cohort
+  // Map each programme to its earliest date-aware upcoming open/published event cohort
   const nextCohortByProgram = useMemo(() => {
+    const nowMs = Date.now();
     const map = new Map<string, EventRow>();
     const openEvents = events
-      .filter((ev) => ev.program_id && (ev.status === 'registration_open' || ev.status === 'published'))
+      .filter((ev) => {
+        if (!ev.program_id) return false;
+        const openStatus = ev.status === 'registration_open' || ev.status === 'published';
+        const endTs = Date.parse(ev.end_date || ev.start_date);
+        const notEnded = Number.isFinite(endTs) ? endTs >= nowMs : true;
+        return openStatus && notEnded;
+      })
       .sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime());
 
     for (const ev of openEvents) {
@@ -268,6 +308,52 @@ export function AcademyPage() {
     return map;
   }, [events]);
 
+  const pricedProgramsForEstimator = useMemo(
+    () =>
+      programs.filter(
+        (p) =>
+          (p.standard_fee !== null && Number(p.standard_fee) > 0) ||
+          nextCohortByProgram.has(p.id)
+      ),
+    [programs, nextCohortByProgram]
+  );
+
+  const selectedEstimatorProgram = useMemo(
+    () =>
+      pricedProgramsForEstimator.find((p) => p.slug === estimatorProgramSlug) ??
+      pricedProgramsForEstimator[0] ??
+      programs[0] ??
+      null,
+    [pricedProgramsForEstimator, estimatorProgramSlug, programs]
+  );
+
+  const estimatorSummary = useMemo(() => {
+    if (!selectedEstimatorProgram) return null;
+    const cohort = nextCohortByProgram.get(selectedEstimatorProgram.id);
+    if (cohort && cohort.regular_price !== null && Number(cohort.regular_price) > 0) {
+      return {
+        cohort,
+        quote: calculateEventPricing(cohort, estimatorDelegates),
+      };
+    }
+    const stdFee = Number(selectedEstimatorProgram.standard_fee ?? 0);
+    if (stdFee <= 0) return null;
+    return {
+      cohort: undefined,
+      quote: calculateEventPricing(
+        {
+          regular_price: stdFee,
+          early_bird_price: null,
+          early_bird_deadline: null,
+          group_discount_min_qty: 3,
+          group_discount_percent: 10,
+          currency: selectedEstimatorProgram.currency || 'GHS',
+        },
+        estimatorDelegates
+      ),
+    };
+  }, [selectedEstimatorProgram, nextCohortByProgram, estimatorDelegates]);
+
   const filteredAndSortedPrograms = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const matched = programs.filter((prog) => {
@@ -276,9 +362,13 @@ export function AcademyPage() {
 
       if (selectedFee !== 'all') {
         const fee = getEffectiveProgramFee(prog, nextCohortByProgram.get(prog.id));
-        if (fee === null) return false;
-        if (selectedFee === 'under_5000' && fee >= 5000) return false;
-        if (selectedFee === '5000_plus' && fee < 5000) return false;
+        if (selectedFee === 'custom') {
+          if (fee !== null && fee > 0) return false;
+        } else {
+          if (fee === null || fee <= 0) return false;
+          if (selectedFee === 'under_5000' && fee >= 5000) return false;
+          if (selectedFee === '5000_plus' && fee < 5000) return false;
+        }
       }
 
       if (!needle) return true;
@@ -335,6 +425,42 @@ export function AcademyPage() {
       'TSL Academy (ISSB Training Partner) delivers in-person, virtual, and hybrid IFRS S1 and S2 reporting workshops, Scope 1 and 2 GHG accounting labs, and ISSA 5000 assurance courses in Ghana.',
     path: '/academy',
     image: hero?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/academy/training-1.webp`,
+    jsonLd: [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'CollectionPage',
+        name: 'TSL Academy — ISSB Training Partner Programmes',
+        url: 'https://tslsustainability.com/academy',
+        mainEntity: {
+          '@type': 'ItemList',
+          numberOfItems: programs.length,
+          itemListElement: programs.map((prog, idx) => ({
+            '@type': 'ListItem',
+            position: idx + 1,
+            name: prog.title,
+            url: `https://tslsustainability.com/academy/${prog.slug}`,
+          })),
+        },
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          {
+            '@type': 'ListItem',
+            position: 1,
+            name: 'Home',
+            item: 'https://tslsustainability.com/',
+          },
+          {
+            '@type': 'ListItem',
+            position: 2,
+            name: 'TSL Academy',
+            item: 'https://tslsustainability.com/academy',
+          },
+        ],
+      },
+    ],
   });
 
   function updateParams(next: {
@@ -589,19 +715,46 @@ export function AcademyPage() {
         />
 
         <div ref={resultsTopRef} className="mt-8 scroll-mt-24 space-y-4">
-          <div className="rounded-2xl border border-slate-200 bg-white px-4 pt-3.5 pb-2 shadow-[var(--shadow-xs)] sm:px-5">
-            <p className="mb-1.5 text-[11px] font-semibold tracking-[0.12em] text-slate-600 uppercase">
-              Delivery Mode
-            </p>
-            <Tabs
-              items={modeTabs}
-              value={selectedMode}
-              onChange={(nextMode) =>
-                updateParams({ mode: parseAcademyMode(nextMode), page: 1 })
-              }
-              ariaLabel="Filter academy programmes by delivery mode"
-              tabsOnly
-            />
+          <div className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3.5 shadow-[var(--shadow-xs)] sm:flex-row sm:items-center sm:px-5">
+            <div className="min-w-0 flex-1">
+              <p className="mb-1.5 text-[11px] font-semibold tracking-[0.12em] text-slate-600 uppercase">
+                Delivery Mode
+              </p>
+              <Tabs
+                items={modeTabs}
+                value={selectedMode}
+                onChange={(nextMode) =>
+                  updateParams({ mode: parseAcademyMode(nextMode), page: 1 })
+                }
+                ariaLabel="Filter academy programmes by delivery mode"
+                tabsOnly
+              />
+            </div>
+
+            <div className="flex shrink-0 flex-col items-start gap-1 border-t border-slate-100 pt-3 sm:items-end sm:border-t-0 sm:pt-0">
+              <div role="group" aria-label="Toggle tuition display currency" className="inline-flex rounded-xl border border-slate-300 bg-slate-50 p-1">
+                {(['GHS', 'USD'] as const).map((cur) => (
+                  <button
+                    key={cur}
+                    type="button"
+                    aria-pressed={displayCurrency === cur}
+                    onClick={() => setDisplayCurrency(cur)}
+                    className={`min-h-10 rounded-lg px-3 text-xs font-bold transition-colors ${
+                      displayCurrency === cur
+                        ? 'bg-[#024526] text-white'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    {cur === 'GHS' ? 'GHS (Binding)' : 'USD (Indicative)'}
+                  </button>
+                ))}
+              </div>
+              {displayCurrency === 'USD' ? (
+                <p className="text-[11px] text-slate-600 tabular-nums">
+                  Indicative rate: GHS {fxUsdRate.toFixed(2)}/USD · Binding settlement in GHS
+                </p>
+              ) : null}
+            </div>
           </div>
 
           <ListControlsBar
@@ -679,12 +832,12 @@ export function AcademyPage() {
                             <div className="min-w-0">
                               <span className="text-lg font-extrabold text-[#024526] tabular-nums">
                                 {eventQuote && eventQuote.isEarlyBirdActive
-                                  ? formatCurrency(eventQuote.unitPrice, eventQuote.currency)
-                                  : formatCurrency(prog.standard_fee, prog.currency)}
+                                  ? formatTuition(eventQuote.unitPrice, eventQuote.currency)
+                                  : formatTuition(prog.standard_fee, prog.currency)}
                               </span>
                               {eventQuote && eventQuote.isEarlyBirdActive ? (
                                 <span className="ml-2 text-xs text-slate-600 line-through tabular-nums">
-                                  {formatCurrency(eventQuote.regularPrice, eventQuote.currency)}
+                                  {formatTuition(eventQuote.regularPrice, eventQuote.currency)}
                                 </span>
                               ) : null}
                             </div>
@@ -822,6 +975,159 @@ export function AcademyPage() {
             </div>
           )}
         </div>
+
+        {/* Corporate Group Quote Estimator (1–50 Delegates) */}
+        {selectedEstimatorProgram && estimatorSummary ? (
+          <div className="mt-12 rounded-3xl border border-[#0C6460]/25 bg-[#EFFDFC]/65 p-6 shadow-[var(--shadow-xs)] sm:p-8">
+            <div className="grid gap-6 lg:grid-cols-12 lg:items-center">
+              <div className="min-w-0 space-y-4 lg:col-span-7">
+                <p className="inline-flex items-center gap-1.5 text-xs font-bold tracking-[0.14em] text-[#0C6460] uppercase">
+                  <Calculator className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Corporate Group Quote Estimator</span>
+                </p>
+                <h3 className="text-xl font-bold text-[#024526] sm:text-2xl">
+                  Calculate Tuition &amp; 10% Team Savings (1–50 Delegates)
+                </h3>
+                <div className="grid gap-4 sm:grid-cols-12">
+                  <div className="sm:col-span-8">
+                    <label
+                      htmlFor={estimatorProgSelectId}
+                      className="block text-xs font-bold text-slate-800"
+                    >
+                      Select TSL Academy Programme
+                    </label>
+                    <select
+                      id={estimatorProgSelectId}
+                      value={selectedEstimatorProgram.slug}
+                      onChange={(e) => setEstimatorProgramSlug(e.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900"
+                    >
+                      {pricedProgramsForEstimator.map((prog) => (
+                        <option key={prog.id} value={prog.slug}>
+                          {prog.code ? `${prog.code} — ` : ''}
+                          {prog.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <label htmlFor={estimatorRangeId} className="block text-xs font-bold text-slate-800">
+                      Delegates: {estimatorDelegates}
+                    </label>
+                    <div className="mt-2 flex items-center gap-2">
+                      <input
+                        id={estimatorRangeId}
+                        type="range"
+                        min={1}
+                        max={50}
+                        value={estimatorDelegates}
+                        onChange={(e) => setEstimatorDelegates(Number(e.target.value))}
+                        className="h-2 flex-1 cursor-pointer accent-[#0C6460]"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        aria-label="Number of delegates"
+                        value={estimatorDelegates}
+                        onChange={(e) =>
+                          setEstimatorDelegates(
+                            Math.max(1, Math.min(50, Number(e.target.value) || 1))
+                          )
+                        }
+                        className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-center font-mono text-xs font-bold tabular-nums text-slate-900"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[#0C6460]/20 bg-white p-5 lg:col-span-5">
+                <dl className="space-y-2 text-xs sm:text-sm">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-600">Unit Tuition ({estimatorDelegates}×)</dt>
+                    <dd className="font-semibold text-slate-900 tabular-nums">
+                      {formatTuition(
+                        estimatorSummary.quote.unitPrice,
+                        estimatorSummary.quote.currency
+                      )}
+                    </dd>
+                  </div>
+                  {estimatorSummary.quote.isEarlyBirdActive ? (
+                    <div className="flex justify-between gap-2 text-emerald-800">
+                      <dt>Early-Bird Savings</dt>
+                      <dd className="font-semibold tabular-nums">
+                        -
+                        {formatTuition(
+                          estimatorSummary.quote.earlyBirdSavingsPerSeat * estimatorDelegates,
+                          estimatorSummary.quote.currency
+                        )}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {estimatorSummary.quote.groupDiscountApplied ? (
+                    <div className="flex justify-between gap-2 text-[#92400E]">
+                      <dt>Group Reduction ({estimatorSummary.quote.groupDiscountPercent}%)</dt>
+                      <dd className="font-semibold tabular-nums">
+                        -
+                        {formatTuition(
+                          estimatorSummary.quote.groupDiscountAmount,
+                          estimatorSummary.quote.currency
+                        )}
+                      </dd>
+                    </div>
+                  ) : null}
+                  <div className="flex items-baseline justify-between gap-2 border-t border-slate-200 pt-2.5 text-base font-extrabold text-[#024526]">
+                    <dt>Estimated Total</dt>
+                    <dd className="text-right tabular-nums">
+                      {displayCurrency === 'USD'
+                        ? formatDualCurrency(
+                            estimatorSummary.quote.totalAmount,
+                            estimatorSummary.quote.currency,
+                            fxUsdRate
+                          )
+                        : formatCurrency(
+                            estimatorSummary.quote.totalAmount,
+                            estimatorSummary.quote.currency
+                          )}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="mt-1.5 text-[11px] text-slate-600 tabular-nums">
+                  Effective fee:{' '}
+                  <strong>
+                    {formatTuition(
+                      estimatorSummary.quote.effectivePerSeat,
+                      estimatorSummary.quote.currency
+                    )}
+                  </strong>{' '}
+                  per delegate. Binding invoices are settled in GHS.
+                </p>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {estimatorSummary.cohort ? (
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      onClick={() => openEventRegistration(estimatorSummary.cohort!)}
+                      className="flex-1"
+                    >
+                      Register Cohort Online
+                    </Button>
+                  ) : null}
+                  <ButtonLink
+                    to={`/contact?tab=academy&program=${encodeURIComponent(selectedEstimatorProgram.slug)}&delegates=${estimatorDelegates}`}
+                    variant={estimatorSummary.cohort ? 'secondary' : 'primary'}
+                    size="sm"
+                    className="flex-1 justify-center"
+                  >
+                    Request Formal Quote
+                  </ButtonLink>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </Section>
 
       {/* Corporate & In-House Training Block (optional — hides cleanly if unpublished) */}
@@ -936,7 +1242,9 @@ export function AcademyPage() {
         </div>
 
         <div className="mt-10">
-          <AdCampaignEngine placement="inline_banner" />
+          <Suspense fallback={null}>
+            <AdCampaignEngine placement="inline_banner" />
+          </Suspense>
         </div>
       </Section>
       ) : null}

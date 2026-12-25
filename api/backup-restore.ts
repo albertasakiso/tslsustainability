@@ -30,7 +30,10 @@ export const BACKUP_TABLE_ALLOWLIST = [
   'badge_templates',
   'certificate_templates',
   'partners_sponsors',
+  'team_members',
   'events',
+  'promo_codes',
+  'event_waitlist',
   'ad_campaigns',
   'notification_templates',
   'news_articles',
@@ -40,7 +43,11 @@ export const BACKUP_TABLE_ALLOWLIST = [
   'contacts',
   'event_registrations',
   'registration_attendees',
+  'event_feedback_surveys',
   'invoices',
+  'invoice_payments',
+  'credit_notes',
+  'payment_challenges',
   'payment_transactions',
   'attendance_logs',
   'issued_certificates',
@@ -57,7 +64,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
 const ALLOWLIST_SET = new Set<string>(BACKUP_TABLE_ALLOWLIST);
 const GENERATED_COLUMNS_TO_STRIP = new Set<string>(['search_vector']);
 const MAX_SNAPSHOT_BYTES = 15 * 1024 * 1024; // 15 MB snapshot ceiling
-const SCHEMA_VERSION = '011';
+const SCHEMA_VERSION = '015';
 
 const snapshotSchema = z.object({
   schema_version: z.string().trim().min(1).max(32),

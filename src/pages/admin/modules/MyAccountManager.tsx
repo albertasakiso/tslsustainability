@@ -3,12 +3,16 @@ import {
   Activity,
   AlertTriangle,
   Check,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
   LogOut,
   Save,
   Shield,
+  ShieldCheck,
+  Smartphone,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -31,6 +35,28 @@ import {
 } from '../../../components/admin/adminUtils';
 
 type AuditRow = TableRow<'audit_logs'>;
+
+interface VerifiedTotpFactor {
+  id: string;
+  friendly_name?: string;
+  created_at?: string;
+  status: string;
+}
+
+interface PendingTotpEnrollment {
+  factorId: string;
+  qrSrc: string;
+  secret: string;
+}
+
+function toQrImageSrc(rawQr: string): string {
+  const trimmed = rawQr.trim();
+  if (trimmed.startsWith('data:')) return trimmed;
+  if (trimmed.startsWith('<svg')) {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmed)}`;
+  }
+  return trimmed;
+}
 
 export function MyAccountManager() {
   const { actor, permissions, notify, refreshProfile } = useAdmin();
@@ -58,6 +84,17 @@ export function MyAccountManager() {
   const [signOutAllOpen, setSignOutAllOpen] = useState(false);
   const [signingOutAll, setSigningOutAll] = useState(false);
 
+  // Two-Factor Authentication (TOTP 2FA) State
+  const [mfaLoading, setMfaLoading] = useState(true);
+  const [verifiedFactors, setVerifiedFactors] = useState<VerifiedTotpFactor[]>([]);
+  const [currentAal, setCurrentAal] = useState<string | null>(null);
+  const [enrollData, setEnrollData] = useState<PendingTotpEnrollment | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+  const [unenrollTarget, setUnenrollTarget] = useState<VerifiedTotpFactor | null>(null);
+
   useEffect(() => {
     setFullName(actor.full_name);
     setJobTitle(actor.job_title ?? '');
@@ -81,6 +118,152 @@ export function MyAccountManager() {
   useEffect(() => {
     void loadPersonalActivity();
   }, [loadPersonalActivity]);
+
+  const loadMfaStatus = useCallback(async () => {
+    setMfaLoading(true);
+    try {
+      const [factorsRes, aalRes] = await Promise.all([
+        supabase.auth.mfa.listFactors(),
+        supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+      ]);
+      const verified = (factorsRes.data?.totp ?? []).filter(
+        (f) => f.status === 'verified'
+      ) as VerifiedTotpFactor[];
+      setVerifiedFactors(verified);
+      setCurrentAal(aalRes.data?.currentLevel ?? null);
+    } catch {
+      setVerifiedFactors([]);
+    } finally {
+      setMfaLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMfaStatus();
+  }, [loadMfaStatus]);
+
+  const handleStartMfaEnroll = async () => {
+    setMfaError(null);
+    setMfaBusy(true);
+    try {
+      // Remove any leftover unverified TOTP factors so enrollment never collides
+      const { data: existing } = await supabase.auth.mfa.listFactors();
+      const unverified = (existing?.totp ?? []).filter((f) => f.status !== 'verified');
+      for (const stale of unverified) {
+        await supabase.auth.mfa.unenroll({ factorId: stale.id });
+      }
+
+      const { data, error } = await supabase.auth.mfa.enroll({
+        factorType: 'totp',
+        friendlyName: 'TSL Admin Authenticator',
+      });
+      if (error || !data?.totp) {
+        setMfaError(error?.message || 'Unable to start authenticator enrollment.');
+        return;
+      }
+
+      setEnrollData({
+        factorId: data.id,
+        qrSrc: toQrImageSrc(data.totp.qr_code),
+        secret: data.totp.secret,
+      });
+      setTotpCode('');
+      setCopiedSecret(false);
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to initialize 2FA setup.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleVerifyMfaEnrollment = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!enrollData) return;
+    setMfaError(null);
+    const cleaned = totpCode.replace(/\D+/g, '').trim();
+    if (cleaned.length !== 6) {
+      setMfaError('Enter the 6-digit code displayed in your authenticator app.');
+      return;
+    }
+
+    setMfaBusy(true);
+    try {
+      const { error } = await supabase.auth.mfa.challengeAndVerify({
+        factorId: enrollData.factorId,
+        code: cleaned,
+      });
+      if (error) {
+        setMfaError(error.message || 'Verification code invalid. Confirm your device clock and retry.');
+        return;
+      }
+
+      await supabase
+        .from('user_profiles')
+        .update({ mfa_enrolled: true })
+        .eq('id', actor.id);
+
+      await logAudit(actor, {
+        action: 'mfa.enrolled',
+        entityType: 'user_profiles',
+        entityId: actor.id,
+        summary: 'Enrolled Authenticator App (TOTP 2FA) on staff account',
+      });
+
+      setEnrollData(null);
+      setTotpCode('');
+      await Promise.all([loadMfaStatus(), refreshProfile(), loadPersonalActivity()]);
+      notify('success', 'Two-Factor Authentication (TOTP 2FA) is now active on your account.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to verify TOTP code.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleCancelMfaEnroll = async () => {
+    if (enrollData) {
+      try {
+        await supabase.auth.mfa.unenroll({ factorId: enrollData.factorId });
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    setEnrollData(null);
+    setTotpCode('');
+    setMfaError(null);
+  };
+
+  const handleConfirmUnenrollMfa = async () => {
+    if (!unenrollTarget) return;
+    setMfaBusy(true);
+    try {
+      const { error } = await supabase.auth.mfa.unenroll({ factorId: unenrollTarget.id });
+      if (error) throw error;
+
+      const { data: remaining } = await supabase.auth.mfa.listFactors();
+      const stillEnrolled = (remaining?.totp ?? []).some((f) => f.status === 'verified');
+
+      await supabase
+        .from('user_profiles')
+        .update({ mfa_enrolled: stillEnrolled })
+        .eq('id', actor.id);
+
+      await logAudit(actor, {
+        action: 'mfa.unenrolled',
+        entityType: 'user_profiles',
+        entityId: actor.id,
+        summary: 'Disabled Authenticator App (TOTP 2FA) factor',
+      });
+
+      setUnenrollTarget(null);
+      await Promise.all([loadMfaStatus(), refreshProfile(), loadPersonalActivity()]);
+      notify('success', 'Two-Factor Authentication has been disabled on your account.');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to disable 2FA.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
 
   const evaluation = useMemo(() => evaluatePasswordStrength(newPassword), [newPassword]);
   const passwordsMatch = newPassword.length > 0 && newPassword === confirmPassword;
@@ -373,8 +556,181 @@ export function MyAccountManager() {
           </AdminSectionCard>
         </div>
 
-        {/* Self-Service Password & Sessions */}
+        {/* Self-Service 2FA, Password & Sessions */}
         <div className="xl:col-span-6 space-y-6">
+          {/* Two-Factor Authentication (TOTP) Card */}
+          <AdminSectionCard
+            title="Two-Factor Authentication (Authenticator App / TOTP)"
+            description="Protect your TSL Admin Console sign-in with a time-based 6-digit code from Google Authenticator, Microsoft Authenticator, Authy, or 1Password."
+            icon={<Smartphone className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              <AdminStatusPill
+                label={
+                  mfaLoading
+                    ? 'Checking…'
+                    : verifiedFactors.length > 0
+                      ? currentAal === 'aal2'
+                        ? '2FA Active (AAL2)'
+                        : '2FA Enrolled'
+                      : 'Not Enrolled'
+                }
+                tone={verifiedFactors.length > 0 ? 'emerald' : 'slate'}
+                dot={verifiedFactors.length > 0}
+              />
+            }
+          >
+            <div className="space-y-4">
+              {mfaError && (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-900 text-xs"
+                >
+                  {mfaError}
+                </div>
+              )}
+
+              {verifiedFactors.length > 0 ? (
+                <div className="space-y-3">
+                  {verifiedFactors.map((factor) => (
+                    <div
+                      key={factor.id}
+                      className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <ShieldCheck
+                          className="w-5 h-5 text-emerald-700 shrink-0"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-emerald-950 truncate">
+                            {factor.friendly_name || 'TSL Admin Authenticator'}
+                          </p>
+                          <p className="text-xs text-emerald-800">
+                            Verified TOTP factor
+                            {factor.created_at ? ` · Added ${formatDate(factor.created_at)}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={mfaBusy}
+                        onClick={() => setUnenrollTarget(factor)}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        Disable 2FA
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : enrollData ? (
+                <form
+                  onSubmit={(e) => void handleVerifyMfaEnrollment(e)}
+                  className="space-y-4 p-4 rounded-xl bg-slate-50 border border-slate-200"
+                >
+                  <div className="flex flex-col sm:flex-row items-center gap-4">
+                    <div className="p-2.5 bg-white rounded-xl border border-slate-200 shrink-0">
+                      <img
+                        src={enrollData.qrSrc}
+                        alt="Scan this QR code with your authenticator app"
+                        width={168}
+                        height={168}
+                        className="w-42 h-42 object-contain"
+                      />
+                    </div>
+                    <div className="space-y-2 text-xs text-slate-700 flex-1 min-w-0">
+                      <p className="font-bold text-sm text-slate-900">
+                        Step 1: Scan QR Code or Enter Setup Key
+                      </p>
+                      <p className="leading-relaxed">
+                        Scan the QR code in your authenticator app. If your camera cannot scan it, copy the manual setup secret below:
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <code
+                          translate="no"
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 font-mono text-xs font-bold text-slate-900 break-all"
+                        >
+                          {enrollData.secret}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(enrollData.secret);
+                            setCopiedSecret(true);
+                            notify('success', 'Setup secret copied to clipboard.');
+                          }}
+                          className="inline-flex items-center gap-1 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100"
+                        >
+                          {copiedSecret ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-700" strokeWidth={2} aria-hidden="true" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                          {copiedSecret ? 'Copied' : 'Copy Secret'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-200 space-y-2">
+                    <label
+                      htmlFor={`${fid}-totp-verify`}
+                      className="block text-xs font-semibold text-slate-800"
+                    >
+                      Step 2: Enter the 6-Digit Verification Code from Your App
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        id={`${fid}-totp-verify`}
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        required
+                        value={totpCode}
+                        onChange={(e) => setTotpCode(e.target.value.replace(/\D+/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        className="w-44 min-h-[44px] px-3.5 py-2 text-center font-mono text-base font-bold tracking-[0.3em] bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={mfaBusy || totpCode.length !== 6}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60"
+                      >
+                        <ShieldCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        {mfaBusy ? 'Verifying…' : 'Verify & Activate 2FA'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={mfaBusy}
+                        onClick={() => void handleCancelMfaEnroll()}
+                        className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-xs text-slate-600 leading-relaxed max-w-md">
+                    Add a second verification step at sign-in. Strongly recommended for Super Administrators, Finance Officers, and Event Coordinators.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={mfaBusy || mfaLoading}
+                    onClick={() => void handleStartMfaEnroll()}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Smartphone className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    {mfaBusy ? 'Preparing QR…' : 'Enroll Authenticator App (2FA)'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </AdminSectionCard>
+
           <AdminSectionCard
             title="Change Password"
             description="Verify your current password and choose a strong replacement."
@@ -555,6 +911,17 @@ export function MyAccountManager() {
           </AdminSectionCard>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(unenrollTarget)}
+        onClose={() => setUnenrollTarget(null)}
+        onConfirm={handleConfirmUnenrollMfa}
+        busy={mfaBusy}
+        variant="danger"
+        title="Disable Two-Factor Authentication"
+        message="Remove this authenticator app factor from your staff account? Your next sign-in will rely solely on your password unless role policy requires 2FA."
+        confirmLabel="Disable 2FA"
+      />
 
       <ConfirmDialog
         open={signOutAllOpen}

@@ -8,6 +8,7 @@ import {
   MapPin,
   Phone,
   PlayCircle,
+  QrCode,
   Share2,
   ShieldCheck,
   X,
@@ -426,6 +427,13 @@ export function Footer() {
                 </a>
               ))}
               <Link
+                to="/my-pass"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-white/10 px-3.5 py-2 text-xs font-semibold text-emerald-50 transition-colors hover:bg-white/20"
+              >
+                <QrCode className="h-4 w-4 text-emerald-300" strokeWidth={1.75} aria-hidden="true" />
+                My Pass &amp; Receipts
+              </Link>
+              <Link
                 to="/verify"
                 className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-[#0C6460]/60 px-3.5 py-2 text-xs font-semibold text-emerald-50 transition-colors hover:bg-[#0C6460]"
               >
@@ -513,6 +521,12 @@ export function Footer() {
               className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
             >
               Accessibility
+            </Link>
+            <Link
+              to="/my-pass?tab=dispute"
+              className="inline-flex min-h-11 items-center py-2 transition-colors hover:text-white hover:underline"
+            >
+              Refund Policy &amp; Payment Support
             </Link>
             <Link
               to="/unsubscribe"

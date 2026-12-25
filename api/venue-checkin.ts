@@ -340,26 +340,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const attendee = matches[0];
     const reg = activeRegMap.get(attendee.registration_id);
-    const alreadyCheckedIn = Boolean(attendee.checked_in);
     const nowIso = new Date().toISOString();
 
-    if (!alreadyCheckedIn) {
+    // Deduplicate check-in per (attendee_id, session_label) to support multi-day sessions
+    const { data: sessionLogs } = await supabase
+      .from('attendance_logs')
+      .select('id, session_label, recorded_at')
+      .eq('attendee_id', attendee.id)
+      .eq('action', 'check_in')
+      .order('recorded_at', { ascending: true });
+
+    const existingSessions = Array.from(
+      new Set((sessionLogs ?? []).map((row) => row.session_label).filter(Boolean))
+    );
+    const alreadyCheckedInSession = existingSessions.some(
+      (label) => label.trim().toLowerCase() === session_label.trim().toLowerCase()
+    );
+
+    if (!alreadyCheckedInSession) {
       const { error: logErr } = await supabase.from('attendance_logs').insert({
         event_id,
         attendee_id: attendee.id,
         session_label,
         action: 'check_in',
         method: 'self_qr',
-        notes: 'Self-checked in via Venue Entrance QR',
+        notes: `Self-checked in via Venue Entrance QR (${session_label})`,
       });
       if (logErr) {
         return res.status(500).json({ ok: false, error: 'Could not record attendance check-in.' });
       }
+      existingSessions.push(session_label);
     }
 
     await supabase
       .from('registration_attendees')
       .update({
+        checked_in: true,
+        checked_in_at: attendee.checked_in_at || nowIso,
         badge_print_requested: !attendee.badge_printed,
         badge_print_requested_at: attendee.badge_printed ? null : nowIso,
         checkin_source: 'self_qr',
@@ -370,7 +387,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     return res.status(200).json({
       ok: true,
-      already_checked_in: alreadyCheckedIn,
+      already_checked_in: alreadyCheckedInSession,
+      already_checked_in_session: alreadyCheckedInSession,
+      checked_in_sessions: existingSessions,
       queue_position: queuePosition,
       pass: {
         attendee_id: attendee.id,
@@ -385,6 +404,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         event_title: ev.title,
         location_name: ev.location_name,
         session_label,
+        checked_in_sessions: existingSessions,
         badge_printed: attendee.badge_printed,
         checked_in_at: attendee.checked_in_at || nowIso,
       },
@@ -459,19 +479,36 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
 
     if (existingMatch) {
-      if (!existingMatch.checked_in) {
+      const { data: sessionLogs } = await supabase
+        .from('attendance_logs')
+        .select('id, session_label')
+        .eq('attendee_id', existingMatch.id)
+        .eq('action', 'check_in')
+        .order('recorded_at', { ascending: true });
+
+      const existingSessions = Array.from(
+        new Set((sessionLogs ?? []).map((row) => row.session_label).filter(Boolean))
+      );
+      const alreadyCheckedInSession = existingSessions.some(
+        (label) => label.trim().toLowerCase() === session_label.trim().toLowerCase()
+      );
+
+      if (!alreadyCheckedInSession) {
         await supabase.from('attendance_logs').insert({
           event_id,
           attendee_id: existingMatch.id,
           session_label,
           action: 'check_in',
           method: 'self_qr',
-          notes: 'Matched existing registration via Venue Entrance QR walk-in form',
+          notes: `Matched existing registration via Venue Entrance QR walk-in form (${session_label})`,
         });
+        existingSessions.push(session_label);
       }
       await supabase
         .from('registration_attendees')
         .update({
+          checked_in: true,
+          checked_in_at: existingMatch.checked_in_at || nowIso,
           badge_print_requested: !existingMatch.badge_printed,
           badge_print_requested_at: existingMatch.badge_printed ? null : nowIso,
           checkin_source: 'self_qr',
@@ -490,7 +527,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return res.status(200).json({
         ok: true,
-        already_checked_in: Boolean(existingMatch.checked_in),
+        already_checked_in: alreadyCheckedInSession,
+        already_checked_in_session: alreadyCheckedInSession,
+        checked_in_sessions: existingSessions,
         queue_position: queuePosition,
         pass: {
           attendee_id: existingMatch.id,
@@ -505,6 +544,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           event_title: ev.title,
           location_name: ev.location_name,
           session_label,
+          checked_in_sessions: existingSessions,
           badge_printed: existingMatch.badge_printed,
           checked_in_at: existingMatch.checked_in_at || nowIso,
         },

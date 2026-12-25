@@ -1,6 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
-import type { InquiryType, Json } from '../src/lib/database.types';
+import type { InquiryType, Json, PaymentChallengeType } from '../src/lib/database.types';
+import {
+  PAYMENT_CHALLENGE_TYPES,
+  PAYMENT_CHALLENGE_TYPE_LABELS,
+} from '../src/lib/financePolicy';
 import {
   extractGuardPayload,
   hashClientIp,
@@ -14,6 +18,8 @@ import {
   getClientIp,
   sendJson,
 } from './_lib/supabase';
+import { applyPromoCodeToRegistration } from './my-pass';
+import { notifyInternalAlert } from './notifications';
 
 const FORM_TYPES = [
   'contact_inquiry',
@@ -23,6 +29,8 @@ const FORM_TYPES = [
   'newsletter_subscribe',
   'accessibility_feedback',
   'event_registration',
+  'payment_challenge',
+  'waitlist',
 ] as const;
 
 type PublicFormType = (typeof FORM_TYPES)[number];
@@ -104,7 +112,41 @@ const eventRegistrationSchema = z.object({
   marketing_opt_in: z.boolean().default(true),
   sms_opt_in: z.boolean().default(true),
   notes: z.string().trim().max(3000).optional().nullable(),
+  promo_code: z.string().trim().max(64).optional().nullable(),
   attendees: z.array(attendeeSchema).max(100).optional().default([]),
+});
+
+const challengeTypeEnum = z.enum(
+  PAYMENT_CHALLENGE_TYPES as unknown as [PaymentChallengeType, ...PaymentChallengeType[]]
+);
+
+const paymentChallengeSchema = z.object({
+  challenge_type: challengeTypeEnum,
+  reporter_name: z.string().trim().min(2, 'Full name is required.').max(160),
+  reporter_email: z.string().trim().email('Valid email is required.').max(200),
+  reporter_phone: z.string().trim().max(40).optional().nullable(),
+  registration_code: z.string().trim().max(80).optional().nullable(),
+  event_id: z.string().uuid().optional().nullable(),
+  payment_provider: z.string().trim().max(64).optional().nullable(),
+  transaction_reference: z.string().trim().max(160).optional().nullable(),
+  amount_claimed: z.number().min(0).max(100_000_000).default(0),
+  currency: z.string().trim().min(3).max(8).default('GHS'),
+  deducted_at: z.string().trim().max(64).optional().nullable(),
+  description: z.string().trim().min(10, 'Describe your payment challenge (at least 10 characters).').max(4000),
+  evidence_url: z.string().trim().max(600).optional().nullable(),
+  policy_acknowledged: z.literal(true, {
+    error: 'Please review and acknowledge the Refund & Payment Dispute Policy.',
+  }),
+});
+
+const waitlistSchema = z.object({
+  event_id: z.string().uuid('Valid event_id is required.'),
+  full_name: z.string().trim().min(2, 'Full name is required.').max(160),
+  email: z.string().trim().email('Valid email is required.').max(200),
+  phone: z.string().trim().max(40).optional().nullable(),
+  organization: z.string().trim().max(180).optional().nullable(),
+  seats_requested: z.number().int().min(1).max(50).default(1),
+  notes: z.string().trim().max(1000).optional().nullable(),
 });
 
 function parseRawBody(req: VercelRequest): Record<string, unknown> | null {
@@ -194,6 +236,8 @@ export default async function handler(
     newsletter_subscribe: newsletterSubscribeSchema,
     accessibility_feedback: accessibilityFeedbackSchema,
     event_registration: eventRegistrationSchema,
+    payment_challenge: paymentChallengeSchema,
+    waitlist: waitlistSchema,
   };
   const preParsed = schemaMap[formType].safeParse(formPayload);
   if (!preParsed.success) {
@@ -209,6 +253,16 @@ export default async function handler(
   // 3. Run full anti-abuse guard (timing -> persistent rate limit -> single-use CAPTCHA)
   const guard = await verifyPublicFormGuard(req, guardInput);
   if (!guard.ok) {
+    if (guard.code === 'rate_limited') {
+      void notifyInternalAlert(getAdminSupabase(), {
+        category: 'anti_abuse_spike',
+        severity: 'warning',
+        dedupeKey: `rate_limit:${formType}`,
+        subject: `Rate-Limit Spike Detected on ${formType}`,
+        summary: `A client IP exceeded the persistent public form rate limit on "${formType}".`,
+        details: { form_type: formType, code: guard.code },
+      });
+    }
     if (guard.retryAfterSeconds) {
       res.setHeader('Retry-After', String(guard.retryAfterSeconds));
     }
@@ -434,7 +488,7 @@ export default async function handler(
       return;
     }
 
-    // 7. Event Registration (respects per-event payment configuration via RPC)
+    // 7. Event Registration (respects per-event payment configuration via RPC + optional promo code)
     if (formType === 'event_registration') {
       const d = preParsed.data as z.infer<typeof eventRegistrationSchema>;
       const { data: regData, error } = await supabase.rpc('create_event_registration', {
@@ -460,11 +514,184 @@ export default async function handler(
         return;
       }
 
+      let finalRegistration = regData as Record<string, unknown>;
+      if (d.promo_code && d.promo_code.trim() && typeof finalRegistration.registration_id === 'string') {
+        const promoRes = await applyPromoCodeToRegistration({
+          registrationId: finalRegistration.registration_id,
+          promoCode: d.promo_code.trim(),
+        });
+        if (promoRes.applied) {
+          finalRegistration = {
+            ...finalRegistration,
+            promo_code: promoRes.promo_code,
+            promo_discount_amount: promoRes.promo_discount_amount,
+            discount_amount: promoRes.discount_amount,
+            total_amount: promoRes.total_amount,
+            ...(Number(promoRes.total_amount ?? 0) <= 0
+              ? { payment_status: 'waived', status: 'confirmed' }
+              : {}),
+          };
+        }
+      }
+
       sendJson(res, 201, {
         ok: true,
         form_type: formType,
-        registration: regData,
+        registration: finalRegistration,
         automated_external_email_sent: false,
+      });
+      return;
+    }
+
+    // 8. Payment Challenge Intake (guarded by full CAPTCHA / honeypot / rate limit)
+    if (formType === 'payment_challenge') {
+      const d = preParsed.data as z.infer<typeof paymentChallengeSchema>;
+      const normalizedEmail = d.reporter_email.toLowerCase();
+      const normalizedCode = d.registration_code?.trim().toUpperCase() || null;
+
+      let registrationId: string | null = null;
+      let invoiceId: string | null = null;
+      let eventId: string | null = d.event_id ?? null;
+
+      if (normalizedCode) {
+        const { data: regMatch } = await supabase
+          .from('event_registrations')
+          .select('id, event_id')
+          .eq('registration_code', normalizedCode)
+          .maybeSingle();
+        if (regMatch) {
+          registrationId = regMatch.id;
+          if (!eventId) eventId = regMatch.event_id;
+        }
+      }
+      if (!registrationId && d.transaction_reference?.trim()) {
+        const { data: tx } = await supabase
+          .from('payment_transactions')
+          .select('registration_id')
+          .eq('external_reference', d.transaction_reference.trim())
+          .limit(1)
+          .maybeSingle();
+        if (tx?.registration_id) registrationId = tx.registration_id;
+      }
+      if (registrationId) {
+        const { data: inv } = await supabase
+          .from('invoices')
+          .select('id, event_id')
+          .eq('registration_id', registrationId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (inv) {
+          invoiceId = inv.id;
+          if (!eventId) eventId = inv.event_id;
+        }
+      }
+
+      const priority = PAYMENT_CHALLENGE_TYPE_LABELS[d.challenge_type].defaultPriority;
+      const amountClaimed = Math.round((d.amount_claimed + Number.EPSILON) * 100) / 100;
+
+      const { data: inserted, error } = await supabase
+        .from('payment_challenges')
+        .insert({
+          registration_id: registrationId,
+          invoice_id: invoiceId,
+          event_id: eventId,
+          challenge_type: d.challenge_type,
+          reporter_name: d.reporter_name,
+          reporter_email: normalizedEmail,
+          reporter_phone: d.reporter_phone?.trim() || null,
+          registration_code: normalizedCode,
+          payment_provider: d.payment_provider?.trim() || null,
+          transaction_reference: d.transaction_reference?.trim() || null,
+          amount_claimed: amountClaimed,
+          currency: d.currency.toUpperCase(),
+          deducted_at:
+            d.deducted_at && !Number.isNaN(Date.parse(d.deducted_at))
+              ? new Date(d.deducted_at).toISOString()
+              : null,
+          description: d.description,
+          evidence_url: d.evidence_url?.trim() || null,
+          policy_acknowledged: true,
+          status: 'open',
+          priority,
+        })
+        .select('id, case_number, challenge_type, status, priority, amount_claimed, currency, created_at')
+        .single();
+
+      if (error || !inserted) {
+        sendJson(res, 500, { ok: false, error: error?.message || 'Unable to log payment challenge.' });
+        return;
+      }
+
+      await notifyInternalAlert(supabase, {
+        category: 'payment_challenge',
+        severity: priority === 'urgent' ? 'urgent' : 'warning',
+        dedupeKey: `challenge:${inserted.id}`,
+        subject: `New Payment Challenge ${inserted.case_number} (${PAYMENT_CHALLENGE_TYPE_LABELS[d.challenge_type].shortLabel})`,
+        summary: `${d.reporter_name} (${normalizedEmail}) logged a payment challenge for ${inserted.currency} ${amountClaimed.toFixed(2)}.`,
+        details: {
+          case_number: inserted.case_number,
+          challenge_type: inserted.challenge_type,
+          priority: inserted.priority,
+          registration_code: normalizedCode ?? 'Unlinked',
+          transaction_reference: d.transaction_reference ?? 'None',
+        },
+      });
+
+      sendJson(res, 201, {
+        ok: true,
+        form_type: formType,
+        id: inserted.id,
+        case_number: inserted.case_number,
+        challenge: inserted,
+        automated_external_email_sent: false,
+        message: `Payment Challenge ${inserted.case_number} has been logged with TSL Finance Desk.`,
+      });
+      return;
+    }
+
+    // 9. Sold-Out Event Waitlist Intake
+    if (formType === 'waitlist') {
+      const d = preParsed.data as z.infer<typeof waitlistSchema>;
+      const { data: ev } = await supabase
+        .from('events')
+        .select('id, title')
+        .eq('id', d.event_id)
+        .maybeSingle();
+
+      if (!ev) {
+        sendJson(res, 404, { ok: false, error: 'Selected event was not found.' });
+        return;
+      }
+
+      const { data: inserted, error } = await supabase
+        .from('event_waitlist')
+        .insert({
+          event_id: d.event_id,
+          full_name: d.full_name,
+          email: d.email.toLowerCase(),
+          phone: d.phone?.trim() || null,
+          organization: d.organization?.trim() || null,
+          seats_requested: d.seats_requested,
+          status: 'waiting',
+          notes: d.notes?.trim() || null,
+        })
+        .select('id, event_id, full_name, email, seats_requested, status, created_at')
+        .single();
+
+      if (error || !inserted) {
+        sendJson(res, 500, { ok: false, error: error?.message || 'Unable to join waitlist.' });
+        return;
+      }
+
+      sendJson(res, 201, {
+        ok: true,
+        form_type: formType,
+        id: inserted.id,
+        waitlist_id: inserted.id,
+        waitlist: inserted,
+        automated_external_email_sent: false,
+        message: `You have been added to the priority waitlist for ${ev.title}.`,
       });
       return;
     }

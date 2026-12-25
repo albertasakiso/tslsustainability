@@ -193,7 +193,7 @@ export function HomeAcademySection({
                 to="/academy"
                 className="inline-flex min-h-11 items-center gap-1 px-1 text-xs font-semibold text-[#0C6460] underline-offset-4 hover:underline"
               >
-                All {formatNumber(programs.length || 6)} Programmes
+                All {formatNumber(programs.length || 9)} Programmes
                 <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
               </Link>
             </div>

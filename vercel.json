@@ -8,6 +8,12 @@
       "maxDuration": 30
     }
   },
+  "crons": [
+    {
+      "path": "/api/cron-jobs",
+      "schedule": "0 7 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/robots.txt",
@@ -52,6 +58,22 @@
     {
       "source": "/api/unsubscribe",
       "destination": "/api/unsubscribe"
+    },
+    {
+      "source": "/api/health",
+      "destination": "/api/health"
+    },
+    {
+      "source": "/api/finance",
+      "destination": "/api/finance"
+    },
+    {
+      "source": "/api/my-pass",
+      "destination": "/api/my-pass"
+    },
+    {
+      "source": "/api/cron-jobs",
+      "destination": "/api/cron-jobs"
     },
     {
       "source": "/",

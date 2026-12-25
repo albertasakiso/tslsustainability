@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowRight,
@@ -10,7 +10,13 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { AdCampaignEngine } from '../../components/ads/AdCampaignEngine';
+import { IfrsReadinessChecker } from '../../components/sections/esg/IfrsReadinessChecker';
+
+const AdCampaignEngine = lazy(() =>
+  import('../../components/ads/AdCampaignEngine').then((m) => ({
+    default: m.AdCampaignEngine,
+  }))
+);
 import {
   Accordion,
   Badge,
@@ -35,6 +41,7 @@ import { usePageSeo } from '../../lib/seo';
 const TOC_ITEMS = [
   { id: 'three-pillars', label: 'Three ESG Pillars' },
   { id: 'icag-roadmap', label: 'Ghana ICAG Roadmap' },
+  { id: 'readiness-checker', label: 'IFRS S1/S2 Readiness Check' },
   { id: 'ghg-and-assurance', label: 'Scope 1 & 2 and ISSA 5000' },
   { id: 'glossary', label: 'Standards Glossary' },
   { id: 'programmes-and-advisory', label: 'Programmes & Advisory' },
@@ -203,8 +210,34 @@ const GLOSSARY_ENTRIES: { id: string; term: string; category: string; definition
 ];
 
 export function EsgHubPage() {
-  const { getSection, isSectionVisible, programs, services, loading } = useCms();
+  const { getSection, isSectionVisible, programs, services, events, loading } = useCms();
   const [activeSectionId, setActiveSectionId] = useState<string>(TOC_ITEMS[0].id);
+
+  // Dynamically resolve the next open upcoming workshop (date-aware; replaces stale hardcoded slugs)
+  const nextUpcomingWorkshop = useMemo(() => {
+    const now = Date.now();
+    const openUpcoming = events
+      .filter((ev) => {
+        const openStatus = ev.status === 'registration_open' || ev.status === 'published';
+        const endTs = Date.parse(ev.end_date || ev.start_date);
+        const notEnded = Number.isFinite(endTs) ? endTs >= now : true;
+        return openStatus && notEnded;
+      })
+      .sort((a, b) => Date.parse(a.start_date) - Date.parse(b.start_date));
+
+    return (
+      openUpcoming.find((ev) =>
+        `${ev.title} ${ev.slug}`.toLowerCase().includes('ifrs')
+      ) ?? openUpcoming[0] ?? null
+    );
+  }, [events]);
+
+  const upcomingWorkshopUrl = nextUpcomingWorkshop
+    ? `/events/${nextUpcomingWorkshop.slug}`
+    : '/events';
+  const upcomingWorkshopLabel = nextUpcomingWorkshop
+    ? 'Upcoming Preparers Workshop'
+    : 'Browse Upcoming Workshops';
 
   const heroSection = getSection('esg', 'hero');
   const overview = getSection('esg', 'overview');
@@ -214,17 +247,21 @@ export function EsgHubPage() {
 
   const heroSource = heroSection ?? overview;
   const heroPrimaryCta = resolveCmsCta(heroSource, 'primary', {
-    label: 'Explore IFRS S1 & S2 Advisory',
-    url: '/services/esg-sustainability-reporting-ifrs-s1-s2',
+    label: 'Take IFRS S1/S2 Readiness Check',
+    url: '#readiness-checker',
   });
   const heroSecondaryCta = resolveCmsCta(heroSource, 'secondary', {
     label: 'Join an Academy Workshop',
     url: '/academy',
   });
-  const roadmapCta = resolveCmsCta(roadmap, 'primary', {
-    label: 'Preparers Workshop',
-    url: '/events/ifrs-s1-s2-preparers-workshop-dec-2026',
+  const rawRoadmapCta = resolveCmsCta(roadmap, 'primary', {
+    label: upcomingWorkshopLabel,
+    url: upcomingWorkshopUrl,
   });
+  const roadmapCta =
+    rawRoadmapCta && rawRoadmapCta.url.includes('dec-2026')
+      ? { ...rawRoadmapCta, url: upcomingWorkshopUrl, label: upcomingWorkshopLabel }
+      : rawRoadmapCta;
   const assuranceCta = resolveCmsCta(assurance, 'primary', {
     label: 'Scope 1 & 2 Advisory Practice',
     url: '/services/scope-1-2-ghg-accounting-transparency',
@@ -233,10 +270,14 @@ export function EsgHubPage() {
     label: 'Request Advisory Proposal',
     url: '/contact?tab=rfp',
   });
-  const ctaSecondary = resolveCmsCta(ctaSection, 'secondary', {
-    label: 'Register for Preparers Workshop',
-    url: '/events/ifrs-s1-s2-preparers-workshop-dec-2026',
+  const rawCtaSecondary = resolveCmsCta(ctaSection, 'secondary', {
+    label: upcomingWorkshopLabel,
+    url: upcomingWorkshopUrl,
   });
+  const ctaSecondary =
+    rawCtaSecondary && rawCtaSecondary.url.includes('dec-2026')
+      ? { ...rawCtaSecondary, url: upcomingWorkshopUrl, label: upcomingWorkshopLabel }
+      : rawCtaSecondary;
   const showCtaSection = isSectionVisible('esg', 'cta');
 
   const cmsPillars = asRecordArray<{ pillar?: string; summary?: string }>(overview?.items);
@@ -475,15 +516,17 @@ export function EsgHubPage() {
                   Preparing for 2027 Compliance?
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Review our two-day IFRS&nbsp;S1 and&nbsp;S2 preparers cohort in Accra.
+                  {nextUpcomingWorkshop
+                    ? `Explore ${nextUpcomingWorkshop.title}.`
+                    : 'Review upcoming TSL Academy executive workshops and cohort dates.'}
                 </p>
                 <ButtonLink
-                  to="/events/ifrs-s1-s2-preparers-workshop-dec-2026"
+                  to={upcomingWorkshopUrl}
                   variant="primary"
                   size="sm"
                   className="mt-3 w-full justify-center"
                 >
-                  Workshop Details
+                  {nextUpcomingWorkshop ? 'Workshop Details' : 'View Events Calendar'}
                 </ButtonLink>
               </div>
             </nav>
@@ -660,6 +703,15 @@ export function EsgHubPage() {
                   </tbody>
                 </table>
               </div>
+            </section>
+
+            {/* Section 2b: Interactive Ghana ICAG IFRS S1 & S2 Readiness Checker */}
+            <section
+              id="readiness-checker"
+              aria-labelledby="readiness-checker-heading"
+              className="scroll-mt-28 border-t border-slate-200 pt-14"
+            >
+              <IfrsReadinessChecker />
             </section>
 
             {/* Section 3: Scope 1 & 2 GHG Accounting and ISSA 5000 Limited Assurance */}
@@ -955,7 +1007,9 @@ export function EsgHubPage() {
                 </div>
               ) : null}
 
-              <AdCampaignEngine placement="inline_banner" />
+              <Suspense fallback={null}>
+                <AdCampaignEngine placement="inline_banner" />
+              </Suspense>
             </section>
           </div>
         </div>

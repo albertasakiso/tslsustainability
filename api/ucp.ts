@@ -98,6 +98,8 @@ export default async function handler(
             agent_card: `${siteUrl}/.well-known/agent.json`,
             llms_txt: `${siteUrl}/llms.txt`,
             verify_certificate: `${siteUrl}/verify`,
+            delegate_pass_portal: `${siteUrl}/my-pass`,
+            payment_disputes: `${siteUrl}/my-pass?tab=dispute`,
           },
         },
         'public, max-age=300, stale-while-revalidate=600'
@@ -207,6 +209,7 @@ export default async function handler(
         },
         url: `${siteUrl}/events/${ev.slug}`,
         checkout_url: `${siteUrl}/events/${ev.slug}?register=1`,
+        pass_portal_url: `${siteUrl}/my-pass`,
         image_url: ev.cover_image_url,
       };
     });

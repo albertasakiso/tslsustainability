@@ -4,10 +4,14 @@ import backupRestoreHandler from '../../api/backup-restore';
 import calendarHandler from '../../api/calendar';
 import captchaHandler from '../../api/captcha';
 import consentHandler from '../../api/consent';
+import cronJobsHandler from '../../api/cron-jobs';
+import financeHandler from '../../api/finance';
+import healthHandler from '../../api/health';
 import invoicesHandler from '../../api/invoices';
 import llmsHandler from '../../api/llms';
 import mcpHandler from '../../api/mcp';
 import monitoringHandler from '../../api/monitoring';
+import myPassHandler from '../../api/my-pass';
 import notificationsHandler from '../../api/notifications';
 import paymentsHandler from '../../api/payments';
 import publicSubmitHandler from '../../api/public-submit';
@@ -27,10 +31,14 @@ const API_HANDLERS: Record<string, ApiHandler> = {
   calendar: calendarHandler,
   captcha: captchaHandler,
   consent: consentHandler,
+  'cron-jobs': cronJobsHandler,
+  finance: financeHandler,
+  health: healthHandler,
   invoices: invoicesHandler,
   llms: llmsHandler,
   mcp: mcpHandler,
   monitoring: monitoringHandler,
+  'my-pass': myPassHandler,
   notifications: notificationsHandler,
   payments: paymentsHandler,
   'public-submit': publicSubmitHandler,
@@ -125,7 +133,12 @@ export default async function netlifyApiAdapter(request: Request): Promise<Respo
   });
 
   const method = (request.method || 'GET').toUpperCase();
-  const maxBodyBytes = routeName === 'backup-restore' ? 15 * 1024 * 1024 : 1_048_576;
+  const maxBodyBytes =
+    routeName === 'backup-restore'
+      ? 15 * 1024 * 1024
+      : routeName === 'notifications'
+        ? 8 * 1024 * 1024
+        : 1_048_576;
   let rawBody = '';
   let rawBodyTooLarge = false;
   let body: unknown = undefined;

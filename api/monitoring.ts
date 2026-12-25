@@ -1,13 +1,41 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { z } from 'zod';
 import {
   applyCors,
   getAdminSupabase,
   getQueryParam,
   getSiteUrl,
+  logAuditEvent,
+  parseBody,
   sendJson,
+  verifyAdminRequest,
   verifyAnyPermissionRequest,
 } from './_lib/supabase';
+
+const purgeOrphansSchema = z.object({
+  action: z.literal('purge_orphans'),
+  paths: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(512)
+        .refine(
+          (p) => !p.includes('..') && !p.startsWith('/') && !p.startsWith('\\'),
+          'Invalid storage object path.'
+        )
+    )
+    .min(1, 'Provide at least one orphaned object path.')
+    .max(100, 'Purge at most 100 files per request.'),
+});
+
+const PROTECTED_STORAGE_PATHS = new Set<string>([
+  'brand/tsl-logo.webp',
+  'brand/tsl-og-default.webp',
+  'brand/tsl-logo-dark.webp',
+]);
 
 type RangeKey = '7d' | '30d' | '90d';
 type VitalName = 'LCP' | 'INP' | 'CLS' | 'FCP' | 'TTFB';
@@ -102,6 +130,126 @@ export default async function handler(
   const supabase = getAdminSupabase();
   const untyped = supabase as unknown as SupabaseClient;
   const siteUrl = getSiteUrl();
+
+  // Action: GET /api/monitoring?action=storage_orphans
+  const queryAction = getQueryParam(req, 'action');
+  const bodyAction =
+    req.method === 'POST' && req.body && typeof req.body === 'object' && 'action' in req.body
+      ? String((req.body as { action?: unknown }).action ?? '')
+      : '';
+
+  if (queryAction === 'storage_orphans' || bodyAction === 'storage_orphans') {
+    const settingsAuth = await verifyAnyPermissionRequest(req, ['settings.view', 'settings.manage']);
+    if (!settingsAuth.ok) {
+      sendJson(res, settingsAuth.status, { ok: false, error: settingsAuth.error });
+      return;
+    }
+    const { data: orphanRows, error: orphanErr } = await supabase.rpc(
+      'admin_find_orphaned_storage_objects'
+    );
+    if (orphanErr) {
+      sendJson(res, 500, { ok: false, error: orphanErr.message });
+      return;
+    }
+    const orphans = (orphanRows ?? []).map((row) => ({
+      name: row.name,
+      bucket_id: row.bucket_id,
+      size_bytes: Number(row.size_bytes) || 0,
+      mime_type: row.mime_type,
+      created_at: row.created_at,
+      public_url: row.public_url,
+    }));
+    const totalReclaimableBytes = orphans.reduce((acc, r) => acc + r.size_bytes, 0);
+    sendJson(res, 200, {
+      ok: true,
+      bucket_id: 'tsl-media',
+      count: orphans.length,
+      total_reclaimable_bytes: totalReclaimableBytes,
+      total_reclaimable_mb: Number((totalReclaimableBytes / (1024 * 1024)).toFixed(2)),
+      orphans,
+    });
+    return;
+  }
+
+  // Action: POST /api/monitoring { action: 'purge_orphans', paths: string[] } (super_admin ONLY)
+  if (req.method === 'POST' && bodyAction === 'purge_orphans') {
+    const superAuth = await verifyAdminRequest(req, ['super_admin']);
+    if (!superAuth.ok) {
+      sendJson(res, superAuth.status, { ok: false, error: superAuth.error });
+      return;
+    }
+
+    const parsed = parseBody(req, purgeOrphansSchema);
+    if (!parsed.ok) {
+      sendJson(res, parsed.status ?? 400, { ok: false, error: parsed.error, issues: parsed.issues });
+      return;
+    }
+
+    // Re-verify live orphan set immediately prior to deletion so referenced assets can never be purged
+    const { data: liveOrphans, error: verifyErr } = await supabase.rpc(
+      'admin_find_orphaned_storage_objects'
+    );
+    if (verifyErr) {
+      sendJson(res, 500, { ok: false, error: verifyErr.message });
+      return;
+    }
+
+    const liveOrphanMap = new Map<string, number>();
+    for (const row of liveOrphans ?? []) {
+      liveOrphanMap.set(row.name, Number(row.size_bytes) || 0);
+    }
+
+    const uniqueRequested = Array.from(new Set(parsed.data.paths));
+    const safeToDelete: string[] = [];
+    const skipped: { path: string; reason: string }[] = [];
+
+    for (const p of uniqueRequested) {
+      if (PROTECTED_STORAGE_PATHS.has(p.toLowerCase())) {
+        skipped.push({ path: p, reason: 'Protected core brand asset.' });
+      } else if (!liveOrphanMap.has(p)) {
+        skipped.push({ path: p, reason: 'Asset is currently referenced or does not exist.' });
+      } else {
+        safeToDelete.push(p);
+      }
+    }
+
+    let reclaimedBytes = 0;
+    if (safeToDelete.length > 0) {
+      const { error: rmErr } = await supabase.storage.from('tsl-media').remove(safeToDelete);
+      if (rmErr) {
+        sendJson(res, 500, { ok: false, error: rmErr.message });
+        return;
+      }
+      for (const p of safeToDelete) {
+        reclaimedBytes += liveOrphanMap.get(p) ?? 0;
+      }
+
+      await logAuditEvent({
+        actorId: superAuth.user.id,
+        actorEmail: superAuth.user.email,
+        action: 'storage.orphans_purged',
+        entityType: 'storage.objects',
+        entityId: 'tsl-media',
+        summary: `Purged ${safeToDelete.length} orphaned storage object(s) from tsl-media (${(reclaimedBytes / (1024 * 1024)).toFixed(2)} MB reclaimed)`,
+        metadata: {
+          bucket_id: 'tsl-media',
+          deleted_paths: safeToDelete,
+          skipped_count: skipped.length,
+          reclaimed_bytes: reclaimedBytes,
+        },
+      });
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      deleted_count: safeToDelete.length,
+      deleted_paths: safeToDelete,
+      skipped_paths: skipped,
+      reclaimed_bytes: reclaimedBytes,
+      reclaimed_mb: Number((reclaimedBytes / (1024 * 1024)).toFixed(2)),
+    });
+    return;
+  }
 
   try {
     const [

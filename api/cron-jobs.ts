@@ -1,0 +1,554 @@
+import crypto from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import type { Json } from '../src/lib/database.types';
+import { createUnsubscribeToken } from './_lib/unsubscribeToken';
+import {
+  applyCors,
+  escapeHtml,
+  formatMoney,
+  getAdminSupabase,
+  getSiteUrl,
+  logAuditEvent,
+  sendJson,
+  verifyAdminRequest,
+} from './_lib/supabase';
+import {
+  executeMarketingCampaignBatch,
+  loadActiveDefaultTemplate,
+  renderNotificationTemplate,
+  sendGuardedSystemEmail,
+  sendSystemSms,
+} from './notifications';
+
+function verifyCronSecret(req: VercelRequest): boolean {
+  const configured = (process.env.CRON_SECRET || '').trim();
+  if (!configured) return false;
+
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) return false;
+  const provided = authHeader.slice(7).trim();
+  if (!provided) return false;
+
+  const a = Buffer.from(configured, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function claimJobKey(
+  jobKey: string,
+  jobType: string,
+  entityId: string | null,
+  details: Record<string, unknown> = {}
+): Promise<boolean> {
+  const supabase = getAdminSupabase();
+  const { error } = await supabase.from('scheduled_notification_runs').insert({
+    job_key: jobKey,
+    job_type: jobType,
+    entity_id: entityId,
+    status: 'processing',
+    details: details as Json,
+  });
+  if (error) {
+    // Unique constraint violation (23505) means this job already executed
+    return false;
+  }
+  return true;
+}
+
+async function finalizeJobKey(
+  jobKey: string,
+  status: string,
+  details: Record<string, unknown>
+): Promise<void> {
+  const supabase = getAdminSupabase();
+  await supabase
+    .from('scheduled_notification_runs')
+    .update({ status, details: details as Json, executed_at: new Date().toISOString() })
+    .eq('job_key', jobKey);
+}
+
+async function runEventReminders(budgetDeadlineMs: number): Promise<{
+  checked_events: number;
+  sent_email: number;
+  sent_sms: number;
+  skipped: number;
+  blocked: number;
+}> {
+  const supabase = getAdminSupabase();
+  const siteUrl = getSiteUrl();
+  const nowMs = Date.now();
+  const horizonIso = new Date(nowMs + 7.5 * 86_400_000).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const { data: upcomingEvents } = await supabase
+    .from('events')
+    .select('id, slug, title, start_date, end_date, location_name, delivery_mode, status')
+    .in('status', ['registration_open', 'published', 'sold_out'])
+    .gte('start_date', nowIso)
+    .lte('start_date', horizonIso)
+    .order('start_date', { ascending: true })
+    .limit(25);
+
+  const events = upcomingEvents ?? [];
+  const [emailTpl, smsTpl] = await Promise.all([
+    loadActiveDefaultTemplate('event_reminder', 'email'),
+    loadActiveDefaultTemplate(['event_broadcast', 'event_broadcast_sms'], 'sms'),
+  ]);
+
+  let sentEmail = 0;
+  let sentSms = 0;
+  let skipped = 0;
+  let blocked = 0;
+
+  for (const ev of events) {
+    if (Date.now() >= budgetDeadlineMs) break;
+    const hoursUntil = (Date.parse(ev.start_date) - nowMs) / 3_600_000;
+    let windowTag: '24h' | '7d' | null = null;
+    if (hoursUntil > 0 && hoursUntil <= 30) {
+      windowTag = '24h';
+    } else if (hoursUntil >= 132 && hoursUntil <= 180) {
+      // 5.5 to 7.5 days prior
+      windowTag = '7d';
+    }
+    if (!windowTag) continue;
+
+    const { data: regs } = await supabase
+      .from('event_registrations')
+      .select(
+        'id, registration_code, primary_contact_name, primary_contact_email, primary_contact_phone, sms_opt_in, marketing_opt_in, payment_status, status'
+      )
+      .eq('event_id', ev.id)
+      .eq('status', 'confirmed')
+      .in('payment_status', ['paid', 'waived'])
+      .limit(200);
+
+    if (!regs || regs.length === 0) continue;
+
+    // Load opt-out status from contacts in one query
+    const regEmails = Array.from(
+      new Set(regs.map((r) => r.primary_contact_email.trim().toLowerCase()).filter(Boolean))
+    );
+    const { data: contactRows } =
+      regEmails.length > 0
+        ? await supabase
+            .from('contacts')
+            .select('email, email_opt_in, sms_opt_in')
+            .in('email', regEmails)
+        : { data: [] };
+
+    const optMap = new Map<string, { email_opt_in: boolean; sms_opt_in: boolean }>();
+    for (const c of contactRows ?? []) {
+      if (c.email) {
+        optMap.set(c.email.trim().toLowerCase(), {
+          email_opt_in: c.email_opt_in,
+          sms_opt_in: c.sms_opt_in,
+        });
+      }
+    }
+
+    const regIds = regs.map((r) => r.id);
+    const { data: attendeeRows } = await supabase
+      .from('registration_attendees')
+      .select('registration_id, checkin_pin')
+      .in('registration_id', regIds);
+
+    const pinByReg = new Map<string, string>();
+    for (const a of attendeeRows ?? []) {
+      if (!pinByReg.has(a.registration_id) && a.checkin_pin) {
+        pinByReg.set(a.registration_id, a.checkin_pin);
+      }
+    }
+
+    const eventDateText = new Date(ev.start_date).toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'Africa/Accra',
+    });
+    const eventLocation =
+      ev.location_name || (ev.delivery_mode === 'virtual' ? 'Online' : 'Accra, Ghana');
+
+    for (const reg of regs) {
+      if (Date.now() >= budgetDeadlineMs) break;
+
+      const jobKey = `event_reminder_${windowTag}:${ev.id}:${reg.id}`;
+      const claimed = await claimJobKey(jobKey, `event_reminder_${windowTag}`, reg.id, {
+        event_id: ev.id,
+        registration_code: reg.registration_code,
+      });
+      if (!claimed) {
+        skipped += 1;
+        continue;
+      }
+
+      const lowerEmail = reg.primary_contact_email.trim().toLowerCase();
+      const prefs = optMap.get(lowerEmail);
+      const emailAllowedByUser = prefs ? prefs.email_opt_in : true;
+      const smsAllowedByUser = reg.sms_opt_in && (prefs ? prefs.sms_opt_in : true);
+
+      const unsubToken = createUnsubscribeToken({
+        email: reg.primary_contact_email,
+        phone: reg.primary_contact_phone,
+      });
+      const unsubscribeUrl = `${siteUrl}/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+      const vars: Record<string, string> = {
+        participant_name: reg.primary_contact_name,
+        full_name: reg.primary_contact_name,
+        event_title: ev.title,
+        event_date: eventDateText,
+        event_location: eventLocation,
+        registration_code: reg.registration_code,
+        checkin_pin: pinByReg.get(reg.id) || '',
+        unsubscribe_url: unsubscribeUrl,
+      };
+
+      let didEmail = false;
+      let didSms = false;
+      let wasBlocked = false;
+
+      if (emailAllowedByUser && reg.primary_contact_email) {
+        const rendered = emailTpl
+          ? renderNotificationTemplate(emailTpl, vars)
+          : {
+              subject: `Reminder (${windowTag === '24h' ? 'Tomorrow' : '7 Days'}): ${ev.title}`,
+              body_text: `Dear ${reg.primary_contact_name},\n\nThis is a reminder that ${ev.title} takes place on ${eventDateText} at ${eventLocation}.\nRegistration Code: ${reg.registration_code}\nCheck-In PIN: ${vars.checkin_pin || 'On Pass'}\nManage pass: ${siteUrl}/my-pass\n\nUnsubscribe: ${unsubscribeUrl}`,
+              body_html: `<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6"><p>Dear <strong>${escapeHtml(reg.primary_contact_name)}</strong>,</p><p>Reminder: <strong>${escapeHtml(ev.title)}</strong> takes place on <strong>${escapeHtml(eventDateText)}</strong> at ${escapeHtml(eventLocation)}.</p><p>Registration Code: <code>${escapeHtml(reg.registration_code)}</code> · Check-In PIN: <strong><code>${escapeHtml(vars.checkin_pin || 'See Pass')}</code></strong></p><p><a href="${escapeHtml(siteUrl)}/my-pass" style="color:#0C6460;font-weight:600">Open My Pass Portal</a></p></div>`,
+            };
+
+        const emailRes = await sendGuardedSystemEmail({
+          to: reg.primary_contact_email,
+          toName: reg.primary_contact_name,
+          subject: rendered.subject || `Reminder: ${ev.title}`,
+          html: rendered.body_html,
+          text: rendered.body_text,
+          context: jobKey,
+          isAdminAction: true,
+          isVerifiedPaidTransaction: reg.payment_status === 'paid',
+          listUnsubscribeUrl: `${siteUrl}/api/unsubscribe?token=${encodeURIComponent(unsubToken)}`,
+        });
+
+        if (emailRes.ok) {
+          didEmail = true;
+          sentEmail += 1;
+        } else if (emailRes.blocked) {
+          wasBlocked = true;
+          blocked += 1;
+        }
+      }
+
+      if (smsAllowedByUser && reg.primary_contact_phone) {
+        const smsText = smsTpl
+          ? renderNotificationTemplate(smsTpl, vars).body_text.trim()
+          : `TSL Reminder: ${ev.title} on ${eventDateText} (${eventLocation}). Code: ${reg.registration_code}${vars.checkin_pin ? ` | PIN: ${vars.checkin_pin}` : ''}.`;
+        const smsRes = await sendSystemSms({
+          to: reg.primary_contact_phone,
+          message: smsText,
+        });
+        if (smsRes.ok) {
+          didSms = true;
+          sentSms += 1;
+        }
+      }
+
+      await finalizeJobKey(
+        jobKey,
+        didEmail || didSms ? 'sent' : wasBlocked ? 'blocked' : 'skipped',
+        {
+          event_id: ev.id,
+          window: windowTag,
+          email_sent: didEmail,
+          sms_sent: didSms,
+          blocked: wasBlocked,
+        }
+      );
+    }
+  }
+
+  return {
+    checked_events: events.length,
+    sent_email: sentEmail,
+    sent_sms: sentSms,
+    skipped,
+    blocked,
+  };
+}
+
+async function runOverdueInvoiceChecks(budgetDeadlineMs: number): Promise<{
+  transitioned_to_overdue: number;
+  reminders_sent: number;
+  reminders_blocked: number;
+  reminders_skipped: number;
+}> {
+  const supabase = getAdminSupabase();
+  const untyped = supabase as unknown as SupabaseClient;
+  const siteUrl = getSiteUrl();
+  const todayYmd = new Date().toISOString().slice(0, 10);
+
+  const { data: pastDue } = await untyped
+    .from('invoices')
+    .select(
+      'id, invoice_number, bill_to_name, bill_to_email, currency, total_amount, amount_paid, due_date, status'
+    )
+    .in('status', ['issued', 'partially_paid'])
+    .not('due_date', 'is', null)
+    .lt('due_date', todayYmd)
+    .limit(100);
+
+  const rows = (pastDue ?? []) as {
+    id: string;
+    invoice_number: string;
+    bill_to_name: string;
+    bill_to_email: string | null;
+    currency: string;
+    total_amount: number | string;
+    amount_paid: number | string;
+    due_date: string;
+    status: string;
+  }[];
+
+  let transitioned = 0;
+  let sent = 0;
+  let blocked = 0;
+  let skipped = 0;
+
+  for (const inv of rows) {
+    if (Date.now() >= budgetDeadlineMs) break;
+
+    const { error: updErr } = await untyped
+      .from('invoices')
+      .update({ status: 'overdue' })
+      .eq('id', inv.id)
+      .in('status', ['issued', 'partially_paid']);
+
+    if (!updErr) transitioned += 1;
+
+    if (!inv.bill_to_email) {
+      skipped += 1;
+      continue;
+    }
+
+    const jobKey = `invoice_overdue_reminder:${inv.id}`;
+    const claimed = await claimJobKey(jobKey, 'invoice_overdue_reminder', inv.id, {
+      invoice_number: inv.invoice_number,
+      due_date: inv.due_date,
+    });
+    if (!claimed) {
+      skipped += 1;
+      continue;
+    }
+
+    const balance = Math.max(0, Number(inv.total_amount) - Number(inv.amount_paid));
+    const balanceText = formatMoney(balance, inv.currency);
+    const subject = `Friendly Payment Reminder: Invoice ${inv.invoice_number} (${balanceText} Balance Due)`;
+    const text = [
+      `Dear ${inv.bill_to_name},`,
+      '',
+      `This is a polite reminder from TSL Sustainability Finance Desk that Invoice ${inv.invoice_number} (due ${inv.due_date}) currently shows an outstanding balance of ${balanceText}.`,
+      '',
+      `If you have already completed payment via bank transfer, MoMo, or Paystack, please submit your payment reference at ${siteUrl}/my-pass?tab=dispute or reply with proof of remittance so our team can reconcile your seat immediately.`,
+      '',
+      'Warm regards,',
+      'TSL Sustainability Finance Desk',
+    ].join('\n');
+
+    const html = `
+      <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
+        <div style="background:#0C6460;color:#ffffff;padding:20px 24px;border-radius:8px 8px 0 0">
+          <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#a7f3d0">TSL Sustainability Finance Desk</div>
+          <h1 style="margin:6px 0 0;font-size:19px">Invoice Payment Reminder</h1>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-top:0;padding:22px 24px;border-radius:0 0 8px 8px">
+          <p>Dear <strong>${escapeHtml(inv.bill_to_name)}</strong>,</p>
+          <p>This is a polite reminder that Invoice <strong>${escapeHtml(inv.invoice_number)}</strong> (due <strong>${escapeHtml(inv.due_date)}</strong>) currently has an outstanding balance of <strong>${escapeHtml(balanceText)}</strong>.</p>
+          <p>If payment has already been remitted via bank transfer, MoMo, or Paystack, please submit your reference on our <a href="${escapeHtml(siteUrl)}/my-pass?tab=dispute" style="color:#0C6460;font-weight:600">Payment Support Portal</a> so our Finance Desk can reconcile it promptly.</p>
+        </div>
+      </div>`;
+
+    const mailRes = await sendGuardedSystemEmail({
+      to: inv.bill_to_email,
+      toName: inv.bill_to_name,
+      subject,
+      html,
+      text,
+      context: jobKey,
+      isAdminAction: true,
+      isVerifiedPaidTransaction: false,
+    });
+
+    if (mailRes.ok) {
+      sent += 1;
+      await finalizeJobKey(jobKey, 'sent', {
+        invoice_number: inv.invoice_number,
+        balance,
+        provider_key: mailRes.providerKey,
+      });
+    } else if (mailRes.blocked) {
+      blocked += 1;
+      await finalizeJobKey(jobKey, 'blocked', {
+        invoice_number: inv.invoice_number,
+        reason: mailRes.error,
+      });
+    } else {
+      await finalizeJobKey(jobKey, 'failed', {
+        invoice_number: inv.invoice_number,
+        error: mailRes.error,
+      });
+    }
+  }
+
+  return {
+    transitioned_to_overdue: transitioned,
+    reminders_sent: sent,
+    reminders_blocked: blocked,
+    reminders_skipped: skipped,
+  };
+}
+
+async function runScheduledCampaigns(
+  budgetDeadlineMs: number,
+  actor: { id: string | null; email: string }
+): Promise<{
+  processed_campaigns: number;
+  completed: number;
+  resumed_in_progress: number;
+  details: { campaign_id: string; status: string; batch_delivered: number; timed_out_early: boolean }[];
+}> {
+  const supabase = getAdminSupabase();
+  const nowIso = new Date().toISOString();
+
+  // Pick up scheduled campaigns whose scheduled_at has arrived OR paused campaigns with resume_cursor
+  const { data: candidates } = await supabase
+    .from('marketing_campaigns')
+    .select('id, title, status, scheduled_at, resume_cursor')
+    .eq('status', 'scheduled')
+    .order('created_at', { ascending: true })
+    .limit(10);
+
+  const dueCampaigns = (candidates ?? []).filter(
+    (c) =>
+      Boolean(c.resume_cursor) ||
+      !c.scheduled_at ||
+      Date.parse(c.scheduled_at) <= Date.parse(nowIso)
+  );
+
+  let completed = 0;
+  let resumedInProgress = 0;
+  const details: {
+    campaign_id: string;
+    status: string;
+    batch_delivered: number;
+    timed_out_early: boolean;
+  }[] = [];
+
+  for (const camp of dueCampaigns) {
+    const remainingMs = budgetDeadlineMs - Date.now();
+    if (remainingMs < 3000) break;
+
+    const batchRes = await executeMarketingCampaignBatch(camp.id, {
+      actorId: actor.id,
+      actorEmail: actor.email,
+      budgetMs: Math.min(12_000, remainingMs - 1000),
+    });
+
+    if (batchRes.status === 'sent') completed += 1;
+    else if (batchRes.timed_out_early) resumedInProgress += 1;
+
+    details.push({
+      campaign_id: camp.id,
+      status: batchRes.status,
+      batch_delivered: batchRes.batch_delivered,
+      timed_out_early: batchRes.timed_out_early,
+    });
+  }
+
+  return {
+    processed_campaigns: details.length,
+    completed,
+    resumed_in_progress: resumedInProgress,
+    details,
+  };
+}
+
+export default async function handler(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  if (applyCors(req, res, { methods: 'GET, POST, OPTIONS' })) return;
+
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: 'Method not allowed. Use GET or POST.' });
+    return;
+  }
+
+  let actor: { mode: 'cron_secret' | 'super_admin'; id: string | null; email: string } | null = null;
+
+  if (verifyCronSecret(req)) {
+    actor = {
+      mode: 'cron_secret',
+      id: null,
+      email: 'cron@tslsustainability.com',
+    };
+  } else {
+    const adminAuth = await verifyAdminRequest(req, ['super_admin']);
+    if (!adminAuth.ok) {
+      sendJson(res, adminAuth.status, {
+        ok: false,
+        error: 'Unauthorized. Provide a valid CRON_SECRET Bearer token or super_admin JWT.',
+      });
+      return;
+    }
+    actor = {
+      mode: 'super_admin',
+      id: adminAuth.user.id,
+      email: adminAuth.user.email,
+    };
+  }
+
+  const startedAt = Date.now();
+  const budgetDeadlineMs = startedAt + 24_000;
+
+  try {
+    const reminders = await runEventReminders(startedAt + 8_000);
+    const overdueInvoices = await runOverdueInvoiceChecks(startedAt + 15_000);
+    const campaigns = await runScheduledCampaigns(budgetDeadlineMs, {
+      id: actor.id,
+      email: actor.email,
+    });
+
+    const executedAt = new Date().toISOString();
+    const durationMs = Date.now() - startedAt;
+
+    await logAuditEvent({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: 'cron_jobs.executed',
+      entityType: 'scheduled_notification_runs',
+      entityId: null,
+      summary: `Cron automation run (${actor.mode}): ${reminders.sent_email} reminder emails, ${overdueInvoices.transitioned_to_overdue} overdue invoices, ${campaigns.processed_campaigns} campaigns (${durationMs}ms)`,
+      metadata: {
+        mode: actor.mode,
+        duration_ms: durationMs,
+        reminders,
+        overdue_invoices: overdueInvoices,
+        campaigns,
+      },
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      mode: actor.mode,
+      executed_at: executedAt,
+      duration_ms: durationMs,
+      reminders,
+      overdue_invoices: overdueInvoices,
+      campaigns,
+    });
+  } catch (err) {
+    sendJson(res, 500, {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Scheduled automation run failed.',
+    });
+  }
+}

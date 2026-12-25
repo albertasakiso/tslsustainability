@@ -1,16 +1,25 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowRight,
   BookOpen,
   Calendar,
+  CheckCircle2,
   Clock,
   Images,
   MapPin,
+  QrCode,
   Users,
+  X,
 } from 'lucide-react';
-import { AdCampaignEngine } from '../../components/ads/AdCampaignEngine';
 import { PartnersSponsorsSection } from '../../components/sections/PartnersSponsorsSection';
+
+const AdCampaignEngine = lazy(() =>
+  import('../../components/ads/AdCampaignEngine').then((m) => ({
+    default: m.AdCampaignEngine,
+  }))
+);
 import {
   CalendarFeedSubscribeButton,
   CalendarSyncMenu,
@@ -26,8 +35,10 @@ import {
   MediaFrame,
   PageHero,
   Pagination,
+  PublicFormGuard,
   Section,
   Tabs,
+  usePublicFormGuard,
   type ListActiveChip,
   type ListFilterConfig,
   type ListSortOption,
@@ -35,6 +46,7 @@ import {
 } from '../../components/ui';
 import { useCms, type EventRow } from '../../context/CmsContext';
 import { prefersReducedMotion } from '../../lib/a11y';
+import { getClosedByProps, useModalDialog } from '../../lib/dialog';
 import {
   calculateEventPricing,
   formatCurrency,
@@ -172,9 +184,301 @@ function extractDateBadgeParts(startIso: string, endIso: string): {
   return { month, dayRange, year };
 }
 
-function isUpcomingEvent(ev: EventRow): boolean {
+function isFutureEventDate(ev: EventRow, nowMs = Date.now()): boolean {
+  const endTs = Date.parse(ev.end_date || ev.start_date);
+  return Number.isFinite(endTs) ? endTs >= nowMs : true;
+}
+
+function isUpcomingEvent(ev: EventRow, nowMs = Date.now()): boolean {
+  const statusOk =
+    ev.status === 'registration_open' || ev.status === 'published' || ev.status === 'sold_out';
+  return statusOk && isFutureEventDate(ev, nowMs);
+}
+
+function isCompletedOrPastEvent(ev: EventRow, nowMs = Date.now()): boolean {
+  if (ev.status === 'completed') return true;
+  if (ev.status === 'cancelled') return false;
+  return !isFutureEventDate(ev, nowMs);
+}
+
+function isRegistrationCurrentlyOpen(ev: EventRow, nowMs = Date.now()): boolean {
+  if (!(ev.status === 'registration_open' || ev.status === 'published')) return false;
+  if (!isFutureEventDate(ev, nowMs)) return false;
+  if (ev.capacity !== null && (ev.registered_count ?? 0) >= ev.capacity) return false;
+  if (ev.registration_deadline) {
+    const dl = Date.parse(ev.registration_deadline);
+    if (Number.isFinite(dl) && dl < nowMs) return false;
+  }
+  return true;
+}
+
+function canJoinEventWaitlist(ev: EventRow, nowMs = Date.now()): boolean {
+  if (ev.status === 'cancelled') return false;
+  const isFull =
+    ev.status === 'sold_out' ||
+    (ev.capacity !== null && (ev.registered_count ?? 0) >= ev.capacity);
+  const pastDeadline = Boolean(
+    ev.registration_deadline &&
+      Number.isFinite(Date.parse(ev.registration_deadline)) &&
+      Date.parse(ev.registration_deadline) < nowMs
+  );
+  return (isFull || pastDeadline) && isFutureEventDate(ev, nowMs);
+}
+
+function EventWaitlistDialog({
+  event,
+  onClose,
+}: {
+  event: EventRow | null;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const headingId = useId();
+  const nameId = useId();
+  const emailId = useId();
+  const phoneId = useId();
+  const orgId = useId();
+  const seatsId = useId();
+
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [organization, setOrganization] = useState('');
+  const [seatsRequested, setSeatsRequested] = useState(1);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [guardError, setGuardError] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState(false);
+
+  const open = Boolean(event);
+  const waitlistGuard = usePublicFormGuard({ active: open && !submitted });
+  useModalDialog(dialogRef, open, onClose, { lightDismiss: !submitting, preventClose: submitting });
+
+  useEffect(() => {
+    if (!event) return;
+    setError(null);
+    setGuardError(null);
+    setSubmitted(false);
+    setSeatsRequested(1);
+  }, [event?.id]);
+
+  async function handleWaitlistSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!event || submitting) return;
+    setError(null);
+    setGuardError(null);
+
+    if (fullName.trim().length < 2) {
+      setError('Enter your full name.');
+      return;
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+      setError('Enter a valid work email address.');
+      return;
+    }
+
+    const captchaErr = waitlistGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setGuardError(captchaErr);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/my-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'join_waitlist',
+          event_id: event.id,
+          full_name: fullName.trim(),
+          email: cleanEmail,
+          phone: phone.trim() || undefined,
+          organization: organization.trim() || undefined,
+          seats_requested: Math.max(1, Math.min(50, seatsRequested)),
+          guard: waitlistGuard.getGuardPayload(),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        code?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !json || json.ok === false) {
+        const msg = json?.error || 'Could not add you to the cohort waitlist right now.';
+        if (json?.code === 'captcha_failed') {
+          setGuardError(msg);
+          void waitlistGuard.resetChallenge(true);
+        } else {
+          setError(msg);
+          if (json?.code !== 'rate_limited') void waitlistGuard.resetChallenge(true);
+        }
+        return;
+      }
+
+      setSubmitted(true);
+      void waitlistGuard.resetChallenge(false);
+    } catch {
+      setError('Network error while joining the cohort waitlist. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  if (!event) return null;
+
   return (
-    ev.status === 'registration_open' || ev.status === 'published' || ev.status === 'sold_out'
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={headingId}
+      className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-0 shadow-2xl"
+      {...getClosedByProps(submitting ? 'none' : 'any')}
+    >
+      <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-[#024526] px-5 py-4 text-white">
+        <div className="min-w-0">
+          <p className="text-[11px] font-semibold tracking-wider text-amber-200 uppercase">
+            Priority Cohort Waitlist
+          </p>
+          <h2 id={headingId} className="mt-0.5 text-base font-bold text-white">
+            {event.title}
+          </h2>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          disabled={submitting}
+          aria-label="Close cohort waitlist dialog"
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-emerald-100 transition-colors hover:bg-white/15 hover:text-white"
+        >
+          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="p-5">
+        {submitted ? (
+          <div role="status" className="py-4 text-center">
+            <CheckCircle2 className="mx-auto h-10 w-10 text-[#024526]" strokeWidth={1.75} aria-hidden="true" />
+            <h3 className="mt-3 text-lg font-bold text-slate-900">Waitlist Place Reserved</h3>
+            <p className="mt-1.5 text-sm text-slate-600">
+              Our Accra coordination desk has recorded your priority waitlist request for{' '}
+              <strong>{seatsRequested}</strong> {seatsRequested === 1 ? 'seat' : 'seats'} and will
+              notify <strong>{email.trim().toLowerCase()}</strong> as soon as seats open or the next
+              cohort dates are released.
+            </p>
+            <div className="mt-5">
+              <Button variant="primary" onClick={onClose}>
+                Done
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={(e) => void handleWaitlistSubmit(e)} noValidate className="space-y-4">
+            <p className="text-xs leading-relaxed text-slate-600">
+              This cohort is currently at capacity or past its standard registration cutoff. Join the
+              priority waitlist to receive first notice if seats open or when the next intake launches.
+            </p>
+
+            {error ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <p>{error}</p>
+              </div>
+            ) : null}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label htmlFor={nameId} className="block text-xs font-semibold text-slate-800">
+                  Full Name <span className="text-rose-700">*</span>
+                </label>
+                <input
+                  id={nameId}
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Full name"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div>
+                <label htmlFor={emailId} className="block text-xs font-semibold text-slate-800">
+                  Work Email <span className="text-rose-700">*</span>
+                </label>
+                <input
+                  id={emailId}
+                  type="email"
+                  inputMode="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@organization.com"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div>
+                <label htmlFor={phoneId} className="block text-xs font-semibold text-slate-800">
+                  Telephone / WhatsApp
+                </label>
+                <input
+                  id={phoneId}
+                  type="tel"
+                  inputMode="tel"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="+233 244 000 000"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div>
+                <label htmlFor={orgId} className="block text-xs font-semibold text-slate-800">
+                  Organization
+                </label>
+                <input
+                  id={orgId}
+                  type="text"
+                  value={organization}
+                  onChange={(e) => setOrganization(e.target.value)}
+                  placeholder="Organization name"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div>
+                <label htmlFor={seatsId} className="block text-xs font-semibold text-slate-800">
+                  Seats Needed
+                </label>
+                <input
+                  id={seatsId}
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={seatsRequested}
+                  onChange={(e) =>
+                    setSeatsRequested(Math.max(1, Math.min(50, Number(e.target.value) || 1)))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900"
+                />
+              </div>
+            </div>
+
+            <PublicFormGuard guard={waitlistGuard} compact error={guardError} />
+
+            <div className="flex justify-end gap-2.5 border-t border-slate-200 pt-3">
+              <Button type="button" variant="secondary" onClick={onClose} disabled={submitting}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" loading={submitting} loadingText="Joining…">
+                Join Cohort Waitlist
+              </Button>
+            </div>
+          </form>
+        )}
+      </div>
+    </dialog>
   );
 }
 
@@ -190,7 +494,10 @@ export function EventsPage() {
     ok?: boolean;
     message?: string;
   }>({ checked: false });
+  const [waitlistEvent, setWaitlistEvent] = useState<EventRow | null>(null);
+  const autoPivotedRef = useRef(false);
 
+  const hasExplicitStatusParam = searchParams.has('status');
   const statusFilter = parseEventStatus(searchParams.get('status'));
   const modeFilter = parseEventMode(searchParams.get('mode'));
   const selectedCategory = searchParams.get('category') || 'all';
@@ -285,20 +592,38 @@ export function EventsPage() {
   }, [selectedCategory, categories]);
 
   const counts = useMemo(() => {
+    const nowMs = Date.now();
     let upcoming = 0;
     let completed = 0;
     for (const ev of events) {
-      if (isUpcomingEvent(ev)) upcoming += 1;
-      if (ev.status === 'completed') completed += 1;
+      if (isUpcomingEvent(ev, nowMs)) upcoming += 1;
+      if (isCompletedOrPastEvent(ev, nowMs)) completed += 1;
     }
     return { upcoming, completed, all: events.length };
   }, [events]);
 
+  // Auto-pivot /events away from empty Upcoming tab when 0 future events are currently open
+  useEffect(() => {
+    if (
+      !loading &&
+      events.length > 0 &&
+      !hasExplicitStatusParam &&
+      counts.upcoming === 0 &&
+      !autoPivotedRef.current
+    ) {
+      autoPivotedRef.current = true;
+      const next = new URLSearchParams(searchParams);
+      next.set('status', 'all');
+      setSearchParams(next, { replace: true });
+    }
+  }, [loading, events.length, hasExplicitStatusParam, counts.upcoming, searchParams, setSearchParams]);
+
   const filteredAndSorted = useMemo(() => {
+    const nowMs = Date.now();
     const needle = query.trim().toLowerCase();
     const list = events.filter((ev) => {
-      if (statusFilter === 'upcoming' && !isUpcomingEvent(ev)) return false;
-      if (statusFilter === 'completed' && ev.status !== 'completed') return false;
+      if (statusFilter === 'upcoming' && !isUpcomingEvent(ev, nowMs)) return false;
+      if (statusFilter === 'completed' && !isCompletedOrPastEvent(ev, nowMs)) return false;
       if (modeFilter !== 'all' && ev.delivery_mode !== modeFilter) return false;
       if (activeCategory !== 'all' && ev.category !== activeCategory) return false;
       if (paymentFilter !== 'all' && getEventPaymentMode(ev) !== paymentFilter) return false;
@@ -359,13 +684,12 @@ export function EventsPage() {
     return filteredAndSorted.slice(start, start + pageSize);
   }, [filteredAndSorted, safePage, pageSize]);
 
-  const pastArchivePreview = useMemo(
-    () =>
-      events
-        .filter((ev) => ev.status === 'completed')
-        .sort((a, b) => getTimestamp(b.start_date) - getTimestamp(a.start_date)),
-    [events]
-  );
+  const pastArchivePreview = useMemo(() => {
+    const nowMs = Date.now();
+    return events
+      .filter((ev) => isCompletedOrPastEvent(ev, nowMs))
+      .sort((a, b) => getTimestamp(b.start_date) - getTimestamp(a.start_date));
+  }, [events]);
 
   // Map completed events to matching Insights recap articles when available
   function findRecapArticleSlug(ev: EventRow): string | null {
@@ -604,7 +928,15 @@ export function EventsPage() {
                   'Subscribe to the live TSL Academy events feed to receive new workshop cohorts and roundtables directly in your calendar application.'}
               </p>
             </div>
-            <div className="shrink-0">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <ButtonLink
+                to="/my-pass"
+                variant="secondary"
+                size="sm"
+                iconLeft={<QrCode className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                My Pass &amp; Receipts
+              </ButtonLink>
               <CalendarFeedSubscribeButton />
             </div>
           </div>
@@ -665,9 +997,11 @@ export function EventsPage() {
                   const quote = calculateEventPricing(ev, 1);
                   const groupMin = Math.max(3, ev.group_discount_min_qty || 3);
                   const groupQuote = calculateEventPricing(ev, groupMin);
-                  const status = formatEventStatus(ev.status);
-                  const canRegister =
-                    ev.status === 'registration_open' || ev.status === 'published';
+                  const nowMs = Date.now();
+                  const isPastDate = !isFutureEventDate(ev, nowMs);
+                  const status = formatEventStatus(isPastDate ? 'completed' : ev.status);
+                  const canRegister = isRegistrationCurrentlyOpen(ev, nowMs);
+                  const waitlistAvailable = canJoinEventWaitlist(ev, nowMs);
                   const paymentMode = getEventPaymentMode(ev);
                   const paymentBadge =
                     paymentMode === 'free'
@@ -676,7 +1010,8 @@ export function EventsPage() {
                         ? { label: 'Invoice Only', tone: 'amber' as const }
                         : { label: 'Online + Invoice', tone: 'slate' as const };
                   const dateBadge = extractDateBadgeParts(ev.start_date, ev.end_date);
-                  const recapSlug = ev.status === 'completed' ? findRecapArticleSlug(ev) : null;
+                  const recapSlug =
+                    isCompletedOrPastEvent(ev, nowMs) ? findRecapArticleSlug(ev) : null;
 
                   return (
                     <article
@@ -872,6 +1207,25 @@ export function EventsPage() {
                                   </ButtonLink>
                                   <CalendarSyncMenu event={ev} variant="compact" align="end" />
                                 </>
+                              ) : waitlistAvailable ? (
+                                <>
+                                  <Button
+                                    variant="primary"
+                                    onClick={() => setWaitlistEvent(ev)}
+                                    iconRight={
+                                      <ArrowRight
+                                        className="h-4 w-4"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                      />
+                                    }
+                                  >
+                                    Join Cohort Waitlist
+                                  </Button>
+                                  <ButtonLink to={`/events/${ev.slug}`} variant="secondary">
+                                    Event Details
+                                  </ButtonLink>
+                                </>
                               ) : (
                                 <>
                                   <ButtonLink to={`/events/${ev.slug}`} variant="secondary">
@@ -1014,12 +1368,16 @@ export function EventsPage() {
         ) : null}
 
         <div className="mt-10">
-          <AdCampaignEngine placement="inline_banner" />
+          <Suspense fallback={null}>
+            <AdCampaignEngine placement="inline_banner" />
+          </Suspense>
         </div>
       </Section>
 
       {/* Live Partners & Event Sponsors Showcase */}
       <PartnersSponsorsSection mode="events" />
+
+      <EventWaitlistDialog event={waitlistEvent} onClose={() => setWaitlistEvent(null)} />
     </>
   );
 }

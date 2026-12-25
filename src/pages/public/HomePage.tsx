@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react';
+import { lazy, Suspense, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowRight,
@@ -9,7 +9,6 @@ import {
   Mail,
   ShieldCheck,
 } from 'lucide-react';
-import { AdCampaignEngine } from '../../components/ads/AdCampaignEngine';
 import { HomeAcademySection } from '../../components/sections/core/HomeAcademySection';
 import { HomeCredibilityBand } from '../../components/sections/core/HomeCredibilityBand';
 import { HomeEventsSection } from '../../components/sections/core/HomeEventsSection';
@@ -41,6 +40,12 @@ import { asRecordArray, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
 import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
 import { trackFunnelEvent } from '../../lib/telemetry';
+
+const AdCampaignEngine = lazy(() =>
+  import('../../components/ads/AdCampaignEngine').then((m) => ({
+    default: m.AdCampaignEngine,
+  }))
+);
 
 const FALLBACK_HERO_FACTS = [
   { label: 'Accreditation', value: 'ISSB Training Partner' },
@@ -218,9 +223,21 @@ export function HomePage() {
   const showFinalCta = isSectionVisible('home', 'final_cta');
   const showNewsletter = isSectionVisible('home', 'newsletter');
 
+  const nowMs = Date.now();
+  const upcomingEvents = events
+    .filter((e) => {
+      const openStatus = e.status === 'registration_open' || e.status === 'published';
+      const endTs = Date.parse(e.end_date || e.start_date);
+      const notEnded = Number.isFinite(endTs) ? endTs >= nowMs : true;
+      return openStatus && notEnded;
+    })
+    .sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime())
+    .slice(0, 3);
+
+  const nextHeroEvent = upcomingEvents[0];
   const heroPrimaryCta = resolveCmsCta(hero, 'primary', {
-    label: 'Register for IFRS S1 & S2 Workshop',
-    url: '/events/ifrs-s1-s2-preparers-workshop-dec-2026',
+    label: nextHeroEvent ? 'Register for Upcoming Workshop' : 'Explore TSL Academy Events',
+    url: nextHeroEvent ? `/events/${nextHeroEvent.slug}` : '/events',
   });
   const heroSecondaryCta = resolveCmsCta(hero, 'secondary', {
     label: 'Explore Advisory Services',
@@ -248,11 +265,6 @@ export function HomePage() {
   const cmsReasonItems = asRecordArray<{ title?: string; description?: string }>(reasons?.items);
   const reasonItems = cmsReasonItems.length > 0 ? cmsReasonItems : FALLBACK_WHY_CHOOSE_REASONS;
   const impactPlatformCards = normalizeImpactPlatforms(impactPlatformsSection?.items);
-
-  const upcomingEvents = events
-    .filter((e) => e.status === 'registration_open' || e.status === 'published')
-    .sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime())
-    .slice(0, 3);
 
   const featuredFlagged = services.filter((s) => s.is_featured);
   const featuredServices = (featuredFlagged.length > 0 ? featuredFlagged : services).slice(0, 6);
@@ -490,7 +502,9 @@ export function HomePage() {
                 </figcaption>
               </figure>
 
-              <AdCampaignEngine placement="hero_spotlight" />
+              <Suspense fallback={null}>
+                <AdCampaignEngine placement="hero_spotlight" />
+              </Suspense>
             </div>
           </div>
         </Container>
@@ -591,7 +605,9 @@ export function HomePage() {
           )}
         </div>
 
-        <AdCampaignEngine placement="inline_banner" />
+        <Suspense fallback={null}>
+          <AdCampaignEngine placement="inline_banner" />
+        </Suspense>
       </Section>
 
       {/* 3b. Our Impact Platforms (CMS-managed: home/impact_platforms) */}

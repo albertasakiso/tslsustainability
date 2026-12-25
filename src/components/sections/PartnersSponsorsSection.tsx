@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, Award, Building2, ExternalLink, Handshake } from 'lucide-react';
 import { useCms, type PartnerSponsorRow } from '../../context/CmsContext';
 import type { PartnerSponsorCategory } from '../../lib/database.types';
@@ -86,6 +86,11 @@ const GROUP_LABELS: Record<RelationshipGroup, string> = {
   clients: 'Clients',
   sponsors: 'Sponsors',
 };
+
+function parseRelationshipGroup(raw: string | null): RelationshipGroup {
+  if (raw === 'partners' || raw === 'clients' || raw === 'sponsors') return raw;
+  return 'all';
+}
 
 function getRelationshipGroup(category: PartnerSponsorCategory): Exclude<RelationshipGroup, 'all'> {
   return CATEGORY_META[category]?.group ?? 'partners';
@@ -225,11 +230,13 @@ function GroupFilterBar({
   onChange,
   counts,
   compact = false,
+  linkToAboutDirectory = false,
 }: {
   activeGroup: RelationshipGroup;
   onChange: (next: RelationshipGroup) => void;
   counts: Record<RelationshipGroup, number>;
   compact?: boolean;
+  linkToAboutDirectory?: boolean;
 }) {
   const pills: RelationshipGroup[] = ['all', 'partners', 'clients', 'sponsors'].filter(
     (g): g is RelationshipGroup => g === 'all' || counts[g as RelationshipGroup] > 0
@@ -246,17 +253,36 @@ function GroupFilterBar({
     >
       {pills.map((key) => {
         const active = activeGroup === key;
+        const pillClasses = `inline-flex min-h-11 items-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
+          active
+            ? 'border-[#024526] bg-[#024526] text-white'
+            : 'border-slate-300 bg-white text-slate-800 hover:border-[#0C6460] hover:text-[#024526]'
+        }`;
+
+        if (linkToAboutDirectory) {
+          const href =
+            key === 'all' ? '/about#live-partners' : `/about?group=${key}#live-partners`;
+          return (
+            <Link key={key} to={href} className={pillClasses}>
+              <span>{GROUP_LABELS[key]}</span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums ${
+                  active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                {counts[key]}
+              </span>
+            </Link>
+          );
+        }
+
         return (
           <button
             key={key}
             type="button"
             aria-pressed={active}
             onClick={() => onChange(key)}
-            className={`inline-flex min-h-11 items-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
-              active
-                ? 'border-[#024526] bg-[#024526] text-white'
-                : 'border-slate-300 bg-white text-slate-800 hover:border-[#0C6460] hover:text-[#024526]'
-            }`}
+            className={pillClasses}
           >
             <span>{GROUP_LABELS[key]}</span>
             <span
@@ -286,6 +312,8 @@ export interface PartnersSponsorsSectionProps {
   className?: string;
 }
 
+const MAX_HOME_CURATED_PARTNERS = 12;
+
 export function PartnersSponsorsSection({
   mode = 'full',
   eventId,
@@ -298,18 +326,54 @@ export function PartnersSponsorsSection({
   className = '',
 }: PartnersSponsorsSectionProps) {
   const { partnersSponsors } = useCms();
+  const [searchParams, setSearchParams] = useSearchParams();
   const source = items ?? partnersSponsors;
-  const [activeGroup, setActiveGroup] = useState<RelationshipGroup>('all');
+  const [activeGroup, setActiveGroup] = useState<RelationshipGroup>(() =>
+    mode === 'full' ? parseRelationshipGroup(searchParams.get('group')) : 'all'
+  );
+
+  // Honor ?group= URL parameter when navigating via homepage deep-linked category pills onto /about
+  useEffect(() => {
+    if (mode !== 'full') return;
+    const urlGroup = parseRelationshipGroup(searchParams.get('group'));
+    setActiveGroup(urlGroup);
+  }, [mode, searchParams]);
+
+  const handleGroupChange = (next: RelationshipGroup) => {
+    setActiveGroup(next);
+    if (mode === 'full') {
+      const params = new URLSearchParams(searchParams);
+      if (next === 'all') {
+        params.delete('group');
+      } else {
+        params.set('group', next);
+      }
+      setSearchParams(params, { replace: true });
+    }
+  };
+
+  const publishedAll = useMemo(
+    () => source.filter((p) => p.is_published !== false),
+    [source]
+  );
 
   const baseList = useMemo(() => {
-    const published = source.filter((p) => p.is_published !== false);
     if (mode === 'home') {
-      const featured = published.filter((p) => p.featured_on_home);
-      return featured.length > 0 ? featured : published.filter((p) => !p.event_id).slice(0, 10);
+      // Curate a clean homepage strip (12 entries max), prioritizing uploaded logos & featured entries
+      const pool = publishedAll.filter((p) => p.featured_on_home);
+      const candidates = pool.length > 0 ? pool : publishedAll.filter((p) => !p.event_id);
+      return [...candidates]
+        .sort((a, b) => {
+          const aHasLogo = Boolean(a.logo_url && a.logo_url.trim().length > 0) ? 1 : 0;
+          const bHasLogo = Boolean(b.logo_url && b.logo_url.trim().length > 0) ? 1 : 0;
+          if (bHasLogo !== aHasLogo) return bHasLogo - aHasLogo;
+          return (a.display_order ?? 999) - (b.display_order ?? 999) || a.name.localeCompare(b.name);
+        })
+        .slice(0, MAX_HOME_CURATED_PARTNERS);
     }
     if (mode === 'event_detail' && eventId) {
-      const eventSpecific = published.filter((p) => p.event_id === eventId);
-      const globalInstitutional = published.filter(
+      const eventSpecific = publishedAll.filter((p) => p.event_id === eventId);
+      const globalInstitutional = publishedAll.filter(
         (p) => !p.event_id && p.category !== 'client'
       );
       const seen = new Set<string>();
@@ -323,24 +387,25 @@ export function PartnersSponsorsSection({
       return merged;
     }
     if (mode === 'events') {
-      return published;
+      return publishedAll;
     }
     // mode === 'full' (About page)
-    return published;
-  }, [source, mode, eventId]);
+    return publishedAll;
+  }, [publishedAll, mode, eventId]);
 
   const groupCounts = useMemo<Record<RelationshipGroup, number>>(() => {
+    const countSource = mode === 'home' ? publishedAll : baseList;
     const counts: Record<RelationshipGroup, number> = {
-      all: baseList.length,
+      all: countSource.length,
       partners: 0,
       clients: 0,
       sponsors: 0,
     };
-    for (const item of baseList) {
+    for (const item of countSource) {
       counts[getRelationshipGroup(item.category)] += 1;
     }
     return counts;
-  }, [baseList]);
+  }, [mode, publishedAll, baseList]);
 
   const effectiveGroup: RelationshipGroup =
     activeGroup !== 'all' && groupCounts[activeGroup] === 0 ? 'all' : activeGroup;
@@ -479,17 +544,18 @@ export function PartnersSponsorsSection({
 
           <GroupFilterBar
             activeGroup={effectiveGroup}
-            onChange={setActiveGroup}
+            onChange={handleGroupChange}
             counts={groupCounts}
             compact
+            linkToAboutDirectory
           />
 
           <p className="visually-hidden" aria-live="polite">
-            Showing {filtered.length} {effectiveGroup === 'all' ? 'organizations' : GROUP_LABELS[effectiveGroup].toLowerCase()}.
+            Showing {baseList.length} featured organizations out of {groupCounts.all} published directory entries.
           </p>
 
-          <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {filtered.map((partner) => (
+          <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+            {baseList.map((partner) => (
               <PartnerCard key={partner.id} partner={partner} compact />
             ))}
           </div>
@@ -526,7 +592,7 @@ export function PartnersSponsorsSection({
 
       <GroupFilterBar
         activeGroup={effectiveGroup}
-        onChange={setActiveGroup}
+        onChange={handleGroupChange}
         counts={groupCounts}
       />
 

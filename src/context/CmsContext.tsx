@@ -5,7 +5,12 @@ import {
   subscribeToTableChanges,
   supabase,
 } from '../lib/supabase';
-import type { TableRow } from '../lib/database.types';
+import type { PublicTableName, TableRow } from '../lib/database.types';
+import {
+  DEFAULT_FX_USD_RATE,
+  DEFAULT_REFUND_POLICY_CONFIG,
+  DEFAULT_TAX_CONFIG,
+} from '../lib/financePolicy';
 import { safeCmsHref, safeCmsText } from '../lib/cmsSafety';
 import {
   DEFAULT_CONTACT_DISPLAY_CONFIG,
@@ -28,6 +33,7 @@ export type GalleryAlbumRow = TableRow<'gallery_albums'>;
 export type GalleryMediaRow = TableRow<'gallery_media'>;
 export type CareerOpeningRow = TableRow<'career_openings'>;
 export type PartnerSponsorRow = TableRow<'partners_sponsors'>;
+export type TeamMemberRow = TableRow<'team_members'>;
 
 export interface NavItemConfig {
   label: string;
@@ -92,6 +98,7 @@ export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
     {
       title: 'Verification & Governance',
       links: [
+        { label: 'My Pass & Receipts', path: '/my-pass' },
         { label: 'Verify Certificate', path: '/verify' },
         { label: 'Request Proposal (RFP)', path: '/contact?tab=rfp' },
         { label: 'Data & Privacy Policy', path: '/privacy' },
@@ -113,6 +120,12 @@ export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
   maintenance_scheduled_end: null,
   downtime_banner_active: false,
   downtime_banner_text: null,
+  org_tin: null,
+  tax_config: { ...DEFAULT_TAX_CONFIG },
+  fx_usd_rate: DEFAULT_FX_USD_RATE,
+  company_profile_pdf_url: null,
+  mfa_required_roles: [],
+  refund_policy_config: { ...DEFAULT_REFUND_POLICY_CONFIG },
   updated_at: new Date().toISOString(),
 };
 
@@ -129,6 +142,7 @@ interface CmsContextValue {
   media: GalleryMediaRow[];
   careers: CareerOpeningRow[];
   partnersSponsors: PartnerSponsorRow[];
+  teamMembers: TeamMemberRow[];
   loading: boolean;
   /** True once the initial live `site_settings` check has settled (or timed out). */
   settingsReady: boolean;
@@ -137,6 +151,7 @@ interface CmsContextValue {
   realtimeConnected: boolean;
   lastUpdatedAt: string | null;
   refreshAll: () => Promise<void>;
+  ensurePublicCatalogLoaded: () => Promise<void>;
   getPageSections: (pageSlug: string) => CmsSectionRow[];
   getSection: (pageSlug: string, sectionKey: string) => CmsSectionRow | undefined;
   /**
@@ -202,6 +217,17 @@ function requestLiveSiteSettings(): Promise<SiteSettingsRow | null> {
     .catch(() => null);
 }
 
+const REALTIME_PUBLIC_TABLES: readonly PublicTableName[] = [
+  ...REALTIME_CMS_TABLES,
+  'team_members',
+];
+
+function isStandaloneCheckinPathname(): boolean {
+  if (typeof window === 'undefined') return false;
+  const p = window.location.pathname.toLowerCase();
+  return p === '/checkin' || p.startsWith('/checkin/');
+}
+
 // Kick off the single-row `site_settings` fetch eagerly at module load so
 // MaintenanceGate resolves live status as fast as possible with zero frontend flash.
 let pendingInitialSettingsRequest: Promise<SiteSettingsRow | null> | null =
@@ -222,6 +248,8 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   const [media, setMedia] = useState<GalleryMediaRow[]>([]);
   const [careers, setCareers] = useState<CareerOpeningRow[]>([]);
   const [partnersSponsors, setPartnersSponsors] = useState<PartnerSponsorRow[]>([]);
+  const [teamMembers, setTeamMembers] = useState<TeamMemberRow[]>([]);
+  const [fullCatalogLoaded, setFullCatalogLoaded] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [sectionsFetched, setSectionsFetched] = useState<boolean>(false);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
@@ -352,6 +380,17 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     if (data) setPartnersSponsors(data);
   }, []);
 
+  const fetchTeamMembers = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const { data } = await supabase
+      .from('team_members')
+      .select('*')
+      .eq('is_published', true)
+      .order('display_order', { ascending: true })
+      .order('full_name', { ascending: true });
+    if (data) setTeamMembers(data);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     if (!isSupabaseConfigured) {
       setLoading(false);
@@ -369,7 +408,9 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
         fetchGallery(),
         fetchCareers(),
         fetchPartnersSponsors(),
+        fetchTeamMembers(),
       ]);
+      setFullCatalogLoaded(true);
       setLastUpdatedAt(new Date().toISOString());
     } catch {
       // Retain existing/fallback CMS state on transient network failure
@@ -387,11 +428,28 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchGallery,
     fetchCareers,
     fetchPartnersSponsors,
+    fetchTeamMembers,
   ]);
 
+  const ensurePublicCatalogLoaded = useCallback(async () => {
+    if (fullCatalogLoaded || !isSupabaseConfigured) return;
+    await refreshAll();
+  }, [fullCatalogLoaded, refreshAll]);
+
   useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setLoading(false);
+      return;
+    }
+    // Standalone /checkin portal skips unnecessary CMS queries (albums, media, careers, articles, etc.)
+    if (isStandaloneCheckinPathname()) {
+      void Promise.allSettled([fetchSettings(), fetchEvents()]).finally(() => {
+        setLoading(false);
+      });
+      return;
+    }
     void refreshAll();
-  }, [refreshAll]);
+  }, [fetchSettings, fetchEvents, refreshAll]);
 
   // Failsafe so slow or offline networks never block the public shell indefinitely
   useEffect(() => {
@@ -448,9 +506,12 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
 
     const connectRealtime = () => {
       if (disposed) return;
+      const tablesToWatch: readonly PublicTableName[] = isStandaloneCheckinPathname()
+        ? (['site_settings', 'events'] as const)
+        : REALTIME_PUBLIC_TABLES;
       unsubscribe = subscribeToTableChanges(
         'tsl-public-cms-live',
-        REALTIME_CMS_TABLES,
+        tablesToWatch,
         (payload) => {
           setRealtimeConnected(true);
           setLastUpdatedAt(new Date().toISOString());
@@ -485,6 +546,9 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
               break;
             case 'partners_sponsors':
               void fetchPartnersSponsors();
+              break;
+            case 'team_members':
+              void fetchTeamMembers();
               break;
             default:
               break;
@@ -527,6 +591,7 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchGallery,
     fetchCareers,
     fetchPartnersSponsors,
+    fetchTeamMembers,
   ]);
 
   const cmsReady = !loading && sectionsFetched;
@@ -687,12 +752,14 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       media,
       careers,
       partnersSponsors,
+      teamMembers,
       loading,
       settingsReady,
       cmsReady,
       realtimeConnected,
       lastUpdatedAt,
       refreshAll,
+      ensurePublicCatalogLoaded,
       getPageSections,
       getSection,
       isSectionVisible,
@@ -719,12 +786,14 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       media,
       careers,
       partnersSponsors,
+      teamMembers,
       loading,
       settingsReady,
       cmsReady,
       realtimeConnected,
       lastUpdatedAt,
       refreshAll,
+      ensurePublicCatalogLoaded,
       getPageSections,
       getSection,
       isSectionVisible,

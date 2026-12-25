@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowUpRight,
   Briefcase,
@@ -41,13 +41,17 @@ const SUGGESTED_QUERIES = ['IFRS S1', 'Scope 1 & 2', 'Limited Assurance', 'Accra
 
 export function SearchModal() {
   const { searchOpen, searchInitialQuery, closeSearch } = useCms();
+  const navigate = useNavigate();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<(HTMLAnchorElement | null)[]>([]);
   const headingId = useId();
   const inputId = useId();
+  const listboxId = useId();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
+  const [activeIndex, setActiveIndex] = useState(-1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
@@ -57,9 +61,36 @@ export function SearchModal() {
   useEffect(() => {
     if (searchOpen) {
       setQuery(searchInitialQuery);
+      setActiveIndex(-1);
       window.setTimeout(() => inputRef.current?.focus(), 30);
     }
   }, [searchOpen, searchInitialQuery]);
+
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [results]);
+
+  useEffect(() => {
+    if (activeIndex >= 0) {
+      optionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex]);
+
+  function handleSearchKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (results.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % results.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev <= 0 ? results.length - 1 : prev - 1));
+    } else if (e.key === 'Enter' && activeIndex >= 0 && results[activeIndex]) {
+      e.preventDefault();
+      const chosen = results[activeIndex];
+      closeSearch();
+      navigate(chosen.url_path);
+    }
+  }
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -146,8 +177,18 @@ export function SearchModal() {
               id={inputId}
               name="q"
               type="search"
+              role="combobox"
+              aria-expanded={results.length > 0}
+              aria-controls={results.length > 0 ? listboxId : undefined}
+              aria-autocomplete="list"
+              aria-activedescendant={
+                activeIndex >= 0 && results[activeIndex]
+                  ? `${listboxId}-opt-${activeIndex}`
+                  : undefined
+              }
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={handleSearchKeyDown}
               placeholder="Search IFRS S1/S2, Scope 1 & 2, workshops, careers…"
               enterKeyHint="search"
               autoComplete="off"
@@ -203,19 +244,36 @@ export function SearchModal() {
           ) : null}
 
           {results.length > 0 ? (
-            <ul role="list" className="divide-y divide-slate-100">
-              {results.map((item) => {
+            <ul
+              id={listboxId}
+              role="listbox"
+              aria-label="Search results"
+              className="divide-y divide-slate-100"
+            >
+              {results.map((item, idx) => {
                 const meta = ENTITY_META[item.entity_type] ?? {
                   label: item.entity_type,
                   icon: Compass,
                 };
                 const Icon = meta.icon;
+                const isActive = activeIndex === idx;
                 return (
-                  <li key={`${item.entity_type}-${item.id}`}>
+                  <li
+                    key={`${item.entity_type}-${item.id}`}
+                    id={`${listboxId}-opt-${idx}`}
+                    role="option"
+                    aria-selected={isActive}
+                  >
                     <Link
+                      ref={(el) => {
+                        optionRefs.current[idx] = el;
+                      }}
                       to={item.url_path}
+                      onMouseEnter={() => setActiveIndex(idx)}
                       onClick={closeSearch}
-                      className="group flex items-start gap-3.5 rounded-xl px-3 py-3.5 transition-colors hover:bg-[#EFFDFC]"
+                      className={`group flex min-h-11 items-start gap-3.5 rounded-xl px-3 py-3.5 transition-colors ${
+                        isActive ? 'bg-[#EFFDFC] ring-1 ring-[#0C6460]/30' : 'hover:bg-[#EFFDFC]'
+                      }`}
                     >
                       <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#0C6460]/10 text-[#0C6460]">
                         <Icon className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
@@ -229,7 +287,11 @@ export function SearchModal() {
                             <span className="text-xs text-slate-500">{item.category}</span>
                           ) : null}
                         </div>
-                        <p className="mt-1 truncate text-sm font-semibold text-slate-900 group-hover:text-[#0C6460]">
+                        <p
+                          className={`mt-1 truncate text-sm font-semibold ${
+                            isActive ? 'text-[#0C6460]' : 'text-slate-900 group-hover:text-[#0C6460]'
+                          }`}
+                        >
                           {item.title}
                         </p>
                         {item.summary ? (
@@ -239,7 +301,9 @@ export function SearchModal() {
                         ) : null}
                       </div>
                       <ArrowUpRight
-                        className="mt-1 h-4 w-4 shrink-0 text-slate-400 transition-colors group-hover:text-[#0C6460]"
+                        className={`mt-1 h-4 w-4 shrink-0 transition-colors ${
+                          isActive ? 'text-[#0C6460]' : 'text-slate-400 group-hover:text-[#0C6460]'
+                        }`}
                         strokeWidth={1.75}
                         aria-hidden="true"
                       />

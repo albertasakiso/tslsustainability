@@ -1,5 +1,14 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  calculateGhanaGraTax,
+  DEFAULT_FX_USD_RATE,
+  parseRefundPolicyConfig,
+  parseTaxConfig,
+  type GhanaTaxBreakdown,
+  type RefundPolicyConfig,
+  type TaxConfig,
+} from '../../src/lib/financePolicy';
+import {
   normalizeGhanaPostGps,
   parseContactDisplayConfig,
 } from '../../src/lib/ghanaPostGps';
@@ -24,6 +33,38 @@ export interface InvoiceBankDetails {
   instructions?: string;
 }
 
+export interface InvoicePaymentRecord {
+  id: string;
+  invoice_id: string;
+  registration_id: string | null;
+  amount: number;
+  currency: string;
+  payment_method: string;
+  reference: string | null;
+  received_at: string;
+  recorded_by?: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface InvoiceCreditNoteRecord {
+  id: string;
+  credit_note_number: string;
+  invoice_id: string;
+  registration_id: string | null;
+  amount: number;
+  currency: string;
+  reason: string;
+  policy_tier: string;
+  refund_method: string;
+  gateway_refund_ref: string | null;
+  status: string;
+  issued_by?: string | null;
+  issued_at: string;
+  refunded_at: string | null;
+  notes: string | null;
+}
+
 export interface InvoiceRecord {
   id: string;
   invoice_number: string;
@@ -41,6 +82,7 @@ export interface InvoiceRecord {
   discount_total: number;
   tax_rate: number;
   tax_amount: number;
+  tax_breakdown: GhanaTaxBreakdown | Record<string, unknown>;
   total_amount: number;
   amount_paid: number;
   status: 'draft' | 'issued' | 'paid' | 'partially_paid' | 'overdue' | 'void';
@@ -74,6 +116,10 @@ export interface InvoiceSiteSummary {
   phones?: string[];
   address: string | null;
   ghana_post_gps?: string | null;
+  org_tin: string | null;
+  tax_config: TaxConfig;
+  refund_policy: RefundPolicyConfig;
+  fx_usd_rate: number;
 }
 
 const DEFAULT_LOGO_FALLBACK =
@@ -82,6 +128,13 @@ const DEFAULT_LOGO_FALLBACK =
 function toNumber(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function parseTaxBreakdown(raw: unknown): GhanaTaxBreakdown | Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as GhanaTaxBreakdown | Record<string, unknown>;
+  }
+  return {};
 }
 
 export function normalizeInvoiceRecord(raw: Record<string, unknown>): InvoiceRecord {
@@ -130,9 +183,10 @@ export function normalizeInvoiceRecord(raw: Record<string, unknown>): InvoiceRec
     discount_total: toNumber(raw.discount_total, 0),
     tax_rate: toNumber(raw.tax_rate, 0),
     tax_amount: toNumber(raw.tax_amount, 0),
+    tax_breakdown: parseTaxBreakdown(raw.tax_breakdown),
     total_amount: toNumber(raw.total_amount, 0),
     amount_paid: toNumber(raw.amount_paid, 0),
-    status: (String(raw.status ?? 'issued') as InvoiceRecord['status']),
+    status: String(raw.status ?? 'issued') as InvoiceRecord['status'],
     payment_method: raw.payment_method ? String(raw.payment_method) : null,
     payment_reference: raw.payment_reference ? String(raw.payment_reference) : null,
     due_date: raw.due_date ? String(raw.due_date) : null,
@@ -174,7 +228,7 @@ export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
   const { data } = await supabase
     .from('site_settings')
     .select(
-      'org_name, logo_url, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config'
+      'org_name, logo_url, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config, org_tin, tax_config, refund_policy_config, fx_usd_rate'
     )
     .eq('singleton_key', 'default')
     .maybeSingle();
@@ -203,6 +257,9 @@ export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
     contactConfig.show_tertiary_phone ? rawTertiaryPhone : '',
   ].filter(Boolean);
 
+  const fxRaw = Number(data?.fx_usd_rate);
+  const fxUsdRate = Number.isFinite(fxRaw) && fxRaw > 0 ? fxRaw : DEFAULT_FX_USD_RATE;
+
   return {
     org_name: data?.org_name || 'TSL Sustainability & TSL Academy',
     logo_url: data?.logo_url || DEFAULT_LOGO_FALLBACK,
@@ -211,13 +268,81 @@ export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
     phones: visiblePhones,
     address: contactConfig.show_address && rawAddress ? rawAddress : null,
     ghana_post_gps: contactConfig.show_ghana_post_gps && rawGps ? rawGps : null,
+    org_tin: data?.org_tin?.trim() || null,
+    tax_config: parseTaxConfig(data?.tax_config),
+    refund_policy: parseRefundPolicyConfig(data?.refund_policy_config),
+    fx_usd_rate: fxUsdRate,
   };
 }
 
 /**
+ * Loads persisted installment payments (`invoice_payments`) and credit notes
+ * (`credit_notes`) associated with an invoice.
+ */
+export async function loadInvoiceFinancialRecords(
+  invoiceId: string,
+  options: { publicSanitized?: boolean } = {}
+): Promise<{
+  payments: InvoicePaymentRecord[];
+  credit_notes: InvoiceCreditNoteRecord[];
+}> {
+  const supabase = getAdminSupabase();
+  const [paymentsRes, creditNotesRes] = await Promise.all([
+    supabase
+      .from('invoice_payments')
+      .select(
+        'id, invoice_id, registration_id, amount, currency, payment_method, reference, received_at, recorded_by, notes, created_at'
+      )
+      .eq('invoice_id', invoiceId)
+      .order('received_at', { ascending: true }),
+    supabase
+      .from('credit_notes')
+      .select(
+        'id, credit_note_number, invoice_id, registration_id, amount, currency, reason, policy_tier, refund_method, gateway_refund_ref, status, issued_by, issued_at, refunded_at, notes'
+      )
+      .eq('invoice_id', invoiceId)
+      .order('issued_at', { ascending: false }),
+  ]);
+
+  const payments: InvoicePaymentRecord[] = (paymentsRes.data ?? []).map((p) => ({
+    id: p.id,
+    invoice_id: p.invoice_id,
+    registration_id: p.registration_id,
+    amount: toNumber(p.amount, 0),
+    currency: (p.currency || 'GHS').toUpperCase(),
+    payment_method: p.payment_method,
+    reference: p.reference,
+    received_at: p.received_at,
+    ...(options.publicSanitized ? {} : { recorded_by: p.recorded_by }),
+    notes: p.notes,
+    created_at: p.created_at,
+  }));
+
+  const creditNotes: InvoiceCreditNoteRecord[] = (creditNotesRes.data ?? []).map((cn) => ({
+    id: cn.id,
+    credit_note_number: cn.credit_note_number,
+    invoice_id: cn.invoice_id,
+    registration_id: cn.registration_id,
+    amount: toNumber(cn.amount, 0),
+    currency: (cn.currency || 'GHS').toUpperCase(),
+    reason: cn.reason,
+    policy_tier: cn.policy_tier,
+    refund_method: cn.refund_method,
+    gateway_refund_ref: cn.gateway_refund_ref,
+    status: cn.status,
+    ...(options.publicSanitized ? {} : { issued_by: cn.issued_by }),
+    issued_at: cn.issued_at,
+    refunded_at: cn.refunded_at,
+    notes: cn.notes,
+  }));
+
+  return { payments, credit_notes: creditNotes };
+}
+
+/**
  * Idempotently retrieves or creates a persisted `public.invoices` record for an
- * `event_registrations.id`, computing itemized delegate rows, early-bird/group discounts,
- * and TSL bank settlement details.
+ * `event_registrations.id`, computing itemized delegate rows, early-bird/group/promo
+ * discounts, Ghana GRA statutory tax breakdown, and TSL bank settlement details.
  */
 export async function ensureInvoiceForRegistration(
   registrationId: string,
@@ -256,7 +381,10 @@ export async function ensureInvoiceForRegistration(
       .select('payment_instructions')
       .eq('id', reg.event_id)
       .maybeSingle();
-    if (evPay && typeof (evPay as { payment_instructions?: unknown }).payment_instructions === 'string') {
+    if (
+      evPay &&
+      typeof (evPay as { payment_instructions?: unknown }).payment_instructions === 'string'
+    ) {
       eventPaymentInstructions = (evPay as { payment_instructions: string }).payment_instructions;
     }
   }
@@ -295,6 +423,9 @@ export async function ensureInvoiceForRegistration(
       patch.amount_paid = normalized.total_amount;
       patch.paid_at = normalized.paid_at || new Date().toISOString();
       if (reg.payment_provider) patch.payment_method = reg.payment_provider;
+      if (reg.payment_reference && !normalized.payment_reference) {
+        patch.payment_reference = reg.payment_reference;
+      }
     }
     if (options.dueDate !== undefined && options.dueDate !== null) patch.due_date = options.dueDate;
     if (options.notes !== undefined && options.notes !== null) patch.notes = options.notes;
@@ -324,7 +455,7 @@ export async function ensureInvoiceForRegistration(
     return { invoice: normalized, created: false, event };
   }
 
-  const [{ data: attendees }, bankDetails, { data: latestTx }] = await Promise.all([
+  const [{ data: attendees }, bankDetails, { data: latestTx }, site] = await Promise.all([
     supabase
       .from('registration_attendees')
       .select('full_name, email, ticket_qr_code')
@@ -338,6 +469,7 @@ export async function ensureInvoiceForRegistration(
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle(),
+    loadInvoiceSiteSummary(),
   ]);
 
   let invoiceNumber = '';
@@ -356,7 +488,13 @@ export async function ensureInvoiceForRegistration(
   const participantCount = Math.max(1, toNumber(reg.participant_count, 1));
   const subtotal = Number((unitPrice * participantCount).toFixed(2));
   const discountTotal = toNumber(reg.discount_amount, 0);
-  const totalAmount = toNumber(reg.total_amount, Math.max(0, subtotal - discountTotal));
+  const regNetAmount = toNumber(reg.total_amount, Math.max(0, subtotal - discountTotal));
+
+  // Compute Ghana GRA statutory levies & VAT breakdown based on live site_settings.tax_config
+  const taxBreakdown = calculateGhanaGraTax(regNetAmount, site.tax_config);
+  const taxRate = taxBreakdown.enabled ? taxBreakdown.effective_tax_rate : 0;
+  const taxAmount = taxBreakdown.enabled ? taxBreakdown.total_tax : 0;
+  const totalAmount = taxBreakdown.enabled ? taxBreakdown.gross_total : regNetAmount;
 
   const attendeeRows = attendees ?? [];
   const lineItems: InvoiceLineItem[] =
@@ -395,11 +533,16 @@ export async function ensureInvoiceForRegistration(
     return base.toISOString().slice(0, 10);
   })();
 
+  const promoSuffix =
+    reg.promo_code && toNumber(reg.promo_discount_amount, 0) > 0
+      ? ` Promo code ${reg.promo_code} applied (-${formatMoney(reg.promo_discount_amount, reg.currency)}).`
+      : '';
+
   const eventNotes =
     options.notes ??
     eventPaymentInstructions ??
     (discountTotal > 0
-      ? `Includes applicable early-bird / institutional group discount of ${formatMoney(discountTotal, reg.currency)}.`
+      ? `Includes applicable early-bird, group, or voucher discount of ${formatMoney(discountTotal, reg.currency)}.${promoSuffix}`
       : null);
 
   const insertPayload = {
@@ -416,13 +559,14 @@ export async function ensureInvoiceForRegistration(
     line_items: lineItems,
     subtotal,
     discount_total: discountTotal,
-    tax_rate: 0,
-    tax_amount: 0,
+    tax_rate: taxRate,
+    tax_amount: taxAmount,
+    tax_breakdown: taxBreakdown,
     total_amount: totalAmount,
     amount_paid: isPaidOrWaived ? totalAmount : 0,
     status,
     payment_method: reg.payment_provider || latestTx?.provider_key || null,
-    payment_reference: latestTx?.external_reference || reg.registration_code,
+    payment_reference: latestTx?.external_reference || reg.payment_reference || reg.registration_code,
     due_date: defaultDue,
     issued_at: reg.created_at || new Date().toISOString(),
     paid_at: isPaidOrWaived ? new Date().toISOString() : null,
@@ -456,14 +600,48 @@ export async function ensureInvoiceForRegistration(
   };
 }
 
+function renderGraTaxRowsHtml(invoice: InvoiceRecord): string {
+  const tb = invoice.tax_breakdown as Partial<GhanaTaxBreakdown>;
+  if (tb && tb.enabled && toNumber(tb.total_tax, 0) > 0) {
+    const lines: string[] = [];
+    if (toNumber(tb.nhil_amount, 0) > 0) {
+      lines.push(
+        `<tr><td style="padding:3px 0;color:#475569">NHIL (${toNumber(tb.nhil_rate, 2.5)}%)</td><td style="padding:3px 0;text-align:right">${escapeHtml(formatMoney(tb.nhil_amount, invoice.currency))}</td></tr>`
+      );
+    }
+    if (toNumber(tb.getfund_amount, 0) > 0) {
+      lines.push(
+        `<tr><td style="padding:3px 0;color:#475569">GETFund Levy (${toNumber(tb.getfund_rate, 2.5)}%)</td><td style="padding:3px 0;text-align:right">${escapeHtml(formatMoney(tb.getfund_amount, invoice.currency))}</td></tr>`
+      );
+    }
+    if (toNumber(tb.covid_levy_amount, 0) > 0) {
+      lines.push(
+        `<tr><td style="padding:3px 0;color:#475569">COVID-19 Health Levy (${toNumber(tb.covid_levy_rate, 1)}%)</td><td style="padding:3px 0;text-align:right">${escapeHtml(formatMoney(tb.covid_levy_amount, invoice.currency))}</td></tr>`
+      );
+    }
+    if (toNumber(tb.vat_amount, 0) > 0) {
+      lines.push(
+        `<tr><td style="padding:3px 0;color:#475569">VAT (${toNumber(tb.vat_rate, 15)}%)</td><td style="padding:3px 0;text-align:right">${escapeHtml(formatMoney(tb.vat_amount, invoice.currency))}</td></tr>`
+      );
+    }
+    if (lines.length > 0) return lines.join('');
+  }
+  if (invoice.tax_amount > 0) {
+    return `<tr><td style="padding:4px 0;color:#475569">Tax (${invoice.tax_rate}%)</td><td style="padding:4px 0;text-align:right">${escapeHtml(formatMoney(invoice.tax_amount, invoice.currency))}</td></tr>`;
+  }
+  return '';
+}
+
 export function renderPremiumInvoiceHtml(options: {
   invoice: InvoiceRecord;
   event: InvoiceEventSummary | null;
   site: InvoiceSiteSummary;
+  payments?: InvoicePaymentRecord[];
+  creditNotes?: InvoiceCreditNoteRecord[];
   introHtml?: string;
   siteUrl?: string;
 }): string {
-  const { invoice, event, site } = options;
+  const { invoice, event, site, payments = [], creditNotes = [] } = options;
   const siteUrl = options.siteUrl || getSiteUrl();
   const balanceDue = Math.max(0, invoice.total_amount - invoice.amount_paid);
   const statusMap: Record<
@@ -500,6 +678,68 @@ export function renderPremiumInvoiceHtml(options: {
     )
     .join('');
 
+  const paymentsBlock =
+    payments.length > 0
+      ? `
+      <div style="margin-top:18px">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#0C6460;margin-bottom:6px">Recorded Installments &amp; Payments</div>
+        <table style="width:100%;border-collapse:collapse;border:1px solid #E2E8F0;font-size:12px">
+          <thead>
+            <tr style="background:#F8FAFC;border-bottom:1px solid #CBD5E1">
+              <th style="padding:7px 10px;text-align:left;color:#475569">Date</th>
+              <th style="padding:7px 10px;text-align:left;color:#475569">Method</th>
+              <th style="padding:7px 10px;text-align:left;color:#475569">Reference</th>
+              <th style="padding:7px 10px;text-align:right;color:#475569">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${payments
+              .map(
+                (p) => `
+              <tr style="border-bottom:1px solid #E2E8F0">
+                <td style="padding:7px 10px;color:#334155">${escapeHtml(new Date(p.received_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Africa/Accra' }))}</td>
+                <td style="padding:7px 10px;color:#334155;text-transform:capitalize">${escapeHtml(p.payment_method.replace(/_/g, ' '))}</td>
+                <td style="padding:7px 10px;color:#475569;font-family:monospace">${escapeHtml(p.reference || '—')}</td>
+                <td style="padding:7px 10px;text-align:right;font-weight:600;color:#065F46">${escapeHtml(formatMoney(p.amount, p.currency))}</td>
+              </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>`
+      : '';
+
+  const creditNotesBlock =
+    creditNotes.length > 0
+      ? `
+      <div style="margin-top:16px">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#991B1B;margin-bottom:6px">Credit Notes &amp; Refund Adjustments</div>
+        <table style="width:100%;border-collapse:collapse;border:1px solid #FECACA;font-size:12px">
+          <thead>
+            <tr style="background:#FEF2F2;border-bottom:1px solid #FECACA">
+              <th style="padding:7px 10px;text-align:left;color:#7F1D1D">Credit Note</th>
+              <th style="padding:7px 10px;text-align:left;color:#7F1D1D">Reason</th>
+              <th style="padding:7px 10px;text-align:left;color:#7F1D1D">Status</th>
+              <th style="padding:7px 10px;text-align:right;color:#7F1D1D">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${creditNotes
+              .map(
+                (cn) => `
+              <tr style="border-bottom:1px solid #FEE2E2">
+                <td style="padding:7px 10px;font-family:monospace;font-weight:600;color:#7F1D1D">${escapeHtml(cn.credit_note_number)}</td>
+                <td style="padding:7px 10px;color:#334155">${escapeHtml(cn.reason)}</td>
+                <td style="padding:7px 10px;text-transform:uppercase;font-size:11px;color:#475569">${escapeHtml(cn.status)}</td>
+                <td style="padding:7px 10px;text-align:right;font-weight:600;color:#991B1B">-${escapeHtml(formatMoney(cn.amount, cn.currency))}</td>
+              </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>`
+      : '';
+
   const bank = invoice.bank_details || {};
   const hasBank = Boolean(
     bank.bank_name || bank.account_number || bank.account_name || bank.momo_number
@@ -522,6 +762,16 @@ export function renderPremiumInvoiceHtml(options: {
       </div>`
       : '';
 
+  const policySummary = site.refund_policy?.policy_summary || '';
+  const policyBlock = policySummary
+    ? `
+      <div style="margin-top:18px;padding:12px 14px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;font-size:11px;color:#475569;line-height:1.5">
+        <div style="font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#334155;margin-bottom:4px">Refund &amp; Payment Dispute Policy</div>
+        <div>${escapeHtml(policySummary)}</div>
+        <div style="margin-top:6px">Experiencing a payment deduction or billing issue? <a href="${escapeHtml(siteUrl)}/my-pass?tab=dispute" style="color:#0C6460;font-weight:600">Submit or track a Payment Challenge</a>.</div>
+      </div>`
+    : '';
+
   return `
   <div style="font-family:Inter,Arial,sans-serif;max-width:680px;margin:0 auto;color:#0F172A;line-height:1.55;background:#FFFFFF;border:1px solid #DDE5E1;border-radius:10px;overflow:hidden">
     <div style="background:#0C6460;color:#FFFFFF;padding:24px 28px">
@@ -530,6 +780,7 @@ export function renderPremiumInvoiceHtml(options: {
           <td style="vertical-align:middle">
             ${site.logo_url ? `<img src="${escapeHtml(site.logo_url)}" alt="${escapeHtml(site.org_name)}" style="height:36px;background:#FFFFFF;padding:4px 8px;border-radius:6px;display:inline-block;vertical-align:middle;margin-right:12px" />` : ''}
             <span style="font-size:18px;font-weight:700;vertical-align:middle">${escapeHtml(site.org_name)}</span>
+            ${site.org_tin ? `<div style="font-size:11px;color:#D1FAE5;margin-top:4px">GRA TIN: ${escapeHtml(site.org_tin)}</div>` : ''}
           </td>
           <td style="text-align:right;vertical-align:middle">
             <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#A7F3D0">Official Invoice</div>
@@ -577,12 +828,12 @@ export function renderPremiumInvoiceHtml(options: {
 
       <table style="width:100%;border-collapse:collapse;margin-top:14px">
         <tr>
-          <td style="width:55%"></td>
-          <td style="width:45%">
+          <td style="width:52%"></td>
+          <td style="width:48%">
             <table style="width:100%;border-collapse:collapse;font-size:13px">
               <tr><td style="padding:4px 0;color:#475569">Subtotal</td><td style="padding:4px 0;text-align:right">${escapeHtml(formatMoney(invoice.subtotal, invoice.currency))}</td></tr>
-              ${invoice.discount_total > 0 ? `<tr><td style="padding:4px 0;color:#065F46">Group / Early-Bird Discount</td><td style="padding:4px 0;text-align:right;color:#065F46">-${escapeHtml(formatMoney(invoice.discount_total, invoice.currency))}</td></tr>` : ''}
-              ${invoice.tax_amount > 0 ? `<tr><td style="padding:4px 0;color:#475569">Tax (${invoice.tax_rate}%)</td><td style="padding:4px 0;text-align:right">${escapeHtml(formatMoney(invoice.tax_amount, invoice.currency))}</td></tr>` : ''}
+              ${invoice.discount_total > 0 ? `<tr><td style="padding:4px 0;color:#065F46">Group / Early-Bird / Voucher Discount</td><td style="padding:4px 0;text-align:right;color:#065F46">-${escapeHtml(formatMoney(invoice.discount_total, invoice.currency))}</td></tr>` : ''}
+              ${renderGraTaxRowsHtml(invoice)}
               <tr style="border-top:2px solid #0C6460"><td style="padding:8px 0 4px;font-weight:700;font-size:15px">Total Amount</td><td style="padding:8px 0 4px;text-align:right;font-weight:700;font-size:15px;color:#0C6460">${escapeHtml(formatMoney(invoice.total_amount, invoice.currency))}</td></tr>
               <tr><td style="padding:3px 0;color:#475569">Amount Paid</td><td style="padding:3px 0;text-align:right">${escapeHtml(formatMoney(invoice.amount_paid, invoice.currency))}</td></tr>
               <tr><td style="padding:3px 0;font-weight:700">Balance Due</td><td style="padding:3px 0;text-align:right;font-weight:700">${escapeHtml(formatMoney(balanceDue, invoice.currency))}</td></tr>
@@ -591,12 +842,16 @@ export function renderPremiumInvoiceHtml(options: {
         </tr>
       </table>
 
+      ${paymentsBlock}
+      ${creditNotesBlock}
       ${bankBlock}
 
       ${invoice.notes ? `<p style="margin-top:16px;font-size:12px;color:#475569"><strong>Notes:</strong> ${escapeHtml(invoice.notes)}</p>` : ''}
 
+      ${policyBlock}
+
       <div style="margin-top:24px;padding-top:14px;border-top:1px solid #E2E8F0;font-size:12px;color:#64748B">
-        <strong>${escapeHtml(site.org_name)}</strong>${site.address ? ` · ${escapeHtml(site.address)}` : ''}${site.ghana_post_gps ? ` · GhanaPostGPS: ${escapeHtml(site.ghana_post_gps)}` : ''}${site.email ? ` · ${escapeHtml(site.email)}` : ''}${site.phone ? ` · ${escapeHtml(site.phone)}` : ''}<br/>
+        <strong>${escapeHtml(site.org_name)}</strong>${site.org_tin ? ` · TIN: ${escapeHtml(site.org_tin)}` : ''}${site.address ? ` · ${escapeHtml(site.address)}` : ''}${site.ghana_post_gps ? ` · GhanaPostGPS: ${escapeHtml(site.ghana_post_gps)}` : ''}${site.email ? ` · ${escapeHtml(site.email)}` : ''}${site.phone ? ` · ${escapeHtml(site.phone)}` : ''}<br/>
         <a href="${escapeHtml(siteUrl)}" style="color:#0C6460;text-decoration:none">${escapeHtml(siteUrl)}</a>
       </div>
     </div>
@@ -607,13 +862,16 @@ export function renderPremiumInvoiceText(options: {
   invoice: InvoiceRecord;
   event: InvoiceEventSummary | null;
   site: InvoiceSiteSummary;
+  payments?: InvoicePaymentRecord[];
+  creditNotes?: InvoiceCreditNoteRecord[];
   siteUrl?: string;
 }): string {
-  const { invoice, event, site } = options;
+  const { invoice, event, site, payments = [], creditNotes = [] } = options;
   const siteUrl = options.siteUrl || getSiteUrl();
   const balanceDue = Math.max(0, invoice.total_amount - invoice.amount_paid);
+  const tb = invoice.tax_breakdown as Partial<GhanaTaxBreakdown>;
   const lines = [
-    `${site.org_name} — Official Invoice ${invoice.invoice_number}`,
+    `${site.org_name}${site.org_tin ? ` (GRA TIN: ${site.org_tin})` : ''} — Official Invoice ${invoice.invoice_number}`,
     `Status: ${invoice.status.toUpperCase()}`,
     `Billed To: ${invoice.bill_to_name}${invoice.bill_to_organization ? ` (${invoice.bill_to_organization})` : ''}`,
     event ? `Programme / Event: ${event.title}` : '',
@@ -629,16 +887,56 @@ export function renderPremiumInvoiceText(options: {
     invoice.discount_total > 0
       ? `Discount: -${formatMoney(invoice.discount_total, invoice.currency)}`
       : '',
-    invoice.tax_amount > 0
-      ? `Tax (${invoice.tax_rate}%): ${formatMoney(invoice.tax_amount, invoice.currency)}`
-      : '',
+    ...(tb && tb.enabled && toNumber(tb.total_tax, 0) > 0
+      ? [
+          toNumber(tb.nhil_amount, 0) > 0
+            ? `NHIL (${toNumber(tb.nhil_rate, 2.5)}%): ${formatMoney(tb.nhil_amount, invoice.currency)}`
+            : '',
+          toNumber(tb.getfund_amount, 0) > 0
+            ? `GETFund (${toNumber(tb.getfund_rate, 2.5)}%): ${formatMoney(tb.getfund_amount, invoice.currency)}`
+            : '',
+          toNumber(tb.covid_levy_amount, 0) > 0
+            ? `COVID-19 Levy (${toNumber(tb.covid_levy_rate, 1)}%): ${formatMoney(tb.covid_levy_amount, invoice.currency)}`
+            : '',
+          toNumber(tb.vat_amount, 0) > 0
+            ? `VAT (${toNumber(tb.vat_rate, 15)}%): ${formatMoney(tb.vat_amount, invoice.currency)}`
+            : '',
+        ]
+      : invoice.tax_amount > 0
+        ? [`Tax (${invoice.tax_rate}%): ${formatMoney(invoice.tax_amount, invoice.currency)}`]
+        : []),
     `Total Amount: ${formatMoney(invoice.total_amount, invoice.currency)}`,
     `Amount Paid: ${formatMoney(invoice.amount_paid, invoice.currency)}`,
     `Balance Due: ${formatMoney(balanceDue, invoice.currency)}`,
     invoice.payment_reference ? `Payment Reference: ${invoice.payment_reference}` : '',
+    ...(payments.length > 0
+      ? [
+          '',
+          'Recorded Installments:',
+          ...payments.map(
+            (p) =>
+              `- ${p.received_at.slice(0, 10)} | ${p.payment_method} | ${p.reference || 'N/A'} | ${formatMoney(p.amount, p.currency)}`
+          ),
+        ]
+      : []),
+    ...(creditNotes.length > 0
+      ? [
+          '',
+          'Credit Notes / Refunds:',
+          ...creditNotes.map(
+            (cn) =>
+              `- ${cn.credit_note_number} (${cn.status}): -${formatMoney(cn.amount, cn.currency)} — ${cn.reason}`
+          ),
+        ]
+      : []),
+    '',
+    site.refund_policy?.policy_summary
+      ? `Refund & Payment Dispute Policy: ${site.refund_policy.policy_summary}\nReport or track a payment challenge: ${siteUrl}/my-pass?tab=dispute`
+      : '',
     '',
     [
       site.org_name,
+      site.org_tin ? `TIN: ${site.org_tin}` : '',
       site.address || '',
       site.ghana_post_gps ? `GhanaPostGPS: ${site.ghana_post_gps}` : '',
       site.email || '',

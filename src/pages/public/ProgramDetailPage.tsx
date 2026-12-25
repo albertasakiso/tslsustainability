@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Briefcase,
+  Calculator,
   Calendar,
   CheckCircle2,
   Clock,
@@ -26,12 +28,19 @@ import {
   Card,
   Container,
   EmptyState,
+  IconBadge,
   PageHero,
   Section,
+  ServiceIcon,
   Skeleton,
   type AccordionItem,
 } from '../../components/ui';
-import { useCms } from '../../context/CmsContext';
+import { useCms, type AcademyProgramRow, type ServiceRow } from '../../context/CmsContext';
+import {
+  convertGhsToUsd,
+  DEFAULT_FX_USD_RATE,
+  formatDualCurrency,
+} from '../../lib/financePolicy';
 import {
   asRecordArray,
   asStringArray,
@@ -56,23 +65,122 @@ interface FacilitatorItem extends Record<string, unknown> {
   photo_url?: string;
 }
 
+const CROSS_LINK_KEYWORDS = [
+  'ifrs',
+  's1',
+  's2',
+  'issb',
+  'gri',
+  'tcfd',
+  'sasb',
+  'taxonomy',
+  'ghg',
+  'scope',
+  'emissions',
+  'carbon',
+  'climate',
+  'assurance',
+  'issa',
+  '5000',
+  'audit',
+  'board',
+  'governance',
+  'strategy',
+  'materiality',
+  'finance',
+  'green',
+  'impact',
+  'supply',
+  'procurement',
+  'diligence',
+  'stakeholder',
+  'social',
+  'circular',
+  'energy',
+  'power',
+  'agriculture',
+  'mining',
+  'banking',
+  'policy',
+  'risk',
+  'resilience',
+  'esg',
+  'reporting',
+] as const;
+
+function selectRelatedServices(
+  program: AcademyProgramRow | undefined,
+  services: ServiceRow[]
+): ServiceRow[] {
+  if (!program || services.length === 0) return services.slice(0, 3);
+  const progText = `${program.slug} ${program.title} ${program.category ?? ''} ${program.summary ?? ''} ${program.overview ?? ''}`.toLowerCase();
+  const progTokens = new Set(
+    progText
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4)
+  );
+
+  return services
+    .map((svc) => {
+      const svcText = `${svc.slug} ${svc.title} ${svc.category ?? ''} ${svc.standard_framework ?? ''} ${svc.summary ?? ''}`.toLowerCase();
+      let score = svc.is_featured ? 1 : 0;
+      for (const kw of CROSS_LINK_KEYWORDS) {
+        if (progText.includes(kw) && svcText.includes(kw)) score += 3;
+      }
+      for (const tok of progTokens) {
+        if (svcText.includes(tok)) score += 1;
+      }
+      return { svc, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map((entry) => entry.svc);
+}
+
 export function ProgramDetailPage() {
   const { slug } = useParams<{ slug: string }>();
-  const { programs, events, settings, loading, openEventRegistration } = useCms();
+  const { programs, services, events, settings, loading, openEventRegistration } = useCms();
   const [inquiryOpen, setInquiryOpen] = useState(false);
+  const [displayCurrency, setDisplayCurrency] = useState<'GHS' | 'USD'>('GHS');
+  const [estimatorDelegates, setEstimatorDelegates] = useState<number>(3);
+  const estimatorRangeId = useId();
 
   const program = programs.find((p) => p.slug === slug);
 
+  const fxUsdRate =
+    typeof settings.fx_usd_rate === 'number' && settings.fx_usd_rate > 0
+      ? settings.fx_usd_rate
+      : DEFAULT_FX_USD_RATE;
+
+  function formatTuition(amount: number | null | undefined, currency = 'GHS'): string {
+    if (amount === null || amount === undefined || Number.isNaN(amount)) return 'Upon Request';
+    if (amount === 0) return 'Complimentary';
+    if (displayCurrency === 'USD' && (currency || 'GHS').toUpperCase() === 'GHS') {
+      const usd = convertGhsToUsd(amount, fxUsdRate);
+      return `~USD ${usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+    return formatCurrency(amount, currency);
+  }
+
   const upcomingCohorts = useMemo(() => {
     if (!program) return [];
+    const nowMs = Date.now();
     return events
-      .filter(
-        (ev) =>
-          ev.program_id === program.id &&
-          (ev.status === 'registration_open' || ev.status === 'published')
-      )
+      .filter((ev) => {
+        if (ev.program_id !== program.id) return false;
+        const openStatus = ev.status === 'registration_open' || ev.status === 'published';
+        const endTs = Date.parse(ev.end_date || ev.start_date);
+        const notEnded = Number.isFinite(endTs) ? endTs >= nowMs : true;
+        return openStatus && notEnded;
+      })
       .sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime());
   }, [events, program]);
+
+  const relatedServices = useMemo(
+    () => selectRelatedServices(program, services),
+    [program, services]
+  );
 
   const modules = asRecordArray<CurriculumModule>(program?.curriculum);
   const outcomes = asStringArray(program?.learning_outcomes);
@@ -128,41 +236,70 @@ export function ProgramDetailPage() {
     image: program?.cover_image_url || undefined,
     noIndex: !loading && !program,
     jsonLd: program
-      ? {
-          '@context': 'https://schema.org',
-          '@type': 'Course',
-          name: program.title,
-          courseCode: program.code || undefined,
-          description: program.summary || program.overview,
-          educationalCredentialAwarded: program.cpd_credits || 'Certificate of Participation',
-          provider: {
-            '@type': 'EducationalOrganization',
-            name: 'TSL Academy (TSL Sustainability Ltd)',
-            sameAs: 'https://tslsustainability.com/academy',
+      ? [
+          {
+            '@context': 'https://schema.org',
+            '@type': 'Course',
+            name: program.title,
+            courseCode: program.code || undefined,
+            description: program.summary || program.overview,
+            inLanguage: 'en',
+            teaches: outcomes.length > 0 ? outcomes : undefined,
+            courseWorkload: program.duration_label || undefined,
+            educationalCredentialAwarded: program.cpd_credits || 'Certificate of Participation',
+            provider: {
+              '@type': 'EducationalOrganization',
+              name: 'TSL Academy (TSL Sustainability Ltd)',
+              sameAs: 'https://tslsustainability.com/academy',
+            },
+            hasCourseInstance:
+              upcomingCohorts.length > 0
+                ? upcomingCohorts.map((ev) => ({
+                    '@type': 'CourseInstance',
+                    courseMode: ev.delivery_mode,
+                    startDate: ev.start_date,
+                    endDate: ev.end_date,
+                    location: ev.location_name || 'Accra, Ghana',
+                  }))
+                : {
+                    '@type': 'CourseInstance',
+                    courseMode: program.delivery_mode,
+                  },
+            offers:
+              program.standard_fee !== null
+                ? {
+                    '@type': 'Offer',
+                    price: program.standard_fee,
+                    priceCurrency: program.currency || 'GHS',
+                    category: 'Executive Training',
+                  }
+                : undefined,
           },
-          hasCourseInstance:
-            upcomingCohorts.length > 0
-              ? upcomingCohorts.map((ev) => ({
-                  '@type': 'CourseInstance',
-                  courseMode: ev.delivery_mode,
-                  startDate: ev.start_date,
-                  endDate: ev.end_date,
-                  location: ev.location_name || 'Accra, Ghana',
-                }))
-              : {
-                  '@type': 'CourseInstance',
-                  courseMode: program.delivery_mode,
-                },
-          offers:
-            program.standard_fee !== null
-              ? {
-                  '@type': 'Offer',
-                  price: program.standard_fee,
-                  priceCurrency: program.currency || 'GHS',
-                  category: 'Executive Training',
-                }
-              : undefined,
-        }
+          {
+            '@context': 'https://schema.org',
+            '@type': 'BreadcrumbList',
+            itemListElement: [
+              {
+                '@type': 'ListItem',
+                position: 1,
+                name: 'Home',
+                item: 'https://tslsustainability.com/',
+              },
+              {
+                '@type': 'ListItem',
+                position: 2,
+                name: 'TSL Academy',
+                item: 'https://tslsustainability.com/academy',
+              },
+              {
+                '@type': 'ListItem',
+                position: 3,
+                name: program.title,
+                item: `https://tslsustainability.com/academy/${program.slug}`,
+              },
+            ],
+          },
+        ]
       : undefined,
   });
 
@@ -216,6 +353,21 @@ export function ProgramDetailPage() {
 
   const nextCohort = upcomingCohorts[0];
   const nextCohortQuote = nextCohort ? calculateEventPricing(nextCohort, 1) : null;
+  const groupEstimatorQuote = nextCohort
+    ? calculateEventPricing(nextCohort, estimatorDelegates)
+    : program.standard_fee !== null && Number(program.standard_fee) > 0
+      ? calculateEventPricing(
+          {
+            regular_price: Number(program.standard_fee),
+            early_bird_price: null,
+            early_bird_deadline: null,
+            group_discount_min_qty: 3,
+            group_discount_percent: 10,
+            currency: program.currency || 'GHS',
+          },
+          estimatorDelegates
+        )
+      : null;
   const heroMediaKind = isPosterOrFlyerImage(program.cover_image_url) ? 'poster' : 'photo';
 
   return (
@@ -515,11 +667,11 @@ export function ProgramDetailPage() {
 
                             <div className="shrink-0 text-left sm:text-right">
                               <p className="text-lg font-extrabold text-[#024526] tabular-nums">
-                                {formatCurrency(quote.unitPrice, quote.currency)}
+                                {formatTuition(quote.unitPrice, quote.currency)}
                               </p>
                               {quote.isEarlyBirdActive ? (
                                 <p className="text-xs text-slate-500 line-through tabular-nums">
-                                  {formatCurrency(quote.regularPrice, quote.currency)}
+                                  {formatTuition(quote.regularPrice, quote.currency)}
                                 </p>
                               ) : null}
                               {seatsLeft !== null ? (
@@ -565,29 +717,120 @@ export function ProgramDetailPage() {
                   </div>
                 )}
               </Card>
+
+              {/* Related Advisory Services (Bi-Directional Services <-> Academy Linking) */}
+              {relatedServices.length > 0 ? (
+                <Card tone="plain" padding="lg">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">
+                        <Briefcase className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        <span>Implementation Support</span>
+                      </p>
+                      <h2 className="mt-1 text-xl font-bold text-slate-900">
+                        Related Advisory Services
+                      </h2>
+                    </div>
+                    <ButtonLink to="/services" variant="link" className="min-h-11">
+                      All Advisory Services
+                    </ButtonLink>
+                  </div>
+                  <p className="mt-1.5 text-sm text-slate-600">
+                    Pair executive team training with hands-on TSL Sustainability advisory delivery
+                    for board charters, disclosures, and pre-assurance workpapers.
+                  </p>
+                  <div className="mt-5 grid gap-4 sm:grid-cols-3">
+                    {relatedServices.map((svc) => (
+                      <article
+                        key={svc.id}
+                        className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+                      >
+                        <div>
+                          <IconBadge
+                            icon={<ServiceIcon name={svc.icon_name || svc.title} className="h-4 w-4" />}
+                            tone="teal"
+                            size="sm"
+                          />
+                          <h3 className="mt-3 text-sm font-bold text-slate-900">
+                            <Link
+                              to={`/services/${svc.slug}`}
+                              className="transition-colors hover:text-[#0C6460]"
+                            >
+                              {svc.title}
+                            </Link>
+                          </h3>
+                          {svc.summary ? (
+                            <p className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-slate-600">
+                              {svc.summary}
+                            </p>
+                          ) : null}
+                        </div>
+                        <Link
+                          to={`/services/${svc.slug}`}
+                          className="mt-3 inline-flex min-h-11 items-center gap-1 text-xs font-semibold text-[#0C6460] hover:text-[#024526] hover:underline"
+                        >
+                          View Practice
+                          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        </Link>
+                      </article>
+                    ))}
+                  </div>
+                </Card>
+              ) : null}
             </div>
 
             {/* Sticky Summary Sidebar */}
-            <aside className="min-w-0 lg:col-span-4">
+            <aside className="print-keep min-w-0 lg:col-span-4">
               <div className="sticky top-28 space-y-5">
                 <Card tone="plain" padding="md" className="border-[#0C6460]/30 shadow-[var(--shadow-sm)]">
-                  <p className="text-xs font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
-                    {nextCohortQuote?.isEarlyBirdActive
-                      ? 'Active Cohort Tuition'
-                      : 'Standard Tuition Fee'}
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
+                      {nextCohortQuote?.isEarlyBirdActive
+                        ? 'Active Cohort Tuition'
+                        : 'Standard Tuition Fee'}
+                    </p>
+                    {(program.currency || 'GHS').toUpperCase() === 'GHS' ? (
+                      <div
+                        role="group"
+                        aria-label="Toggle tuition currency"
+                        className="no-print inline-flex rounded-lg border border-slate-300 bg-slate-50 p-0.5"
+                      >
+                        {(['GHS', 'USD'] as const).map((cur) => (
+                          <button
+                            key={cur}
+                            type="button"
+                            aria-pressed={displayCurrency === cur}
+                            onClick={() => setDisplayCurrency(cur)}
+                            className={`min-h-9 rounded-md px-2.5 text-xs font-bold transition-colors ${
+                              displayCurrency === cur
+                                ? 'bg-[#024526] text-white'
+                                : 'text-slate-700 hover:bg-white'
+                            }`}
+                          >
+                            {cur}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                   <div className="mt-1.5 flex flex-wrap items-baseline gap-2.5">
                     <p className="text-3xl font-extrabold text-[#024526] tabular-nums">
                       {nextCohortQuote?.isEarlyBirdActive
-                        ? formatCurrency(nextCohortQuote.unitPrice, nextCohortQuote.currency)
-                        : formatCurrency(program.standard_fee, program.currency)}
+                        ? formatTuition(nextCohortQuote.unitPrice, nextCohortQuote.currency)
+                        : formatTuition(program.standard_fee, program.currency)}
                     </p>
                     {nextCohortQuote?.isEarlyBirdActive ? (
                       <span className="text-sm text-slate-500 line-through tabular-nums">
-                        {formatCurrency(nextCohortQuote.regularPrice, nextCohortQuote.currency)}
+                        {formatTuition(nextCohortQuote.regularPrice, nextCohortQuote.currency)}
                       </span>
                     ) : null}
                   </div>
+                  {displayCurrency === 'USD' ? (
+                    <p className="mt-1 text-[11px] leading-snug text-slate-600 tabular-nums">
+                      Indicative USD equivalent at GHS {fxUsdRate.toFixed(2)}/USD. Binding invoices
+                      settle in GHS.
+                    </p>
+                  ) : null}
                   <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
                     Corporate groups of 3 or more delegates receive an automatic 10% tuition
                     reduction.
@@ -644,7 +887,7 @@ export function ProgramDetailPage() {
                     ) : null}
                   </dl>
 
-                  <div className="mt-6 space-y-2.5">
+                  <div className="no-print mt-6 space-y-2.5">
                     {nextCohort ? (
                       <Button
                         variant="primary"
@@ -683,6 +926,113 @@ export function ProgramDetailPage() {
                     </ButtonLink>
                   </div>
                 </Card>
+
+                {/* Corporate Group Quote Estimator (1–50 Delegates) */}
+                {groupEstimatorQuote ? (
+                  <Card tone="tint" padding="md" className="no-print">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="flex items-center gap-1.5 text-xs font-bold tracking-wider text-[#024526] uppercase">
+                        <Calculator className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                        Group Quote Estimator
+                      </h3>
+                      <span className="font-mono text-xs font-bold text-[#0C6460] tabular-nums">
+                        {estimatorDelegates} {estimatorDelegates === 1 ? 'delegate' : 'delegates'}
+                      </span>
+                    </div>
+
+                    <div className="mt-3 flex items-center gap-3">
+                      <label htmlFor={estimatorRangeId} className="visually-hidden">
+                        Number of delegates for group quote (1 to 50)
+                      </label>
+                      <input
+                        id={estimatorRangeId}
+                        type="range"
+                        min={1}
+                        max={50}
+                        value={estimatorDelegates}
+                        onChange={(e) => setEstimatorDelegates(Number(e.target.value))}
+                        className="h-2 flex-1 cursor-pointer accent-[#0C6460]"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        aria-label="Number of delegates"
+                        value={estimatorDelegates}
+                        onChange={(e) =>
+                          setEstimatorDelegates(
+                            Math.max(1, Math.min(50, Number(e.target.value) || 1))
+                          )
+                        }
+                        className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs font-bold tabular-nums text-slate-900"
+                      />
+                    </div>
+
+                    <dl className="mt-3 space-y-1.5 border-t border-[#0C6460]/15 pt-2.5 text-xs">
+                      {groupEstimatorQuote.isEarlyBirdActive ? (
+                        <div className="flex justify-between gap-2 text-emerald-800">
+                          <dt>Early-Bird Savings</dt>
+                          <dd className="font-semibold tabular-nums">
+                            -
+                            {formatTuition(
+                              groupEstimatorQuote.earlyBirdSavingsPerSeat * estimatorDelegates,
+                              groupEstimatorQuote.currency
+                            )}
+                          </dd>
+                        </div>
+                      ) : null}
+                      {groupEstimatorQuote.groupDiscountApplied ? (
+                        <div className="flex justify-between gap-2 text-[#92400E]">
+                          <dt>Group Reduction ({groupEstimatorQuote.groupDiscountPercent}%)</dt>
+                          <dd className="font-semibold tabular-nums">
+                            -
+                            {formatTuition(
+                              groupEstimatorQuote.groupDiscountAmount,
+                              groupEstimatorQuote.currency
+                            )}
+                          </dd>
+                        </div>
+                      ) : null}
+                      <div className="flex items-baseline justify-between gap-2 pt-1 text-sm font-extrabold text-[#024526]">
+                        <dt>Estimated Total</dt>
+                        <dd className="text-right tabular-nums">
+                          {displayCurrency === 'USD'
+                            ? formatDualCurrency(
+                                groupEstimatorQuote.totalAmount,
+                                groupEstimatorQuote.currency,
+                                fxUsdRate
+                              )
+                            : formatCurrency(
+                                groupEstimatorQuote.totalAmount,
+                                groupEstimatorQuote.currency
+                              )}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    <div className="mt-3 space-y-2">
+                      {nextCohort ? (
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          onClick={() => openEventRegistration(nextCohort)}
+                          className="w-full"
+                        >
+                          Book {estimatorDelegates} {estimatorDelegates === 1 ? 'Seat' : 'Seats'} Online
+                        </Button>
+                      ) : null}
+                      <ButtonLink
+                        to={`/contact?tab=academy&program=${encodeURIComponent(program.slug)}&delegates=${estimatorDelegates}`}
+                        variant="secondary"
+                        size="sm"
+                        className="w-full justify-center"
+                      >
+                        Request Corporate Proposal
+                      </ButtonLink>
+                    </div>
+                  </Card>
+                ) : null}
 
                 {/* Academy Desk Contact */}
                 <Card tone="subtle" padding="sm">

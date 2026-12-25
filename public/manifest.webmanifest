@@ -1,0 +1,52 @@
+{
+  "name": "TSL Sustainability & TSL Academy",
+  "short_name": "TSL Academy",
+  "description": "ESG advisory, Ghana ICAG IFRS S1 & S2 disclosure readiness, executive workshops, offline delegate passes, and certificate verification.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#024526",
+  "background_color": "#fafbf9",
+  "lang": "en-GH",
+  "categories": ["business", "education", "finance"],
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.ico",
+      "sizes": "48x48",
+      "type": "image/x-icon"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "My Pass & Receipts",
+      "short_name": "My Pass",
+      "url": "/my-pass",
+      "description": "Retrieve QR check-in passes, invoices, certificates, and payment support."
+    },
+    {
+      "name": "Venue Self Check-In",
+      "short_name": "Check-In",
+      "url": "/checkin",
+      "description": "Mobile venue entrance delegate self-check-in portal."
+    },
+    {
+      "name": "Verify Certificate",
+      "short_name": "Verify",
+      "url": "/verify",
+      "description": "Verify authenticity of an issued TSL Academy certificate."
+    },
+    {
+      "name": "Upcoming Events",
+      "short_name": "Events",
+      "url": "/events",
+      "description": "Browse upcoming TSL Academy workshops and ESG summits."
+    }
+  ]
+}

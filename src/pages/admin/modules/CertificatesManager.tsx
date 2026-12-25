@@ -8,7 +8,9 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
+import { jsPDF } from 'jspdf';
 import {
+  Archive,
   Award,
   Check,
   CheckCircle2,
@@ -18,11 +20,13 @@ import {
   Edit3,
   FileBadge2,
   Image as ImageIcon,
+  Mail,
   PenTool,
   Plus,
   Printer,
   RotateCcw,
   Save,
+  Send,
   ShieldAlert,
   Star,
   Trash2,
@@ -47,7 +51,13 @@ import {
   AdminSectionCard,
   AdminStatusPill,
 } from '../../../components/admin/AdminPrimitives';
-import { formatDate, formatNumber, generateCode, logAudit } from '../../../components/admin/adminUtils';
+import {
+  callAdminApi,
+  formatDate,
+  formatNumber,
+  generateCode,
+  logAudit,
+} from '../../../components/admin/adminUtils';
 import {
   CERTIFICATE_LAYOUT_PRESETS,
   CertificateRenderer,
@@ -57,10 +67,14 @@ import {
   type CertificateTemplateConfig,
 } from '../../../components/shared/CertificateRenderer';
 import {
+  A4_300DPI_LANDSCAPE,
+  A4_300DPI_PORTRAIT,
   downloadCertificateImage300Dpi,
   downloadCertificatePdf,
   printCertificateExact,
+  renderCertificateTo300DpiCanvas,
 } from '../../../lib/certificateExport';
+import { downloadZipArchive, type ZipEntry } from '../../../lib/zipArchive';
 
 type CertTemplateRow = TableRow<'certificate_templates'>;
 type IssuedCertRow = TableRow<'issued_certificates'>;
@@ -185,6 +199,57 @@ const DYNAMIC_TOKENS = [
 ] as const;
 
 const TAB_KEYS: readonly CertTab[] = ['designer', 'issued'] as const;
+
+function sanitizeCertificateFilename(raw: string): string {
+  return (
+    raw
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'TSL-Certificate'
+  );
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    let chunk = '';
+    for (let j = 0; j < slice.length; j += 1) {
+      chunk += String.fromCharCode(slice[j]);
+    }
+    parts.push(chunk);
+  }
+  return btoa(parts.join(''));
+}
+
+async function generateCertificate300DpiPdfBytes(
+  tplConfig: CertificateTemplateConfig,
+  certData: CertificateData,
+  options: { orgName: string; orgLogoUrl?: string | null; filenameBase?: string }
+): Promise<{ bytes: Uint8Array; filename: string }> {
+  const { canvas, orientation } = await renderCertificateTo300DpiCanvas(tplConfig, certData, {
+    orgName: options.orgName,
+    orgLogoUrl: options.orgLogoUrl,
+  });
+  const dims = orientation === 'portrait' ? A4_300DPI_PORTRAIT : A4_300DPI_LANDSCAPE;
+  const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+
+  const doc = new jsPDF({
+    orientation,
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+  doc.addImage(jpegDataUrl, 'JPEG', 0, 0, dims.mmWidth, dims.mmHeight, undefined, 'FAST');
+
+  const arrayBuffer = doc.output('arraybuffer');
+  const bytes = new Uint8Array(arrayBuffer);
+  const base = sanitizeCertificateFilename(
+    options.filenameBase || `TSL-Certificate-${certData.certificate_code}`
+  );
+  return { bytes, filename: `${base}.pdf` };
+}
 
 function parseSignatoriesDraft(raw: Json): SignatoryDraft[] {
   if (!Array.isArray(raw) || raw.length === 0) {
@@ -343,7 +408,18 @@ export function CertificatesManager() {
   });
   const [bulkEventId, setBulkEventId] = useState('');
   const [bulkTemplateId, setBulkTemplateId] = useState('');
+  const [indAutoEmail, setIndAutoEmail] = useState(true);
+  const [bulkAutoEmail, setBulkAutoEmail] = useState(true);
+  const [issueProgress, setIssueProgress] = useState<string | null>(null);
   const [issuing, setIssuing] = useState(false);
+
+  // Batch ZIP export state
+  const [batchZipEventId, setBatchZipEventId] = useState('');
+  const [batchZipProgress, setBatchZipProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
 
   // Actions: Copy link, Single & Bulk Revoke/Reinstate/Delete ConfirmDialog, Print target
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -714,6 +790,30 @@ export function CertificatesManager() {
     );
   }, [attendees, bulkEventId]);
 
+  const eligibleBulkWithEmailCount = useMemo(
+    () => eligibleBulkAttendees.filter((a) => Boolean(a.email?.trim())).length,
+    [eligibleBulkAttendees]
+  );
+
+  const eventsWithValidCerts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of issued) {
+      if (c.status === 'valid' && c.event_id) {
+        counts.set(c.event_id, (counts.get(c.event_id) ?? 0) + 1);
+      }
+    }
+    return events
+      .filter((ev) => (counts.get(ev.id) ?? 0) > 0)
+      .map((ev) => ({ ...ev, validCertCount: counts.get(ev.id) ?? 0 }));
+  }, [events, issued]);
+
+  useEffect(() => {
+    setBatchZipEventId((prev) => {
+      if (prev && eventsWithValidCerts.some((ev) => ev.id === prev)) return prev;
+      return eventsWithValidCerts[0]?.id ?? '';
+    });
+  }, [eventsWithValidCerts]);
+
   const openIssueModal = (mode: 'individual' | 'bulk' = 'bulk') => {
     if (!canManageCerts) {
       notify('error', 'You do not have permission to issue certificates.');
@@ -735,8 +835,43 @@ export function CertificatesManager() {
         attendees.some((a) => a.event_id === ev.id && a.checked_in && !a.certificate_issued)
       ) ?? events[0];
     setBulkEventId(eventWithPending?.id ?? '');
+    setIndAutoEmail(true);
+    setBulkAutoEmail(true);
+    setIssueProgress(null);
     setIssueMode(mode);
     setIssueOpen(true);
+  };
+
+  const dispatchCertificateEmail = async (
+    cert: IssuedCertRow
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!cert.recipient_email?.trim()) {
+      return { ok: false, error: 'Recipient has no email address on file.' };
+    }
+    const payload = buildIssuedExportPayload(cert);
+    if (!payload) {
+      return { ok: false, error: 'No certificate template available for rendering.' };
+    }
+    const { bytes, filename } = await generateCertificate300DpiPdfBytes(
+      payload.tplConfig,
+      payload.certData,
+      {
+        orgName: settings.org_name || 'TSL Sustainability & TSL Academy',
+        orgLogoUrl: settings.logo_url,
+        filenameBase: `TSL-Certificate-${cert.certificate_code}`,
+      }
+    );
+    const pdfBase64 = uint8ArrayToBase64(bytes);
+    const res = await callAdminApi('/api/notifications', {
+      action: 'send_certificate_email',
+      certificate_id: cert.id,
+      pdf_base64: pdfBase64,
+      pdf_filename: filename,
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.error || 'Email delivery failed.' };
+    }
+    return { ok: true };
   };
 
   const handleIssueIndividual = async (e: FormEvent) => {
@@ -751,6 +886,7 @@ export function CertificatesManager() {
     }
 
     setIssuing(true);
+    setIssueProgress('Issuing verifiable certificate record…');
     try {
       const code = generateCode('TSL-CERT', 6);
       const linkedEvent = events.find((ev) => ev.id === indForm.event_id);
@@ -773,22 +909,51 @@ export function CertificatesManager() {
             verification_path: `/verify/${code}`,
           } as Json,
         })
-        .select('id')
+        .select('*')
         .single();
-      if (error) throw error;
+      if (error || !data) throw error ?? new Error('Unable to save issued certificate.');
+
+      let emailSummary = '';
+      let emailFailedMsg: string | null = null;
+      if (indAutoEmail && data.recipient_email) {
+        setIssueProgress(`Rendering 300 DPI PDF and emailing ${data.recipient_email}…`);
+        const emailRes = await dispatchCertificateEmail(data as IssuedCertRow);
+        if (emailRes.ok) {
+          emailSummary = ` and emailed 300 DPI PDF to ${data.recipient_email}`;
+        } else {
+          emailFailedMsg = emailRes.error || 'Email dispatch failed.';
+        }
+      }
 
       await logAudit(actor, {
         action: 'certificate.issue',
         entityType: 'issued_certificates',
         entityId: data.id,
-        summary: `Issued certificate ${code} to ${indForm.recipient_name.trim()}`,
+        summary: `Issued certificate ${code} to ${indForm.recipient_name.trim()}${emailSummary}`,
+        metadata: {
+          auto_email_requested: Boolean(indAutoEmail && data.recipient_email),
+          email_delivered: Boolean(emailSummary),
+          email_error: emailFailedMsg,
+        },
       });
-      notify('success', `Issued certificate ${code} for ${indForm.recipient_name.trim()}.`);
+
+      if (emailFailedMsg) {
+        notify(
+          'info',
+          `Issued certificate ${code} for ${indForm.recipient_name.trim()}, but email delivery failed: ${emailFailedMsg}`
+        );
+      } else {
+        notify(
+          'success',
+          `Issued certificate ${code} for ${indForm.recipient_name.trim()}${emailSummary}.`
+        );
+      }
       setIssueOpen(false);
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Unable to issue certificate.');
     } finally {
+      setIssueProgress(null);
       setIssuing(false);
     }
   };
@@ -805,37 +970,48 @@ export function CertificatesManager() {
     }
 
     setIssuing(true);
+    setIssueProgress(`Issuing ${eligibleBulkAttendees.length} certificate record(s)…`);
     try {
       const completionDate = ev.end_date.slice(0, 10);
       const issueDate = new Date().toISOString().slice(0, 10);
       const templateId = bulkTemplateId || ev.certificate_template_id || null;
 
       let count = 0;
+      const issuedRows: IssuedCertRow[] = [];
       const failures: string[] = [];
-      for (const att of eligibleBulkAttendees) {
+      for (let i = 0; i < eligibleBulkAttendees.length; i += 1) {
+        const att = eligibleBulkAttendees[i];
+        setIssueProgress(
+          `Creating credential ${i + 1} of ${eligibleBulkAttendees.length} (${att.full_name})…`
+        );
         const code = generateCode('TSL-CERT', 6);
-        const { error: insErr } = await supabase.from('issued_certificates').insert({
-          certificate_code: code,
-          event_id: ev.id,
-          program_id: ev.program_id ?? null,
-          attendee_id: att.id,
-          template_id: templateId,
-          recipient_name: att.full_name,
-          recipient_email: att.email,
-          organization: att.organization,
-          program_title: ev.title,
-          completion_date: completionDate,
-          issue_date: issueDate,
-          status: 'valid',
-          rendered_metadata: {
-            issued_by: actor.email,
-            bulk_batch: true,
-          } as Json,
-        });
-        if (insErr) {
-          failures.push(`${att.full_name}: ${insErr.message}`);
+        const { data: insertedCert, error: insErr } = await supabase
+          .from('issued_certificates')
+          .insert({
+            certificate_code: code,
+            event_id: ev.id,
+            program_id: ev.program_id ?? null,
+            attendee_id: att.id,
+            template_id: templateId,
+            recipient_name: att.full_name,
+            recipient_email: att.email,
+            organization: att.organization,
+            program_title: ev.title,
+            completion_date: completionDate,
+            issue_date: issueDate,
+            status: 'valid',
+            rendered_metadata: {
+              issued_by: actor.email,
+              bulk_batch: true,
+            } as Json,
+          })
+          .select('*')
+          .single();
+        if (insErr || !insertedCert) {
+          failures.push(`${att.full_name}: ${insErr?.message || 'Insert failed'}`);
           continue;
         }
+        issuedRows.push(insertedCert as IssuedCertRow);
         const { error: attUpdErr } = await supabase
           .from('registration_attendees')
           .update({ certificate_issued: true, certificate_code: code })
@@ -846,13 +1022,40 @@ export function CertificatesManager() {
         count += 1;
       }
 
+      let emailedCount = 0;
+      const emailFailures: string[] = [];
+      if (bulkAutoEmail && issuedRows.length > 0) {
+        const emailable = issuedRows.filter((c) => Boolean(c.recipient_email?.trim()));
+        for (let i = 0; i < emailable.length; i += 1) {
+          const cert = emailable[i];
+          setIssueProgress(
+            `Rendering & emailing 300 DPI PDF ${i + 1} of ${emailable.length} (${cert.recipient_name})…`
+          );
+          const emailRes = await dispatchCertificateEmail(cert);
+          if (emailRes.ok) {
+            emailedCount += 1;
+          } else {
+            emailFailures.push(`${cert.recipient_name}: ${emailRes.error || 'Delivery failed'}`);
+          }
+        }
+      }
+
       if (count > 0) {
         await logAudit(actor, {
           action: 'certificates.bulk_issue',
           entityType: 'issued_certificates',
           entityId: ev.id,
-          summary: `Bulk issued ${count} certificate(s) for "${ev.title}"`,
-          metadata: { count, failed: failures.length, event_id: ev.id },
+          summary: `Bulk issued ${count} certificate(s) for "${ev.title}"${
+            bulkAutoEmail ? ` (${emailedCount} emailed)` : ''
+          }`,
+          metadata: {
+            count,
+            failed: failures.length,
+            auto_email: bulkAutoEmail,
+            emailed: emailedCount,
+            email_failed: emailFailures.length,
+            event_id: ev.id,
+          },
         });
       }
 
@@ -861,10 +1064,18 @@ export function CertificatesManager() {
         return;
       }
 
-      if (failures.length > 0) {
+      if (failures.length > 0 || emailFailures.length > 0) {
+        const parts: string[] = [`Issued ${count} certificate(s)`];
+        if (bulkAutoEmail) parts.push(`emailed ${emailedCount}`);
+        if (failures.length > 0) parts.push(`${failures.length} issuance issue(s)`);
+        if (emailFailures.length > 0) {
+          parts.push(`${emailFailures.length} email failure(s): ${emailFailures[0]}`);
+        }
+        notify('info', `${parts.join(' · ')}.`);
+      } else if (bulkAutoEmail && emailedCount > 0) {
         notify(
-          'error',
-          `Issued ${count} certificate(s), but ${failures.length} delegate(s) failed: ${failures[0]}`
+          'success',
+          `Issued ${count} certificate(s) and emailed 300 DPI PDFs to ${emailedCount} recipient(s).`
         );
       } else {
         notify('success', `Issued ${count} certificate(s) for checked-in delegates.`);
@@ -874,6 +1085,7 @@ export function CertificatesManager() {
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Bulk issuance encountered an error.');
     } finally {
+      setIssueProgress(null);
       setIssuing(false);
     }
   };
@@ -961,6 +1173,130 @@ export function CertificatesManager() {
     const payload = buildIssuedExportPayload(cert);
     if (!payload) return;
     await runCertificateExport(`print:${cert.id}`, 'print', payload.tplConfig, payload.certData);
+  };
+
+  const handleEmailCertificate = async (cert: IssuedCertRow) => {
+    if (!canManageCerts) {
+      notify('error', 'You do not have permission to email certificates.');
+      return;
+    }
+    if (!cert.recipient_email?.trim()) {
+      notify('error', `${cert.recipient_name} has no recipient email address on file.`);
+      return;
+    }
+    if (exportBusyKey || batchZipProgress) return;
+    setExportBusyKey(`email:${cert.id}`);
+    try {
+      const res = await dispatchCertificateEmail(cert);
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to email certificate PDF.');
+        return;
+      }
+      await logAudit(actor, {
+        action: 'certificate.email_sent',
+        entityType: 'issued_certificates',
+        entityId: cert.id,
+        summary: `Emailed 300 DPI PDF certificate ${cert.certificate_code} to ${cert.recipient_email}`,
+      });
+      notify(
+        'success',
+        `Emailed 300 DPI PDF certificate ${cert.certificate_code} to ${cert.recipient_email}.`
+      );
+    } catch (err) {
+      notify(
+        'error',
+        err instanceof Error ? err.message : 'Unable to email certificate PDF right now.'
+      );
+    } finally {
+      setExportBusyKey(null);
+    }
+  };
+
+  const handleDownloadEventBatchZip = async () => {
+    if (exportBusyKey || batchZipProgress) return;
+    const selectedEvent = eventsWithValidCerts.find((ev) => ev.id === batchZipEventId);
+    if (!selectedEvent) {
+      notify('info', 'Select an event with valid issued certificates to build a batch archive.');
+      return;
+    }
+    const targets = issued.filter(
+      (c) => c.event_id === selectedEvent.id && c.status === 'valid'
+    );
+    if (targets.length === 0) {
+      notify('info', 'No valid issued certificates found for the selected event.');
+      return;
+    }
+
+    const entries: ZipEntry[] = [];
+    const failedNames: string[] = [];
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const cert = targets[i];
+        setBatchZipProgress({
+          current: i + 1,
+          total: targets.length,
+          label: `${cert.recipient_name} (${cert.certificate_code})`,
+        });
+        const payload = buildIssuedExportPayload(cert);
+        if (!payload) {
+          failedNames.push(cert.recipient_name);
+          continue;
+        }
+        try {
+          const { bytes } = await generateCertificate300DpiPdfBytes(
+            payload.tplConfig,
+            payload.certData,
+            {
+              orgName: settings.org_name || 'TSL Sustainability & TSL Academy',
+              orgLogoUrl: settings.logo_url,
+              filenameBase: `${cert.certificate_code}-${cert.recipient_name}`,
+            }
+          );
+          entries.push({
+            name: `${cert.certificate_code}-${sanitizeCertificateFilename(cert.recipient_name)}.pdf`,
+            data: bytes,
+          });
+        } catch {
+          failedNames.push(cert.recipient_name);
+        }
+      }
+
+      if (entries.length === 0) {
+        notify('error', 'Failed to render any 300 DPI certificates for this batch archive.');
+        return;
+      }
+
+      const zipFilename = `TSL-Certificates-${sanitizeCertificateFilename(selectedEvent.title)}.zip`;
+      downloadZipArchive(entries, zipFilename);
+
+      await logAudit(actor, {
+        action: 'certificates.batch_zip_download',
+        entityType: 'issued_certificates',
+        entityId: selectedEvent.id,
+        summary: `Downloaded ${entries.length} 300 DPI PDF certificate(s) as ${zipFilename}`,
+        metadata: {
+          event_id: selectedEvent.id,
+          rendered_count: entries.length,
+          failed_count: failedNames.length,
+        },
+      });
+
+      if (failedNames.length > 0) {
+        notify(
+          'info',
+          `Downloaded ${zipFilename} with ${entries.length} PDF(s); ${failedNames.length} failed to render.`
+        );
+      } else {
+        notify(
+          'success',
+          `Downloaded ${zipFilename} (${entries.length} 300 DPI PDF certificate${
+            entries.length === 1 ? '' : 's'
+          }).`
+        );
+      }
+    } finally {
+      setBatchZipProgress(null);
+    }
   };
 
   const handleCopyVerifyUrl = async (cert: IssuedCertRow) => {
@@ -1175,7 +1511,7 @@ export function CertificatesManager() {
         <div className="inline-flex items-center justify-end gap-1">
           <button
             type="button"
-            disabled={exportBusyKey !== null}
+            disabled={exportBusyKey !== null || batchZipProgress !== null}
             onClick={() => void handleDownloadPdf(r)}
             aria-label={`Download PDF for ${r.certificate_code}`}
             title="Download High-Resolution A4 PDF"
@@ -1186,7 +1522,7 @@ export function CertificatesManager() {
           </button>
           <button
             type="button"
-            disabled={exportBusyKey !== null}
+            disabled={exportBusyKey !== null || batchZipProgress !== null}
             onClick={() => void handleDownloadImage300Dpi(r)}
             aria-label={`Download 300 DPI PNG image for ${r.certificate_code}`}
             title="Download HD 300 DPI PNG Image"
@@ -1195,9 +1531,26 @@ export function CertificatesManager() {
             <ImageIcon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             {exportBusyKey === `png:${r.id}` ? '…' : '300 DPI'}
           </button>
+          {canManageCerts && (
+            <button
+              type="button"
+              disabled={!r.recipient_email || exportBusyKey !== null || batchZipProgress !== null}
+              onClick={() => void handleEmailCertificate(r)}
+              aria-label={`Email Certificate (300 DPI PDF) for ${r.certificate_code}`}
+              title={
+                r.recipient_email
+                  ? `Email Certificate (300 DPI PDF) to ${r.recipient_email}`
+                  : 'No recipient email on file'
+              }
+              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Mail className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              {exportBusyKey === `email:${r.id}` ? 'Sending…' : 'Email'}
+            </button>
+          )}
           <button
             type="button"
-            disabled={exportBusyKey !== null}
+            disabled={exportBusyKey !== null || batchZipProgress !== null}
             onClick={() => void handlePrintCertificate(r)}
             aria-label={`Print certificate ${r.certificate_code}`}
             title="Print Exact Preview"
@@ -2223,7 +2576,33 @@ export function CertificatesManager() {
 
         {/* TAB 2: ISSUED CERTIFICATES REGISTRY */}
         {activeTab === 'issued' && (
-          <div role="tabpanel" aria-labelledby={`${fid}-tab-issued`}>
+          <div role="tabpanel" aria-labelledby={`${fid}-tab-issued`} className="space-y-4">
+            {batchZipProgress && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="p-4 rounded-xl bg-[#EFFDFC] border border-[#0C6460]/30 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#024526]">
+                  <span>
+                    Rendering {batchZipProgress.current} of {batchZipProgress.total}… —{' '}
+                    {batchZipProgress.label}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {Math.round((batchZipProgress.current / batchZipProgress.total) * 100)}%
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-emerald-100 overflow-hidden">
+                  <div
+                    className="h-full bg-[#0C6460] transition-[width] duration-200"
+                    style={{
+                      width: `${Math.round((batchZipProgress.current / batchZipProgress.total) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <AdminDataTable
               caption="Issued Certificates Registry"
               data={issued}
@@ -2257,16 +2636,53 @@ export function CertificatesManager() {
               csvFilename="tsl-issued-certificates.csv"
               bulkActions={canManageCerts ? issuedBulkActions : undefined}
               toolbarExtra={
-                canManageCerts ? (
-                  <button
-                    type="button"
-                    onClick={() => openIssueModal('bulk')}
-                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-                  >
-                    <Users className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Bulk Issue Checked-In
-                  </button>
-                ) : undefined
+                <div className="flex flex-wrap items-center gap-2">
+                  {eventsWithValidCerts.length > 0 && (
+                    <div className="inline-flex flex-wrap items-center gap-1.5">
+                      <label htmlFor={`${fid}-zip-ev`} className="sr-only">
+                        Select event for batch ZIP export
+                      </label>
+                      <select
+                        id={`${fid}-zip-ev`}
+                        value={batchZipEventId}
+                        disabled={batchZipProgress !== null}
+                        onChange={(e) => setBatchZipEventId(e.target.value)}
+                        className="min-h-[44px] max-w-[230px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        {eventsWithValidCerts.map((ev) => (
+                          <option key={ev.id} value={ev.id}>
+                            {ev.title} ({ev.validCertCount})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={
+                          !batchZipEventId ||
+                          batchZipProgress !== null ||
+                          exportBusyKey !== null
+                        }
+                        onClick={() => void handleDownloadEventBatchZip()}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#024526] bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <Archive className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        {batchZipProgress
+                          ? `Rendering ${batchZipProgress.current} of ${batchZipProgress.total}…`
+                          : 'Download Event Batch (.zip)'}
+                      </button>
+                    </div>
+                  )}
+                  {canManageCerts && (
+                    <button
+                      type="button"
+                      onClick={() => openIssueModal('bulk')}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Users className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      Bulk Issue Checked-In
+                    </button>
+                  )}
+                </div>
               }
             />
           </div>
@@ -2422,14 +2838,50 @@ export function CertificatesManager() {
                   />
                 </div>
               </div>
+              <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#EFFDFC]/60 border border-[#0C6460]/25 min-h-[44px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={indAutoEmail && Boolean(indForm.recipient_email.trim())}
+                  disabled={!indForm.recipient_email.trim() || issuing}
+                  onChange={(e) => setIndAutoEmail(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-[#0C6460] shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-xs font-bold text-[#024526]">
+                    Auto-Email Recipients with 300 DPI PDF
+                  </span>
+                  <span className="block text-[11px] text-slate-600 mt-0.5">
+                    {indForm.recipient_email.trim()
+                      ? `Automatically renders the 300 DPI A4 PDF and sends it to ${indForm.recipient_email.trim()} immediately after issuance.`
+                      : 'Enter a recipient email above to enable automatic 300 DPI PDF delivery.'}
+                  </span>
+                </span>
+              </label>
+              {issueProgress && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-950"
+                >
+                  {issueProgress}
+                </div>
+              )}
               <div className="flex justify-end pt-2">
                 <button
                   type="submit"
                   disabled={issuing}
                   className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60"
                 >
-                  <Award className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  {issuing ? 'Issuing…' : 'Issue Certificate'}
+                  {indAutoEmail && indForm.recipient_email.trim() ? (
+                    <Send className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Award className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  {issuing
+                    ? 'Processing…'
+                    : indAutoEmail && indForm.recipient_email.trim()
+                      ? 'Issue & Email Certificate'
+                      : 'Issue Certificate'}
                 </button>
               </div>
             </form>
@@ -2502,6 +2954,38 @@ export function CertificatesManager() {
                 )}
               </div>
 
+              <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#EFFDFC]/60 border border-[#0C6460]/25 min-h-[44px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bulkAutoEmail && eligibleBulkWithEmailCount > 0}
+                  disabled={eligibleBulkWithEmailCount === 0 || issuing}
+                  onChange={(e) => setBulkAutoEmail(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-[#0C6460] shrink-0"
+                />
+                <span className="min-w-0">
+                  <span className="block text-xs font-bold text-[#024526]">
+                    Auto-Email Recipients with 300 DPI PDF
+                  </span>
+                  <span className="block text-[11px] text-slate-600 mt-0.5 tabular-nums">
+                    {eligibleBulkWithEmailCount > 0
+                      ? `${formatNumber(eligibleBulkWithEmailCount)} of ${formatNumber(
+                          eligibleBulkAttendees.length
+                        )} eligible delegate(s) have an email address on file and will receive their 300 DPI PDF certificate automatically.`
+                      : 'None of the eligible delegates have an email address on file.'}
+                  </span>
+                </span>
+              </label>
+
+              {issueProgress && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-950"
+                >
+                  {issueProgress}
+                </div>
+              )}
+
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -2509,10 +2993,16 @@ export function CertificatesManager() {
                   onClick={() => void handleBulkIssue()}
                   className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50"
                 >
-                  <Award className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  {bulkAutoEmail && eligibleBulkWithEmailCount > 0 ? (
+                    <Send className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Award className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  )}
                   {issuing
                     ? 'Issuing Batch…'
-                    : `Issue ${eligibleBulkAttendees.length} Certificate(s)`}
+                    : bulkAutoEmail && eligibleBulkWithEmailCount > 0
+                      ? `Issue & Email ${eligibleBulkAttendees.length} Certificate(s)`
+                      : `Issue ${eligibleBulkAttendees.length} Certificate(s)`}
                 </button>
               </div>
             </div>

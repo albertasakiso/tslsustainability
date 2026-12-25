@@ -5,12 +5,14 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   Building2,
   Bot,
@@ -22,10 +24,12 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   Globe,
   Info,
   Layers,
   ListChecks,
+  Loader2,
   MapPin,
   MessageCircle,
   PanelBottom,
@@ -38,6 +42,7 @@ import {
   Share2,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
@@ -56,6 +61,12 @@ import {
   parseContactDisplayConfig,
   type ContactDisplayConfig,
 } from '../../../lib/ghanaPostGps';
+import { convertGhsToUsd, DEFAULT_FX_USD_RATE } from '../../../lib/financePolicy';
+import {
+  formatFileSize,
+  MAX_UPLOAD_BYTES,
+  TSL_MEDIA_BUCKET,
+} from '../../../lib/mediaUpload';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
@@ -72,6 +83,7 @@ import {
   formatDate,
   formatNumber,
   logAudit,
+  slugify,
 } from '../../../components/admin/adminUtils';
 
 type SiteSettingsRow = TableRow<'site_settings'>;
@@ -719,10 +731,12 @@ export function CmsManager() {
   const canEdit = isSuperAdmin || hasPermission('cms.edit');
 
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
   const formIdPrefix = useId();
 
   const [loading, setLoading] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [uploadingPdf, setUploadingPdf] = useState(false);
   const [savingNavigation, setSavingNavigation] = useState(false);
   const [settingsRow, setSettingsRow] = useState<SiteSettingsRow | null>(null);
   const [settingsLoadError, setSettingsLoadError] = useState(false);
@@ -733,6 +747,8 @@ export function CmsManager() {
   const [tagline, setTagline] = useState('');
   const [logoUrl, setLogoUrl] = useState('');
   const [darkLogoUrl, setDarkLogoUrl] = useState('');
+  const [companyProfilePdfUrl, setCompanyProfilePdfUrl] = useState('');
+  const [fxUsdRateInput, setFxUsdRateInput] = useState(String(DEFAULT_FX_USD_RATE));
   const [primaryEmail, setPrimaryEmail] = useState('');
   const [academyEmail, setAcademyEmail] = useState('');
   const [supportPhone, setSupportPhone] = useState('');
@@ -803,6 +819,13 @@ export function CmsManager() {
         setTagline(s.tagline || '');
         setLogoUrl(s.logo_url || '');
         setDarkLogoUrl(s.dark_logo_url || '');
+        setCompanyProfilePdfUrl(s.company_profile_pdf_url || '');
+        const liveFxRate = Number(s.fx_usd_rate);
+        setFxUsdRateInput(
+          Number.isFinite(liveFxRate) && liveFxRate > 0
+            ? String(liveFxRate)
+            : String(DEFAULT_FX_USD_RATE)
+        );
         setPrimaryEmail(s.primary_email || '');
         setSupportPhone(s.support_phone || '');
         setSecondaryPhone(s.secondary_phone || '');
@@ -849,6 +872,8 @@ export function CmsManager() {
       } else {
         setSettingsLoadError(false);
         setSettingsRow(null);
+        setCompanyProfilePdfUrl('');
+        setFxUsdRateInput(String(DEFAULT_FX_USD_RATE));
         setTertiaryPhone('');
         setGhanaPostGps('');
         setContactDisplayConfig(DEFAULT_CONTACT_DISPLAY_CONFIG);
@@ -1110,6 +1135,78 @@ export function CmsManager() {
     }
   };
 
+  const handleUploadCompanyProfilePdf = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!canEdit) {
+      notify('error', 'Your account has read-only CMS access.');
+      if (pdfFileInputRef.current) pdfFileInputRef.current.value = '';
+      return;
+    }
+
+    const isPdf =
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      notify('error', 'Company Profile must be a PDF document (.pdf / application/pdf).');
+      if (pdfFileInputRef.current) pdfFileInputRef.current.value = '';
+      return;
+    }
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      notify(
+        'error',
+        `PDF "${file.name}" (${formatFileSize(file.size)}) exceeds the ${formatFileSize(MAX_UPLOAD_BYTES)} maximum size.`
+      );
+      if (pdfFileInputRef.current) pdfFileInputRef.current.value = '';
+      return;
+    }
+
+    setUploadingPdf(true);
+    try {
+      const baseName = slugify(file.name.replace(/\.pdf$/i, '')) || 'tsl-company-profile';
+      let shortId = Math.random().toString(36).slice(2, 10);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(4);
+        crypto.getRandomValues(bytes);
+        shortId = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      }
+      const storagePath = `documents/${Date.now()}-${shortId}-${baseName}.pdf`;
+
+      const { error: uploadError } = await supabase.storage
+        .from(TSL_MEDIA_BUCKET)
+        .upload(storagePath, file, {
+          contentType: 'application/pdf',
+          cacheControl: '3600',
+          upsert: false,
+        });
+      if (uploadError) throw uploadError;
+
+      const { data: urlData } = supabase.storage
+        .from(TSL_MEDIA_BUCKET)
+        .getPublicUrl(storagePath);
+      const publicUrl = urlData?.publicUrl;
+      if (!publicUrl) {
+        throw new Error('Uploaded PDF to storage, but could not resolve its public URL.');
+      }
+
+      setCompanyProfilePdfUrl(publicUrl);
+      notify(
+        'success',
+        `Uploaded "${file.name}" (${formatFileSize(file.size)}) to tsl-media/documents/. Click "Save Site Settings" to publish.`
+      );
+    } catch (err) {
+      notify(
+        'error',
+        err instanceof Error ? err.message : 'Unable to upload Company Profile PDF.'
+      );
+    } finally {
+      setUploadingPdf(false);
+      if (pdfFileInputRef.current) {
+        pdfFileInputRef.current.value = '';
+      }
+    }
+  };
+
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
     if (!canEdit) {
@@ -1148,6 +1245,33 @@ export function CmsManager() {
         return;
       }
     }
+
+    const pdfUrlCheck = validateAndNormalizeCmsUrl(companyProfilePdfUrl, true);
+    if (!pdfUrlCheck.valid) {
+      notify('error', `Company Profile PDF URL: ${pdfUrlCheck.error}`);
+      return;
+    }
+    if (
+      pdfUrlCheck.normalized &&
+      !/^https:\/\//i.test(pdfUrlCheck.normalized) &&
+      !pdfUrlCheck.normalized.startsWith('/')
+    ) {
+      notify(
+        'error',
+        'Company Profile PDF URL must use https:// (or upload directly to Supabase Storage).'
+      );
+      return;
+    }
+
+    const parsedFxRate = Number(fxUsdRateInput.trim());
+    if (!Number.isFinite(parsedFxRate) || parsedFxRate <= 0) {
+      notify(
+        'error',
+        'Indicative USD Exchange Rate must be a valid positive number greater than 0 (e.g. 15.00).'
+      );
+      return;
+    }
+    const cleanFxRate = Math.round(parsedFxRate * 10000) / 10000;
 
     const trimmedGps = ghanaPostGps.trim();
     const normalizedGps = trimmedGps ? normalizeGhanaPostGps(trimmedGps) : '';
@@ -1206,6 +1330,8 @@ export function CmsManager() {
         tagline: tagline.trim() || null,
         logo_url: logoUrl.trim() || null,
         dark_logo_url: darkLogoUrl.trim() || null,
+        company_profile_pdf_url: pdfUrlCheck.normalized || null,
+        fx_usd_rate: cleanFxRate,
         primary_email: primaryEmail.trim() || null,
         support_phone: supportPhone.trim() || null,
         secondary_phone: secondaryPhone.trim() || null,
@@ -1231,14 +1357,18 @@ export function CmsManager() {
         } else {
           writeCachedSiteSettings(payload);
         }
+        setCompanyProfilePdfUrl(payload.company_profile_pdf_url ?? '');
+        setFxUsdRateInput(String(cleanFxRate));
         setGhanaPostGps(normalizedGps);
         await logAudit(actor, {
           action: 'site_settings.update',
           entityType: 'site_settings',
           entityId: settingsRow.id,
-          summary: `Updated global site settings, contact visibility, socials & crawler governance for ${payload.org_name}`,
+          summary: `Updated global site settings, company profile, FX rate (GHS ${cleanFxRate}/USD), contact visibility, socials & crawler governance for ${payload.org_name}`,
           metadata: {
             active_social_channels: configuredSocialCount,
+            has_company_profile_pdf: Boolean(payload.company_profile_pdf_url),
+            fx_usd_rate: cleanFxRate,
             has_tertiary_phone: Boolean(payload.tertiary_phone),
             ghana_post_gps: payload.ghana_post_gps,
             contact_display_config: cleanContactDisplayConfig,
@@ -1255,6 +1385,8 @@ export function CmsManager() {
         if (error) throw error;
         setSettingsRow(data);
         writeCachedSiteSettings(data);
+        setCompanyProfilePdfUrl(payload.company_profile_pdf_url ?? '');
+        setFxUsdRateInput(String(cleanFxRate));
         setGhanaPostGps(normalizedGps);
         await logAudit(actor, {
           action: 'site_settings.create',
@@ -2814,6 +2946,213 @@ export function CmsManager() {
                 />
               </div>
             </div>
+          </AdminSectionCard>
+
+          {/* 1B. Company Profile PDF & Indicative USD Exchange Rate */}
+          <AdminSectionCard
+            title="Company Profile Document & Indicative Currency Rate"
+            description="Publish the official downloadable TSL Sustainability Company Profile PDF and configure the indicative GHS-to-USD reference rate displayed alongside programme and workshop fees."
+            icon={<FileText className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            {(() => {
+              const pdfCheck = validateAndNormalizeCmsUrl(companyProfilePdfUrl, true);
+              const pdfIsHttpsOrInternal =
+                !pdfCheck.normalized ||
+                /^https:\/\//i.test(pdfCheck.normalized) ||
+                pdfCheck.normalized.startsWith('/');
+              const pdfValid = pdfCheck.valid && pdfIsHttpsOrInternal;
+              const parsedFx = Number(fxUsdRateInput.trim());
+              const fxIsValid = Number.isFinite(parsedFx) && parsedFx > 0;
+              const effectiveFx = fxIsValid ? parsedFx : DEFAULT_FX_USD_RATE;
+              const sampleUsd = convertGhsToUsd(5000, effectiveFx);
+
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                  {/* Company Profile PDF Upload + HTTPS URL Fallback */}
+                  <div className="lg:col-span-7 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor={`${formIdPrefix}-company-pdf`}
+                        className="text-xs font-semibold text-slate-700"
+                      >
+                        Company Profile PDF (Direct Upload or HTTPS URL)
+                      </label>
+                      <AdminStatusPill
+                        label={
+                          companyProfilePdfUrl.trim() && pdfValid
+                            ? 'PDF Configured'
+                            : 'Not Configured'
+                        }
+                        tone={companyProfilePdfUrl.trim() && pdfValid ? 'emerald' : 'slate'}
+                        dot
+                      />
+                    </div>
+
+                    <input
+                      ref={pdfFileInputRef}
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      disabled={!canEdit || uploadingPdf}
+                      onChange={(e) => void handleUploadCompanyProfilePdf(e)}
+                      aria-label="Upload Company Profile PDF"
+                      className="sr-only"
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canEdit || uploadingPdf}
+                        onClick={() => pdfFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        {uploadingPdf ? (
+                          <Loader2
+                            className="w-4 h-4 motion-safe:animate-spin"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Upload className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        {uploadingPdf ? 'Uploading PDF…' : 'Upload PDF to Storage'}
+                      </button>
+
+                      {companyProfilePdfUrl.trim() && pdfValid && (
+                        <a
+                          href={pdfCheck.normalized}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          Open Current PDF
+                        </a>
+                      )}
+
+                      {companyProfilePdfUrl.trim() && canEdit && (
+                        <button
+                          type="button"
+                          disabled={uploadingPdf}
+                          onClick={() => setCompanyProfilePdfUrl('')}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                        >
+                          <X className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          Clear PDF
+                        </button>
+                      )}
+                    </div>
+
+                    <div>
+                      <input
+                        id={`${formIdPrefix}-company-pdf`}
+                        type="url"
+                        spellCheck={false}
+                        disabled={!canEdit || uploadingPdf}
+                        value={companyProfilePdfUrl}
+                        aria-invalid={!pdfValid}
+                        aria-describedby={`${formIdPrefix}-company-pdf-help`}
+                        onChange={(e) => setCompanyProfilePdfUrl(e.target.value)}
+                        placeholder="https://…/tsl-sustainability-company-profile.pdf"
+                        className={`w-full min-h-[44px] px-3.5 py-2 text-sm font-mono border rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 ${
+                          !pdfValid
+                            ? 'border-red-500 bg-red-50/40 focus-visible:ring-red-700'
+                            : 'border-slate-300 bg-white focus-visible:ring-[#0C6460]'
+                        }`}
+                      />
+                      {!pdfValid ? (
+                        <p
+                          id={`${formIdPrefix}-company-pdf-help`}
+                          role="alert"
+                          className="mt-1 text-xs font-medium text-red-700"
+                        >
+                          {pdfCheck.error ||
+                            'Enter a valid https:// URL or upload a PDF file directly.'}
+                        </p>
+                      ) : (
+                        <p
+                          id={`${formIdPrefix}-company-pdf-help`}
+                          className="mt-1 text-[11px] text-slate-600"
+                        >
+                          Accepts PDF documents up to {formatFileSize(MAX_UPLOAD_BYTES)} stored in{' '}
+                          <code className="font-mono text-slate-800">tsl-media/documents/</code>,
+                          or paste a verified HTTPS document URL.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Indicative USD Exchange Rate */}
+                  <div className="lg:col-span-5 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-white border border-slate-200 text-[#0C6460] shrink-0">
+                        <ArrowRightLeft className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      </span>
+                      <div>
+                        <label
+                          htmlFor={`${formIdPrefix}-fx-usd`}
+                          className="block text-xs font-semibold text-slate-800"
+                        >
+                          Indicative USD Exchange Rate (GHS per 1 USD)
+                        </label>
+                        <p className="text-[11px] text-slate-600">
+                          Reference rate for dual-currency fee previews.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+                        1 USD = GHS
+                      </span>
+                      <input
+                        id={`${formIdPrefix}-fx-usd`}
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        inputMode="decimal"
+                        disabled={!canEdit}
+                        value={fxUsdRateInput}
+                        aria-invalid={!fxIsValid}
+                        aria-describedby={`${formIdPrefix}-fx-usd-help`}
+                        onChange={(e) => setFxUsdRateInput(e.target.value)}
+                        placeholder={String(DEFAULT_FX_USD_RATE.toFixed(2))}
+                        className={`flex-1 min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 ${
+                          !fxIsValid
+                            ? 'border-red-500 bg-red-50/40 focus-visible:ring-red-700'
+                            : 'border-slate-300 bg-white focus-visible:ring-[#0C6460]'
+                        }`}
+                      />
+                    </div>
+
+                    {!fxIsValid ? (
+                      <p
+                        id={`${formIdPrefix}-fx-usd-help`}
+                        role="alert"
+                        className="text-xs font-medium text-red-700"
+                      >
+                        Enter a positive exchange rate greater than 0 (default {DEFAULT_FX_USD_RATE.toFixed(2)}).
+                      </p>
+                    ) : (
+                      <div
+                        id={`${formIdPrefix}-fx-usd-help`}
+                        className="rounded-lg bg-white border border-slate-200 px-3 py-2 text-xs text-slate-700 tabular-nums"
+                      >
+                        <p className="font-semibold text-[#024526]">
+                          Live preview: GHS 5,000 ≈ USD{' '}
+                          {sampleUsd.toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </p>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Used as an indicative USD equivalent for international delegates; statutory settlement remains in GHS.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </AdminSectionCard>
 
           {/* 2. Accra Office & Contact Channels */}

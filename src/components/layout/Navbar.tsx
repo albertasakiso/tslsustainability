@@ -70,6 +70,7 @@ export function Navbar() {
   const drawerRef = useRef<HTMLDialogElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLElement>(null);
+  const menuTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const lastNavWidthRef = useRef<number>(0);
   const drawerHeadingId = useId();
   const servicesMenuId = useId();
@@ -93,11 +94,18 @@ export function Navbar() {
     setOpenMenu(null);
   }, [location.pathname, location.search]);
 
-  // Dismiss mega-menu on Escape or outside pointer click
+  // Dismiss mega-menu on Escape (restoring focus to trigger button) or outside pointer click
   useEffect(() => {
     if (!openMenu) return;
+    const activeKey = openMenu;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setOpenMenu(null);
+        window.requestAnimationFrame(() => {
+          menuTriggerRefs.current[activeKey]?.focus();
+        });
+      }
     };
     const onPointerDown = (e: PointerEvent) => {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
@@ -248,6 +256,13 @@ export function Navbar() {
             ))}
             <span aria-hidden="true" className="h-3.5 w-px bg-white/20" />
             <Link
+              to="/my-pass"
+              className="font-medium text-emerald-100 transition-colors hover:text-white"
+            >
+              My Pass &amp; Receipts
+            </Link>
+            <span aria-hidden="true" className="h-3.5 w-px bg-white/20" />
+            <Link
               to="/verify"
               className="font-medium text-emerald-100 transition-colors hover:text-white"
             >
@@ -310,6 +325,9 @@ export function Navbar() {
               return (
                 <div key={itemKey} className="flex shrink-0 items-center">
                   <button
+                    ref={(el) => {
+                      menuTriggerRefs.current[key] = el;
+                    }}
                     type="button"
                     title={item.label}
                     aria-expanded={isOpen}
@@ -473,6 +491,9 @@ export function Navbar() {
               return (
                 <div key={itemKey} className="relative flex shrink-0 items-center">
                   <button
+                    ref={(el) => {
+                      menuTriggerRefs.current[menuKey] = el;
+                    }}
                     type="button"
                     title={item.label}
                     aria-expanded={isOpen}
@@ -601,6 +622,9 @@ export function Navbar() {
           {overflowNavItems.length > 0 ? (
             <div className="relative flex shrink-0 items-center">
               <button
+                ref={(el) => {
+                  menuTriggerRefs.current.more = el;
+                }}
                 type="button"
                 aria-expanded={openMenu === 'more'}
                 aria-controls={moreMenuId}
@@ -821,6 +845,12 @@ export function Navbar() {
                 className="flex min-h-12 w-full items-center justify-center rounded-xl bg-[#0C6460] px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#024526]"
               >
                 Request Proposal (RFP)
+              </Link>
+              <Link
+                to="/my-pass"
+                className="flex min-h-12 w-full items-center justify-center rounded-xl border border-[#0C6460]/30 bg-[#EFFDFC] px-4 py-3 text-sm font-semibold text-[#024526] transition-colors hover:bg-[#0C6460] hover:text-white"
+              >
+                My Pass &amp; Receipts
               </Link>
               <Link
                 to="/verify"

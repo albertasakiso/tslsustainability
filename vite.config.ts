@@ -164,6 +164,10 @@ function resolveDevApiRoute(
     '/.well-known/agent.json': { file: 'api/mcp.ts', extraQuery: { manifest: 'agent' } },
     '/.well-known/ucp.json': { file: 'api/ucp.ts', extraQuery: { mode: 'discovery' } },
     '/api/ucp/catalog': { file: 'api/ucp.ts', extraQuery: { mode: 'catalog' } },
+    '/api/health': { file: 'api/health.ts' },
+    '/api/finance': { file: 'api/finance.ts' },
+    '/api/my-pass': { file: 'api/my-pass.ts' },
+    '/api/cron-jobs': { file: 'api/cron-jobs.ts' },
   };
 
   if (pathname in staticRewrites) {
@@ -232,7 +236,11 @@ function localApiDevPlugin(): Plugin {
           const method = (req.method || 'GET').toUpperCase();
           if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
             const maxBodyBytes =
-              parsedUrl.pathname === '/api/backup-restore' ? 15 * 1024 * 1024 : 1_048_576;
+              parsedUrl.pathname === '/api/backup-restore'
+                ? 15 * 1024 * 1024
+                : parsedUrl.pathname === '/api/notifications'
+                  ? 8 * 1024 * 1024
+                  : 1_048_576;
             const readRes = await readRawBody(req, maxBodyBytes);
             rawBody = readRes.text;
             rawBodyTooLarge = readRes.tooLarge;
@@ -425,7 +433,8 @@ export default defineConfig(({ mode }) => {
             if (!id.includes('node_modules')) return undefined;
             if (id.includes('@supabase/')) return 'vendor-supabase';
             if (id.includes('react-router')) return 'vendor-router';
-            if (id.includes('html5-qrcode') || id.includes('qrcode')) return 'vendor-qr';
+            if (id.includes('html5-qrcode')) return 'vendor-qr-scan';
+            if (id.includes('qrcode')) return 'vendor-qr-gen';
             if (id.includes('lucide-react')) return 'vendor-icons';
             return undefined;
           },

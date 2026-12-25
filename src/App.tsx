@@ -3,7 +3,6 @@ import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-route
 import { CmsProvider, useCms } from './context/CmsContext';
 import { SiteLayout } from './components/layout/SiteLayout';
 import { ToastProvider } from './components/ui';
-import { registerTslWebMcpTools } from './lib/webmcp';
 
 // Keep HomePage eager for instant initial LCP
 import { HomePage } from './pages/public/HomePage';
@@ -53,6 +52,11 @@ const VerifyCertificatePage = lazy(() =>
     default: m.VerifyCertificatePage,
   }))
 );
+const MyPassPortalPage = lazy(() =>
+  import('./pages/public/MyPassPortalPage').then((m) => ({
+    default: m.MyPassPortalPage,
+  }))
+);
 const UnsubscribePage = lazy(() =>
   import('./pages/public/UnsubscribePage').then((m) => ({ default: m.UnsubscribePage }))
 );
@@ -85,12 +89,51 @@ function WebMcpBridge() {
   const { openSearch } = useCms();
 
   useEffect(() => {
-    const dispose = registerTslWebMcpTools({
-      navigate: (path) => navigate(path),
-      onSearch: (q) => openSearch(q),
-    });
-    return dispose;
+    if (typeof navigator === 'undefined' || !('modelContext' in navigator)) {
+      return;
+    }
+    let disposed = false;
+    let dispose: (() => void) | undefined;
+
+    void import('./lib/webmcp')
+      .then(({ registerTslWebMcpTools }) => {
+        if (disposed) return;
+        dispose = registerTslWebMcpTools({
+          navigate: (path) => navigate(path),
+          onSearch: (q) => openSearch(q),
+        });
+      })
+      .catch(() => {
+        // Ignore dynamic WebMCP import failure in unsupported runtimes
+      });
+
+    return () => {
+      disposed = true;
+      dispose?.();
+    };
   }, [navigate, openSearch]);
+
+  return null;
+}
+
+function ServiceWorkerRegistrar() {
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    if (!import.meta.env.PROD) return;
+
+    const registerSw = () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+        // Ignore registration errors in restricted or private contexts
+      });
+    };
+
+    if (document.readyState === 'complete') {
+      registerSw();
+      return;
+    }
+    window.addEventListener('load', registerSw, { once: true });
+    return () => window.removeEventListener('load', registerSw);
+  }, []);
 
   return null;
 }
@@ -127,6 +170,7 @@ export function App() {
       <ToastProvider>
         <BrowserRouter>
           <WebMcpBridge />
+          <ServiceWorkerRegistrar />
           <Routes>
             {/* Admin Console (lazy-loaded & accessible even during Maintenance Mode) */}
             <Route
@@ -183,6 +227,9 @@ export function App() {
               <Route path="/register" element={<Navigate to="/events" replace />} />
               <Route path="/verify" element={<LazyPublic><VerifyCertificatePage /></LazyPublic>} />
               <Route path="/verify/:code" element={<LazyPublic><VerifyCertificatePage /></LazyPublic>} />
+              <Route path="/my-pass" element={<LazyPublic><MyPassPortalPage /></LazyPublic>} />
+              <Route path="/my-pass/:code" element={<LazyPublic><MyPassPortalPage /></LazyPublic>} />
+              <Route path="/disputes" element={<Navigate to="/my-pass?tab=dispute" replace />} />
               <Route path="/unsubscribe" element={<LazyPublic><UnsubscribePage /></LazyPublic>} />
               <Route path="/privacy" element={<LazyPublic><PrivacyPolicyPage /></LazyPublic>} />
               <Route path="/cookies" element={<LazyPublic><CookiePolicyPage /></LazyPublic>} />

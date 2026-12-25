@@ -131,6 +131,37 @@ export type TrafficSource =
   | 'campaign';
 export type WebVitalMetricName = 'LCP' | 'INP' | 'CLS' | 'FCP' | 'TTFB';
 export type WebVitalRating = 'good' | 'needs-improvement' | 'poor';
+export type CreditNotePolicyTier =
+  | 'full_refund'
+  | 'partial_refund'
+  | 'duplicate_charge'
+  | 'deducted_not_reflected'
+  | 'event_cancelled'
+  | 'goodwill'
+  | 'other';
+export type CreditNoteStatus = 'draft' | 'issued' | 'refunded' | 'void';
+export type PaymentChallengeType =
+  | 'deducted_not_reflected'
+  | 'duplicate_charge'
+  | 'refund_request'
+  | 'partial_mismatch'
+  | 'wrong_amount'
+  | 'bank_transfer_uncredited'
+  | 'chargeback_dispute'
+  | 'other';
+export type PaymentChallengeStatus =
+  | 'open'
+  | 'investigating'
+  | 'awaiting_gateway'
+  | 'approved_for_refund'
+  | 'reconciled_paid'
+  | 'refunded'
+  | 'rejected'
+  | 'closed';
+export type PaymentChallengePriority = 'normal' | 'high' | 'urgent';
+export type PaymentWebhookEventStatus = 'received' | 'processed' | 'ignored' | 'failed';
+export type EventWaitlistStatus = 'waiting' | 'promoted' | 'registered' | 'expired' | 'cancelled';
+export type PromoCodeDiscountType = 'percent' | 'fixed';
 
 export interface Database {
   public: {
@@ -265,6 +296,12 @@ export interface Database {
           maintenance_scheduled_end: string | null;
           downtime_banner_active: boolean;
           downtime_banner_text: string | null;
+          org_tin?: string | null;
+          tax_config?: Json;
+          fx_usd_rate?: number;
+          company_profile_pdf_url?: string | null;
+          mfa_required_roles?: string[];
+          refund_policy_config?: Json;
           updated_at: string;
         };
         Insert: {
@@ -292,6 +329,12 @@ export interface Database {
           maintenance_scheduled_end?: string | null;
           downtime_banner_active?: boolean;
           downtime_banner_text?: string | null;
+          org_tin?: string | null;
+          tax_config?: Json;
+          fx_usd_rate?: number;
+          company_profile_pdf_url?: string | null;
+          mfa_required_roles?: string[];
+          refund_policy_config?: Json;
           updated_at?: string;
         };
         Update: Partial<Database['public']['Tables']['site_settings']['Insert']>;
@@ -608,6 +651,7 @@ export interface Database {
           online_payment_enabled: boolean;
           allowed_payment_providers: string[] | null;
           payment_instructions: string | null;
+          require_feedback_for_certificate?: boolean;
           created_at: string;
           updated_at: string;
         };
@@ -651,6 +695,7 @@ export interface Database {
           online_payment_enabled?: boolean;
           allowed_payment_providers?: string[] | null;
           payment_instructions?: string | null;
+          require_feedback_for_certificate?: boolean;
           created_at?: string;
           updated_at?: string;
         };
@@ -672,6 +717,8 @@ export interface Database {
           participant_count: number;
           unit_price: number | null;
           discount_amount: number;
+          promo_code?: string | null;
+          promo_discount_amount?: number;
           total_amount: number | null;
           currency: string;
           payment_status: PaymentStatus;
@@ -699,6 +746,8 @@ export interface Database {
           participant_count?: number;
           unit_price?: number | null;
           discount_amount?: number;
+          promo_code?: string | null;
+          promo_discount_amount?: number;
           total_amount?: number | null;
           currency?: string;
           payment_status?: PaymentStatus;
@@ -1001,6 +1050,7 @@ export interface Database {
           recipient_count: number;
           delivered_count: number;
           failed_count: number;
+          resume_cursor?: string | null;
           created_by: string | null;
           created_at: string;
           updated_at: string;
@@ -1020,6 +1070,7 @@ export interface Database {
           recipient_count?: number;
           delivered_count?: number;
           failed_count?: number;
+          resume_cursor?: string | null;
           created_by?: string | null;
           created_at?: string;
           updated_at?: string;
@@ -1555,6 +1606,7 @@ export interface Database {
           discount_total: number;
           tax_rate: number;
           tax_amount: number;
+          tax_breakdown?: Json;
           total_amount: number;
           amount_paid: number;
           status: InvoiceStatus;
@@ -1586,6 +1638,7 @@ export interface Database {
           discount_total?: number;
           tax_rate?: number;
           tax_amount?: number;
+          tax_breakdown?: Json;
           total_amount?: number;
           amount_paid?: number;
           status?: InvoiceStatus;
@@ -1731,6 +1784,340 @@ export interface Database {
           created_at?: string;
         };
         Update: Partial<Database['public']['Tables']['web_vitals_metrics']['Insert']>;
+        Relationships: [];
+      };
+      invoice_payments: {
+        Row: {
+          id: string;
+          invoice_id: string;
+          registration_id: string | null;
+          amount: number;
+          currency: string;
+          payment_method: string;
+          reference: string | null;
+          received_at: string;
+          recorded_by: string | null;
+          notes: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          invoice_id: string;
+          registration_id?: string | null;
+          amount: number;
+          currency?: string;
+          payment_method?: string;
+          reference?: string | null;
+          received_at?: string;
+          recorded_by?: string | null;
+          notes?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['invoice_payments']['Insert']>;
+        Relationships: [];
+      };
+      credit_notes: {
+        Row: {
+          id: string;
+          credit_note_number: string;
+          invoice_id: string;
+          registration_id: string | null;
+          amount: number;
+          currency: string;
+          reason: string;
+          policy_tier: CreditNotePolicyTier;
+          refund_method: string;
+          gateway_refund_ref: string | null;
+          status: CreditNoteStatus;
+          issued_by: string | null;
+          issued_at: string;
+          refunded_at: string | null;
+          notes: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          credit_note_number?: string;
+          invoice_id: string;
+          registration_id?: string | null;
+          amount: number;
+          currency?: string;
+          reason: string;
+          policy_tier?: CreditNotePolicyTier;
+          refund_method?: string;
+          gateway_refund_ref?: string | null;
+          status?: CreditNoteStatus;
+          issued_by?: string | null;
+          issued_at?: string;
+          refunded_at?: string | null;
+          notes?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['credit_notes']['Insert']>;
+        Relationships: [];
+      };
+      payment_challenges: {
+        Row: {
+          id: string;
+          case_number: string;
+          registration_id: string | null;
+          invoice_id: string | null;
+          event_id: string | null;
+          challenge_type: PaymentChallengeType;
+          reporter_name: string;
+          reporter_email: string;
+          reporter_phone: string | null;
+          registration_code: string | null;
+          payment_provider: string | null;
+          transaction_reference: string | null;
+          amount_claimed: number;
+          currency: string;
+          deducted_at: string | null;
+          description: string;
+          evidence_url: string | null;
+          policy_acknowledged: boolean;
+          status: PaymentChallengeStatus;
+          priority: PaymentChallengePriority;
+          resolution_notes: string | null;
+          credit_note_id: string | null;
+          assigned_to: string | null;
+          resolved_at: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          case_number?: string;
+          registration_id?: string | null;
+          invoice_id?: string | null;
+          event_id?: string | null;
+          challenge_type: PaymentChallengeType;
+          reporter_name: string;
+          reporter_email: string;
+          reporter_phone?: string | null;
+          registration_code?: string | null;
+          payment_provider?: string | null;
+          transaction_reference?: string | null;
+          amount_claimed?: number;
+          currency?: string;
+          deducted_at?: string | null;
+          description: string;
+          evidence_url?: string | null;
+          policy_acknowledged?: boolean;
+          status?: PaymentChallengeStatus;
+          priority?: PaymentChallengePriority;
+          resolution_notes?: string | null;
+          credit_note_id?: string | null;
+          assigned_to?: string | null;
+          resolved_at?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['payment_challenges']['Insert']>;
+        Relationships: [];
+      };
+      payment_webhook_events: {
+        Row: {
+          id: string;
+          provider: string;
+          external_event_id: string | null;
+          event_type: string;
+          reference: string | null;
+          signature_valid: boolean;
+          status: PaymentWebhookEventStatus;
+          payload: Json;
+          error_message: string | null;
+          processed_at: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          provider: string;
+          external_event_id?: string | null;
+          event_type: string;
+          reference?: string | null;
+          signature_valid?: boolean;
+          status?: PaymentWebhookEventStatus;
+          payload?: Json;
+          error_message?: string | null;
+          processed_at?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['payment_webhook_events']['Insert']>;
+        Relationships: [];
+      };
+      event_waitlist: {
+        Row: {
+          id: string;
+          event_id: string;
+          full_name: string;
+          email: string;
+          phone: string | null;
+          organization: string | null;
+          seats_requested: number;
+          status: EventWaitlistStatus;
+          promoted_at: string | null;
+          expires_at: string | null;
+          notes: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          event_id: string;
+          full_name: string;
+          email: string;
+          phone?: string | null;
+          organization?: string | null;
+          seats_requested?: number;
+          status?: EventWaitlistStatus;
+          promoted_at?: string | null;
+          expires_at?: string | null;
+          notes?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['event_waitlist']['Insert']>;
+        Relationships: [];
+      };
+      promo_codes: {
+        Row: {
+          id: string;
+          code: string;
+          description: string | null;
+          discount_type: PromoCodeDiscountType;
+          discount_value: number;
+          event_id: string | null;
+          partner_id: string | null;
+          max_uses: number | null;
+          uses_count: number;
+          min_delegates: number;
+          valid_from: string | null;
+          valid_until: string | null;
+          is_active: boolean;
+          created_by: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          code: string;
+          description?: string | null;
+          discount_type?: PromoCodeDiscountType;
+          discount_value: number;
+          event_id?: string | null;
+          partner_id?: string | null;
+          max_uses?: number | null;
+          uses_count?: number;
+          min_delegates?: number;
+          valid_from?: string | null;
+          valid_until?: string | null;
+          is_active?: boolean;
+          created_by?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['promo_codes']['Insert']>;
+        Relationships: [];
+      };
+      event_feedback_surveys: {
+        Row: {
+          id: string;
+          event_id: string;
+          registration_id: string | null;
+          attendee_id: string | null;
+          respondent_name: string;
+          respondent_email: string;
+          nps_score: number;
+          content_rating: number;
+          facilitator_rating: number;
+          logistics_rating: number;
+          key_takeaways: string | null;
+          improvement_suggestions: string | null;
+          allow_testimonial_quote: boolean;
+          submitted_at: string;
+        };
+        Insert: {
+          id?: string;
+          event_id: string;
+          registration_id?: string | null;
+          attendee_id?: string | null;
+          respondent_name: string;
+          respondent_email: string;
+          nps_score: number;
+          content_rating: number;
+          facilitator_rating: number;
+          logistics_rating: number;
+          key_takeaways?: string | null;
+          improvement_suggestions?: string | null;
+          allow_testimonial_quote?: boolean;
+          submitted_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['event_feedback_surveys']['Insert']>;
+        Relationships: [];
+      };
+      team_members: {
+        Row: {
+          id: string;
+          full_name: string;
+          slug: string;
+          role_title: string;
+          department: string | null;
+          bio: string | null;
+          photo_url: string | null;
+          email: string | null;
+          linkedin_url: string | null;
+          credentials: string | null;
+          is_executive: boolean;
+          is_faculty: boolean;
+          is_signatory: boolean;
+          display_order: number;
+          is_published: boolean;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          full_name: string;
+          slug: string;
+          role_title: string;
+          department?: string | null;
+          bio?: string | null;
+          photo_url?: string | null;
+          email?: string | null;
+          linkedin_url?: string | null;
+          credentials?: string | null;
+          is_executive?: boolean;
+          is_faculty?: boolean;
+          is_signatory?: boolean;
+          display_order?: number;
+          is_published?: boolean;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['team_members']['Insert']>;
+        Relationships: [];
+      };
+      scheduled_notification_runs: {
+        Row: {
+          id: string;
+          job_key: string;
+          job_type: string;
+          entity_id: string | null;
+          status: string;
+          details: Json;
+          executed_at: string;
+        };
+        Insert: {
+          id?: string;
+          job_key: string;
+          job_type: string;
+          entity_id?: string | null;
+          status?: string;
+          details?: Json;
+          executed_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['scheduled_notification_runs']['Insert']>;
         Relationships: [];
       };
     };
@@ -1903,9 +2290,28 @@ export interface Database {
         Args: Record<string, never>;
         Returns: string;
       };
+      generate_credit_note_number: {
+        Args: Record<string, never>;
+        Returns: string;
+      };
+      generate_payment_challenge_number: {
+        Args: Record<string, never>;
+        Returns: string;
+      };
       admin_get_db_storage_metrics: {
         Args: Record<string, never>;
         Returns: Json;
+      };
+      admin_find_orphaned_storage_objects: {
+        Args: Record<string, never>;
+        Returns: {
+          name: string;
+          bucket_id: string;
+          size_bytes: number;
+          mime_type: string;
+          created_at: string;
+          public_url: string;
+        }[];
       };
     };
     Enums: {

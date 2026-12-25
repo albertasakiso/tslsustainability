@@ -13,6 +13,8 @@ import {
   Search,
   Shield,
   ShieldAlert,
+  ShieldCheck,
+  Smartphone,
   Trash2,
   UserCheck,
   UserPlus,
@@ -32,9 +34,11 @@ import {
   AdminStatusPill,
 } from '../../../components/admin/AdminPrimitives';
 import {
+  ADMIN_ROLES,
   callAdminApi,
   formatDate,
   formatNumber,
+  logAudit,
   ROLE_BADGE_CLASSES,
   ROLE_LABELS,
 } from '../../../components/admin/adminUtils';
@@ -156,6 +160,11 @@ export function UsersManagementManager() {
   const [draftPerms, setDraftPerms] = useState<Record<string, string[]>>({});
   const [savingPerms, setSavingPerms] = useState(false);
 
+  // Super-Admin 2FA Enforcement by Role (site_settings.mfa_required_roles)
+  const [siteSettingsId, setSiteSettingsId] = useState<string | null>(null);
+  const [mfaRequiredRoles, setMfaRequiredRoles] = useState<UserRole[]>([]);
+  const [savingMfaPolicy, setSavingMfaPolicy] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
 
   const assignableRoles = useMemo(
@@ -188,7 +197,7 @@ export function UsersManagementManager() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [apiList, rolesRes, permsRes] = await Promise.all([
+      const [apiList, rolesRes, permsRes, settingsRes] = await Promise.all([
         canManageUsers
           ? callAdminApi<{ items?: UserRow[] }>('/api/admin-users', {
               action: 'list',
@@ -201,6 +210,7 @@ export function UsersManagementManager() {
           : Promise.resolve({ ok: false, status: 403, data: undefined, error: undefined }),
         supabase.from('roles').select('*').order('rank', { ascending: false }),
         supabase.from('role_permissions').select('*').order('permission', { ascending: true }),
+        supabase.from('site_settings').select('id, mfa_required_roles').limit(1).maybeSingle(),
       ]);
 
       if (apiList.ok && Array.isArray(apiList.data?.items)) {
@@ -216,6 +226,11 @@ export function UsersManagementManager() {
 
       setRoles(rolesRes.data ?? []);
       setRolePerms(permsRes.data ?? []);
+      if (settingsRes.data) {
+        setSiteSettingsId(settingsRes.data.id);
+        const raw = settingsRes.data.mfa_required_roles;
+        setMfaRequiredRoles(Array.isArray(raw) ? (raw as UserRole[]) : []);
+      }
     } finally {
       setLoading(false);
     }
@@ -593,6 +608,18 @@ export function UsersManagementManager() {
           label={u.is_active ? 'Active' : 'Deactivated'}
           tone={u.is_active ? 'emerald' : 'rose'}
           dot
+        />
+      ),
+    },
+    {
+      key: 'mfa_enrolled',
+      label: '2FA',
+      sortable: true,
+      render: (u) => (
+        <AdminStatusPill
+          label={u.mfa_enrolled ? '2FA Active' : 'No 2FA'}
+          tone={u.mfa_enrolled ? 'emerald' : 'slate'}
+          dot={Boolean(u.mfa_enrolled)}
         />
       ),
     },
@@ -988,6 +1015,37 @@ export function UsersManagementManager() {
     }
   };
 
+  const handleSaveMfaRolePolicy = async () => {
+    if (!isSuperAdmin || !siteSettingsId) return;
+    setSavingMfaPolicy(true);
+    try {
+      const { error } = await supabase
+        .from('site_settings')
+        .update({ mfa_required_roles: mfaRequiredRoles })
+        .eq('id', siteSettingsId);
+      if (error) throw error;
+
+      await logAudit(actor, {
+        action: 'settings.mfa_required_roles',
+        entityType: 'site_settings',
+        entityId: siteSettingsId,
+        summary: `Updated mandatory 2FA roles (${mfaRequiredRoles.length > 0 ? mfaRequiredRoles.join(', ') : 'none'})`,
+        metadata: { mfa_required_roles: mfaRequiredRoles },
+      });
+      notify(
+        'success',
+        mfaRequiredRoles.length > 0
+          ? `Mandatory TOTP 2FA enabled for ${mfaRequiredRoles.length} staff role(s).`
+          : 'Cleared mandatory 2FA role enforcement.'
+      );
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save 2FA policy.');
+    } finally {
+      setSavingMfaPolicy(false);
+    }
+  };
+
   const expectedHardDeleteToken = hardDeleteTarget
     ? `DELETE:${hardDeleteTarget.email.toLowerCase()}`
     : '';
@@ -1167,6 +1225,63 @@ export function UsersManagementManager() {
         />
       ) : (
         <div className="space-y-6">
+          {/* Super-Admin 2FA Policy by Role */}
+          {isSuperAdmin && (
+            <AdminSectionCard
+              title="Two-Factor Authentication Policy (Require 2FA by Role)"
+              description="Require Authenticator App (TOTP 2FA) for selected staff roles. Staff in enforced roles without 2FA are directed to My Account to enroll immediately."
+              icon={<Smartphone className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              actions={
+                <button
+                  type="button"
+                  disabled={savingMfaPolicy || !siteSettingsId}
+                  onClick={() => void handleSaveMfaRolePolicy()}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <ShieldCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  {savingMfaPolicy ? 'Saving 2FA Policy…' : 'Save 2FA Role Policy'}
+                </button>
+              }
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {ADMIN_ROLES.map((roleKey) => {
+                  const checked = mfaRequiredRoles.includes(roleKey);
+                  const roleUsers = users.filter((u) => u.role === roleKey && u.is_active);
+                  const enrolledCount = roleUsers.filter((u) => u.mfa_enrolled).length;
+                  return (
+                    <label
+                      key={roleKey}
+                      className={`flex items-start gap-2.5 min-h-[52px] p-3 rounded-xl border transition-colors cursor-pointer ${
+                        checked
+                          ? 'bg-[#EFFDFC] border-[#0C6460]/40'
+                          : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setMfaRequiredRoles((prev) =>
+                            prev.includes(roleKey)
+                              ? prev.filter((r) => r !== roleKey)
+                              : [...prev, roleKey]
+                          )
+                        }
+                        className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                      />
+                      <span className="text-xs leading-snug min-w-0">
+                        <strong className="block text-slate-900">{getRoleLabel(roleKey)}</strong>
+                        <span className="text-slate-600 tabular-nums">
+                          {formatNumber(enrolledCount)} / {formatNumber(roleUsers.length)} enrolled
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </AdminSectionCard>
+          )}
+
           <AdminSectionCard
             title="Defined Institutional Roles"
             description="Role hierarchy and assigned headcount enforced in PostgreSQL (public.roles and public.role_permissions)."

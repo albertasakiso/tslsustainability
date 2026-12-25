@@ -18,21 +18,29 @@ import {
   CheckCircle2,
   Database,
   ExternalLink,
+  FileSearch,
+  FileText,
   Filter,
   Gauge,
   Globe,
   HardDrive,
+  Image as ImageIcon,
   Laptop,
+  Loader2,
   MousePointerClick,
   RefreshCw,
   Search,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Tablet,
+  Trash2,
   TrendingUp,
 } from 'lucide-react';
+import { safeCmsHref } from '../../../lib/cmsSafety';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import { ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
   AdminEmptyState,
   AdminKpiCard,
@@ -43,6 +51,7 @@ import {
   type AdminTone,
 } from '../../../components/admin/AdminPrimitives';
 import {
+  callAdminApi,
   formatDate,
   formatNumber,
   getAccessToken,
@@ -74,6 +83,44 @@ interface StorageLargestFile {
   size_bytes: number;
   mimetype: string;
   updated_at: string | null;
+}
+
+interface StorageOrphanItem {
+  path: string;
+  size_bytes: number;
+  mime_type: string;
+  created_at: string | null;
+  public_url: string | null;
+}
+
+function normalizeStorageOrphans(payload: Record<string, unknown>): StorageOrphanItem[] {
+  const rawList = Array.isArray(payload.orphans)
+    ? payload.orphans
+    : Array.isArray(payload.items)
+      ? payload.items
+      : Array.isArray(payload.files)
+        ? payload.files
+        : Array.isArray(payload.data)
+          ? payload.data
+          : [];
+
+  const out: StorageOrphanItem[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const path = String(rec.path ?? rec.name ?? '').trim();
+    if (!path) continue;
+    const rawUrl = typeof rec.public_url === 'string' ? rec.public_url.trim() : '';
+    const safeUrl = rawUrl ? safeCmsHref(rawUrl, null) : null;
+    out.push({
+      path,
+      size_bytes: Math.max(0, Number(rec.size_bytes ?? rec.size ?? 0) || 0),
+      mime_type: String(rec.mime_type ?? rec.mimetype ?? 'application/octet-stream'),
+      created_at: rec.created_at ? String(rec.created_at) : null,
+      public_url: safeUrl && /^https?:\/\//i.test(safeUrl) ? safeUrl : null,
+    });
+  }
+  return out;
 }
 
 interface VitalMetricSummary {
@@ -307,7 +354,7 @@ function shortenPgVersion(raw: string): string {
 type TableSortField = 'table_name' | 'row_estimate' | 'total_bytes' | 'index_bytes' | 'dead_tuples';
 
 export function MonitoringFunnelsManager() {
-  const { notify } = useAdmin();
+  const { isSuperAdmin, notify } = useAdmin();
   const [searchParams, setSearchParams] = useAdminSearchParams();
   const fid = useId();
   const tabRefs = useRef<Partial<Record<MonitoringTab, HTMLButtonElement | null>>>({});
@@ -325,6 +372,22 @@ export function MonitoringFunnelsManager() {
   const [dbSortField, setDbSortField] = useState<TableSortField>('total_bytes');
   const [dbSortDir, setDbSortDir] = useState<'asc' | 'desc'>('desc');
   const [dbTableSearch, setDbTableSearch] = useState('');
+
+  // Storage Hygiene & Orphan Cleanup state
+  const [scanningOrphans, setScanningOrphans] = useState(false);
+  const [orphanScanCompleted, setOrphanScanCompleted] = useState(false);
+  const [orphanScanError, setOrphanScanError] = useState<string | null>(null);
+  const [orphans, setOrphans] = useState<StorageOrphanItem[]>([]);
+  const [orphanScannedAt, setOrphanScannedAt] = useState<string | null>(null);
+  const [selectedOrphanPaths, setSelectedOrphanPaths] = useState<Set<string>>(() => new Set());
+  const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
+  const [purgingOrphans, setPurgingOrphans] = useState(false);
+  const [lastPurgeSummary, setLastPurgeSummary] = useState<{
+    deletedCount: number;
+    reclaimedBytes: number;
+    timestamp: string;
+  } | null>(null);
+  const [brokenOrphanThumbs, setBrokenOrphanThumbs] = useState<Set<string>>(() => new Set());
 
   const loadMonitoring = useCallback(
     async (targetRange: RangeKey) => {
@@ -366,6 +429,148 @@ export function MonitoringFunnelsManager() {
   useEffect(() => {
     void loadMonitoring(range);
   }, [loadMonitoring, range]);
+
+  const scanStorageOrphans = useCallback(
+    async (silent = false) => {
+      setScanningOrphans(true);
+      setOrphanScanError(null);
+      try {
+        const token = await getAccessToken();
+        const res = await fetch('/api/monitoring?action=storage_orphans', {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+        });
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!contentType.includes('application/json')) {
+          throw new Error(
+            res.status === 404
+              ? 'Serverless endpoint /api/monitoring is unavailable in standalone Vite preview.'
+              : `Unexpected non-JSON response (HTTP ${res.status}) from /api/monitoring.`
+          );
+        }
+        const json = (await res.json()) as Record<string, unknown> & {
+          ok?: boolean;
+          error?: string;
+        };
+        if (!res.ok || json.ok === false) {
+          throw new Error(
+            json.error || `Storage orphan scan failed (HTTP ${res.status}).`
+          );
+        }
+        const normalized = normalizeStorageOrphans(json);
+        setOrphans(normalized);
+        setSelectedOrphanPaths(new Set());
+        setBrokenOrphanThumbs(new Set());
+        setOrphanScanCompleted(true);
+        setOrphanScannedAt(new Date().toISOString());
+
+        if (!silent) {
+          const totalBytes = normalized.reduce((acc, item) => acc + item.size_bytes, 0);
+          notify(
+            'success',
+            normalized.length === 0
+              ? 'Storage scan complete: zero orphaned objects found in tsl-media.'
+              : `Storage scan complete: found ${formatNumber(normalized.length)} orphaned file(s) (${formatBytes(totalBytes)} reclaimable).`
+          );
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to scan tsl-media for orphaned files.';
+        setOrphanScanError(msg);
+        if (!silent) {
+          notify('error', msg);
+        }
+      } finally {
+        setScanningOrphans(false);
+      }
+    },
+    [notify]
+  );
+
+  const orphanMetrics = useMemo(() => {
+    const totalBytes = orphans.reduce((acc, item) => acc + item.size_bytes, 0);
+    const selectedItems = orphans.filter((item) => selectedOrphanPaths.has(item.path));
+    const selectedBytes = selectedItems.reduce((acc, item) => acc + item.size_bytes, 0);
+    const allSelected = orphans.length > 0 && selectedItems.length === orphans.length;
+    return {
+      totalCount: orphans.length,
+      totalBytes,
+      selectedItems,
+      selectedCount: selectedItems.length,
+      selectedBytes,
+      allSelected,
+    };
+  }, [orphans, selectedOrphanPaths]);
+
+  const toggleOrphanSelect = (path: string) => {
+    setSelectedOrphanPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const toggleSelectAllOrphans = () => {
+    if (orphanMetrics.allSelected) {
+      setSelectedOrphanPaths(new Set());
+    } else {
+      setSelectedOrphanPaths(new Set(orphans.map((o) => o.path)));
+    }
+  };
+
+  const handlePurgeSelectedOrphans = async () => {
+    if (!isSuperAdmin || orphanMetrics.selectedCount === 0) return;
+    const pathsToDelete = orphanMetrics.selectedItems.map((o) => o.path);
+    const fallbackBytes = orphanMetrics.selectedBytes;
+    setPurgingOrphans(true);
+    try {
+      const res = await callAdminApi<Record<string, unknown>>('/api/monitoring', {
+        action: 'purge_orphans',
+        paths: pathsToDelete,
+      });
+      if (!res.ok || !res.data) {
+        notify('error', res.error || 'Failed to purge selected orphaned files.');
+        return;
+      }
+
+      const rawDeleted = res.data.deleted_count ?? res.data.purged_count;
+      const deletedCount =
+        typeof rawDeleted === 'number' && Number.isFinite(rawDeleted)
+          ? rawDeleted
+          : Array.isArray(res.data.deleted)
+            ? res.data.deleted.length
+            : Array.isArray(res.data.purged)
+              ? res.data.purged.length
+              : pathsToDelete.length;
+
+      const rawReclaimed = res.data.reclaimed_bytes ?? res.data.freed_bytes;
+      const reclaimedBytes =
+        typeof rawReclaimed === 'number' && Number.isFinite(rawReclaimed)
+          ? rawReclaimed
+          : fallbackBytes;
+
+      setLastPurgeSummary({
+        deletedCount,
+        reclaimedBytes,
+        timestamp: new Date().toISOString(),
+      });
+      setPurgeConfirmOpen(false);
+      setSelectedOrphanPaths(new Set());
+
+      notify(
+        'success',
+        `Purged ${formatNumber(deletedCount)} orphaned file(s) and reclaimed ${formatBytes(reclaimedBytes)} from tsl-media.`
+      );
+      await scanStorageOrphans(true);
+      void loadMonitoring(range);
+    } finally {
+      setPurgingOrphans(false);
+    }
+  };
 
   const setTab = (next: MonitoringTab) => {
     const params = new URLSearchParams(searchParams);
@@ -801,6 +1006,287 @@ export function MonitoringFunnelsManager() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          </AdminSectionCard>
+
+          {/* Storage Hygiene & Orphan Cleanup */}
+          <AdminSectionCard
+            title="Storage Hygiene & Orphan Cleanup (tsl-media)"
+            description="Cross-reference Supabase Storage objects against all 15 media-bearing database tables to detect unreferenced files and safely reclaim storage."
+            icon={<FileSearch className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={scanningOrphans || purgingOrphans}
+                  onClick={() => void scanStorageOrphans(false)}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  {scanningOrphans ? (
+                    <Loader2
+                      className="w-4 h-4 motion-safe:animate-spin"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <FileSearch className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  {scanningOrphans ? 'Scanning Storage…' : 'Scan for Orphaned Files'}
+                </button>
+
+                {isSuperAdmin && orphanScanCompleted && orphanMetrics.totalCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={orphanMetrics.selectedCount === 0 || purgingOrphans || scanningOrphans}
+                    onClick={() => setPurgeConfirmOpen(true)}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2"
+                  >
+                    <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Purge Selected Orphans
+                    {orphanMetrics.selectedCount > 0
+                      ? ` (${formatNumber(orphanMetrics.selectedCount)} · ${formatBytes(orphanMetrics.selectedBytes)})`
+                      : ''}
+                  </button>
+                )}
+              </div>
+            }
+          >
+            <div className="space-y-4">
+              {!isSuperAdmin && (
+                <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-700 flex items-start gap-2.5">
+                  <ShieldAlert
+                    className="w-4 h-4 text-slate-600 shrink-0 mt-0.5"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    <strong className="font-semibold text-slate-900">Read-only scan mode:</strong>{' '}
+                    You can inspect unreferenced storage objects, but permanently purging files from{' '}
+                    <code className="font-mono">tsl-media</code> requires Super Administrator clearance.
+                  </span>
+                </div>
+              )}
+
+              {lastPurgeSummary && (
+                <div
+                  role="status"
+                  className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2 tabular-nums"
+                >
+                  <span className="inline-flex items-center gap-2 font-semibold">
+                    <CheckCircle2
+                      className="w-4 h-4 text-emerald-700 shrink-0"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    Purged {formatNumber(lastPurgeSummary.deletedCount)} orphaned object(s) and
+                    reclaimed {formatBytes(lastPurgeSummary.reclaimedBytes)}.
+                  </span>
+                  <span className="text-[11px] font-mono text-emerald-900">
+                    {formatDate(lastPurgeSummary.timestamp, true)}
+                  </span>
+                </div>
+              )}
+
+              {orphanScanError && (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-xl border border-red-200 bg-red-50 text-xs text-red-900 flex items-start gap-2"
+                >
+                  <AlertTriangle
+                    className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-semibold">Orphan scan error</p>
+                    <p className="mt-0.5">{orphanScanError}</p>
+                  </div>
+                </div>
+              )}
+
+              {!orphanScanCompleted ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-6 text-center space-y-2">
+                  <p className="text-sm font-semibold text-slate-900">
+                    Run a live orphan scan on tsl-media
+                  </p>
+                  <p className="text-xs text-slate-600 max-w-2xl mx-auto leading-relaxed">
+                    Click <strong className="text-slate-800">Scan for Orphaned Files</strong> above
+                    to compare every object in <code className="font-mono">tsl-media</code> against
+                    CMS sections, Services, Academy programmes, Events, News, Gallery, Partners,
+                    Team profiles, Certificates, Payment Challenges, and Site Settings.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Scan Summary Strip */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/80">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                        Orphaned Objects
+                      </p>
+                      <p className="text-xl font-bold text-slate-900 mt-0.5">
+                        {formatNumber(orphanMetrics.totalCount)}
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/80">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                        Reclaimable Storage
+                      </p>
+                      <p className="text-xl font-bold text-[#024526] mt-0.5">
+                        {formatBytes(orphanMetrics.totalBytes)}
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/80">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                        Last Scanned
+                      </p>
+                      <p className="text-sm font-semibold text-slate-800 mt-1.5">
+                        {orphanScannedAt ? formatDate(orphanScannedAt, true) : '—'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {orphanMetrics.totalCount === 0 ? (
+                    <AdminEmptyState
+                      icon={<CheckCircle2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                      title="Storage bucket is clean"
+                      description="Every object in tsl-media is currently referenced by an active database record. Zero orphaned files detected."
+                    />
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200">
+                      <table className="w-full text-xs text-left">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                            {isSuperAdmin && (
+                              <th scope="col" className="px-3 py-2.5 w-12">
+                                <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={orphanMetrics.allSelected}
+                                    onChange={toggleSelectAllOrphans}
+                                    aria-label="Select all orphaned storage files"
+                                    className="w-4 h-4 accent-[#0C6460] rounded"
+                                  />
+                                </label>
+                              </th>
+                            )}
+                            <th scope="col" className="px-3 py-2.5">Preview</th>
+                            <th scope="col" className="px-3 py-2.5">File Path (tsl-media)</th>
+                            <th scope="col" className="px-3 py-2.5">MIME Type</th>
+                            <th scope="col" className="px-3 py-2.5 text-right">Size</th>
+                            <th scope="col" className="px-4 py-2.5 text-right">Created</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
+                          {orphans.map((item) => {
+                            const checked = selectedOrphanPaths.has(item.path);
+                            const isImage =
+                              item.mime_type.toLowerCase().startsWith('image/') &&
+                              Boolean(item.public_url) &&
+                              !brokenOrphanThumbs.has(item.path);
+                            return (
+                              <tr
+                                key={item.path}
+                                className={
+                                  checked ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50/80'
+                                }
+                              >
+                                {isSuperAdmin && (
+                                  <td className="px-3 py-2">
+                                    <label className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => toggleOrphanSelect(item.path)}
+                                        aria-label={`Select orphaned file ${item.path}`}
+                                        className="w-4 h-4 accent-[#0C6460] rounded"
+                                      />
+                                    </label>
+                                  </td>
+                                )}
+                                <td className="px-3 py-2">
+                                  {isImage && item.public_url ? (
+                                    <a
+                                      href={item.public_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      aria-label={`Preview ${item.path} in new tab`}
+                                      className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden hover:border-[#0C6460] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                    >
+                                      <img
+                                        src={item.public_url}
+                                        alt=""
+                                        loading="lazy"
+                                        decoding="async"
+                                        onError={() =>
+                                          setBrokenOrphanThumbs((prev) => {
+                                            const next = new Set(prev);
+                                            next.add(item.path);
+                                            return next;
+                                          })
+                                        }
+                                        className="w-full h-full object-cover"
+                                      />
+                                    </a>
+                                  ) : item.public_url ? (
+                                    <a
+                                      href={item.public_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      aria-label={`Open ${item.path} in new tab`}
+                                      className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 text-[#0C6460] hover:bg-[#EFFDFC] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                    >
+                                      {item.mime_type.toLowerCase().includes('image') ? (
+                                        <ImageIcon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                      ) : (
+                                        <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                      )}
+                                    </a>
+                                  ) : (
+                                    <span className="inline-flex items-center justify-center w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 text-slate-400">
+                                      <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                    </span>
+                                  )}
+                                </td>
+                                <th
+                                  scope="row"
+                                  className="px-3 py-2 font-mono text-[11px] font-medium text-slate-900 max-w-[300px]"
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="truncate" title={item.path}>
+                                      {item.path}
+                                    </span>
+                                    {item.public_url && (
+                                      <a
+                                        href={item.public_url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        aria-label={`Open ${item.path}`}
+                                        className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] -my-2 text-[#0C6460] hover:text-[#024526] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
+                                      >
+                                        <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                      </a>
+                                    )}
+                                  </div>
+                                </th>
+                                <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                                  {item.mime_type}
+                                </td>
+                                <td className="px-3 py-2 text-right font-semibold text-slate-900 whitespace-nowrap">
+                                  {formatBytes(item.size_bytes)}
+                                </td>
+                                <td className="px-4 py-2 text-right text-slate-600 whitespace-nowrap">
+                                  {item.created_at ? formatDate(item.created_at, true) : '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </AdminSectionCard>
         </div>
@@ -1465,6 +1951,16 @@ export function MonitoringFunnelsManager() {
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={purgeConfirmOpen}
+        onClose={() => setPurgeConfirmOpen(false)}
+        onConfirm={handlePurgeSelectedOrphans}
+        busy={purgingOrphans}
+        variant="danger"
+        title="Purge Selected Orphaned Storage Files"
+        message={`Permanently delete ${formatNumber(orphanMetrics.selectedCount)} unreferenced object(s) (${formatBytes(orphanMetrics.selectedBytes)}) from the tsl-media Supabase Storage bucket? This action cannot be undone.`}
+        confirmLabel="Purge Selected Orphans"
+      />
     </div>
   );
 }

@@ -16,6 +16,7 @@ import {
 import { buildIcsCalendar } from './_lib/ics';
 import {
   ensureInvoiceForRegistration,
+  loadInvoiceFinancialRecords,
   loadInvoiceSiteSummary,
   normalizeInvoiceRecord,
   renderPremiumInvoiceHtml,
@@ -169,6 +170,14 @@ const sendInvoiceEmailSchema = z
     message: 'Provide either invoice_id or registration_id.',
   });
 
+const sendCertificateEmailSchema = z.object({
+  action: z.literal('send_certificate_email'),
+  certificate_id: z.string().uuid(),
+  recipient_email: z.string().trim().email().optional(),
+  pdf_base64: z.string().max(7_000_000).optional(),
+  pdf_filename: z.string().trim().max(180).optional(),
+});
+
 const notificationRequestSchema = z.discriminatedUnion('action', [
   sendConfirmationSchema,
   sendCalendarInviteSchema,
@@ -181,6 +190,7 @@ const notificationRequestSchema = z.discriminatedUnion('action', [
   previewTemplateSchema,
   testTemplateSchema,
   sendInvoiceEmailSchema,
+  sendCertificateEmailSchema,
 ]);
 
 interface ProviderRecord {
@@ -199,6 +209,12 @@ interface ProviderRecord {
 interface CalendarAttachment {
   filename: string;
   icsContent: string;
+}
+
+export interface EmailBinaryAttachment {
+  filename: string;
+  contentType: string;
+  base64Content: string;
 }
 
 interface DispatchOutcome {
@@ -386,7 +402,7 @@ function buildDefaultSampleVars(siteUrl: string): Record<string, string> {
   };
 }
 
-async function loadActiveDefaultTemplate(
+export async function loadActiveDefaultTemplate(
   triggerKeys: string | string[],
   channel: 'email' | 'sms'
 ): Promise<NotificationTemplateRow | null> {
@@ -429,6 +445,15 @@ function wrapBase64(input: string): string {
   return b64.replace(/.{1,76}/g, '$&\r\n').trimEnd();
 }
 
+function wrapRawBase64(b64: string): string {
+  const clean = b64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+  return clean.replace(/.{1,76}/g, '$&\r\n').trimEnd();
+}
+
+function cleanBase64Payload(b64: string): string {
+  return b64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+}
+
 function sanitizeHeaderValue(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
@@ -441,8 +466,8 @@ function encodeSubjectHeader(subject: string): string {
 
 /**
  * Builds an RFC 2045/2046 MIME email message supporting text/plain, text/html,
- * and optional RFC 5545 text/calendar (METHOD:REQUEST) + .ics attachment so
- * Gmail, Outlook, and Apple Mail sync events natively.
+ * optional RFC 5545 text/calendar (METHOD:REQUEST) + .ics attachment, and
+ * generic binary attachments (such as 300 DPI certificate PDFs).
  */
 function buildMimeMessage(options: {
   from: string;
@@ -455,6 +480,7 @@ function buildMimeMessage(options: {
   html?: string;
   messageId: string;
   calendar?: CalendarAttachment;
+  attachments?: EmailBinaryAttachment[];
   listUnsubscribeUrl?: string;
 }): string {
   const safeFrom = assertSafeEmailAddress(options.from, 'sender');
@@ -513,7 +539,11 @@ function buildMimeMessage(options: {
   }
   altParts.push(`--${altBoundary}--`);
 
-  if (!options.calendar) {
+  const binaryAttachments = (options.attachments ?? []).filter(
+    (att) => Boolean(att.filename) && Boolean(att.base64Content)
+  );
+
+  if (!options.calendar && binaryAttachments.length === 0) {
     return [
       ...headers,
       `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
@@ -523,26 +553,50 @@ function buildMimeMessage(options: {
   }
 
   const mixBoundary = `tsl_mix_${crypto.randomBytes(8).toString('hex')}`;
-  const filename = sanitizeHeaderValue(options.calendar.filename || 'tsl-event-invite.ics').replace(
-    /"/g,
-    ''
-  );
+  const mixParts: string[] = [
+    `--${mixBoundary}`,
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    '',
+    ...altParts,
+  ];
+
+  if (options.calendar) {
+    const filename = sanitizeHeaderValue(
+      options.calendar.filename || 'tsl-event-invite.ics'
+    ).replace(/"/g, '');
+    mixParts.push(
+      `--${mixBoundary}`,
+      `Content-Type: application/ics; name="${filename}"`,
+      `Content-Disposition: attachment; filename="${filename}"`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64(options.calendar.icsContent)
+    );
+  }
+
+  for (const att of binaryAttachments) {
+    const safeName = sanitizeHeaderValue(att.filename).replace(/"/g, '');
+    const safeType = sanitizeHeaderValue(att.contentType || 'application/octet-stream').replace(
+      /[;"]/g,
+      ''
+    );
+    mixParts.push(
+      `--${mixBoundary}`,
+      `Content-Type: ${safeType}; name="${safeName}"`,
+      `Content-Disposition: attachment; filename="${safeName}"`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapRawBase64(att.base64Content)
+    );
+  }
+
+  mixParts.push(`--${mixBoundary}--`);
 
   return [
     ...headers,
     `Content-Type: multipart/mixed; boundary="${mixBoundary}"`,
     '',
-    `--${mixBoundary}`,
-    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
-    '',
-    ...altParts,
-    `--${mixBoundary}`,
-    `Content-Type: application/ics; name="${filename}"`,
-    `Content-Disposition: attachment; filename="${filename}"`,
-    'Content-Transfer-Encoding: base64',
-    '',
-    wrapBase64(options.calendar.icsContent),
-    `--${mixBoundary}--`,
+    ...mixParts,
   ].join('\r\n');
 }
 
@@ -568,6 +622,7 @@ async function executeSmtpOnce(options: {
   text?: string;
   html?: string;
   calendar?: CalendarAttachment;
+  attachments?: EmailBinaryAttachment[];
   listUnsubscribeUrl?: string;
   verifyOnly?: boolean;
   connectHost?: string;
@@ -761,6 +816,7 @@ async function executeSmtpOnce(options: {
           html: options.html,
           messageId: msgId,
           calendar: options.calendar,
+          attachments: options.attachments,
           listUnsubscribeUrl: options.listUnsubscribeUrl,
         });
 
@@ -830,6 +886,7 @@ async function dispatchEmail(
     html: string;
     text: string;
     calendar?: CalendarAttachment;
+    attachments?: EmailBinaryAttachment[];
     listUnsubscribeUrl?: string;
   }
 ): Promise<DispatchOutcome> {
@@ -845,6 +902,36 @@ async function dispatchEmail(
     process.env.BREVO_SENDER_EMAIL ||
     process.env.EMAIL_FROM_ADDRESS ||
     'info@tslsustainability.com';
+
+  const brevoAttachments: { name: string; content: string }[] = [
+    ...(params.calendar
+      ? [
+          {
+            name: params.calendar.filename,
+            content: Buffer.from(params.calendar.icsContent, 'utf8').toString('base64'),
+          },
+        ]
+      : []),
+    ...(params.attachments ?? []).map((att) => ({
+      name: att.filename,
+      content: cleanBase64Payload(att.base64Content),
+    })),
+  ];
+
+  const resendAttachments: { filename: string; content: string }[] = [
+    ...(params.calendar
+      ? [
+          {
+            filename: params.calendar.filename,
+            content: Buffer.from(params.calendar.icsContent, 'utf8').toString('base64'),
+          },
+        ]
+      : []),
+    ...(params.attachments ?? []).map((att) => ({
+      filename: att.filename,
+      content: cleanBase64Payload(att.base64Content),
+    })),
+  ];
 
   if (provider.provider_key === 'brevo') {
     const apiKey = resolveNotifSecret('brevo', sec, 'api_key');
@@ -878,16 +965,7 @@ async function dispatchEmail(
                 },
               }
             : {}),
-          ...(params.calendar
-            ? {
-                attachment: [
-                  {
-                    name: params.calendar.filename,
-                    content: Buffer.from(params.calendar.icsContent, 'utf8').toString('base64'),
-                  },
-                ],
-              }
-            : {}),
+          ...(brevoAttachments.length > 0 ? { attachment: brevoAttachments } : {}),
         }),
       });
 
@@ -932,6 +1010,7 @@ async function dispatchEmail(
         text: params.text,
         html: params.html,
         calendar: params.calendar,
+        attachments: params.attachments,
         listUnsubscribeUrl: params.listUnsubscribeUrl,
       });
 
@@ -989,16 +1068,7 @@ async function dispatchEmail(
               },
             }
           : {}),
-        ...(params.calendar
-          ? {
-              attachments: [
-                {
-                  filename: params.calendar.filename,
-                  content: Buffer.from(params.calendar.icsContent, 'utf8').toString('base64'),
-                },
-              ],
-            }
-          : {}),
+        ...(resendAttachments.length > 0 ? { attachments: resendAttachments } : {}),
       }),
     });
 
@@ -1059,6 +1129,7 @@ async function dispatchEmail(
       text: params.text,
       html: params.html,
       calendar: params.calendar,
+      attachments: params.attachments,
       listUnsubscribeUrl: params.listUnsubscribeUrl,
     });
 
@@ -1417,8 +1488,184 @@ async function wasRecentlyConfirmed(registrationCode: string, windowMs = 5 * 60_
 }
 
 /**
- * Internal server helper invoked by `api/payments.ts` strictly after an online
- * payment transitions atomically to `paid` / `succeeded`.
+ * Sends a rate-limited internal operational alert email to recipients listed in
+ * `email_anti_abuse_settings.internal_alert_recipients`. Strictly obeys the
+ * fail-closed outbound email guard and never spams.
+ */
+export async function notifyInternalAlert(
+  _supabase: SupabaseClient<Database>,
+  opts: {
+    category: string;
+    subject: string;
+    summary: string;
+    details?: Record<string, unknown>;
+    dedupeKey?: string;
+    severity?: 'info' | 'warning' | 'urgent';
+  }
+): Promise<{ sent: number; skipped: boolean; reason?: string }> {
+  try {
+    const rateKey = `internal_alert:${opts.dedupeKey || opts.category}`;
+    const rl = checkRateLimit(rateKey, 3, 15 * 60_000);
+    if (!rl.allowed) {
+      return { sent: 0, skipped: true, reason: 'Alert rate-limited within 15-minute window.' };
+    }
+
+    const { settings, failedClosed } = await loadAntiAbuseSettings();
+    if (failedClosed || !settings.outbound_email_enabled) {
+      return { sent: 0, skipped: true, reason: 'Outbound email disabled or fail-closed.' };
+    }
+
+    const recipients = (settings.internal_alert_recipients ?? [])
+      .map((r) => String(r || '').trim())
+      .filter((r) => STRICT_EMAIL_RE.test(r))
+      .slice(0, 10);
+
+    if (recipients.length === 0) {
+      return { sent: 0, skipped: true, reason: 'No internal_alert_recipients configured.' };
+    }
+
+    const emailProvider = await getDefaultProvider('email');
+    if (!emailProvider) {
+      return { sent: 0, skipped: true, reason: 'No active email provider configured.' };
+    }
+
+    const siteUrl = getSiteUrl();
+    const severity = opts.severity ?? 'warning';
+    const badgeColor =
+      severity === 'urgent' ? '#991B1B' : severity === 'warning' ? '#92400E' : '#0C6460';
+    const detailRows = Object.entries(opts.details ?? {})
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => {
+        const valStr = typeof v === 'string' ? v : JSON.stringify(v);
+        return `<tr><td style="padding:6px 10px;border:1px solid #e2e8f0;background:#f8fafc;font-weight:600;width:36%">${escapeHtml(k)}</td><td style="padding:6px 10px;border:1px solid #e2e8f0;font-family:monospace;font-size:12px">${escapeHtml(valStr)}</td></tr>`;
+      })
+      .join('');
+
+    const detailText = Object.entries(opts.details ?? {})
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => `- ${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+      .join('\n');
+
+    const subject = `[TSL ${severity.toUpperCase()}] ${opts.subject}`;
+    const html = `
+      <div style="font-family:Inter,Arial,sans-serif;max-width:620px;margin:0 auto;color:#0f172a;line-height:1.55">
+        <div style="background:${badgeColor};color:#ffffff;padding:18px 24px;border-radius:8px 8px 0 0">
+          <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;opacity:0.9">TSL Operations Alert · ${escapeHtml(opts.category)}</div>
+          <h1 style="margin:6px 0 0;font-size:18px">${escapeHtml(opts.subject)}</h1>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-top:0;padding:20px 24px;border-radius:0 0 8px 8px">
+          <p style="margin-top:0">${escapeHtml(opts.summary)}</p>
+          ${detailRows ? `<table style="width:100%;border-collapse:collapse;margin:14px 0;font-size:13px">${detailRows}</table>` : ''}
+          <p style="margin-bottom:0;font-size:12px;color:#64748b">
+            Admin Console: <a href="${escapeHtml(siteUrl)}/admin/finance" style="color:#0C6460">${escapeHtml(siteUrl)}/admin/finance</a> · ${escapeHtml(new Date().toISOString())}
+          </p>
+        </div>
+      </div>`;
+    const text = [
+      `TSL Operations Alert (${severity.toUpperCase()} — ${opts.category})`,
+      opts.subject,
+      '',
+      opts.summary,
+      detailText ? `\nDetails:\n${detailText}` : '',
+      `\nAdmin Console: ${siteUrl}/admin/finance`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let sent = 0;
+    for (const recipient of recipients) {
+      const gate = await assertOutboundEmailAllowed({
+        isAdminAction: true,
+        isVerifiedPaidTransaction: false,
+        recipientEmail: recipient,
+        providerKey: emailProvider.provider_key,
+        context: `internal_alert:${opts.category}`,
+      });
+      if (!gate.allowed) continue;
+      const res = await dispatchEmail(emailProvider, {
+        to: recipient,
+        subject,
+        html,
+        text,
+      });
+      if (res.ok) sent += 1;
+    }
+
+    return { sent, skipped: sent === 0 };
+  } catch {
+    return { sent: 0, skipped: true, reason: 'Internal alert dispatch encountered an error.' };
+  }
+}
+
+/**
+ * Reusable guarded email helper for scheduled jobs (`api/cron-jobs.ts`).
+ */
+export async function sendGuardedSystemEmail(params: {
+  to: string;
+  toName?: string;
+  subject: string;
+  html: string;
+  text: string;
+  context: string;
+  isAdminAction?: boolean;
+  isVerifiedPaidTransaction?: boolean;
+  listUnsubscribeUrl?: string;
+  attachments?: EmailBinaryAttachment[];
+}): Promise<{ ok: boolean; blocked?: boolean; code?: string; error?: string; providerKey?: string }> {
+  const emailProvider = await getDefaultProvider('email');
+  if (!emailProvider) {
+    return { ok: false, error: 'No active email provider configured.' };
+  }
+  const gate = await assertOutboundEmailAllowed({
+    isAdminAction: params.isAdminAction ?? true,
+    isVerifiedPaidTransaction: params.isVerifiedPaidTransaction ?? false,
+    recipientEmail: params.to,
+    providerKey: emailProvider.provider_key,
+    context: params.context,
+  });
+  if (!gate.allowed) {
+    return { ok: false, blocked: true, code: gate.code, error: gate.reason };
+  }
+  const outcome = await dispatchEmail(emailProvider, {
+    to: params.to,
+    toName: params.toName,
+    subject: params.subject,
+    html: params.html,
+    text: params.text,
+    listUnsubscribeUrl: params.listUnsubscribeUrl,
+    attachments: params.attachments,
+  });
+  return {
+    ok: outcome.ok,
+    providerKey: outcome.providerKey,
+    error: outcome.error,
+  };
+}
+
+/**
+ * Reusable SMS helper for scheduled jobs (`api/cron-jobs.ts`).
+ */
+export async function sendSystemSms(params: {
+  to: string;
+  message: string;
+}): Promise<{ ok: boolean; providerKey?: string; error?: string; notConfigured?: boolean }> {
+  const smsProvider = await getDefaultProvider('sms');
+  if (!smsProvider) {
+    return { ok: false, notConfigured: true, error: 'No active SMS provider configured.' };
+  }
+  const outcome = await dispatchSms(smsProvider, params);
+  return {
+    ok: outcome.ok,
+    providerKey: outcome.providerKey,
+    error: outcome.error,
+    notConfigured: outcome.notConfigured,
+  };
+}
+
+/**
+ * Internal server helper invoked by `api/payments.ts` and `api/finance.ts` strictly
+ * after a payment transitions to `paid` / `succeeded`. Dynamically renders admin-editable
+ * `payment_invoice_receipt` (email) and `payment_confirmed` (SMS) templates with safe fallback.
  */
 export async function dispatchVerifiedPaymentConfirmation(
   registrationId: string
@@ -1451,6 +1698,38 @@ export async function dispatchVerifiedPaymentConfirmation(
     const eventInfo = Array.isArray(reg.events) ? reg.events[0] : reg.events;
     const eventTitle = eventInfo?.title || 'TSL Academy Event';
     const amountText = formatMoney(reg.total_amount, reg.currency);
+    const eventDateText = eventInfo?.start_date
+      ? new Date(eventInfo.start_date).toLocaleDateString('en-GB', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+          timeZone: 'Africa/Accra',
+        })
+      : 'Scheduled Date';
+    const eventLocationText =
+      eventInfo?.location_name || (eventInfo?.delivery_mode === 'virtual' ? 'Online' : 'Accra, Ghana');
+    const primaryPin = (attendees ?? [])[0]?.checkin_pin || '';
+    const unsubToken = createUnsubscribeToken({
+      email: reg.primary_contact_email,
+      phone: reg.primary_contact_phone,
+    });
+    const unsubscribeUrl = `${siteUrl}/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+
+    const templateVars: Record<string, string> = {
+      participant_name: reg.primary_contact_name,
+      full_name: reg.primary_contact_name,
+      organization: reg.organization || '',
+      event_title: eventTitle,
+      event_date: eventDateText,
+      event_location: eventLocationText,
+      registration_code: reg.registration_code,
+      checkin_pin: primaryPin,
+      invoice_number: reg.invoice_number || 'N/A',
+      amount_paid: amountText,
+      verify_url: `${siteUrl}/verify`,
+      unsubscribe_url: unsubscribeUrl,
+    };
+
     let emailSent = false;
     let smsSent = false;
 
@@ -1489,8 +1768,11 @@ export async function dispatchVerifiedPaymentConfirmation(
               : undefined;
 
           const calendarDownloadUrl = `${siteUrl}/api/calendar?registration=${encodeURIComponent(reg.registration_code)}`;
-          const subject = `Payment Receipt, Event Pass & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
-          const text = [
+          const passPortalUrl = `${siteUrl}/my-pass`;
+          const activeEmailTpl = await loadActiveDefaultTemplate('payment_invoice_receipt', 'email');
+
+          let subject = `Payment Receipt, Event Pass & Calendar Invite: ${eventTitle} [${reg.registration_code}]`;
+          let text = [
             `Hello ${reg.primary_contact_name},`,
             '',
             `Your payment for ${eventTitle} with TSL Academy has been verified.`,
@@ -1502,6 +1784,7 @@ export async function dispatchVerifiedPaymentConfirmation(
             '',
             'An RFC 5545 calendar invite (.ics) is attached to sync directly with Google Calendar, Outlook, or Apple Calendar.',
             `Direct calendar download: ${calendarDownloadUrl}`,
+            `Manage Pass & Receipt: ${passPortalUrl}`,
             '',
             'Delegate QR Passes & 6-Digit Check-In PINs:',
             attendeeListText,
@@ -1513,7 +1796,7 @@ export async function dispatchVerifiedPaymentConfirmation(
             .filter(Boolean)
             .join('\n');
 
-          const html = `
+          let html = `
             <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
               <div style="background:#0C6460;color:#ffffff;padding:24px;border-radius:8px 8px 0 0">
                 <h1 style="margin:0;font-size:20px">TSL Sustainability &amp; TSL Academy</h1>
@@ -1530,11 +1813,22 @@ export async function dispatchVerifiedPaymentConfirmation(
                 </table>
                 ${attendeeListHtml ? `<h2 style="font-size:15px;margin-top:20px">Delegate QR Codes &amp; 6-Digit Feature-Phone PINs</h2><ul>${attendeeListHtml}</ul>` : ''}
                 <p style="margin-top:20px">
-                  <a href="${escapeHtml(siteUrl)}/events/${escapeHtml(eventInfo?.slug || '')}" style="background:#0C6460;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;margin-right:8px">View Event &amp; Tickets</a>
+                  <a href="${escapeHtml(passPortalUrl)}" style="background:#0C6460;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;margin-right:8px">Open Delegate Pass Portal</a>
                   <a href="${escapeHtml(calendarDownloadUrl)}" style="background:#f3f6f4;color:#0f172a;border:1px solid #cbd5e1;padding:10px 16px;border-radius:6px;text-decoration:none;display:inline-block">Download .ics Invite</a>
                 </p>
               </div>
             </div>`;
+
+          if (activeEmailTpl) {
+            const rendered = renderNotificationTemplate(activeEmailTpl, templateVars);
+            if (rendered.subject.trim()) subject = rendered.subject;
+            if (rendered.body_text.trim()) {
+              text = `${rendered.body_text}${attendeeListText ? `\n\nDelegate QR Passes & 6-Digit Check-In PINs:\n${attendeeListText}` : ''}\n\nCalendar download: ${calendarDownloadUrl}\nDelegate Pass Portal: ${passPortalUrl}`;
+            }
+            if (rendered.body_html.trim()) {
+              html = `${rendered.body_html}${attendeeListHtml ? `<div style="max-width:620px;margin:14px auto 0;font-family:Inter,Arial,sans-serif;font-size:14px;color:#0f172a"><h3 style="font-size:14px;margin-bottom:6px">Delegate QR Codes &amp; 6-Digit Check-In PINs</h3><ul>${attendeeListHtml}</ul><p style="margin-top:12px"><a href="${escapeHtml(passPortalUrl)}" style="color:#0C6460;font-weight:600">Open My Pass &amp; Receipts</a> · <a href="${escapeHtml(calendarDownloadUrl)}" style="color:#0C6460">Download .ics Invite</a></p></div>` : ''}`;
+            }
+          }
 
           const outcome = await dispatchEmail(emailProvider, {
             to: reg.primary_contact_email,
@@ -1552,8 +1846,15 @@ export async function dispatchVerifiedPaymentConfirmation(
     if (reg.primary_contact_phone && reg.sms_opt_in) {
       const smsProvider = await getDefaultProvider('sms');
       if (smsProvider) {
-        const firstPin = attendees?.[0]?.checkin_pin ? ` PIN: ${attendees[0].checkin_pin}.` : '';
-        const smsText = `TSL Academy: Paid & confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}).${firstPin}`;
+        const activeSmsTpl = await loadActiveDefaultTemplate(
+          ['payment_confirmed', 'payment_confirmed_sms'],
+          'sms'
+        );
+        const firstPin = primaryPin ? ` PIN: ${primaryPin}.` : '';
+        const fallbackSms = `TSL Academy: Paid & confirmed ${reg.registration_code} for ${eventTitle} (${reg.participant_count} seat(s), ${amountText}).${firstPin}`;
+        const smsText = activeSmsTpl
+          ? renderNotificationTemplate(activeSmsTpl, templateVars).body_text.trim() || fallbackSms
+          : fallbackSms;
         const smsRes = await dispatchSms(smsProvider, {
           to: reg.primary_contact_phone,
           message: smsText,
@@ -1566,7 +1867,9 @@ export async function dispatchVerifiedPaymentConfirmation(
       attempted: true,
       emailSent,
       smsSent,
-      detail: emailSent ? 'Verified payment confirmation dispatched.' : 'Confirmation attempted (check mail provider/anti-abuse status).',
+      detail: emailSent
+        ? 'Verified payment confirmation dispatched.'
+        : 'Confirmation attempted (check mail provider/anti-abuse status).',
     };
   } catch (err) {
     return {
@@ -2200,41 +2503,62 @@ async function handleTestProvider(
   });
 }
 
-async function handleSendCampaign(
-  req: VercelRequest,
-  payload: z.infer<typeof sendCampaignSchema>,
-  res: VercelResponse
-): Promise<void> {
-  const auth = await verifyAnyPermissionRequest(req, ['marketing.manage', 'settings.manage']);
-  if (!auth.ok) {
-    sendJson(res, auth.status, { ok: false, error: auth.error });
-    return;
-  }
+export interface CampaignBatchResult {
+  ok: boolean;
+  campaign_id: string;
+  status: 'scheduled' | 'sent' | 'failed';
+  in_progress: boolean;
+  recipient_count: number;
+  delivered_count: number;
+  failed_count: number;
+  batch_delivered: number;
+  batch_failed: number;
+  timed_out_early: boolean;
+  resume_cursor: string | null;
+  sent_at: string | null;
+  error?: string;
+}
 
+/**
+ * Cursor-resumable marketing campaign dispatcher shared by `handleSendCampaign`
+ * and `/api/cron-jobs`. Persists `resume_cursor` and keeps status `'scheduled'`
+ * (never prematurely `'sent'`) whenever the 23s execution budget is hit so
+ * subsequent invocations resume seamlessly with zero duplicate sends.
+ */
+export async function executeMarketingCampaignBatch(
+  campaignId: string,
+  options: {
+    actorId?: string | null;
+    actorEmail?: string | null;
+    budgetMs?: number;
+  } = {}
+): Promise<CampaignBatchResult> {
   const supabase = getAdminSupabase();
   const { data: campaign, error: campErr } = await supabase
     .from('marketing_campaigns')
     .select('*')
-    .eq('id', payload.campaign_id)
+    .eq('id', campaignId)
     .maybeSingle();
 
   if (campErr || !campaign) {
-    sendJson(res, 404, { ok: false, error: 'Marketing campaign not found.' });
-    return;
-  }
-
-  if (!payload.dry_run && (campaign.status === 'sending' || campaign.status === 'sent')) {
-    sendJson(res, 409, {
+    return {
       ok: false,
-      error:
-        campaign.status === 'sending'
-          ? 'This campaign is already being dispatched.'
-          : 'This campaign has already been sent. Duplicate it before launching again.',
-    });
-    return;
+      campaign_id: campaignId,
+      status: 'failed',
+      in_progress: false,
+      recipient_count: 0,
+      delivered_count: 0,
+      failed_count: 0,
+      batch_delivered: 0,
+      batch_failed: 0,
+      timed_out_early: false,
+      resume_cursor: null,
+      sent_at: null,
+      error: 'Marketing campaign not found.',
+    };
   }
 
-  let contactsQuery = supabase.from('contacts').select('*');
+  let contactsQuery = supabase.from('contacts').select('*').order('id', { ascending: true });
   const validSources = [
     'event_registration',
     'academy_inquiry',
@@ -2255,20 +2579,28 @@ async function handleSendCampaign(
 
   const { data: allContacts, error: cErr } = await contactsQuery;
   if (cErr) {
-    sendJson(res, 500, { ok: false, error: cErr.message });
-    return;
+    return {
+      ok: false,
+      campaign_id: campaign.id,
+      status: 'failed',
+      in_progress: false,
+      recipient_count: 0,
+      delivered_count: campaign.delivered_count,
+      failed_count: campaign.failed_count,
+      batch_delivered: 0,
+      batch_failed: 0,
+      timed_out_early: false,
+      resume_cursor: campaign.resume_cursor ?? null,
+      sent_at: campaign.sent_at,
+      error: cErr.message,
+    };
   }
 
   let contacts = allContacts ?? [];
-
   let eventTitle = '';
   if (campaign.target_event_id) {
     const [evRes, regRes] = await Promise.all([
-      supabase
-        .from('events')
-        .select('title')
-        .eq('id', campaign.target_event_id)
-        .maybeSingle(),
+      supabase.from('events').select('title').eq('id', campaign.target_event_id).maybeSingle(),
       supabase
         .from('event_registrations')
         .select('primary_contact_email')
@@ -2291,28 +2623,26 @@ async function handleSendCampaign(
     ? contacts.filter((c) => c.sms_opt_in && Boolean(c.phone))
     : [];
 
-  if (payload.dry_run) {
-    sendJson(res, 200, {
-      ok: true,
-      dry_run: true,
-      campaign_id: campaign.id,
-      email_recipients: emailEligible.length,
-      sms_recipients: smsEligible.length,
-    });
-    return;
-  }
+  const totalRecipients = emailEligible.length + smsEligible.length;
 
-  const [emailProvider, smsProvider] = await Promise.all([
-    wantEmail ? getDefaultProvider('email') : Promise.resolve(null),
-    wantSms ? getDefaultProvider('sms') : Promise.resolve(null),
-  ]);
+  // Load previously recorded deliveries for this campaign so resumed runs never double-send
+  const { data: existingDeliveries } = await supabase
+    .from('campaign_deliveries')
+    .select('contact_id, channel')
+    .eq('campaign_id', campaign.id);
+
+  const alreadyProcessed = new Set<string>(
+    (existingDeliveries ?? [])
+      .filter((d) => Boolean(d.contact_id))
+      .map((d) => `${d.channel}:${d.contact_id}`)
+  );
 
   // Atomically claim 'sending' state so concurrent launches cannot double-send
   const { data: claimedCampaign } = await supabase
     .from('marketing_campaigns')
     .update({
       status: 'sending',
-      recipient_count: emailEligible.length + smsEligible.length,
+      recipient_count: totalRecipients,
     })
     .eq('id', campaign.id)
     .in('status', ['draft', 'scheduled', 'failed'])
@@ -2320,28 +2650,50 @@ async function handleSendCampaign(
     .maybeSingle();
 
   if (!claimedCampaign) {
-    sendJson(res, 409, {
+    return {
       ok: false,
+      campaign_id: campaign.id,
+      status: 'failed',
+      in_progress: false,
+      recipient_count: totalRecipients,
+      delivered_count: campaign.delivered_count,
+      failed_count: campaign.failed_count,
+      batch_delivered: 0,
+      batch_failed: 0,
+      timed_out_early: false,
+      resume_cursor: campaign.resume_cursor ?? null,
+      sent_at: campaign.sent_at,
       error: 'Campaign is already sending or has already been dispatched.',
-    });
-    return;
+    };
   }
+
+  const [emailProvider, smsProvider] = await Promise.all([
+    wantEmail ? getDefaultProvider('email') : Promise.resolve(null),
+    wantSms ? getDefaultProvider('sms') : Promise.resolve(null),
+  ]);
+
+  const pendingEmail = emailEligible.filter((c) => !alreadyProcessed.has(`email:${c.id}`));
+  const pendingSms = smsEligible.filter((c) => !alreadyProcessed.has(`sms:${c.id}`));
 
   const siteUrl = getSiteUrl();
   const startedMs = Date.now();
-  const SAFETY_BUDGET_MS = 23_000;
+  const SAFETY_BUDGET_MS = options.budgetMs ?? 23_000;
   const CHUNK_SIZE = 5;
-  let deliveredCount = 0;
-  let failedCount = 0;
+  const isResuming = Boolean(campaign.resume_cursor) || alreadyProcessed.size > 0;
+  let deliveredCount = isResuming ? Number(campaign.delivered_count || 0) : 0;
+  let failedCount = isResuming ? Number(campaign.failed_count || 0) : 0;
+  let batchDelivered = 0;
+  let batchFailed = 0;
   let timedOutEarly = false;
+  let lastCursor: string | null = campaign.resume_cursor ?? null;
 
   try {
-    for (let i = 0; i < emailEligible.length; i += CHUNK_SIZE) {
+    for (let i = 0; i < pendingEmail.length; i += CHUNK_SIZE) {
       if (Date.now() - startedMs > SAFETY_BUDGET_MS) {
         timedOutEarly = true;
         break;
       }
-      const batch = emailEligible.slice(i, i + CHUNK_SIZE);
+      const batch = pendingEmail.slice(i, i + CHUNK_SIZE);
       await Promise.all(
         batch.map(async (contact) => {
           const vars = {
@@ -2396,8 +2748,13 @@ async function handleSendCampaign(
             }
           }
 
-          if (outcome.ok) deliveredCount += 1;
-          else failedCount += 1;
+          if (outcome.ok) {
+            deliveredCount += 1;
+            batchDelivered += 1;
+          } else {
+            failedCount += 1;
+            batchFailed += 1;
+          }
 
           await supabase.from('campaign_deliveries').insert({
             campaign_id: campaign.id,
@@ -2411,101 +2768,220 @@ async function handleSendCampaign(
           });
         })
       );
+      lastCursor = batch[batch.length - 1]?.id ?? lastCursor;
     }
 
-    for (let i = 0; i < smsEligible.length; i += CHUNK_SIZE) {
-      if (Date.now() - startedMs > SAFETY_BUDGET_MS) {
-        timedOutEarly = true;
-        break;
+    if (!timedOutEarly) {
+      for (let i = 0; i < pendingSms.length; i += CHUNK_SIZE) {
+        if (Date.now() - startedMs > SAFETY_BUDGET_MS) {
+          timedOutEarly = true;
+          break;
+        }
+        const batch = pendingSms.slice(i, i + CHUNK_SIZE);
+        await Promise.all(
+          batch.map(async (contact) => {
+            const vars = {
+              full_name: contact.full_name || 'Colleague',
+              organization: contact.organization || '',
+              event_title: eventTitle,
+            };
+            const baseSms = renderTemplate(campaign.body_template, vars).trim();
+            const smsOptOutNote = 'Opt out: tslsustainability.com/unsubscribe or reply STOP';
+            const renderedText = baseSms.toLowerCase().includes('unsubscribe')
+              ? baseSms
+              : `${baseSms} ${smsOptOutNote}`;
+
+            const outcome: DispatchOutcome = smsProvider
+              ? await dispatchSms(smsProvider, {
+                  to: contact.phone!,
+                  message: renderedText,
+                })
+              : {
+                  ok: false,
+                  status: 'failed',
+                  providerKey: 'none',
+                  error: 'No active SMS provider configured.',
+                };
+
+            if (outcome.ok) {
+              deliveredCount += 1;
+              batchDelivered += 1;
+            } else {
+              failedCount += 1;
+              batchFailed += 1;
+            }
+
+            await supabase.from('campaign_deliveries').insert({
+              campaign_id: campaign.id,
+              contact_id: contact.id,
+              channel: 'sms',
+              recipient_address: contact.phone!,
+              provider_key: outcome.providerKey,
+              status: outcome.ok ? 'sent' : 'failed',
+              provider_message_id: outcome.messageId ?? null,
+              error_message: outcome.error ?? null,
+            });
+          })
+        );
+        lastCursor = batch[batch.length - 1]?.id ?? lastCursor;
       }
-      const batch = smsEligible.slice(i, i + CHUNK_SIZE);
-      await Promise.all(
-        batch.map(async (contact) => {
-          const vars = {
-            full_name: contact.full_name || 'Colleague',
-            organization: contact.organization || '',
-            event_title: eventTitle,
-          };
-          const baseSms = renderTemplate(campaign.body_template, vars).trim();
-          const smsOptOutNote = 'Opt out: tslsustainability.com/unsubscribe or reply STOP';
-          const renderedText = baseSms.toLowerCase().includes('unsubscribe')
-            ? baseSms
-            : `${baseSms} ${smsOptOutNote}`;
-
-          const outcome: DispatchOutcome = smsProvider
-            ? await dispatchSms(smsProvider, {
-                to: contact.phone!,
-                message: renderedText,
-              })
-            : {
-                ok: false,
-                status: 'failed',
-                providerKey: 'none',
-                error: 'No active SMS provider configured.',
-              };
-
-          if (outcome.ok) deliveredCount += 1;
-          else failedCount += 1;
-
-          await supabase.from('campaign_deliveries').insert({
-            campaign_id: campaign.id,
-            contact_id: contact.id,
-            channel: 'sms',
-            recipient_address: contact.phone!,
-            provider_key: outcome.providerKey,
-            status: outcome.ok ? 'sent' : 'failed',
-            provider_message_id: outcome.messageId ?? null,
-            error_message: outcome.error ?? null,
-          });
-        })
-      );
     }
   } finally {
-    const finalStatus =
-      deliveredCount === 0 && (failedCount > 0 || timedOutEarly) ? 'failed' : 'sent';
     const nowIso = new Date().toISOString();
+    // Never mark a timed-out campaign as 'sent': keep it resumable ('scheduled') with resume_cursor persisted
+    const finalStatus: 'scheduled' | 'sent' | 'failed' = timedOutEarly
+      ? 'scheduled'
+      : deliveredCount === 0 && failedCount > 0
+        ? 'failed'
+        : 'sent';
 
     await supabase
       .from('marketing_campaigns')
       .update({
         status: finalStatus,
-        sent_at: nowIso,
-        recipient_count: emailEligible.length + smsEligible.length,
+        sent_at: finalStatus === 'sent' ? nowIso : null,
+        recipient_count: totalRecipients,
         delivered_count: deliveredCount,
         failed_count: failedCount,
+        resume_cursor: timedOutEarly ? lastCursor : null,
       })
       .eq('id', campaign.id);
   }
 
-  const finalStatus =
-    deliveredCount === 0 && (failedCount > 0 || timedOutEarly) ? 'failed' : 'sent';
+  const finalStatus: 'scheduled' | 'sent' | 'failed' = timedOutEarly
+    ? 'scheduled'
+    : deliveredCount === 0 && failedCount > 0
+      ? 'failed'
+      : 'sent';
   const nowIso = new Date().toISOString();
 
   await logAuditEvent({
-    actorId: auth.user.id,
-    actorEmail: auth.user.email,
+    actorId: options.actorId ?? null,
+    actorEmail: options.actorEmail ?? null,
     action: 'marketing_campaign.send',
     entityType: 'marketing_campaigns',
     entityId: campaign.id,
-    summary: `Dispatched campaign "${campaign.title}" (${deliveredCount} sent, ${failedCount} failed${timedOutEarly ? ', budget cutoff' : ''})`,
+    summary: `Dispatched campaign "${campaign.title}" (${deliveredCount} sent, ${failedCount} failed${timedOutEarly ? ', paused with resume_cursor for continuation' : ''})`,
     metadata: {
       channel: campaign.channel,
       delivered_count: deliveredCount,
       failed_count: failedCount,
+      batch_delivered: batchDelivered,
+      batch_failed: batchFailed,
       timed_out_early: timedOutEarly,
+      resume_cursor: timedOutEarly ? lastCursor : null,
     },
   });
 
-  sendJson(res, 200, {
-    ok: finalStatus === 'sent',
+  return {
+    ok: finalStatus === 'sent' || timedOutEarly,
     campaign_id: campaign.id,
     status: finalStatus,
-    recipient_count: emailEligible.length + smsEligible.length,
+    in_progress: timedOutEarly,
+    recipient_count: totalRecipients,
     delivered_count: deliveredCount,
     failed_count: failedCount,
+    batch_delivered: batchDelivered,
+    batch_failed: batchFailed,
     timed_out_early: timedOutEarly,
-    sent_at: nowIso,
+    resume_cursor: timedOutEarly ? lastCursor : null,
+    sent_at: finalStatus === 'sent' ? nowIso : null,
+  };
+}
+
+async function handleSendCampaign(
+  req: VercelRequest,
+  payload: z.infer<typeof sendCampaignSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, ['marketing.manage', 'settings.manage']);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: campaign, error: campErr } = await supabase
+    .from('marketing_campaigns')
+    .select('*')
+    .eq('id', payload.campaign_id)
+    .maybeSingle();
+
+  if (campErr || !campaign) {
+    sendJson(res, 404, { ok: false, error: 'Marketing campaign not found.' });
+    return;
+  }
+
+  if (!payload.dry_run && (campaign.status === 'sending' || campaign.status === 'sent')) {
+    sendJson(res, 409, {
+      ok: false,
+      error:
+        campaign.status === 'sending'
+          ? 'This campaign is already being dispatched.'
+          : 'This campaign has already been sent. Duplicate it before launching again.',
+    });
+    return;
+  }
+
+  if (payload.dry_run) {
+    let contactsQuery = supabase.from('contacts').select('*');
+    const validSources = [
+      'event_registration',
+      'academy_inquiry',
+      'newsletter',
+      'manual_import',
+      'contact_form',
+    ] as const;
+    type ContactSource = (typeof validSources)[number];
+    if (
+      campaign.target_source &&
+      (validSources as readonly string[]).includes(campaign.target_source)
+    ) {
+      contactsQuery = contactsQuery.eq('source', campaign.target_source as ContactSource);
+    }
+    if (campaign.target_tags && campaign.target_tags.length > 0) {
+      contactsQuery = contactsQuery.overlaps('tags', campaign.target_tags);
+    }
+    const { data: allContacts, error: cErr } = await contactsQuery;
+    if (cErr) {
+      sendJson(res, 500, { ok: false, error: cErr.message });
+      return;
+    }
+    let contacts = allContacts ?? [];
+    if (campaign.target_event_id) {
+      const { data: regRows } = await supabase
+        .from('event_registrations')
+        .select('primary_contact_email')
+        .eq('event_id', campaign.target_event_id);
+      const emails = new Set(
+        (regRows ?? []).map((r) => r.primary_contact_email.toLowerCase())
+      );
+      contacts = contacts.filter((c) => c.email && emails.has(c.email.toLowerCase()));
+    }
+    const wantEmail = campaign.channel === 'email' || campaign.channel === 'both';
+    const wantSms = campaign.channel === 'sms' || campaign.channel === 'both';
+    sendJson(res, 200, {
+      ok: true,
+      dry_run: true,
+      campaign_id: campaign.id,
+      email_recipients: wantEmail ? contacts.filter((c) => c.email_opt_in && Boolean(c.email)).length : 0,
+      sms_recipients: wantSms ? contacts.filter((c) => c.sms_opt_in && Boolean(c.phone)).length : 0,
+      resume_cursor: campaign.resume_cursor ?? null,
+    });
+    return;
+  }
+
+  const result = await executeMarketingCampaignBatch(campaign.id, {
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
   });
+
+  if (result.error === 'Campaign is already sending or has already been dispatched.') {
+    sendJson(res, 409, { ok: false, error: result.error });
+    return;
+  }
+
+  sendJson(res, 200, result);
 }
 
 async function handleSaveProviderConfig(
@@ -3159,7 +3635,10 @@ async function handleSendInvoiceEmail(
     return;
   }
 
-  const site = await loadInvoiceSiteSummary();
+  const [site, financial] = await Promise.all([
+    loadInvoiceSiteSummary(),
+    loadInvoiceFinancialRecords(invoice.id),
+  ]);
   const introHtml = payload.custom_note
     ? `<p>${escapeHtml(payload.custom_note)}</p>`
     : `<p>Dear <strong>${escapeHtml(invoice.bill_to_name)}</strong>, please find below your official ${invoice.status === 'paid' ? 'payment receipt and invoice' : 'invoice'} from ${escapeHtml(site.org_name)}.</p>`;
@@ -3168,6 +3647,8 @@ async function handleSendInvoiceEmail(
     invoice,
     event: eventSummary,
     site,
+    payments: financial.payments,
+    creditNotes: financial.credit_notes,
     introHtml,
     siteUrl,
   });
@@ -3175,6 +3656,8 @@ async function handleSendInvoiceEmail(
     invoice,
     event: eventSummary,
     site,
+    payments: financial.payments,
+    creditNotes: financial.credit_notes,
     siteUrl,
   });
   const subject = `${invoice.status === 'paid' ? 'Payment Receipt & Invoice' : 'Official Invoice'} ${invoice.invoice_number} — ${eventSummary?.title || site.org_name}`;
@@ -3211,6 +3694,170 @@ async function handleSendInvoiceEmail(
   });
 }
 
+async function handleSendCertificateEmail(
+  req: VercelRequest,
+  payload: z.infer<typeof sendCertificateEmailSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, [
+    'certificates.manage',
+    'events.manage',
+    'marketing.manage',
+  ]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const siteUrl = getSiteUrl();
+
+  const { data: cert, error } = await supabase
+    .from('issued_certificates')
+    .select('*, events(title, slug)')
+    .eq('id', payload.certificate_id)
+    .maybeSingle();
+
+  if (error || !cert) {
+    sendJson(res, 404, { ok: false, error: 'Issued certificate record not found.' });
+    return;
+  }
+
+  if (cert.status !== 'valid') {
+    sendJson(res, 400, { ok: false, error: 'Cannot email a revoked certificate.' });
+    return;
+  }
+
+  const rawRecipient = (payload.recipient_email || cert.recipient_email || '').trim();
+  let safeRecipient = '';
+  try {
+    safeRecipient = assertSafeEmailAddress(rawRecipient, 'certificate recipient');
+  } catch {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'No valid recipient email address is recorded for this certificate.',
+    });
+    return;
+  }
+
+  const emailProvider = await getDefaultProvider('email');
+  if (!emailProvider) {
+    sendJson(res, 400, { ok: false, error: 'No active email provider configured.' });
+    return;
+  }
+
+  const emailGate = await assertOutboundEmailAllowed({
+    isAdminAction: true,
+    isVerifiedPaidTransaction: false,
+    recipientEmail: safeRecipient,
+    providerKey: emailProvider.provider_key,
+    context: `send_certificate_email:${cert.certificate_code}`,
+  });
+  if (!emailGate.allowed) {
+    sendJson(res, 403, { ok: false, code: emailGate.code, error: emailGate.reason });
+    return;
+  }
+
+  const verifyUrl = `${siteUrl}/verify/${encodeURIComponent(cert.certificate_code)}`;
+  const unsubToken = createUnsubscribeToken({ email: safeRecipient });
+  const unsubscribeUrl = `${siteUrl}/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+  const eventInfo = Array.isArray(cert.events) ? cert.events[0] : cert.events;
+  const programTitle = cert.program_title || eventInfo?.title || 'TSL Academy Executive Programme';
+
+  const vars: Record<string, string> = {
+    participant_name: cert.recipient_name,
+    full_name: cert.recipient_name,
+    organization: cert.organization || '',
+    event_title: programTitle,
+    certificate_code: cert.certificate_code,
+    verify_url: verifyUrl,
+    unsubscribe_url: unsubscribeUrl,
+  };
+
+  const activeTpl = await loadActiveDefaultTemplate('certificate_issued', 'email');
+  let subject = `Official Certificate Issued: ${programTitle} (${cert.certificate_code})`;
+  let text = [
+    `Dear ${cert.recipient_name},`,
+    '',
+    `Congratulations on completing ${programTitle} with TSL Academy.`,
+    `Certificate Code: ${cert.certificate_code}`,
+    `Verify & Print Online: ${verifyUrl}`,
+    '',
+    payload.pdf_base64
+      ? 'Your high-resolution 300 DPI official certificate PDF is attached to this email.'
+      : 'Use the verification link above to authenticate or print your official certificate.',
+    '',
+    `Manage communication preferences: ${unsubscribeUrl}`,
+  ].join('\n');
+  let html = `
+    <div style="font-family:Inter,Arial,sans-serif;max-width:620px;margin:0 auto;color:#0f172a;line-height:1.6">
+      <div style="background:#024526;color:#ffffff;padding:24px 28px;border-radius:10px 10px 0 0">
+        <p style="margin:0;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#fde68a">TSL Academy Credential Registry</p>
+        <h1 style="margin:8px 0 0;font-size:22px">Official Certificate Issued</h1>
+      </div>
+      <div style="border:1px solid #e2e8f0;border-top:0;padding:24px 28px;border-radius:0 0 10px 10px">
+        <p>Dear <strong>${escapeHtml(cert.recipient_name)}</strong>,</p>
+        <p>Congratulations on completing <strong>${escapeHtml(programTitle)}</strong>. Your official TSL Academy credential is recorded in the public verification registry.</p>
+        <p><strong>Certificate Code:</strong> <code>${escapeHtml(cert.certificate_code)}</code><br/>
+        <strong>Verification URL:</strong> <a href="${escapeHtml(verifyUrl)}" style="color:#0C6460">${escapeHtml(verifyUrl)}</a></p>
+        ${payload.pdf_base64 ? '<p>Your print-ready 300 DPI PDF certificate is attached to this email.</p>' : ''}
+      </div>
+    </div>`;
+
+  if (activeTpl) {
+    const rendered = renderNotificationTemplate(activeTpl, vars);
+    if (rendered.subject.trim()) subject = rendered.subject;
+    if (rendered.body_text.trim()) text = rendered.body_text;
+    if (rendered.body_html.trim()) html = rendered.body_html;
+  }
+
+  const attachments: EmailBinaryAttachment[] = [];
+  if (payload.pdf_base64 && payload.pdf_base64.trim()) {
+    const safeFilename = (
+      payload.pdf_filename || `${cert.certificate_code.replace(/[^a-zA-Z0-9._-]/g, '-')}.pdf`
+    ).replace(/[^a-zA-Z0-9._-]/g, '-');
+    attachments.push({
+      filename: safeFilename.toLowerCase().endsWith('.pdf') ? safeFilename : `${safeFilename}.pdf`,
+      contentType: 'application/pdf',
+      base64Content: payload.pdf_base64,
+    });
+  }
+
+  const delivery = await dispatchEmail(emailProvider, {
+    to: safeRecipient,
+    toName: cert.recipient_name,
+    subject,
+    html,
+    text,
+    attachments: attachments.length > 0 ? attachments : undefined,
+  });
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'certificate.email_sent',
+    entityType: 'issued_certificates',
+    entityId: cert.id,
+    summary: `Emailed certificate ${cert.certificate_code} to ${safeRecipient} (${delivery.status}${attachments.length > 0 ? ', PDF attached' : ''})`,
+    metadata: {
+      certificate_code: cert.certificate_code,
+      recipient_email: safeRecipient,
+      pdf_attached: attachments.length > 0,
+      provider_key: delivery.providerKey,
+    },
+  });
+
+  sendJson(res, delivery.ok ? 200 : 502, {
+    ok: delivery.ok,
+    certificate_id: cert.id,
+    certificate_code: cert.certificate_code,
+    recipient: safeRecipient,
+    pdf_attached: attachments.length > 0,
+    delivery,
+    ...(delivery.error ? { error: delivery.error } : {}),
+  });
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -3223,7 +3870,7 @@ export default async function handler(
   }
 
   try {
-    const parsed = parseBody(req, notificationRequestSchema);
+    const parsed = parseBody(req, notificationRequestSchema, 8 * 1024 * 1024);
     if (!parsed.ok) {
       sendJson(res, parsed.status ?? 400, { ok: false, error: parsed.error, issues: parsed.issues });
       return;
@@ -3262,6 +3909,9 @@ export default async function handler(
         return;
       case 'send_invoice_email':
         await handleSendInvoiceEmail(req, parsed.data, res);
+        return;
+      case 'send_certificate_email':
+        await handleSendCertificateEmail(req, parsed.data, res);
         return;
     }
   } catch (err) {

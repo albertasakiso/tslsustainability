@@ -7,15 +7,19 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   ExternalLink,
   Eye,
   KeyRound,
+  Loader2,
   Mail,
   MessageSquare,
+  Play,
   RefreshCw,
   Save,
+  Scale,
   Send,
   Shield,
   ShieldAlert,
@@ -68,6 +72,123 @@ type AntiAbuseStatusPayload = {
   today_outbound_email_count: number;
   daily_outbound_email_cap: number;
 };
+
+interface CronExecutionSummary {
+  executedAt: string;
+  eventRemindersDispatched: number | null;
+  eventRemindersDetail: string | null;
+  overdueInvoicesTransitioned: number | null;
+  overdueInvoicesDetail: string | null;
+  campaignsProcessed: number | null;
+  campaignsDetail: string | null;
+  errors: string[];
+  raw: Record<string, unknown>;
+}
+
+function readNumericField(obj: unknown, keys: string[]): number | null {
+  if (typeof obj === 'number' && Number.isFinite(obj)) return obj;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const rec = obj as Record<string, unknown>;
+  for (const k of keys) {
+    const val = rec[k];
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim() !== '' && Number.isFinite(Number(val))) {
+      return Number(val);
+    }
+  }
+  return null;
+}
+
+function parseCronExecutionSummary(data: Record<string, unknown>): CronExecutionSummary {
+  const root =
+    (data.summary && typeof data.summary === 'object' && !Array.isArray(data.summary)
+      ? (data.summary as Record<string, unknown>)
+      : null) ??
+    (data.results && typeof data.results === 'object' && !Array.isArray(data.results)
+      ? (data.results as Record<string, unknown>)
+      : null) ??
+    (data.jobs && typeof data.jobs === 'object' && !Array.isArray(data.jobs)
+      ? (data.jobs as Record<string, unknown>)
+      : null) ??
+    data;
+
+  const remObj =
+    root.event_reminders ??
+    root.reminders ??
+    data.event_reminders ??
+    data.reminders;
+  const invObj =
+    root.overdue_invoices ??
+    root.invoices ??
+    data.overdue_invoices ??
+    data.invoices;
+  const campObj =
+    root.marketing_campaigns ??
+    root.scheduled_campaigns ??
+    root.campaigns ??
+    data.marketing_campaigns ??
+    data.scheduled_campaigns ??
+    data.campaigns;
+
+  const eventRemindersDispatched =
+    readNumericField(remObj, ['dispatched', 'sent', 'emails_sent', 'count', 'total']) ??
+    readNumericField(root, ['event_reminders_dispatched', 'reminders_dispatched', 'reminders_sent']) ??
+    readNumericField(data, ['event_reminders_dispatched', 'reminders_dispatched', 'reminders_sent']);
+
+  const remSms = readNumericField(remObj, ['sms_sent', 'sms_dispatched']);
+  const remSkipped = readNumericField(remObj, ['skipped']);
+  const remParts: string[] = [];
+  if (remSms !== null && remSms > 0) remParts.push(`${formatNumber(remSms)} SMS`);
+  if (remSkipped !== null && remSkipped > 0) remParts.push(`${formatNumber(remSkipped)} skipped`);
+
+  const overdueInvoicesTransitioned =
+    readNumericField(invObj, ['transitioned', 'marked_overdue', 'updated', 'count', 'total']) ??
+    readNumericField(root, ['overdue_invoices_transitioned', 'invoices_transitioned', 'overdue_transitioned']) ??
+    readNumericField(data, ['overdue_invoices_transitioned', 'invoices_transitioned', 'overdue_transitioned']);
+
+  const invReminded = readNumericField(invObj, ['reminded', 'reminders_sent', 'notified']);
+  const invParts: string[] = [];
+  if (invReminded !== null) invParts.push(`${formatNumber(invReminded)} finance reminder(s) sent`);
+
+  const campaignsProcessed =
+    readNumericField(campObj, ['processed', 'resumed', 'campaigns_processed', 'sent', 'count', 'total']) ??
+    readNumericField(root, ['campaigns_processed', 'campaigns_resumed', 'marketing_campaigns_processed']) ??
+    readNumericField(data, ['campaigns_processed', 'campaigns_resumed', 'marketing_campaigns_processed']);
+
+  const campDelivered = readNumericField(campObj, ['delivered', 'messages_sent', 'recipients_delivered']);
+  const campParts: string[] = [];
+  if (campDelivered !== null) campParts.push(`${formatNumber(campDelivered)} recipient delivery(ies)`);
+
+  const rawErrors = Array.isArray(data.errors)
+    ? data.errors
+    : Array.isArray(root.errors)
+      ? root.errors
+      : [];
+  const errors = rawErrors.map((e) =>
+    typeof e === 'string' ? e : e && typeof e === 'object' ? JSON.stringify(e) : String(e)
+  );
+
+  const executedAt = String(
+    data.executed_at ??
+      data.timestamp ??
+      data.completed_at ??
+      data.ran_at ??
+      root.executed_at ??
+      new Date().toISOString()
+  );
+
+  return {
+    executedAt,
+    eventRemindersDispatched,
+    eventRemindersDetail: remParts.length > 0 ? remParts.join(' · ') : null,
+    overdueInvoicesTransitioned,
+    overdueInvoicesDetail: invParts.length > 0 ? invParts.join(' · ') : null,
+    campaignsProcessed,
+    campaignsDetail: campParts.length > 0 ? campParts.join(' · ') : null,
+    errors,
+    raw: data,
+  };
+}
 
 const ANTI_ABUSE_EVENT_META: Record<string, { label: string; tone: AdminTone }> = {
   master_switch_blocked: { label: 'Master Switch Blocked', tone: 'rose' },
@@ -332,6 +453,12 @@ export function SystemConfigManager() {
   const [bannerText, setBannerText] = useState('');
   const [confirmMaintOpen, setConfirmMaintOpen] = useState(false);
   const [savingMaint, setSavingMaint] = useState(false);
+
+  // Scheduled Automation & Cron Runner state (Super Admin only)
+  const [cronConfirmOpen, setCronConfirmOpen] = useState(false);
+  const [runningCron, setRunningCron] = useState(false);
+  const [cronResult, setCronResult] = useState<CronExecutionSummary | null>(null);
+  const [cronError, setCronError] = useState<string | null>(null);
 
   // Email Security & Anti-Abuse state
   const [antiAbuseStatus, setAntiAbuseStatus] = useState<AntiAbuseStatusPayload | null>(null);
@@ -808,6 +935,45 @@ export function SystemConfigManager() {
       notify('error', err instanceof Error ? err.message : 'Unable to save anti-abuse policy.');
     } finally {
       setSavingAntiAbuse(false);
+    }
+  };
+
+  // --- Manual Trigger: Scheduled Automation & Cron Runner (Super Admin) ---
+  const handleRunCronNow = async () => {
+    if (!isSuperAdmin) {
+      notify('error', 'Only Super Administrators can trigger scheduled automation jobs.');
+      return;
+    }
+    setRunningCron(true);
+    setCronError(null);
+    try {
+      const res = await callAdminApi<Record<string, unknown>>('/api/cron-jobs', {
+        action: 'run',
+      });
+      if (!res.ok || !res.data) {
+        const errMsg = res.error || 'Scheduled automation run failed.';
+        setCronError(errMsg);
+        notify('error', errMsg);
+        return;
+      }
+      const parsed = parseCronExecutionSummary(res.data);
+      setCronResult(parsed);
+      setCronConfirmOpen(false);
+      await logAudit(actor, {
+        action: 'cron_jobs.manual_run',
+        entityType: 'scheduled_notification_runs',
+        summary: `Triggered scheduled automation run (reminders: ${parsed.eventRemindersDispatched ?? 0}, overdue invoices: ${parsed.overdueInvoicesTransitioned ?? 0}, campaigns: ${parsed.campaignsProcessed ?? 0})`,
+      });
+      if (parsed.errors.length > 0) {
+        notify(
+          'info',
+          `Scheduled automation completed with ${parsed.errors.length} warning(s). Review the execution summary.`
+        );
+      } else {
+        notify('success', 'Scheduled automation completed cleanly.');
+      }
+    } finally {
+      setRunningCron(false);
     }
   };
 
@@ -1796,6 +1962,30 @@ export function SystemConfigManager() {
       {/* TAB 1: PAYMENT PROVIDERS */}
       {activeTab === 'payments' && (
         <div role="tabpanel" aria-labelledby={`${fid}-tab-payments`} className="space-y-5">
+          {/* Direct link banner to Finance Desk Policy Configuration */}
+          <div className="rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC]/70 p-4 sm:p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-white border border-[#0C6460]/20 text-[#0C6460] shrink-0">
+                <Scale className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold text-[#024526]">
+                  Statutory Tax, Refund &amp; Payment Dispute Policies
+                </h2>
+                <p className="text-xs text-slate-700 mt-0.5 leading-relaxed">
+                  Manage Organisation TIN, Ghana GRA VAT/NHIL/GETFund/COVID levy settings, cancellation refund windows, and payment challenge SLAs directly in the Finance Desk.
+                </p>
+              </div>
+            </div>
+            <Link
+              to="/admin/finance?tab=policies"
+              className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+            >
+              <span>Configure Ghana GRA Tax, Refund &amp; Dispute Policies in Finance Desk</span>
+              <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            </Link>
+          </div>
+
           {loading ? (
             <p className="text-sm text-slate-600">Loading payment providers…</p>
           ) : (
@@ -2533,8 +2723,9 @@ export function SystemConfigManager() {
         <div
           role="tabpanel"
           aria-labelledby={`${fid}-tab-maintenance`}
-          className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start"
+          className="space-y-6"
         >
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           <AdminSectionCard
             className="xl:col-span-7"
             title="Maintenance Mode & Scheduled Downtime"
@@ -2723,6 +2914,166 @@ export function SystemConfigManager() {
               </div>
             </AdminSectionCard>
           </div>
+          </div>
+
+          {/* Scheduled Automation & Cron Runner (Super Admin Only) */}
+          {isSuperAdmin && (
+            <AdminSectionCard
+              title="Scheduled Automation & Cron Runner"
+              description="Manually invoke the idempotent daily operations runner (/api/cron-jobs) to dispatch upcoming event reminders, transition overdue invoices, and resume scheduled marketing campaigns."
+              icon={<Clock className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              actions={
+                <button
+                  type="button"
+                  disabled={runningCron}
+                  onClick={() => setCronConfirmOpen(true)}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  {runningCron ? (
+                    <Loader2
+                      className="w-4 h-4 motion-safe:animate-spin"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Play className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  {runningCron ? 'Running Automation…' : 'Run Scheduled Automation Now'}
+                </button>
+              }
+            >
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
+                    <p className="font-semibold text-slate-900">1. Event Reminders (7-Day &amp; 24-Hour)</p>
+                    <p className="text-slate-600 leading-relaxed">
+                      Dispatches email and SMS reminders to confirmed attendees for open or published events while respecting opt-outs and the outbound email guard.
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
+                    <p className="font-semibold text-slate-900">2. Overdue Invoice Transitions</p>
+                    <p className="text-slate-600 leading-relaxed">
+                      Moves past-due issued or partially paid invoices to overdue status and queues one finance reminder per invoice.
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
+                    <p className="font-semibold text-slate-900">3. Scheduled Campaign Resume</p>
+                    <p className="text-slate-600 leading-relaxed">
+                      Processes due scheduled campaigns and resumes interrupted deliveries cleanly from each campaign&apos;s stored cursor.
+                    </p>
+                  </div>
+                </div>
+
+                {cronError && (
+                  <div
+                    role="alert"
+                    className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start gap-2"
+                  >
+                    <AlertTriangle
+                      className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <p className="font-semibold">Automation Run Failed</p>
+                      <p className="mt-0.5">{cronError}</p>
+                    </div>
+                  </div>
+                )}
+
+                {cronResult && (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-sm font-bold text-emerald-950">
+                        <CheckCircle2
+                          className="w-4 h-4 text-emerald-700"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        Last Manual Execution Summary
+                      </span>
+                      <span className="text-xs font-mono text-emerald-900 tabular-nums">
+                        Executed {formatDate(cronResult.executedAt, true)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                      <div className="rounded-lg bg-white border border-emerald-200/80 p-3.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                          Event Reminders Dispatched
+                        </p>
+                        <p className="text-2xl font-bold text-[#024526] mt-1">
+                          {cronResult.eventRemindersDispatched !== null
+                            ? formatNumber(cronResult.eventRemindersDispatched)
+                            : '0'}
+                        </p>
+                        {cronResult.eventRemindersDetail && (
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {cronResult.eventRemindersDetail}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="rounded-lg bg-white border border-emerald-200/80 p-3.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                          Overdue Invoices Transitioned
+                        </p>
+                        <p className="text-2xl font-bold text-[#024526] mt-1">
+                          {cronResult.overdueInvoicesTransitioned !== null
+                            ? formatNumber(cronResult.overdueInvoicesTransitioned)
+                            : '0'}
+                        </p>
+                        {cronResult.overdueInvoicesDetail && (
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {cronResult.overdueInvoicesDetail}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="rounded-lg bg-white border border-emerald-200/80 p-3.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                          Scheduled Campaigns Processed
+                        </p>
+                        <p className="text-2xl font-bold text-[#024526] mt-1">
+                          {cronResult.campaignsProcessed !== null
+                            ? formatNumber(cronResult.campaignsProcessed)
+                            : '0'}
+                        </p>
+                        {cronResult.campaignsDetail && (
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {cronResult.campaignsDetail}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {cronResult.errors.length > 0 && (
+                      <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+                        <p className="font-semibold">Execution Warnings ({cronResult.errors.length}):</p>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {cronResult.errors.map((errItem, idx) => (
+                            <li key={idx}>{errItem}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    <details className="text-xs">
+                      <summary className="cursor-pointer font-semibold text-emerald-950">
+                        Inspect raw automation response
+                      </summary>
+                      <pre className="mt-2 p-3 rounded-lg bg-slate-950 text-emerald-100 font-mono text-[11px] overflow-x-auto">
+                        {JSON.stringify(cronResult.raw, null, 2)}
+                      </pre>
+                    </details>
+                  </div>
+                )}
+              </div>
+            </AdminSectionCard>
+          )}
         </div>
       )}
 
@@ -3012,6 +3363,17 @@ export function SystemConfigManager() {
         title="Enable Live Maintenance Mode"
         message="Activating Maintenance Mode immediately locks all public website routes behind the maintenance screen for every visitor. Admin Console access remains available. Proceed?"
         confirmLabel="Enable Maintenance Mode"
+      />
+
+      <ConfirmDialog
+        open={cronConfirmOpen}
+        onClose={() => setCronConfirmOpen(false)}
+        onConfirm={handleRunCronNow}
+        busy={runningCron}
+        variant="primary"
+        title="Run Scheduled Automation Now"
+        message="Execute the scheduled automation runner (/api/cron-jobs) immediately? It will idempotently dispatch due 7-day and 24-hour event reminders, transition past-due invoices to overdue, and process scheduled or in-progress marketing campaigns."
+        confirmLabel="Run Automation Now"
       />
     </div>
   );

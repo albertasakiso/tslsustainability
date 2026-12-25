@@ -7,7 +7,6 @@ import {
   installCtaDelegation,
   trackPageView,
 } from '../../lib/telemetry';
-import { AdCampaignEngine } from '../ads/AdCampaignEngine';
 import { AccessibilityPanel } from './AccessibilityPanel';
 import { BackToTop } from './BackToTop';
 import { CookieConsent } from './CookieConsent';
@@ -17,7 +16,10 @@ import { MaintenanceGate } from './MaintenanceGate';
 import { Navbar } from './Navbar';
 import { RouteProgress } from './RouteProgress';
 
-// Lazy-loaded heavy interactive modals (keeps QR/search bundles off initial Home LCP)
+// Lazy-loaded heavy interactive modals & campaign engine (keeps non-LCP bundles off initial Home load)
+const AdCampaignEngine = lazy(() =>
+  import('../ads/AdCampaignEngine').then((m) => ({ default: m.AdCampaignEngine }))
+);
 const SearchModal = lazy(() =>
   import('./SearchModal').then((m) => ({ default: m.SearchModal }))
 );
@@ -31,6 +33,8 @@ export function SiteLayout() {
   const {
     settings,
     settingsReady,
+    ads,
+    ensurePublicCatalogLoaded,
     searchOpen,
     openSearch,
     closeSearch,
@@ -41,6 +45,11 @@ export function SiteLayout() {
   const [searchMounted, setSearchMounted] = useState(false);
   const location = useLocation();
   const lastTrackedPathRef = useRef<string | null>(null);
+
+  // Hydrate full CMS catalog if user navigated into main layout after starting on standalone /checkin
+  useEffect(() => {
+    void ensurePublicCatalogLoaded();
+  }, [ensurePublicCatalogLoaded]);
 
   // Initialize anonymous Core Web Vitals & delegated `[data-cta]` tracking once live site is active
   useEffect(() => {
@@ -134,10 +143,14 @@ export function SiteLayout() {
         <AccessibilityPanel />
         <CookieConsent />
 
-        {/* Floating / Overlay Advertising Placements (zero-CLS non-shifting overlays) */}
-        <AdCampaignEngine placement="announcement_bar" />
-        <AdCampaignEngine placement="slide_in_card" />
-        <AdCampaignEngine placement="modal_offer" />
+        {/* Floating / Overlay Advertising Placements (lazy-loaded, zero-CLS non-shifting overlays) */}
+        {!isMaintenanceBlocked && ads.length > 0 ? (
+          <Suspense fallback={null}>
+            <AdCampaignEngine placement="announcement_bar" />
+            <AdCampaignEngine placement="slide_in_card" />
+            <AdCampaignEngine placement="modal_offer" />
+          </Suspense>
+        ) : null}
 
         {/* Global Search Modal (lazy-loaded on first open) */}
         {searchMounted ? (

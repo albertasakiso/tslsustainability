@@ -135,6 +135,10 @@ async function main() {
     'backup-restore',
     'telemetry',
     'monitoring',
+    'venue-checkin',
+    'health',
+    'finance',
+    'my-pass',
   ];
 
   const results = [];
@@ -192,6 +196,25 @@ async function main() {
         results.push({ label, ok: false, ms, detail: msg });
         console.error(`FAIL  ${label} (${ms}ms) — ${msg}`);
       }
+    }
+
+    async function findOpenFutureEvent(adminClient) {
+      const nowIso = new Date().toISOString();
+      const { data: candidates, error } = await adminClient
+        .from('events')
+        .select('id, slug, title, status, start_date, registration_deadline, online_payment_enabled, require_payment, registered_count')
+        .in('status', ['registration_open', 'published'])
+        .order('start_date', { ascending: true });
+      assert(!error && Array.isArray(candidates) && candidates.length > 0, `No active events found: ${error?.message || 'empty'}`);
+      const openFuture = candidates.find((e) => {
+        if (e.registration_deadline) return e.registration_deadline > nowIso;
+        return e.start_date > nowIso;
+      });
+      assert(
+        Boolean(openFuture?.id),
+        `No active open future event found after ${nowIso}; candidates=${candidates.map((c) => `${c.slug}@${c.registration_deadline || c.start_date}`).join(', ')}`
+      );
+      return openFuture;
     }
 
     // 0. Dynamic Robots.txt
@@ -1417,12 +1440,8 @@ async function main() {
         const adminClient = createClient(supabaseUrl, secretKey, {
           auth: { persistSession: false, autoRefreshToken: false },
         });
-        const { data: ev } = await adminClient
-          .from('events')
-          .select('id, online_payment_enabled, require_payment')
-          .eq('slug', 'ifrs-s1-s2-preparers-workshop-dec-2026')
-          .single();
-        assert(ev?.id, 'Expected flagship event');
+        const ev = await findOpenFutureEvent(adminClient);
+        assert(ev?.id, 'Expected an active open future event');
 
         let testRegId = null;
         try {
@@ -1624,12 +1643,8 @@ async function main() {
         const adminClient = createClient(supabaseUrl, secretKey, {
           auth: { persistSession: false, autoRefreshToken: false },
         });
-        const { data: ev } = await adminClient
-          .from('events')
-          .select('id')
-          .eq('slug', 'ifrs-s1-s2-preparers-workshop-dec-2026')
-          .single();
-        assert(ev?.id, 'Expected flagship event');
+        const ev = await findOpenFutureEvent(adminClient);
+        assert(ev?.id, 'Expected an active open future event');
 
         const qaInvEmail = `qa-inv-${Date.now()}@example.com`;
         let regId = null;
@@ -1764,8 +1779,9 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
+            rExp.body?.snapshot?.schema_version === '015' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
-            rExp.body?.snapshot?.tables?.length === 29,
+            rExp.body?.snapshot?.tables?.length === 36,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
         );
         cleanupIds.backupId = rExp.body.backup?.id || null;
@@ -1818,7 +1834,7 @@ async function main() {
           `Scoped restore failed: ${JSON.stringify(rRes.body)}`
         );
 
-        return `29 tables (${snap.total_rows} rows) exported, SHA-256 verified, tamper blocked (400), scoped restore ok`;
+        return `36 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 verified, tamper blocked (400), scoped restore ok`;
       });
 
       // 8l. First-Party Telemetry (/api/telemetry) + Unified Monitoring & Funnels (/api/monitoring)
@@ -1891,14 +1907,26 @@ async function main() {
         const d = r.body;
         assert(
           d.db_storage?.available === true &&
-            d.db_storage?.total_public_tables === 41 &&
+            d.db_storage?.total_public_tables >= 50 &&
+            d.db_storage?.rls_enabled_tables === d.db_storage?.total_public_tables &&
             d.db_storage?.rls_coverage_pct === 100 &&
             d.db_storage?.storage?.object_count >= 1,
           `Unexpected db_storage payload: ${JSON.stringify(d.db_storage)}`
         );
+        const pubCounts = d.seo?.published_counts || {};
+        const expectedSitemapFloor =
+          13 +
+          Number(pubCounts.services || 0) +
+          Number(pubCounts.academy_programs || 0) +
+          Number(pubCounts.events || 0) +
+          Number(pubCounts.news_articles || 0) +
+          Number(pubCounts.gallery_albums || 0) +
+          Number(pubCounts.career_openings || 0);
         assert(
-          d.seo?.sitemap_url_count >= 50 && d.seo?.ai_discovery?.mcp_tool_count === 9,
-          `Unexpected seo payload: ${JSON.stringify(d.seo)}`
+          d.seo?.sitemap_url_count >= expectedSitemapFloor &&
+            d.seo?.sitemap_url_count >= 25 &&
+            d.seo?.ai_discovery?.mcp_tool_count === 9,
+          `Unexpected seo payload (expected sitemap_url_count >= ${expectedSitemapFloor}): ${JSON.stringify(d.seo)}`
         );
         assert(
           d.performance?.total_samples >= 1 && d.performance?.metrics?.LCP?.p75 !== null,
@@ -1910,6 +1938,26 @@ async function main() {
           `Unexpected funnels payload: ${JSON.stringify(d.funnels)}`
         );
         return `DB=${d.db_storage.database_size_pretty} (${d.db_storage.total_public_tables} tables, 100% RLS), storage=${d.db_storage.storage.object_count} objs, sitemap=${d.seo.sitemap_url_count}, vitals=${d.performance.total_samples}`;
+      });
+
+      // 8m. Finance Operations Dashboard API (/api/finance)
+      await runCheck('POST /api/finance (admin dashboard with finance.view JWT)', async () => {
+        const r = await invokeHandler(handlers.finance, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'dashboard' },
+        });
+        assert(r.statusCode === 200 && r.body?.ok === true, `Finance dashboard failed: ${r.statusCode} ${JSON.stringify(r.body)}`);
+        assert(
+          r.body.summary &&
+            Array.isArray(r.body.invoices) &&
+            Array.isArray(r.body.payments) &&
+            Array.isArray(r.body.credit_notes) &&
+            Array.isArray(r.body.challenges) &&
+            Array.isArray(r.body.webhook_events),
+          'Missing required Finance dashboard collections'
+        );
+        return `invoices=${r.body.invoices.length}, payments=${r.body.payments.length}, credit_notes=${r.body.credit_notes.length}, challenges=${r.body.challenges.length}, webhooks=${r.body.webhook_events.length}`;
       });
     }
 
@@ -1989,6 +2037,268 @@ async function main() {
       assert(r.statusCode === 201 && r.body?.ok === true && r.body?.id, `A11y feedback failed: ${JSON.stringify(r.body)}`);
       cleanupIds.a11yFeedbackId = r.body.id;
       return `id=${String(r.body.id).slice(0, 8)}...`;
+    });
+
+    // 10. Venue Entrance Self-Check-In API (/api/venue-checkin)
+    await runCheck('GET /api/venue-checkin (lists active events with session labels)', async () => {
+      const r = await invokeHandler(handlers['venue-checkin'], { method: 'GET' });
+      assert(r.statusCode === 200 && r.body?.ok === true, `GET /api/venue-checkin failed: ${r.statusCode} ${JSON.stringify(r.body)}`);
+      assert(Array.isArray(r.body.events) && r.body.events.length >= 1, 'Expected >=1 active venue check-in event');
+      assert(Array.isArray(r.body.events[0].sessions) && r.body.events[0].sessions.length >= 1, 'Expected session list on venue event');
+      return `${r.body.events.length} active event(s), sessions=${r.body.events[0].sessions.length}`;
+    });
+
+    await runCheck('POST /api/venue-checkin (unauthenticated manual_desk_walkin -> 401, honeypot -> 400, walkin_signin -> 201 & PIN check-in)', async () => {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const ev = await findOpenFutureEvent(adminClient);
+
+      // Unauthenticated desk walk-in must be rejected (401)
+      const rUnauth = await invokeHandler(handlers['venue-checkin'], {
+        method: 'POST',
+        body: {
+          action: 'manual_desk_walkin',
+          event_id: ev.id,
+          full_name: 'Unauth Walkin',
+          phone: '+233240000888',
+        },
+      });
+      assert(rUnauth.statusCode === 401, `Expected 401 for unauthenticated manual_desk_walkin, got ${rUnauth.statusCode}`);
+
+      // Honeypot check on registered_checkin
+      const rHoney = await invokeHandler(handlers['venue-checkin'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          action: 'registered_checkin',
+          event_id: ev.id,
+          lookup: '123456',
+          company_website_url: 'https://bot.spam',
+        },
+      });
+      assert(rHoney.statusCode === 400, `Expected 400 for honeypot on venue-checkin, got ${rHoney.statusCode}`);
+
+      const qaWalkinEmail = `qa-walkin-${Date.now()}@example.com`;
+      let walkinAttendeeId = null;
+      let walkinRegId = null;
+      const origRegisteredCount = ev.registered_count ?? 0;
+      try {
+        const rWalkin = await invokeHandler(handlers['venue-checkin'], {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: {
+            action: 'walkin_signin',
+            event_id: ev.id,
+            full_name: 'QA Venue Delegate',
+            phone: '+233240099112',
+            email: qaWalkinEmail,
+            organization: 'Accra QA Advisory',
+            session_label: 'Main Plenary',
+          },
+        });
+        assert(
+          rWalkin.statusCode === 201 &&
+            rWalkin.body?.ok === true &&
+            Boolean(rWalkin.body?.pass?.attendee_id) &&
+            /^[0-9]{6}$/.test(String(rWalkin.body?.pass?.checkin_pin || '')),
+          `walkin_signin failed: ${rWalkin.statusCode} ${JSON.stringify(rWalkin.body)}`
+        );
+        walkinAttendeeId = rWalkin.body.pass.attendee_id;
+
+        const { data: attLookup } = await adminClient
+          .from('registration_attendees')
+          .select('registration_id')
+          .eq('id', walkinAttendeeId)
+          .single();
+        walkinRegId = attLookup?.registration_id ?? null;
+
+        // Re-check-in with issued 6-digit PIN confirms match cleanly
+        const rPin = await invokeHandler(handlers['venue-checkin'], {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: {
+            action: 'registered_checkin',
+            event_id: ev.id,
+            lookup: rWalkin.body.pass.checkin_pin,
+            session_label: 'Main Plenary',
+          },
+        });
+        assert(
+          rPin.statusCode === 200 &&
+            rPin.body?.ok === true &&
+            rPin.body?.pass?.attendee_id === walkinAttendeeId,
+          `PIN registered_checkin failed: ${rPin.statusCode} ${JSON.stringify(rPin.body)}`
+        );
+        return `401 gate + honeypot 400 + walkin_signin 201 (PIN ${rWalkin.body.pass.checkin_pin}) + PIN lookup verified`;
+      } finally {
+        if (walkinAttendeeId) {
+          try { await adminClient.from('attendance_logs').delete().eq('attendee_id', walkinAttendeeId); } catch {}
+          try { await adminClient.from('registration_attendees').delete().eq('id', walkinAttendeeId); } catch {}
+        }
+        if (walkinRegId) {
+          try { await adminClient.from('event_registrations').delete().eq('id', walkinRegId); } catch {}
+        }
+        try {
+          await adminClient.from('events').update({ registered_count: origRegisteredCount }).eq('id', ev.id);
+        } catch {}
+      }
+    });
+
+    // 11. Public Operational Health Endpoint (/api/health)
+    await runCheck('GET /api/health (public DB ping, latency, Cache-Control no-store & zero secret leaks)', async () => {
+      const r = await invokeHandler(handlers.health, { method: 'GET' });
+      assert(r.statusCode === 200 && r.body?.ok === true, `Health check failed: ${r.statusCode} ${JSON.stringify(r.body)}`);
+      assert(
+        (r.body.status === 'ok' || r.body.status === 'degraded') &&
+          typeof r.body.db_latency_ms === 'number' &&
+          typeof r.body.maintenance_mode === 'boolean' &&
+          typeof r.body.outbound_email_enabled === 'boolean' &&
+          String(r.headers['cache-control'] || '').includes('no-store'),
+        `Unexpected /api/health payload or headers: ${JSON.stringify({ body: r.body, cc: r.headers['cache-control'] })}`
+      );
+      const serialized = JSON.stringify(r.body);
+      assert(
+        !serialized.includes('secret_config') && !serialized.includes('sb_secret_') && !serialized.includes('sk_test_'),
+        'SECURITY FAILURE: secret leaked from /api/health'
+      );
+      return `status=${r.body.status}, db_latency_ms=${r.body.db_latency_ms}, outbound=${r.body.outbound_email_enabled}`;
+    });
+
+    // 12. Public Finance Policy & Payment Challenge Lookup (/api/finance)
+    await runCheck('GET /api/finance?action=public_policy (public refund policy, GRA tax config & FX rate without secrets)', async () => {
+      const r = await invokeHandler(handlers.finance, {
+        method: 'GET',
+        query: { action: 'public_policy' },
+      });
+      assert(r.statusCode === 200 && r.body?.ok === true, `GET /api/finance?action=public_policy failed: ${r.statusCode} ${JSON.stringify(r.body)}`);
+      assert(
+        r.body.refund_policy &&
+          typeof r.body.refund_policy.full_refund_days_before === 'number' &&
+          r.body.tax_config &&
+          typeof r.body.tax_config.vat_rate === 'number' &&
+          typeof r.body.fx_usd_rate === 'number' &&
+          r.body.fx_usd_rate > 0,
+        `Unexpected public_policy payload: ${JSON.stringify(r.body)}`
+      );
+      const serialized = JSON.stringify(r.body);
+      assert(!serialized.includes('secret_config') && !serialized.includes('sb_secret_'), 'Secret leaked from public_policy');
+      return `fx_usd_rate=${r.body.fx_usd_rate}, vat=${r.body.tax_config.vat_rate}%, full_refund_days=${r.body.refund_policy.full_refund_days_before}`;
+    });
+
+    await runCheck('POST /api/finance (unauthenticated dashboard -> 401; lookup_challenge_status validation -> 400 & unknown -> 404)', async () => {
+      const rUnauth = await invokeHandler(handlers.finance, {
+        method: 'POST',
+        body: { action: 'dashboard' },
+      });
+      assert(rUnauth.statusCode === 401, `Expected 401 for unauthenticated finance dashboard, got ${rUnauth.statusCode}`);
+
+      const rInvalid = await invokeHandler(handlers.finance, {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: { action: 'lookup_challenge_status', case_number: 'PC', email: 'not-an-email' },
+      });
+      assert(rInvalid.statusCode === 400, `Expected 400 for invalid lookup_challenge_status, got ${rInvalid.statusCode}`);
+
+      const rNotFound = await invokeHandler(handlers.finance, {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          action: 'lookup_challenge_status',
+          case_number: 'PC-TSL-2099-9999',
+          email: 'nobody@example.com',
+        },
+      });
+      assert(rNotFound.statusCode === 404, `Expected 404 for unknown case, got ${rNotFound.statusCode}`);
+      return 'dashboard 401 gate + lookup_challenge_status 400/404 contracts verified';
+    });
+
+    // 13. Delegate Self-Service Portal & Waitlist Contracts (/api/my-pass)
+    await runCheck('POST /api/my-pass (lookup 400/404 + join_waitlist validation, honeypot & live CAPTCHA round-trip)', async () => {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const ev = await findOpenFutureEvent(adminClient);
+
+      const rLookupBad = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: { action: 'lookup', registration_code: 'AB', email: 'bad-email' },
+      });
+      assert(rLookupBad.statusCode === 400, `Expected 400 for invalid lookup, got ${rLookupBad.statusCode}`);
+
+      const rLookupMiss = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          action: 'lookup',
+          registration_code: 'TSL-REG-NONEXISTENT-9999',
+          email: 'nobody@example.com',
+        },
+      });
+      assert(rLookupMiss.statusCode === 404, `Expected 404 for unknown registration lookup, got ${rLookupMiss.statusCode}`);
+
+      const rWaitBad = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: { action: 'join_waitlist', event_id: 'not-a-uuid', full_name: 'A', email: 'bad' },
+      });
+      assert(
+        rWaitBad.statusCode === 400 && rWaitBad.body?.code === 'validation_failed',
+        `Expected 400 validation_failed for invalid join_waitlist, got ${rWaitBad.statusCode}: ${JSON.stringify(rWaitBad.body)}`
+      );
+
+      const rWaitHoney = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          action: 'join_waitlist',
+          event_id: ev.id,
+          full_name: 'Waitlist Bot',
+          email: 'bot-waitlist@example.com',
+          seats_requested: 1,
+          honeypot: 'https://spam.example',
+          started_at: Date.now() - 10_000,
+        },
+      });
+      assert(
+        rWaitHoney.statusCode === 400 && rWaitHoney.body?.code === 'honeypot_triggered',
+        `Expected 400 honeypot_triggered for waitlist honeypot, got ${rWaitHoney.statusCode}: ${JSON.stringify(rWaitHoney.body)}`
+      );
+
+      const ch = await mintQaChallenge('64');
+      let waitlistId = null;
+      try {
+        const rWaitOk = await invokeHandler(handlers['my-pass'], {
+          method: 'POST',
+          headers: { 'x-forwarded-for': qaIp },
+          body: {
+            action: 'join_waitlist',
+            event_id: ev.id,
+            full_name: 'QA Waitlist Delegate',
+            email: `qa-waitlist-${Date.now()}@example.com`,
+            organization: 'Accra ESG Group',
+            seats_requested: 2,
+            guard: {
+              honeypot: '',
+              started_at: Date.now() - 10_000,
+              captcha_mode: 'svg_math',
+              challenge_id: ch.token,
+              challenge_answer: ch.answer,
+            },
+          },
+        });
+        assert(
+          rWaitOk.statusCode === 201 && rWaitOk.body?.ok === true && Boolean(rWaitOk.body?.waitlist_id),
+          `join_waitlist live round-trip failed: ${rWaitOk.statusCode} ${JSON.stringify(rWaitOk.body)}`
+        );
+        waitlistId = rWaitOk.body.waitlist_id;
+        return `lookup 400/404 + join_waitlist 400/honeypot/201 (id=${String(waitlistId).slice(0, 8)}...) verified`;
+      } finally {
+        if (waitlistId) {
+          try { await adminClient.from('event_waitlist').delete().eq('id', waitlistId); } catch {}
+        }
+      }
     });
 
     const passed = results.filter((r) => r.ok).length;

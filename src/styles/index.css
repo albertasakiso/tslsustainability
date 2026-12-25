@@ -687,12 +687,42 @@ html[data-a11y-motion="reduce"] .tsl-back-to-top {
   header,
   footer,
   nav,
-  aside,
+  aside:not(.print-keep),
   dialog:not([data-printable="true"]),
   dialog:not([data-printable="true"])::backdrop,
   .no-print,
   [data-no-print="true"] {
     display: none !important;
+  }
+
+  /* Keep fee, CPD, and framework summary cards visible when printing course syllabi or service briefs */
+  aside.print-keep {
+    display: block !important;
+    position: static !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  aside.print-keep > div {
+    position: static !important;
+  }
+
+  /* Auto-expand collapsible syllabus and glossary <details> accordions for clean printed briefs */
+  details.tsl-accordion-item:not([open])::details-content,
+  details::details-content {
+    display: block !important;
+    block-size: auto !important;
+    content-visibility: visible !important;
+    overflow: visible !important;
+  }
+
+  details > :not(summary) {
+    display: block !important;
+  }
+
+  details.tsl-accordion-item {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 
   .print-badge-sheet {

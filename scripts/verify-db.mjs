@@ -83,6 +83,15 @@ const EXPECTED_TABLES = [
   'system_backups',
   'analytics_events',
   'web_vitals_metrics',
+  'invoice_payments',
+  'credit_notes',
+  'payment_challenges',
+  'payment_webhook_events',
+  'event_waitlist',
+  'promo_codes',
+  'event_feedback_surveys',
+  'team_members',
+  'scheduled_notification_runs',
 ];
 
 const SERVER_ONLY_TABLES = new Set(['captcha_challenges', 'form_rate_limits']);
@@ -99,6 +108,7 @@ const EXPECTED_REALTIME_TABLES = [
   'gallery_media',
   'career_openings',
   'partners_sponsors',
+  'team_members',
 ];
 
 const EXPECTED_VIEWS = [
@@ -1651,6 +1661,250 @@ async function run() {
         sfLogoHttpOk,
       `services=${m14Cat.total_services} (new=${m14Cat.new_services}), programs=${m14Cat.total_programs} (new=${m14Cat.new_programs}), partners=${m14Cat.total_partners} (clients=${m14Cat.client_partners}), sf_logo_webp=${sfLogoHttpOk}, sf_url=${m14Cat.sf_website_url}`
     );
+
+    // 19. Verify Migration 015: Enterprise Upgrades A–C, Finance Challenges & Refund Policy, Team Directory & Storage Hygiene
+    const mig015ColsRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'site_settings'
+           AND column_name IN ('org_tin','tax_config','fx_usd_rate','company_profile_pdf_url','mfa_required_roles','refund_policy_config')) AS site_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'invoices'
+           AND column_name = 'tax_breakdown') AS inv_tax_col,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'events'
+           AND column_name = 'require_feedback_for_certificate') AS evt_fb_col,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'event_registrations'
+           AND column_name IN ('promo_code','promo_discount_amount')) AS reg_promo_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'marketing_campaigns'
+           AND column_name = 'resume_cursor') AS camp_cursor_col,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'attendance_logs'
+           AND indexname = 'idx_attendance_logs_attendee_session_action') AS att_session_idx,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'payment_webhook_events'
+           AND indexname = 'idx_payment_webhook_events_provider_external_id') AS webhook_uniq_idx,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'event_feedback_surveys'
+           AND indexname = 'idx_event_feedback_surveys_event_email_unique') AS survey_uniq_idx,
+        (SELECT count(*)::int FROM public.role_permissions
+         WHERE permission = 'finance.view'
+           AND role IN ('super_admin','admin','finance_officer','viewer')) AS finance_view_roles
+    `);
+    const m15c = mig015ColsRes.rows[0];
+    check(
+      'Migration 015 (19a): site_settings (6 cols), invoices.tax_breakdown, promo/feedback/cursor cols, multi-day attendance & unique indexes + finance.view RBAC',
+      m15c.site_cols === 6 &&
+        m15c.inv_tax_col === 1 &&
+        m15c.evt_fb_col === 1 &&
+        m15c.reg_promo_cols === 2 &&
+        m15c.camp_cursor_col === 1 &&
+        m15c.att_session_idx === 1 &&
+        m15c.webhook_uniq_idx === 1 &&
+        m15c.survey_uniq_idx === 1 &&
+        m15c.finance_view_roles === 4,
+      JSON.stringify(m15c)
+    );
+
+    // 19b. Team Members seeded (exact 8 official members with portraits preserved)
+    const team015Res = await client.query(`
+      SELECT full_name, slug, role_title, photo_url, email, is_published
+      FROM public.team_members
+      ORDER BY display_order ASC, full_name ASC
+    `);
+    const expectedTeam015 = [
+      'Dr. Ing. Shelter Lotsu',
+      'Mr. Henry Lotsu',
+      'Mr. Dyson Jumpah',
+      'Dr. Alemu H. Girmisso',
+      'Mr. Paul K. Ocran',
+      'Mr. Emmanuel Zinsu',
+      'Angel Mgawe',
+      'Ms. Abiba Umar',
+    ];
+    const team015Names = team015Res.rows.map((r) => r.full_name);
+    const drLotsuRow = team015Res.rows.find((r) => r.slug === 'dr-ing-shelter-lotsu');
+    const abibaRow = team015Res.rows.find((r) => r.slug === 'ms-abiba-umar');
+    check(
+      'Migration 015 (19b): public.team_members seeded with exact 8 official profiles & preserved portraits for Dr. Lotsu + Ms. Abiba Umar',
+      team015Res.rows.length === 8 &&
+        expectedTeam015.every((n, i) => team015Names[i] === n) &&
+        String(drLotsuRow?.photo_url || '').endsWith('/tsl-media/team/dr-lotsu.webp') &&
+        String(abibaRow?.photo_url || '').endsWith('/tsl-media/team/abiba.webp') &&
+        abibaRow?.email === 'u.abiba@tslsustainability.com',
+      `count=${team015Res.rows.length}, dr_photo=${Boolean(drLotsuRow?.photo_url)}, abiba_photo=${Boolean(abibaRow?.photo_url)}`
+    );
+
+    // 19c. Sequences & Generators (CN-TSL-YYYY-NNNN & PC-TSL-YYYY-NNNN) + Anon RLS & RPC isolation
+    let sampleCnNum = '';
+    let samplePcNum = '';
+    let m15AnonTeamCount = 0;
+    let m15AnonBlockedAll = false;
+    let m15UnprivOrphanBlocked = false;
+    await client.query('BEGIN');
+    try {
+      const cnSeqBefore = await client.query('SELECT last_value, is_called FROM public.tsl_credit_note_seq');
+      const cnGen = await client.query('SELECT public.generate_credit_note_number() AS num');
+      sampleCnNum = String(cnGen.rows[0]?.num || '');
+      await client.query('SELECT setval($1, $2, $3)', [
+        'public.tsl_credit_note_seq',
+        Number(cnSeqBefore.rows[0].last_value),
+        Boolean(cnSeqBefore.rows[0].is_called),
+      ]);
+
+      const pcSeqBefore = await client.query('SELECT last_value, is_called FROM public.tsl_payment_challenge_seq');
+      const pcGen = await client.query('SELECT public.generate_payment_challenge_number() AS num');
+      samplePcNum = String(pcGen.rows[0]?.num || '');
+      await client.query('SELECT setval($1, $2, $3)', [
+        'public.tsl_payment_challenge_seq',
+        Number(pcSeqBefore.rows[0].last_value),
+        Boolean(pcSeqBefore.rows[0].is_called),
+      ]);
+
+      await client.query('SET LOCAL ROLE anon');
+      const anonTeam = await client.query('SELECT slug FROM public.team_members');
+      m15AnonTeamCount = anonTeam.rows.length;
+
+      const anonVectors = [
+        ["INSERT INTO public.team_members (full_name, slug, role_title) VALUES ('Bot', 'bot-015', 'Bot')", 'sp_m15_tm_ins'],
+        ['SELECT * FROM public.invoice_payments', 'sp_m15_ip'],
+        ['SELECT * FROM public.credit_notes', 'sp_m15_cn'],
+        ['SELECT * FROM public.payment_challenges', 'sp_m15_pc'],
+        ['SELECT * FROM public.payment_webhook_events', 'sp_m15_pwe'],
+        ['SELECT * FROM public.event_waitlist', 'sp_m15_wl'],
+        ['SELECT * FROM public.promo_codes', 'sp_m15_promo'],
+        ['SELECT * FROM public.event_feedback_surveys', 'sp_m15_fb'],
+        ['SELECT * FROM public.scheduled_notification_runs', 'sp_m15_sched'],
+        ['SELECT public.generate_credit_note_number()', 'sp_m15_cn_rpc'],
+        ['SELECT public.generate_payment_challenge_number()', 'sp_m15_pc_rpc'],
+        ['SELECT * FROM public.admin_find_orphaned_storage_objects()', 'sp_m15_orphan_rpc'],
+      ];
+      const blkResults = [];
+      for (const [sql, sp] of anonVectors) {
+        blkResults.push(await expectError(client, sql, [], sp));
+      }
+      m15AnonBlockedAll = blkResults.every((r) => r.blocked);
+
+      await client.query('RESET ROLE');
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true)");
+      await client.query("SELECT set_config('request.jwt.claims', $1, true)", [
+        JSON.stringify({ sub: '00000000-0000-4000-8000-000000000099', role: 'authenticated' }),
+      ]);
+      const blkUnprivOrphan = await expectError(
+        client,
+        'SELECT * FROM public.admin_find_orphaned_storage_objects()',
+        [],
+        'sp_m15_unpriv_orphan'
+      );
+      m15UnprivOrphanBlocked = blkUnprivOrphan.blocked;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 015 (19c): CN/PC number generators, anon public team_members SELECT (8), anon BLOCKED on 8 private tables + 3 RPCs & unprivileged orphan RPC blocked',
+      /^CN-TSL-[0-9]{4}-[0-9]{4}$/.test(sampleCnNum) &&
+        /^PC-TSL-[0-9]{4}-[0-9]{4}$/.test(samplePcNum) &&
+        m15AnonTeamCount === 8 &&
+        m15AnonBlockedAll &&
+        m15UnprivOrphanBlocked,
+      `cn=${sampleCnNum}, pc=${samplePcNum}, anon_team=${m15AnonTeamCount}, anon_blocked=${m15AnonBlockedAll}, unpriv_orphan_blocked=${m15UnprivOrphanBlocked}`
+    );
+
+    // 19d. Upgraded check_media_references() (partners_sponsors + team_members) & admin_find_orphaned_storage_objects()
+    const m15MediaRefs = await client.query(
+      `SELECT entity_type, field_name, admin_route
+       FROM public.check_media_references($1::text[])`,
+      [[
+        'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/partners/sectorfusion-enterprise.webp',
+        'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/team/dr-lotsu.webp',
+      ]]
+    );
+    const hasPartnerRef = m15MediaRefs.rows.some(
+      (r) => r.entity_type === 'partner_sponsor' && r.field_name === 'logo_url'
+    );
+    const hasTeamRef = m15MediaRefs.rows.some(
+      (r) => r.entity_type === 'team_member' && r.field_name === 'photo_url'
+    );
+    const orphanRes = await client.query('SELECT * FROM public.admin_find_orphaned_storage_objects()');
+    const orphanSchemaOk =
+      orphanRes.rows.length === 0 ||
+      orphanRes.rows.every(
+        (r) =>
+          typeof r.name === 'string' &&
+          r.bucket_id === 'tsl-media' &&
+          typeof r.public_url === 'string' &&
+          r.public_url.includes('/tsl-media/')
+      );
+    const drLotsuFlaggedAsOrphan = orphanRes.rows.some((r) => r.name === 'team/dr-lotsu.webp');
+    const sfLogoFlaggedAsOrphan = orphanRes.rows.some(
+      (r) => r.name === 'partners/sectorfusion-enterprise.webp'
+    );
+    check(
+      'Migration 015 (19d): check_media_references() covers partners_sponsors & team_members; admin_find_orphaned_storage_objects() runs cleanly with 0 false positives on referenced assets',
+      hasPartnerRef &&
+        hasTeamRef &&
+        orphanSchemaOk &&
+        !drLotsuFlaggedAsOrphan &&
+        !sfLogoFlaggedAsOrphan,
+      `partner_ref=${hasPartnerRef}, team_ref=${hasTeamRef}, orphans_found=${orphanRes.rows.length}`
+    );
+
+    // 19e. Live PostgREST checks for Migration 015 tables & RPCs
+    if (supabaseUrl && publishableKey) {
+      const m15Headers = {
+        apikey: publishableKey,
+        Authorization: `Bearer ${publishableKey}`,
+        'Content-Type': 'application/json',
+      };
+      const [
+        tmPubResp,
+        ipResp,
+        cnResp,
+        pcResp,
+        pweResp,
+        wlResp,
+        promoResp,
+        fbResp,
+        schedResp,
+        orphanRpcResp,
+      ] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/team_members?select=slug,full_name,role_title`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/invoice_payments?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/credit_notes?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/payment_challenges?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/payment_webhook_events?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/event_waitlist?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/promo_codes?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/event_feedback_surveys?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/scheduled_notification_runs?select=*`, { headers: m15Headers }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/admin_find_orphaned_storage_objects`, {
+          method: 'POST',
+          headers: m15Headers,
+          body: JSON.stringify({}),
+        }),
+      ]);
+      const tmPubJson = await tmPubResp.json();
+      check(
+        'Migration 015 (19e) PostgREST: team_members public GET returns 8 profiles & all 8 private tables + orphan RPC BLOCKED for anon',
+        tmPubResp.ok &&
+          Array.isArray(tmPubJson) &&
+          tmPubJson.length === 8 &&
+          !ipResp.ok &&
+          !cnResp.ok &&
+          !pcResp.ok &&
+          !pweResp.ok &&
+          !wlResp.ok &&
+          !promoResp.ok &&
+          !fbResp.ok &&
+          !schedResp.ok &&
+          !orphanRpcResp.ok,
+        `team=${Array.isArray(tmPubJson) ? tmPubJson.length : 0}, blocked=${ipResp.status}/${cnResp.status}/${pcResp.status}/${pweResp.status}/${wlResp.status}/${promoResp.status}/${fbResp.status}/${schedResp.status}/${orphanRpcResp.status}`
+      );
+    }
 
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
     if (failed > 0) {

@@ -71,6 +71,45 @@ type RegistrationRow = Pick<
 >;
 type AttendeeRow = TableRow<'registration_attendees'>;
 type BadgeTemplateRow = TableRow<'badge_templates'>;
+type AttendanceLogRow = TableRow<'attendance_logs'>;
+
+interface ActiveSessionAttendance {
+  sessionKey: string;
+  sessionLabel: string;
+  recordedAt: string;
+  method: string;
+}
+
+function normalizeSessionKey(label: string): string {
+  return label.trim().toLowerCase();
+}
+
+function buildActiveSessionsByAttendee(
+  logs: AttendanceLogRow[]
+): Map<string, Map<string, ActiveSessionAttendance>> {
+  const byAttendee = new Map<string, Map<string, ActiveSessionAttendance>>();
+  // Logs are ordered descending by recorded_at; iterate reverse for chronological replay
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const log = logs[i];
+    const key = normalizeSessionKey(log.session_label || 'General Session');
+    let sessMap = byAttendee.get(log.attendee_id);
+    if (!sessMap) {
+      sessMap = new Map<string, ActiveSessionAttendance>();
+      byAttendee.set(log.attendee_id, sessMap);
+    }
+    if (log.action === 'check_in') {
+      sessMap.set(key, {
+        sessionKey: key,
+        sessionLabel: log.session_label || 'General Session',
+        recordedAt: log.recorded_at,
+        method: log.method,
+      });
+    } else if (log.action === 'check_out') {
+      sessMap.delete(key);
+    }
+  }
+  return byAttendee;
+}
 
 interface KioskAttendee extends AttendeeRow {
   event_title: string;
@@ -365,6 +404,7 @@ export function AttendanceKioskPage() {
   const [events, setEvents] = useState<EventRow[]>([]);
   const [registrations, setRegistrations] = useState<RegistrationRow[]>([]);
   const [attendees, setAttendees] = useState<AttendeeRow[]>([]);
+  const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLogRow[]>([]);
   const [badgeTemplates, setBadgeTemplates] = useState<BadgeTemplateRow[]>([]);
 
   const [selectedEventId, setSelectedEventId] = useState<string>(routeEventId || '');
@@ -411,7 +451,7 @@ export function AttendanceKioskPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [evRes, regRes, attRes, badgeRes] = await Promise.all([
+      const [evRes, regRes, attRes, logRes, badgeRes] = await Promise.all([
         supabase
           .from('events')
           .select('id, title, slug, start_date, location_name, status, badge_template_id')
@@ -420,10 +460,15 @@ export function AttendanceKioskPage() {
           .from('event_registrations')
           .select('id, event_id, registration_code, payment_status, status, primary_contact_phone'),
         supabase.from('registration_attendees').select('*').order('full_name', { ascending: true }),
+        supabase
+          .from('attendance_logs')
+          .select('*')
+          .order('recorded_at', { ascending: false })
+          .limit(5000),
         supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
       ]);
 
-      const err = evRes.error || regRes.error || attRes.error || badgeRes.error;
+      const err = evRes.error || regRes.error || attRes.error || logRes.error || badgeRes.error;
       if (err) {
         showNotice('error', err.message);
       }
@@ -449,6 +494,7 @@ export function AttendanceKioskPage() {
       }
       if (!regRes.error) setRegistrations((regRes.data ?? []) as RegistrationRow[]);
       if (!attRes.error) setAttendees((attRes.data ?? []) as AttendeeRow[]);
+      if (!logRes.error) setAttendanceLogs((logRes.data ?? []) as AttendanceLogRow[]);
       if (!badgeRes.error) setBadgeTemplates((badgeRes.data ?? []) as BadgeTemplateRow[]);
     } finally {
       setLoading(false);
@@ -497,14 +543,42 @@ export function AttendanceKioskPage() {
     return allKioskAttendees.filter((a) => a.event_id === selectedEventId);
   }, [allKioskAttendees, selectedEventId]);
 
+  const activeSessionsMap = useMemo(
+    () => buildActiveSessionsByAttendee(attendanceLogs),
+    [attendanceLogs]
+  );
+
+  const currentSessionKey = useMemo(
+    () => normalizeSessionKey(effectiveSessionLabel),
+    [effectiveSessionLabel]
+  );
+
+  const getAttendeeSessions = useCallback(
+    (attendeeId: string): ActiveSessionAttendance[] => {
+      const map = activeSessionsMap.get(attendeeId);
+      return map ? Array.from(map.values()) : [];
+    },
+    [activeSessionsMap]
+  );
+
+  const isCheckedInForCurrentSession = useCallback(
+    (attendeeId: string): boolean => {
+      return Boolean(activeSessionsMap.get(attendeeId)?.has(currentSessionKey));
+    },
+    [activeSessionsMap, currentSessionKey]
+  );
+
   const stats = useMemo(() => {
     const total = scopedAttendees.length;
-    const checked = scopedAttendees.filter((a) => a.checked_in).length;
+    const checkedSession = scopedAttendees.filter((a) => isCheckedInForCurrentSession(a.id)).length;
+    const checkedAny = scopedAttendees.filter(
+      (a) => a.checked_in || (activeSessionsMap.get(a.id)?.size ?? 0) > 0
+    ).length;
     const printed = scopedAttendees.filter((a) => a.badge_printed).length;
-    const remaining = Math.max(0, total - checked);
-    const pct = total > 0 ? Math.round((checked / total) * 100) : 0;
-    return { total, checked, printed, remaining, pct };
-  }, [scopedAttendees]);
+    const remaining = Math.max(0, total - checkedSession);
+    const pct = total > 0 ? Math.round((checkedSession / total) * 100) : 0;
+    return { total, checked: checkedSession, checkedAny, printed, remaining, pct };
+  }, [scopedAttendees, isCheckedInForCurrentSession, activeSessionsMap]);
 
   const activeEvent = selectedEventId ? eventMap.get(selectedEventId) ?? null : null;
 
@@ -643,15 +717,20 @@ export function AttendanceKioskPage() {
           return;
         }
 
-        if (att.checked_in) {
+        const attendeeSessionMap = activeSessionsMap.get(att.id);
+        const existingSessionLog = attendeeSessionMap?.get(currentSessionKey);
+        if (existingSessionLog) {
           playKioskChime('warning', soundMuted);
+          const sessionList = Array.from(attendeeSessionMap?.values() ?? [])
+            .map((s) => s.sessionLabel)
+            .join(', ');
           setArrivalCard({
             status: 'already_checked_in',
-            headline: `Already Checked In — ${att.full_name}`,
-            subline: `${att.organization || att.event_title} · Originally checked in at ${formatAccraTimestamp(att.checked_in_at ?? undefined)}`,
+            headline: `Already Checked In (${effectiveSessionLabel}) — ${att.full_name}`,
+            subline: `${att.organization || att.event_title} · Checked into ${effectiveSessionLabel} at ${formatAccraTimestamp(existingSessionLog.recordedAt)} GMT${sessionList ? ` · Sessions: ${sessionList}` : ''}`,
             attendee: att,
             sessionLabel: effectiveSessionLabel,
-            recordedAt: att.checked_in_at ?? undefined,
+            recordedAt: existingSessionLog.recordedAt,
           });
           if (opts?.printAfter) {
             await printSingleTag(att);
@@ -660,25 +739,29 @@ export function AttendanceKioskPage() {
         }
 
         const nowIso = new Date().toISOString();
+        const hadEarlierSessions = att.checked_in || (attendeeSessionMap?.size ?? 0) > 0;
+        const nextCheckedInAt = att.checked_in_at || nowIso;
 
-        // Step 1: Update attendee check-in status and confirm row updated
-        const { data: updRows, error: updErr } = await supabase
-          .from('registration_attendees')
-          .update({ checked_in: true, checked_in_at: nowIso })
-          .eq('id', att.id)
-          .select('id');
+        // Step 1: Set registration_attendees.checked_in on first check-in (preserve earliest timestamp)
+        if (!att.checked_in) {
+          const { data: updRows, error: updErr } = await supabase
+            .from('registration_attendees')
+            .update({ checked_in: true, checked_in_at: nextCheckedInAt })
+            .eq('id', att.id)
+            .select('id');
 
-        if (updErr || !updRows || updRows.length === 0) {
-          playKioskChime('error', soundMuted);
-          showNotice(
-            'error',
-            updErr?.message || 'Check-in failed: unable to update delegate record.'
-          );
-          return;
+          if (updErr || !updRows || updRows.length === 0) {
+            playKioskChime('error', soundMuted);
+            showNotice(
+              'error',
+              updErr?.message || 'Check-in failed: unable to update delegate record.'
+            );
+            return;
+          }
         }
 
-        // Step 2: Insert attendance log; rollback attendee status if log insert fails
-        const { error: logErr } = await supabase
+        // Step 2: Insert attendance log for current session; rollback only if no prior session logs existed
+        const { data: insertedLog, error: logErr } = await supabase
           .from('attendance_logs')
           .insert({
             event_id: att.event_id,
@@ -689,25 +772,38 @@ export function AttendanceKioskPage() {
             scanned_by: actor.id || null,
             recorded_at: nowIso,
           })
-          .select('id')
+          .select('*')
           .single();
 
         if (logErr) {
-          await supabase
-            .from('registration_attendees')
-            .update({ checked_in: false, checked_in_at: null })
-            .eq('id', att.id);
+          if (!hadEarlierSessions) {
+            await supabase
+              .from('registration_attendees')
+              .update({ checked_in: false, checked_in_at: null })
+              .eq('id', att.id);
+          }
           playKioskChime('error', soundMuted);
           showNotice('error', logErr.message || 'Check-in failed while recording attendance log.');
           return;
         }
 
-        const updated: KioskAttendee = { ...att, checked_in: true, checked_in_at: nowIso };
+        const updated: KioskAttendee = {
+          ...att,
+          checked_in: true,
+          checked_in_at: nextCheckedInAt,
+        };
         setAttendees((prev) =>
           prev.map((row) =>
-            row.id === att.id ? { ...row, checked_in: true, checked_in_at: nowIso } : row
+            row.id === att.id
+              ? { ...row, checked_in: true, checked_in_at: nextCheckedInAt }
+              : row
           )
         );
+        if (insertedLog) {
+          setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
+        }
+
+        const totalSessionsNow = (attendeeSessionMap?.size ?? 0) + 1;
 
         await logAudit(actor, {
           action: 'attendance.kiosk_check_in',
@@ -719,6 +815,7 @@ export function AttendanceKioskPage() {
             session_label: effectiveSessionLabel,
             method,
             checkin_pin: att.checkin_pin,
+            sessions_attended_count: totalSessionsNow,
           },
         });
 
@@ -726,7 +823,9 @@ export function AttendanceKioskPage() {
         setArrivalCard({
           status: 'checked_in',
           headline: `Welcome, ${att.full_name}`,
-          subline: `${att.organization || att.event_title}`,
+          subline: `${att.organization || att.event_title} · ${totalSessionsNow} session${
+            totalSessionsNow === 1 ? '' : 's'
+          } attended`,
           attendee: updated,
           sessionLabel: effectiveSessionLabel,
           recordedAt: nowIso,
@@ -739,7 +838,16 @@ export function AttendanceKioskPage() {
         setBusyAttendeeId(null);
       }
     },
-    [actor, canCheckIn, effectiveSessionLabel, printSingleTag, showNotice, soundMuted]
+    [
+      activeSessionsMap,
+      actor,
+      canCheckIn,
+      currentSessionKey,
+      effectiveSessionLabel,
+      printSingleTag,
+      showNotice,
+      soundMuted,
+    ]
   );
 
   // Resolve QR / Handheld / Feature-Phone PIN input
@@ -989,8 +1097,9 @@ export function AttendanceKioskPage() {
     const q = stationSearch.trim().toLowerCase();
     const digits = normalizeDigits(stationSearch);
     return scopedAttendees.filter((a) => {
-      if (stationFilter === 'awaiting' && a.checked_in) return false;
-      if (stationFilter === 'checked_in' && !a.checked_in) return false;
+      const checkedThisSession = isCheckedInForCurrentSession(a.id);
+      if (stationFilter === 'awaiting' && checkedThisSession) return false;
+      if (stationFilter === 'checked_in' && !checkedThisSession) return false;
       if (!q) return true;
       if (a.full_name.toLowerCase().includes(q)) return true;
       if ((a.organization ?? '').toLowerCase().includes(q)) return true;
@@ -1001,7 +1110,7 @@ export function AttendanceKioskPage() {
       if (digits.length >= 2 && a.phone_digits.includes(digits)) return true;
       return false;
     });
-  }, [scopedAttendees, stationFilter, stationSearch]);
+  }, [scopedAttendees, stationFilter, stationSearch, isCheckedInForCurrentSession]);
 
   const isRosterTruncated =
     !showAllRoster && filteredStationAttendees.length > ROSTER_PREVIEW_LIMIT;
@@ -1201,11 +1310,15 @@ export function AttendanceKioskPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 mb-2 text-xs sm:text-sm tabular-nums">
             <div className="flex flex-wrap items-center gap-4">
               <span className="font-bold text-white">
-                Checked In:{' '}
+                {effectiveSessionLabel}:{' '}
                 <span className="text-emerald-300">
                   {formatNumber(stats.checked)} / {formatNumber(stats.total)}
                 </span>{' '}
                 <span className="text-slate-300 font-normal">({stats.pct}%)</span>
+              </span>
+              <span className="text-slate-300">
+                Unique Attended:{' '}
+                <strong className="text-teal-300">{formatNumber(stats.checkedAny)}</strong>
               </span>
               <span className="text-slate-300">
                 Awaiting: <strong className="text-amber-300">{formatNumber(stats.remaining)}</strong>
@@ -1497,7 +1610,9 @@ export function AttendanceKioskPage() {
                               className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-bold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                              {cand.checked_in ? 'Inspect Status' : 'Check In Here'}
+                              {isCheckedInForCurrentSession(cand.id)
+                                ? 'Inspect Status'
+                                : 'Check In Here'}
                             </button>
                           )}
                         </div>
@@ -1671,9 +1786,15 @@ export function AttendanceKioskPage() {
             {/* High-Contrast Touch Filter Pills */}
             <div className="flex flex-wrap gap-2">
               {[
-                { key: 'awaiting' as const, label: `Awaiting Arrival (${formatNumber(stats.remaining)})` },
+                {
+                  key: 'awaiting' as const,
+                  label: `Awaiting ${effectiveSessionLabel} (${formatNumber(stats.remaining)})`,
+                },
                 { key: 'all' as const, label: `All Delegates (${formatNumber(stats.total)})` },
-                { key: 'checked_in' as const, label: `Checked In (${formatNumber(stats.checked)})` },
+                {
+                  key: 'checked_in' as const,
+                  label: `In ${effectiveSessionLabel} (${formatNumber(stats.checked)})`,
+                },
               ].map((pill) => {
                 const active = stationFilter === pill.key;
                 return (
@@ -1736,6 +1857,8 @@ export function AttendanceKioskPage() {
                   {visibleStationAttendees.map((att) => {
                     const busy = busyAttendeeId === att.id;
                     const isCancelled = att.registration_status === 'cancelled';
+                    const attendedSessions = getAttendeeSessions(att.id);
+                    const checkedThisSession = isCheckedInForCurrentSession(att.id);
                     return (
                       <div
                         key={att.id}
@@ -1756,18 +1879,35 @@ export function AttendanceKioskPage() {
                                 Cancelled
                               </span>
                             )}
-                            {att.checked_in && (
+                            {checkedThisSession ? (
                               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300">
                                 <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                Checked In
+                                In {effectiveSessionLabel}
                               </span>
-                            )}
+                            ) : attendedSessions.length > 0 ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-sky-100 text-sky-900 border border-sky-300">
+                                {attendedSessions.length} Prior Session
+                                {attendedSessions.length === 1 ? '' : 's'}
+                              </span>
+                            ) : null}
                           </div>
                           <p className="text-xs text-slate-700">
                             {att.organization || 'Individual Delegate'}
                             {att.job_title ? ` · ${att.job_title}` : ''}
                             {!selectedEventId ? ` · ${att.event_title}` : ''}
                           </p>
+                          {attendedSessions.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {attendedSessions.map((sess) => (
+                                <span
+                                  key={sess.sessionKey}
+                                  className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200"
+                                >
+                                  {sess.sessionLabel}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 tabular-nums">
                             {att.phone && (
                               <span className="inline-flex items-center gap-1 font-mono" translate="no">
@@ -1788,7 +1928,7 @@ export function AttendanceKioskPage() {
                             </span>
                           ) : !canCheckIn ? (
                             <span className="text-xs font-medium text-slate-500">Read-only</span>
-                          ) : !att.checked_in ? (
+                          ) : !checkedThisSession ? (
                             <>
                               <button
                                 type="button"

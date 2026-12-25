@@ -12,6 +12,7 @@ import QRCode from 'qrcode';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
   Ban,
+  BarChart3,
   Calendar,
   CalendarCheck2,
   CalendarPlus,
@@ -21,6 +22,7 @@ import {
   CheckCircle2,
   CheckSquare,
   ClipboardList,
+  Clock,
   Copy,
   Download,
   Edit3,
@@ -28,10 +30,12 @@ import {
   IdCard,
   Link2,
   Mail,
+  Percent,
   Phone,
   Plus,
   Printer,
   QrCode,
+  Quote,
   Receipt,
   RotateCcw,
   Rss,
@@ -39,6 +43,7 @@ import {
   Search,
   Send,
   Star,
+  Tag,
   Trash2,
   UserCheck,
   UserPlus,
@@ -53,9 +58,11 @@ import type {
   BookingType,
   DeliveryMode,
   EventStatus,
+  EventWaitlistStatus,
   InvoiceStatus,
   Json,
   PaymentStatus,
+  PromoCodeDiscountType,
   RegistrationStatus,
   TableRow,
 } from '../../../lib/database.types';
@@ -98,6 +105,7 @@ import {
 import {
   asStringArray,
   callAdminApi,
+  exportToCsv,
   formatCurrency,
   formatDate,
   formatNumber,
@@ -119,8 +127,86 @@ type BadgeTemplateRow = TableRow<'badge_templates'>;
 type CertTemplateSummary = Pick<TableRow<'certificate_templates'>, 'id' | 'name'>;
 type ProgramSummary = Pick<TableRow<'academy_programs'>, 'id' | 'title'>;
 type AttendanceLogRow = TableRow<'attendance_logs'>;
+type WaitlistRow = TableRow<'event_waitlist'>;
+type PromoCodeRow = TableRow<'promo_codes'>;
+type FeedbackSurveyRow = TableRow<'event_feedback_surveys'>;
+type PartnerSummary = Pick<TableRow<'partners_sponsors'>, 'id' | 'name' | 'category'>;
 
-type EventsTab = 'catalog' | 'registrations' | 'checkin';
+type EventsTab = 'catalog' | 'registrations' | 'checkin' | 'waitlist' | 'promos' | 'surveys';
+
+interface ActiveSessionAttendance {
+  sessionKey: string;
+  sessionLabel: string;
+  recordedAt: string;
+  method: string;
+}
+
+function normalizeSessionKey(label: string): string {
+  return label.trim().toLowerCase();
+}
+
+function buildActiveSessionsByAttendee(
+  logs: AttendanceLogRow[]
+): Map<string, Map<string, ActiveSessionAttendance>> {
+  const byAttendee = new Map<string, Map<string, ActiveSessionAttendance>>();
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const log = logs[i];
+    const key = normalizeSessionKey(log.session_label || 'Main Session');
+    let sessMap = byAttendee.get(log.attendee_id);
+    if (!sessMap) {
+      sessMap = new Map<string, ActiveSessionAttendance>();
+      byAttendee.set(log.attendee_id, sessMap);
+    }
+    if (log.action === 'check_in') {
+      sessMap.set(key, {
+        sessionKey: key,
+        sessionLabel: log.session_label || 'Main Session',
+        recordedAt: log.recorded_at,
+        method: log.method,
+      });
+    } else if (log.action === 'check_out') {
+      sessMap.delete(key);
+    }
+  }
+  return byAttendee;
+}
+
+interface PromoFormState {
+  id?: string;
+  code: string;
+  description: string;
+  discount_type: PromoCodeDiscountType;
+  discount_value: string;
+  event_id: string;
+  partner_id: string;
+  max_uses: string;
+  min_delegates: string;
+  valid_from: string;
+  valid_until: string;
+  is_active: boolean;
+}
+
+const EMPTY_PROMO_FORM: PromoFormState = {
+  code: '',
+  description: '',
+  discount_type: 'percent',
+  discount_value: '10',
+  event_id: '',
+  partner_id: '',
+  max_uses: '',
+  min_delegates: '1',
+  valid_from: '',
+  valid_until: '',
+  is_active: true,
+};
+
+const WAITLIST_STATUS_TONES: Record<EventWaitlistStatus, AdminTone> = {
+  waiting: 'amber',
+  promoted: 'sky',
+  registered: 'emerald',
+  expired: 'slate',
+  cancelled: 'rose',
+};
 
 interface EventFormState {
   id?: string;
@@ -157,6 +243,7 @@ interface EventFormState {
   online_payment_enabled: boolean;
   allowed_payment_providers: string[];
   payment_instructions: string;
+  require_feedback_for_certificate: boolean;
 }
 
 const EMPTY_EVENT_FORM: EventFormState = {
@@ -193,6 +280,7 @@ const EMPTY_EVENT_FORM: EventFormState = {
   online_payment_enabled: true,
   allowed_payment_providers: [],
   payment_instructions: '',
+  require_feedback_for_certificate: false,
 };
 
 interface BadgeFormState {
@@ -380,7 +468,14 @@ const EMPTY_WALKIN_FORM = {
   check_in_immediately: false,
 };
 
-const TAB_KEYS: readonly EventsTab[] = ['catalog', 'registrations', 'checkin'] as const;
+const TAB_KEYS: readonly EventsTab[] = [
+  'catalog',
+  'registrations',
+  'checkin',
+  'waitlist',
+  'promos',
+  'surveys',
+] as const;
 
 function formatStatusLabel(raw: string): string {
   return raw
@@ -497,7 +592,13 @@ export function EventsOperationsManager() {
       ? 'registrations'
       : rawTab === 'checkin' || rawTab === 'badges'
         ? 'checkin'
-        : 'catalog';
+        : rawTab === 'waitlist'
+          ? 'waitlist'
+          : rawTab === 'promos'
+            ? 'promos'
+            : rawTab === 'surveys'
+              ? 'surveys'
+              : 'catalog';
 
   const fid = useId();
   const tabRefs = useRef<Partial<Record<EventsTab, HTMLButtonElement | null>>>({});
@@ -511,6 +612,35 @@ export function EventsOperationsManager() {
   const [badgeTemplates, setBadgeTemplates] = useState<BadgeTemplateRow[]>([]);
   const [certTemplates, setCertTemplates] = useState<CertTemplateSummary[]>([]);
   const [programs, setPrograms] = useState<ProgramSummary[]>([]);
+  const [waitlist, setWaitlist] = useState<WaitlistRow[]>([]);
+  const [promoCodes, setPromoCodes] = useState<PromoCodeRow[]>([]);
+  const [surveys, setSurveys] = useState<FeedbackSurveyRow[]>([]);
+  const [partnerOptions, setPartnerOptions] = useState<PartnerSummary[]>([]);
+
+  // Waitlist, Promo Codes & NPS Surveys interactive state
+  const [promoteTarget, setPromoteTarget] = useState<WaitlistRow | null>(null);
+  const [promotingWaitlist, setPromotingWaitlist] = useState(false);
+  const [promotedNotice, setPromotedNotice] = useState<{
+    lead: WaitlistRow;
+    eventTitle: string;
+    registerUrl: string;
+    expiresAt: string;
+    messageText: string;
+  } | null>(null);
+  const [waitlistConfirm, setWaitlistConfirm] = useState<{
+    row: WaitlistRow;
+    action: 'cancel' | 'delete';
+  } | null>(null);
+  const [mutatingWaitlist, setMutatingWaitlist] = useState(false);
+
+  const [promoModalOpen, setPromoModalOpen] = useState(false);
+  const [promoForm, setPromoForm] = useState<PromoFormState>(EMPTY_PROMO_FORM);
+  const [savingPromo, setSavingPromo] = useState(false);
+  const [deletePromoTarget, setDeletePromoTarget] = useState<PromoCodeRow | null>(null);
+  const [togglingPromoId, setTogglingPromoId] = useState<string | null>(null);
+
+  const [surveyEventFilter, setSurveyEventFilter] = useState<string>('');
+  const [inspectSurvey, setInspectSurvey] = useState<FeedbackSurveyRow | null>(null);
 
   // Calendar copy state
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -566,7 +696,10 @@ export function EventsOperationsManager() {
   } | null>(null);
   const [selectedAttendeeIds, setSelectedAttendeeIds] = useState<Set<string>>(() => new Set());
   const [bulkCheckingIn, setBulkCheckingIn] = useState(false);
-  const [undoCheckInTarget, setUndoCheckInTarget] = useState<AttendeeRow | null>(null);
+  const [undoCheckInTarget, setUndoCheckInTarget] = useState<{
+    attendee: AttendeeRow;
+    sessionLabel: string;
+  } | null>(null);
   const [undoingCheckIn, setUndoingCheckIn] = useState(false);
   const [pinCandidates, setPinCandidates] = useState<AttendeeRow[]>([]);
   const scannerRef = useRef<Html5Qrcode | null>(null);
@@ -593,7 +726,19 @@ export function EventsOperationsManager() {
         setLoading(true);
       }
       try {
-        const [evRes, regRes, attRes, logRes, badgeRes, certRes, progRes] = await Promise.all([
+        const [
+          evRes,
+          regRes,
+          attRes,
+          logRes,
+          badgeRes,
+          certRes,
+          progRes,
+          waitlistRes,
+          promoRes,
+          surveyRes,
+          partnerRes,
+        ] = await Promise.all([
           supabase.from('events').select('*').order('start_date', { ascending: false }),
           supabase.from('event_registrations').select('*').order('created_at', { ascending: false }),
           supabase.from('registration_attendees').select('*').order('created_at', { ascending: false }),
@@ -601,10 +746,20 @@ export function EventsOperationsManager() {
             .from('attendance_logs')
             .select('*')
             .order('recorded_at', { ascending: false })
-            .limit(500),
+            .limit(5000),
           supabase.from('badge_templates').select('*').order('is_default', { ascending: false }),
           supabase.from('certificate_templates').select('id, name').order('name', { ascending: true }),
           supabase.from('academy_programs').select('id, title').order('title', { ascending: true }),
+          supabase.from('event_waitlist').select('*').order('created_at', { ascending: false }),
+          supabase.from('promo_codes').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('event_feedback_surveys')
+            .select('*')
+            .order('submitted_at', { ascending: false }),
+          supabase
+            .from('partners_sponsors')
+            .select('id, name, category')
+            .order('name', { ascending: true }),
         ]);
 
         const firstErr =
@@ -614,7 +769,11 @@ export function EventsOperationsManager() {
           logRes.error ||
           badgeRes.error ||
           certRes.error ||
-          progRes.error;
+          progRes.error ||
+          waitlistRes.error ||
+          promoRes.error ||
+          surveyRes.error ||
+          partnerRes.error;
         if (firstErr) {
           notify('error', firstErr.message);
         }
@@ -645,6 +804,10 @@ export function EventsOperationsManager() {
         if (!badgeRes.error) setBadgeTemplates(badgeData);
         if (!certRes.error) setCertTemplates(certRes.data ?? []);
         if (!progRes.error) setPrograms(progRes.data ?? []);
+        if (!waitlistRes.error) setWaitlist(waitlistRes.data ?? []);
+        if (!promoRes.error) setPromoCodes(promoRes.data ?? []);
+        if (!surveyRes.error) setSurveys(surveyRes.data ?? []);
+        if (!partnerRes.error) setPartnerOptions(partnerRes.data ?? []);
 
         setActiveBadgeTemplateId((prev) => {
           if (prev && badgeData.some((b) => b.id === prev)) return prev;
@@ -741,6 +904,39 @@ export function EventsOperationsManager() {
   const eventMap = useMemo(() => new Map(events.map((e) => [e.id, e])), [events]);
   const eventTitleMap = useMemo(() => new Map(events.map((e) => [e.id, e.title])), [events]);
   const regMap = useMemo(() => new Map(registrations.map((r) => [r.id, r])), [registrations]);
+  const partnerNameMap = useMemo(
+    () => new Map(partnerOptions.map((p) => [p.id, p.name])),
+    [partnerOptions]
+  );
+
+  const activeSessionsMap = useMemo(
+    () => buildActiveSessionsByAttendee(attendanceLogs),
+    [attendanceLogs]
+  );
+
+  const effectiveSessionLabel = useMemo(
+    () => sessionLabel.trim() || 'Main Session',
+    [sessionLabel]
+  );
+
+  const currentSessionKey = useMemo(
+    () => normalizeSessionKey(effectiveSessionLabel),
+    [effectiveSessionLabel]
+  );
+
+  const getAttendeeSessions = useCallback(
+    (attendeeId: string): ActiveSessionAttendance[] => {
+      const map = activeSessionsMap.get(attendeeId);
+      return map ? Array.from(map.values()) : [];
+    },
+    [activeSessionsMap]
+  );
+
+  const isCheckedInForCurrentSession = useCallback(
+    (attendeeId: string): boolean =>
+      Boolean(activeSessionsMap.get(attendeeId)?.has(currentSessionKey)),
+    [activeSessionsMap, currentSessionKey]
+  );
 
   // Live KPI metrics derived strictly from database rows
   const kpis = useMemo(() => {
@@ -828,6 +1024,7 @@ export function EventsOperationsManager() {
         ? ev.allowed_payment_providers
         : [],
       payment_instructions: ev.payment_instructions ?? '',
+      require_feedback_for_certificate: Boolean(ev.require_feedback_for_certificate),
     });
     setInclusionDraft('');
     setEventModalOpen(true);
@@ -892,6 +1089,7 @@ export function EventsOperationsManager() {
         online_payment_enabled: onlinePaymentEnabled,
         allowed_payment_providers: allowedProviders,
         payment_instructions: paymentInstructions,
+        require_feedback_for_certificate: eventForm.require_feedback_for_certificate,
       };
 
       const paymentMode = getEventPaymentMode(payload);
@@ -903,6 +1101,7 @@ export function EventsOperationsManager() {
         online_payment_enabled: payload.online_payment_enabled,
         allowed_payment_providers: payload.allowed_payment_providers,
         has_payment_instructions: Boolean(payload.payment_instructions),
+        require_feedback_for_certificate: payload.require_feedback_for_certificate,
       };
 
       if (eventForm.id) {
@@ -1094,12 +1293,13 @@ export function EventsOperationsManager() {
     }
   };
 
-  // --- QR Code Attendance Check-In & Bulk Check-In (Sequential, Atomic, Immediate Logs) ---
+  // --- QR Code Attendance Check-In & Bulk Check-In (Multi-Day Session-Deduplicated) ---
   const performCheckIn = useCallback(
     async (
       attendee: AttendeeRow,
       method: 'qr_scan' | 'manual',
-      action: 'check_in' | 'check_out' = 'check_in'
+      action: 'check_in' | 'check_out' = 'check_in',
+      sessionLabelOverride?: string
     ) => {
       if (!canCheckIn) {
         notify('error', 'You do not have permission to perform delegate check-ins.');
@@ -1114,34 +1314,120 @@ export function EventsOperationsManager() {
         return;
       }
 
+      const targetSession = (sessionLabelOverride ?? effectiveSessionLabel).trim() || 'Main Session';
+      const targetKey = normalizeSessionKey(targetSession);
+      const attendeeSessMap = activeSessionsMap.get(attendee.id);
+
       try {
         const nowIso = new Date().toISOString();
-        const prevCheckedIn = attendee.checked_in;
-        const prevCheckedInAt = attendee.checked_in_at;
-        const nextCheckedIn = action === 'check_in';
-        const nextCheckedInAt = nextCheckedIn ? nowIso : null;
 
-        // Step 1: Update registration_attendees first and confirm affected row
-        const { data: updRows, error: attErr } = await supabase
-          .from('registration_attendees')
-          .update({
-            checked_in: nextCheckedIn,
-            checked_in_at: nextCheckedInAt,
-          })
-          .eq('id', attendee.id)
-          .select('id');
-        if (attErr || !updRows || updRows.length === 0) {
-          throw new Error(attErr?.message || 'Unable to update delegate check-in status.');
+        if (action === 'check_in') {
+          const existingLog = attendeeSessMap?.get(targetKey);
+          if (existingLog) {
+            const msg = `${attendee.full_name} is already checked in for "${targetSession}" (${formatDate(
+              existingLog.recordedAt,
+              true
+            )}).`;
+            setLastScannedBanner({ tone: 'success', text: msg });
+            notify('info', msg);
+            return;
+          }
+
+          const hadEarlierSessions = attendee.checked_in || (attendeeSessMap?.size ?? 0) > 0;
+          const nextCheckedInAt = attendee.checked_in_at || nowIso;
+
+          if (!attendee.checked_in) {
+            const { data: updRows, error: attErr } = await supabase
+              .from('registration_attendees')
+              .update({
+                checked_in: true,
+                checked_in_at: nextCheckedInAt,
+              })
+              .eq('id', attendee.id)
+              .select('id');
+            if (attErr || !updRows || updRows.length === 0) {
+              throw new Error(attErr?.message || 'Unable to update delegate check-in status.');
+            }
+          }
+
+          const { data: insertedLog, error: logErr } = await supabase
+            .from('attendance_logs')
+            .insert({
+              event_id: attendee.event_id,
+              attendee_id: attendee.id,
+              session_label: targetSession,
+              action: 'check_in',
+              method,
+              scanned_by: actor.id,
+              recorded_at: nowIso,
+            })
+            .select('*')
+            .single();
+
+          if (logErr) {
+            if (!hadEarlierSessions) {
+              await supabase
+                .from('registration_attendees')
+                .update({ checked_in: false, checked_in_at: null })
+                .eq('id', attendee.id);
+            }
+            throw logErr;
+          }
+
+          setAttendees((prev) =>
+            prev.map((row) =>
+              row.id === attendee.id
+                ? { ...row, checked_in: true, checked_in_at: nextCheckedInAt }
+                : row
+            )
+          );
+          if (insertedLog) {
+            setAttendanceLogs((prev) => [insertedLog as AttendanceLogRow, ...prev]);
+          }
+
+          const totalSessionsNow = (attendeeSessMap?.size ?? 0) + 1;
+          await logAudit(actor, {
+            action: 'attendance.check_in',
+            entityType: 'registration_attendees',
+            entityId: attendee.id,
+            summary: `Checked in ${attendee.full_name} for "${targetSession}" via ${method}`,
+            metadata: {
+              event_id: attendee.event_id,
+              session_label: targetSession,
+              method,
+              sessions_attended_count: totalSessionsNow,
+            },
+          });
+
+          const msg = `${attendee.full_name} (${attendee.organization || 'Delegate'}) checked in for ${targetSession} (${totalSessionsNow} session${
+            totalSessionsNow === 1 ? '' : 's'
+          }).`;
+          setLastScannedBanner({ tone: 'success', text: msg });
+          notify('success', msg);
+          await loadAll({ silent: true });
+          return;
         }
 
-        // Step 2: Insert attendance_logs; rollback attendee on failure
+        // Session-scoped check_out: preserve registration_attendees.checked_in if other sessions remain
+        const remainingSessions = Array.from(attendeeSessMap?.values() ?? []).filter(
+          (s) => s.sessionKey !== targetKey
+        );
+        const stillHasOtherSessions = remainingSessions.length > 0;
+        const nextCheckedIn = stillHasOtherSessions;
+        const nextCheckedInAt = stillHasOtherSessions
+          ? remainingSessions
+              .map((s) => s.recordedAt)
+              .sort((a, b) => new Date(a).getTime() - new Date(b).getTime())[0] ??
+            attendee.checked_in_at
+          : null;
+
         const { data: insertedLog, error: logErr } = await supabase
           .from('attendance_logs')
           .insert({
             event_id: attendee.event_id,
             attendee_id: attendee.id,
-            session_label: sessionLabel.trim() || 'Main Session',
-            action,
+            session_label: targetSession,
+            action: 'check_out',
             method,
             scanned_by: actor.id,
             recorded_at: nowIso,
@@ -1149,12 +1435,17 @@ export function EventsOperationsManager() {
           .select('*')
           .single();
 
-        if (logErr) {
-          await supabase
+        if (logErr) throw logErr;
+
+        if (!stillHasOtherSessions || nextCheckedInAt !== attendee.checked_in_at) {
+          const { error: attErr } = await supabase
             .from('registration_attendees')
-            .update({ checked_in: prevCheckedIn, checked_in_at: prevCheckedInAt })
+            .update({
+              checked_in: nextCheckedIn,
+              checked_in_at: nextCheckedInAt,
+            })
             .eq('id', attendee.id);
-          throw logErr;
+          if (attErr) throw attErr;
         }
 
         setAttendees((prev) =>
@@ -1169,15 +1460,24 @@ export function EventsOperationsManager() {
         }
 
         await logAudit(actor, {
-          action: `attendance.${action}`,
+          action: 'attendance.check_out',
           entityType: 'registration_attendees',
           entityId: attendee.id,
-          summary: `${action === 'check_in' ? 'Checked in' : 'Checked out'} ${attendee.full_name} via ${method}`,
+          summary: `Checked out ${attendee.full_name} from "${targetSession}" via ${method}`,
+          metadata: {
+            event_id: attendee.event_id,
+            session_label: targetSession,
+            remaining_sessions: remainingSessions.length,
+          },
         });
 
-        const msg = `${attendee.full_name} (${attendee.organization || 'Delegate'}) ${
-          action === 'check_in' ? 'checked in' : 'checked out'
-        } successfully.`;
+        const msg = `Reverted ${targetSession} check-in for ${attendee.full_name}${
+          stillHasOtherSessions
+            ? ` (${remainingSessions.length} earlier session${
+                remainingSessions.length === 1 ? '' : 's'
+              } preserved)`
+            : ''
+        }.`;
         setLastScannedBanner({ tone: 'success', text: msg });
         notify('success', msg);
         await loadAll({ silent: true });
@@ -1187,7 +1487,7 @@ export function EventsOperationsManager() {
         notify('error', errMsg);
       }
     },
-    [actor, canCheckIn, loadAll, notify, regMap, sessionLabel]
+    [activeSessionsMap, actor, canCheckIn, effectiveSessionLabel, loadAll, notify, regMap]
   );
 
   const handleBulkCheckInAttendees = async () => {
@@ -1204,14 +1504,16 @@ export function EventsOperationsManager() {
       (a) => regMap.get(a.registration_id)?.status === 'cancelled'
     ).length;
     const targets = chosen.filter(
-      (a) => !a.checked_in && regMap.get(a.registration_id)?.status !== 'cancelled'
+      (a) =>
+        !isCheckedInForCurrentSession(a.id) &&
+        regMap.get(a.registration_id)?.status !== 'cancelled'
     );
     if (targets.length === 0) {
       notify(
         cancelledSkipped > 0 ? 'error' : 'info',
         cancelledSkipped > 0
           ? `Blocked: ${cancelledSkipped} selected delegate(s) belong to cancelled registrations.`
-          : 'All selected delegates are already checked in.'
+          : `All selected delegates are already checked in for ${effectiveSessionLabel}.`
       );
       setSelectedAttendeeIds(new Set());
       return;
@@ -1220,16 +1522,19 @@ export function EventsOperationsManager() {
     setBulkCheckingIn(true);
     try {
       const nowIso = new Date().toISOString();
-      const label = sessionLabel.trim() || 'Main Session';
-      const ids = targets.map((att) => att.id);
+      const label = effectiveSessionLabel;
+      const firstTimeIds = targets.filter((att) => !att.checked_in).map((att) => att.id);
+      const allIds = targets.map((att) => att.id);
 
-      const { data: updRows, error: attErr } = await supabase
-        .from('registration_attendees')
-        .update({ checked_in: true, checked_in_at: nowIso })
-        .in('id', ids)
-        .select('id');
-      if (attErr || !updRows || updRows.length === 0) {
-        throw new Error(attErr?.message || 'Bulk check-in failed to update delegates.');
+      if (firstTimeIds.length > 0) {
+        const { data: updRows, error: attErr } = await supabase
+          .from('registration_attendees')
+          .update({ checked_in: true, checked_in_at: nowIso })
+          .in('id', firstTimeIds)
+          .select('id');
+        if (attErr || !updRows || updRows.length === 0) {
+          throw new Error(attErr?.message || 'Bulk check-in failed to update delegates.');
+        }
       }
 
       const logRows = targets.map((att) => ({
@@ -1247,17 +1552,21 @@ export function EventsOperationsManager() {
         .insert(logRows)
         .select('*');
       if (logErr) {
-        await supabase
-          .from('registration_attendees')
-          .update({ checked_in: false, checked_in_at: null })
-          .in('id', ids);
+        if (firstTimeIds.length > 0) {
+          await supabase
+            .from('registration_attendees')
+            .update({ checked_in: false, checked_in_at: null })
+            .in('id', firstTimeIds);
+        }
         throw logErr;
       }
 
-      const idSet = new Set(ids);
+      const firstTimeSet = new Set(firstTimeIds);
       setAttendees((prev) =>
         prev.map((row) =>
-          idSet.has(row.id) ? { ...row, checked_in: true, checked_in_at: nowIso } : row
+          firstTimeSet.has(row.id)
+            ? { ...row, checked_in: true, checked_in_at: row.checked_in_at || nowIso }
+            : row
         )
       );
       if (insertedLogs && insertedLogs.length > 0) {
@@ -1268,16 +1577,16 @@ export function EventsOperationsManager() {
         action: 'attendance.bulk_check_in',
         entityType: 'registration_attendees',
         entityId: selectedEventId || null,
-        summary: `Bulk checked in ${ids.length} delegate(s) for session "${label}"`,
+        summary: `Bulk checked in ${allIds.length} delegate(s) for session "${label}"`,
         metadata: {
-          count: ids.length,
+          count: allIds.length,
           skipped_cancelled: cancelledSkipped,
           session_label: label,
-          attendee_ids: ids,
+          attendee_ids: allIds,
         },
       });
 
-      const msg = `Checked in ${ids.length} delegate(s) for ${label}${
+      const msg = `Checked in ${allIds.length} delegate(s) for ${label}${
         cancelledSkipped > 0 ? ` (${cancelledSkipped} cancelled skipped)` : ''
       }.`;
       setLastScannedBanner({ tone: 'success', text: msg });
@@ -1316,10 +1625,14 @@ export function EventsOperationsManager() {
           notify('error', msg);
           return;
         }
-        if (byQr.checked_in) {
+        const existingLog = activeSessionsMap.get(byQr.id)?.get(currentSessionKey);
+        if (existingLog) {
           setLastScannedBanner({
             tone: 'success',
-            text: `${byQr.full_name} is already checked in (${formatDate(byQr.checked_in_at, true)}).`,
+            text: `${byQr.full_name} is already checked in for ${effectiveSessionLabel} (${formatDate(
+              existingLog.recordedAt,
+              true
+            )}).`,
           });
           return;
         }
@@ -1342,10 +1655,14 @@ export function EventsOperationsManager() {
             notify('error', msg);
             return;
           }
-          if (match.checked_in) {
+          const existingLog = activeSessionsMap.get(match.id)?.get(currentSessionKey);
+          if (existingLog) {
             setLastScannedBanner({
               tone: 'success',
-              text: `${match.full_name} is already checked in (${formatDate(match.checked_in_at, true)}).`,
+              text: `${match.full_name} is already checked in for ${effectiveSessionLabel} (${formatDate(
+                existingLog.recordedAt,
+                true
+              )}).`,
             });
             return;
           }
@@ -1378,7 +1695,17 @@ export function EventsOperationsManager() {
         text: `No delegate ticket matched QR code or 6-digit PIN "${code}".`,
       });
     },
-    [attendees, canCheckIn, notify, performCheckIn, regMap, selectedEventId]
+    [
+      activeSessionsMap,
+      attendees,
+      canCheckIn,
+      currentSessionKey,
+      effectiveSessionLabel,
+      notify,
+      performCheckIn,
+      regMap,
+      selectedEventId,
+    ]
   );
 
   // Store latest QR decode callback in a ref so Html5Qrcode.start() never uses stale closures
@@ -2006,9 +2333,476 @@ export function EventsOperationsManager() {
   const handleConfirmUndoCheckIn = async () => {
     if (!undoCheckInTarget) return;
     setUndoingCheckIn(true);
-    await performCheckIn(undoCheckInTarget, 'manual', 'check_out');
+    await performCheckIn(
+      undoCheckInTarget.attendee,
+      'manual',
+      'check_out',
+      undoCheckInTarget.sessionLabel
+    );
     setUndoingCheckIn(false);
     setUndoCheckInTarget(null);
+  };
+
+  // --- Waitlist Management: 1-Click Promote & Notify, Cancel, Delete ---
+  const waitlistKpis = useMemo(() => {
+    const waitingRows = waitlist.filter((w) => w.status === 'waiting');
+    const waitingSeats = waitingRows.reduce((sum, w) => sum + Number(w.seats_requested || 1), 0);
+    const promoted = waitlist.filter((w) => w.status === 'promoted').length;
+    const registered = waitlist.filter((w) => w.status === 'registered').length;
+    return { waitingCount: waitingRows.length, waitingSeats, promoted, registered, total: waitlist.length };
+  }, [waitlist]);
+
+  const handleConfirmPromoteWaitlist = async () => {
+    if (!promoteTarget || !canManageRegistrations) return;
+    setPromotingWaitlist(true);
+    try {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const expiresIso = new Date(now.getTime() + 48 * 60 * 60 * 1000).toISOString();
+
+      const { error } = await supabase
+        .from('event_waitlist')
+        .update({
+          status: 'promoted',
+          promoted_at: nowIso,
+          expires_at: expiresIso,
+        })
+        .eq('id', promoteTarget.id);
+      if (error) throw error;
+
+      const ev = eventMap.get(promoteTarget.event_id);
+      const eventTitle = ev?.title ?? 'TSL Sustainability Event';
+      const origin =
+        typeof window !== 'undefined' && window.location.origin
+          ? window.location.origin
+          : 'https://tslsustainability.com';
+      const registerUrl = ev ? `${origin}/events/${ev.slug}` : `${origin}/events`;
+      const expiryDisplay = formatDate(expiresIso, true);
+      const messageText = `Hello ${promoteTarget.full_name}, a seat reservation (${promoteTarget.seats_requested} seat${
+        promoteTarget.seats_requested === 1 ? '' : 's'
+      }) has opened for "${eventTitle}". Your priority waitlist offer is valid for 48 hours until ${expiryDisplay}. Complete registration here: ${registerUrl}`;
+
+      await logAudit(actor, {
+        action: 'event_waitlist.promote',
+        entityType: 'event_waitlist',
+        entityId: promoteTarget.id,
+        summary: `Promoted waitlist lead ${promoteTarget.full_name} (${promoteTarget.email}) for "${eventTitle}" (48h hold until ${expiryDisplay})`,
+        metadata: {
+          event_id: promoteTarget.event_id,
+          seats_requested: promoteTarget.seats_requested,
+          expires_at: expiresIso,
+        },
+      });
+
+      const promotedRow: WaitlistRow = {
+        ...promoteTarget,
+        status: 'promoted',
+        promoted_at: nowIso,
+        expires_at: expiresIso,
+      };
+      setWaitlist((prev) => prev.map((w) => (w.id === promoteTarget.id ? promotedRow : w)));
+      setPromotedNotice({
+        lead: promotedRow,
+        eventTitle,
+        registerUrl,
+        expiresAt: expiresIso,
+        messageText,
+      });
+      setPromoteTarget(null);
+      notify(
+        'success',
+        `Promoted ${promoteTarget.full_name} with a 48-hour hold. Notification text is ready to send.`
+      );
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to promote waitlist entry.');
+    } finally {
+      setPromotingWaitlist(false);
+    }
+  };
+
+  const handleConfirmWaitlistAction = async () => {
+    if (!waitlistConfirm) return;
+    if (waitlistConfirm.action === 'cancel' && !canManageRegistrations) {
+      notify('error', 'You do not have permission to cancel waitlist entries.');
+      return;
+    }
+    if (waitlistConfirm.action === 'delete' && !canManageEvents) {
+      notify('error', 'You do not have permission to delete waitlist entries.');
+      return;
+    }
+    setMutatingWaitlist(true);
+    try {
+      const { row, action } = waitlistConfirm;
+      if (action === 'cancel') {
+        const { error } = await supabase
+          .from('event_waitlist')
+          .update({ status: 'cancelled' })
+          .eq('id', row.id);
+        if (error) throw error;
+        await logAudit(actor, {
+          action: 'event_waitlist.cancel',
+          entityType: 'event_waitlist',
+          entityId: row.id,
+          summary: `Cancelled waitlist lead ${row.full_name} (${row.email})`,
+        });
+        notify('success', `Cancelled waitlist entry for ${row.full_name}.`);
+      } else {
+        const { data: deleted, error } = await supabase
+          .from('event_waitlist')
+          .delete()
+          .eq('id', row.id)
+          .select('id');
+        if (error) throw error;
+        if (!deleted || deleted.length === 0) {
+          throw new Error('Waitlist record could not be deleted or was already removed.');
+        }
+        await logAudit(actor, {
+          action: 'event_waitlist.delete',
+          entityType: 'event_waitlist',
+          entityId: row.id,
+          summary: `Deleted waitlist lead ${row.full_name} (${row.email})`,
+        });
+        notify('success', `Deleted waitlist entry for ${row.full_name}.`);
+      }
+      setWaitlistConfirm(null);
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to update waitlist entry.');
+    } finally {
+      setMutatingWaitlist(false);
+    }
+  };
+
+  // --- Promo / Voucher Codes CRUD ---
+  const promoKpis = useMemo(() => {
+    const nowMs = Date.now();
+    const activeCount = promoCodes.filter(
+      (p) => p.is_active && (!p.valid_until || new Date(p.valid_until).getTime() >= nowMs)
+    ).length;
+    const totalRedemptions = promoCodes.reduce((sum, p) => sum + Number(p.uses_count || 0), 0);
+    const eventScoped = promoCodes.filter((p) => Boolean(p.event_id)).length;
+    const partnerLinked = promoCodes.filter((p) => Boolean(p.partner_id)).length;
+    return { activeCount, totalRedemptions, eventScoped, partnerLinked };
+  }, [promoCodes]);
+
+  const openCreatePromo = () => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to create promo codes.');
+      return;
+    }
+    setPromoForm(EMPTY_PROMO_FORM);
+    setPromoModalOpen(true);
+  };
+
+  const openEditPromo = (promo: PromoCodeRow) => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to edit promo codes.');
+      return;
+    }
+    setPromoForm({
+      id: promo.id,
+      code: promo.code,
+      description: promo.description ?? '',
+      discount_type: promo.discount_type,
+      discount_value: String(promo.discount_value),
+      event_id: promo.event_id ?? '',
+      partner_id: promo.partner_id ?? '',
+      max_uses: promo.max_uses !== null ? String(promo.max_uses) : '',
+      min_delegates: String(promo.min_delegates ?? 1),
+      valid_from: toLocalDateTimeInput(promo.valid_from),
+      valid_until: toLocalDateTimeInput(promo.valid_until),
+      is_active: promo.is_active,
+    });
+    setPromoModalOpen(true);
+  };
+
+  const handleSavePromo = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to save promo codes.');
+      return;
+    }
+    const cleanCode = promoForm.code.trim().toUpperCase().replace(/\s+/g, '');
+    const discountVal = Number(promoForm.discount_value);
+    const minDel = Math.max(1, Number(promoForm.min_delegates) || 1);
+    const maxUses = promoForm.max_uses.trim() ? Number(promoForm.max_uses) : null;
+    const validFrom = fromLocalDateTimeInput(promoForm.valid_from);
+    const validUntil = fromLocalDateTimeInput(promoForm.valid_until);
+
+    if (!cleanCode) {
+      notify('error', 'Promo code is required.');
+      return;
+    }
+    if (!Number.isFinite(discountVal) || discountVal <= 0) {
+      notify('error', 'Discount value must be greater than zero.');
+      return;
+    }
+    if (promoForm.discount_type === 'percent' && discountVal > 100) {
+      notify('error', 'Percentage discount cannot exceed 100%.');
+      return;
+    }
+    if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) {
+      notify('error', 'Max uses must be a whole number of at least 1, or left blank for unlimited.');
+      return;
+    }
+    if (validFrom && validUntil && new Date(validUntil).getTime() <= new Date(validFrom).getTime()) {
+      notify('error', 'Valid Until must be after Valid From.');
+      return;
+    }
+
+    setSavingPromo(true);
+    try {
+      const payload = {
+        code: cleanCode,
+        description: promoForm.description.trim() || null,
+        discount_type: promoForm.discount_type,
+        discount_value: discountVal,
+        event_id: promoForm.event_id || null,
+        partner_id: promoForm.partner_id || null,
+        max_uses: maxUses,
+        min_delegates: minDel,
+        valid_from: validFrom,
+        valid_until: validUntil,
+        is_active: promoForm.is_active,
+      };
+
+      if (promoForm.id) {
+        const { error } = await supabase
+          .from('promo_codes')
+          .update(payload)
+          .eq('id', promoForm.id);
+        if (error) throw error;
+        await logAudit(actor, {
+          action: 'promo_code.update',
+          entityType: 'promo_codes',
+          entityId: promoForm.id,
+          summary: `Updated promo code ${cleanCode} (${
+            payload.discount_type === 'percent'
+              ? `${payload.discount_value}%`
+              : formatCurrency(payload.discount_value, 'GHS')
+          })`,
+        });
+        notify('success', `Updated promo code ${cleanCode}.`);
+      } else {
+        const { data, error } = await supabase
+          .from('promo_codes')
+          .insert({
+            ...payload,
+            created_by: actor.id || null,
+          })
+          .select('id')
+          .single();
+        if (error) throw error;
+        await logAudit(actor, {
+          action: 'promo_code.create',
+          entityType: 'promo_codes',
+          entityId: data.id,
+          summary: `Created promo code ${cleanCode} (${
+            payload.discount_type === 'percent'
+              ? `${payload.discount_value}%`
+              : formatCurrency(payload.discount_value, 'GHS')
+          })`,
+        });
+        notify('success', `Created promo code ${cleanCode}.`);
+      }
+
+      setPromoModalOpen(false);
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to save promo code.');
+    } finally {
+      setSavingPromo(false);
+    }
+  };
+
+  const handleTogglePromoActive = async (promo: PromoCodeRow) => {
+    if (!canManageEvents) {
+      notify('error', 'You do not have permission to toggle promo codes.');
+      return;
+    }
+    setTogglingPromoId(promo.id);
+    const nextActive = !promo.is_active;
+    try {
+      const { error } = await supabase
+        .from('promo_codes')
+        .update({ is_active: nextActive })
+        .eq('id', promo.id);
+      if (error) throw error;
+      setPromoCodes((prev) =>
+        prev.map((p) => (p.id === promo.id ? { ...p, is_active: nextActive } : p))
+      );
+      await logAudit(actor, {
+        action: 'promo_code.toggle_active',
+        entityType: 'promo_codes',
+        entityId: promo.id,
+        summary: `${nextActive ? 'Activated' : 'Deactivated'} promo code ${promo.code}`,
+      });
+      notify('success', `Promo code ${promo.code} ${nextActive ? 'activated' : 'deactivated'}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to toggle promo code.');
+    } finally {
+      setTogglingPromoId(null);
+    }
+  };
+
+  const handleConfirmDeletePromo = async () => {
+    if (!deletePromoTarget || !canManageEvents) return;
+    setSavingPromo(true);
+    try {
+      const { data: deleted, error } = await supabase
+        .from('promo_codes')
+        .delete()
+        .eq('id', deletePromoTarget.id)
+        .select('id');
+      if (error) throw error;
+      if (!deleted || deleted.length === 0) {
+        throw new Error('Promo code could not be deleted or was already removed.');
+      }
+      await logAudit(actor, {
+        action: 'promo_code.delete',
+        entityType: 'promo_codes',
+        entityId: deletePromoTarget.id,
+        summary: `Deleted promo code ${deletePromoTarget.code}`,
+      });
+      notify('success', `Deleted promo code ${deletePromoTarget.code}.`);
+      setDeletePromoTarget(null);
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to delete promo code.');
+    } finally {
+      setSavingPromo(false);
+    }
+  };
+
+  // --- Post-Event NPS & Evaluation Surveys Metrics & Exports ---
+  const scopedSurveys = useMemo(() => {
+    if (!surveyEventFilter) return surveys;
+    return surveys.filter((s) => s.event_id === surveyEventFilter);
+  }, [surveys, surveyEventFilter]);
+
+  const surveyMetrics = useMemo(() => {
+    const total = scopedSurveys.length;
+    if (total === 0) {
+      return {
+        total: 0,
+        nps: null as number | null,
+        promotersPct: 0,
+        detractorsPct: 0,
+        avgContent: 0,
+        avgFacilitator: 0,
+        avgLogistics: 0,
+        approvedQuotesCount: 0,
+      };
+    }
+    const promoters = scopedSurveys.filter((s) => s.nps_score >= 9).length;
+    const detractors = scopedSurveys.filter((s) => s.nps_score <= 6).length;
+    const promotersPct = Math.round((promoters / total) * 100);
+    const detractorsPct = Math.round((detractors / total) * 100);
+    const nps = Math.round(((promoters - detractors) / total) * 100);
+    const avgContent =
+      scopedSurveys.reduce((sum, s) => sum + Number(s.content_rating || 0), 0) / total;
+    const avgFacilitator =
+      scopedSurveys.reduce((sum, s) => sum + Number(s.facilitator_rating || 0), 0) / total;
+    const avgLogistics =
+      scopedSurveys.reduce((sum, s) => sum + Number(s.logistics_rating || 0), 0) / total;
+    const approvedQuotesCount = scopedSurveys.filter((s) => s.allow_testimonial_quote).length;
+    return {
+      total,
+      nps,
+      promotersPct,
+      detractorsPct,
+      avgContent,
+      avgFacilitator,
+      avgLogistics,
+      approvedQuotesCount,
+    };
+  }, [scopedSurveys]);
+
+  const handleExportSurveysCsv = (onlyApprovedQuotes: boolean) => {
+    const source = onlyApprovedQuotes
+      ? scopedSurveys.filter((s) => s.allow_testimonial_quote)
+      : scopedSurveys;
+    if (source.length === 0) {
+      notify(
+        'info',
+        onlyApprovedQuotes
+          ? 'No approved testimonial quotes match the current event filter.'
+          : 'No survey responses match the current event filter.'
+      );
+      return;
+    }
+    const evSlug = surveyEventFilter ? eventMap.get(surveyEventFilter)?.slug ?? 'event' : 'all-events';
+    const headers = onlyApprovedQuotes
+      ? [
+          'Event',
+          'Respondent Name',
+          'Respondent Email',
+          'NPS Score (/10)',
+          'Content (/5)',
+          'Facilitator (/5)',
+          'Logistics (/5)',
+          'Approved Quote / Key Takeaways',
+          'Submitted At',
+        ]
+      : [
+          'Event',
+          'Respondent Name',
+          'Respondent Email',
+          'NPS Score (/10)',
+          'NPS Segment',
+          'Content Rating (/5)',
+          'Facilitator Rating (/5)',
+          'Logistics Rating (/5)',
+          'Key Takeaways',
+          'Improvement Suggestions',
+          'Testimonial Consent',
+          'Submitted At',
+        ];
+    const rows = source.map((s) => {
+      const evName = eventTitleMap.get(s.event_id) ?? 'Event';
+      const segment = s.nps_score >= 9 ? 'Promoter' : s.nps_score >= 7 ? 'Passive' : 'Detractor';
+      if (onlyApprovedQuotes) {
+        return [
+          evName,
+          s.respondent_name,
+          s.respondent_email,
+          s.nps_score,
+          s.content_rating,
+          s.facilitator_rating,
+          s.logistics_rating,
+          s.key_takeaways ?? '',
+          formatDate(s.submitted_at, true),
+        ];
+      }
+      return [
+        evName,
+        s.respondent_name,
+        s.respondent_email,
+        s.nps_score,
+        segment,
+        s.content_rating,
+        s.facilitator_rating,
+        s.logistics_rating,
+        s.key_takeaways ?? '',
+        s.improvement_suggestions ?? '',
+        s.allow_testimonial_quote ? 'Approved' : 'Private',
+        formatDate(s.submitted_at, true),
+      ];
+    });
+    const filename = onlyApprovedQuotes
+      ? `tsl-approved-testimonial-quotes-${evSlug}.csv`
+      : `tsl-event-nps-surveys-${evSlug}.csv`;
+    exportToCsv(filename, headers, rows);
+    void logAudit(actor, {
+      action: onlyApprovedQuotes ? 'surveys.export_quotes_csv' : 'surveys.export_all_csv',
+      entityType: 'event_feedback_surveys',
+      entityId: surveyEventFilter || null,
+      summary: `Exported ${source.length} ${
+        onlyApprovedQuotes ? 'approved testimonial quote(s)' : 'NPS survey response(s)'
+      } to CSV`,
+    });
+    notify('success', `Exported ${source.length} row(s) to ${filename}.`);
   };
 
   // --- Official Invoices & Reconciliation ---
@@ -2311,10 +3105,13 @@ export function EventsOperationsManager() {
     const list = selectedEventId
       ? attendees.filter((a) => a.event_id === selectedEventId)
       : attendees;
-    const checked = list.filter((a) => a.checked_in).length;
+    const checkedSession = list.filter((a) => isCheckedInForCurrentSession(a.id)).length;
+    const checked = list.filter(
+      (a) => a.checked_in || (activeSessionsMap.get(a.id)?.size ?? 0) > 0
+    ).length;
     const printed = list.filter((a) => a.badge_printed).length;
-    return { total: list.length, checked, printed };
-  }, [attendees, selectedEventId]);
+    return { total: list.length, checkedSession, checked, printed };
+  }, [attendees, selectedEventId, isCheckedInForCurrentSession, activeSessionsMap]);
 
   const toggleAttendeeSelection = (id: string) => {
     setSelectedAttendeeIds((prev) => {
@@ -2327,7 +3124,11 @@ export function EventsOperationsManager() {
 
   const selectUncheckedAttendees = () => {
     const uncheckedIds = selectedEventAttendees
-      .filter((a) => !a.checked_in && regMap.get(a.registration_id)?.status !== 'cancelled')
+      .filter(
+        (a) =>
+          !isCheckedInForCurrentSession(a.id) &&
+          regMap.get(a.registration_id)?.status !== 'cancelled'
+      )
       .map((a) => a.id);
     setSelectedAttendeeIds(new Set(uncheckedIds));
   };
@@ -2880,19 +3681,470 @@ export function EventsOperationsManager() {
       label: 'Actions',
       align: 'right',
       className: 'px-3',
-      render: (row) =>
-        canCheckIn && row.action === 'check_in' && row.attendee_row && row.attendee_checked_in ? (
+      render: (row) => {
+        const sessActive =
+          row.action === 'check_in' &&
+          Boolean(
+            activeSessionsMap.get(row.attendee_id)?.has(normalizeSessionKey(row.session_label))
+          );
+        return canCheckIn && row.attendee_row && sessActive ? (
           <button
             type="button"
-            onClick={() => setUndoCheckInTarget(row.attendee_row)}
+            onClick={() =>
+              setUndoCheckInTarget({
+                attendee: row.attendee_row!,
+                sessionLabel: row.session_label,
+              })
+            }
             className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            Undo Check-In
+            Undo Session
           </button>
         ) : (
           <span className="text-xs text-slate-600">—</span>
+        );
+      },
+    },
+  ];
+
+  // --- Waitlist Table Columns ---
+  const waitlistColumns: TableColumn<WaitlistRow>[] = [
+    {
+      key: 'full_name',
+      label: 'Lead & Contact',
+      sortable: true,
+      isRowHeader: true,
+      exportValue: (w) => `${w.full_name} | ${w.email} | ${w.phone ?? ''}`,
+      render: (w) => (
+        <div className="max-w-[220px] min-w-0">
+          <p className="font-semibold text-slate-900 truncate" title={w.full_name}>
+            {w.full_name}
+          </p>
+          <p className="text-xs text-slate-600 truncate" title={w.email}>
+            {w.email}
+          </p>
+          {w.phone && (
+            <p className="text-[11px] font-mono text-slate-500 tabular-nums truncate" translate="no">
+              {w.phone}
+            </p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'organization',
+      label: 'Organization',
+      sortable: true,
+      className: 'px-3',
+      render: (w) => (
+        <span className="text-xs text-slate-700 block max-w-[160px] truncate" title={w.organization ?? ''}>
+          {w.organization || 'Individual'}
+        </span>
+      ),
+    },
+    {
+      key: 'event_id',
+      label: 'Event',
+      sortable: true,
+      className: 'px-3',
+      sortValue: (w) => eventTitleMap.get(w.event_id) ?? '',
+      exportValue: (w) => eventTitleMap.get(w.event_id) ?? 'Event',
+      render: (w) => {
+        const title = eventTitleMap.get(w.event_id) ?? 'Event';
+        return (
+          <span className="text-xs font-medium text-slate-800 block max-w-[175px] truncate" title={title}>
+            {title}
+          </span>
+        );
+      },
+    },
+    {
+      key: 'seats_requested',
+      label: 'Seats',
+      sortable: true,
+      numeric: true,
+      align: 'right',
+      className: 'px-3',
+      render: (w) => (
+        <span className="font-semibold text-slate-900 tabular-nums">
+          {formatNumber(w.seats_requested)}
+        </span>
+      ),
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      sortable: true,
+      className: 'px-3',
+      render: (w) => (
+        <div className="space-y-0.5">
+          <AdminStatusPill
+            label={formatStatusLabel(w.status)}
+            tone={WAITLIST_STATUS_TONES[w.status]}
+            dot={w.status === 'waiting' || w.status === 'promoted'}
+          />
+          {w.status === 'promoted' && w.expires_at && (
+            <p className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+              Exp: {formatDate(w.expires_at, true)}
+            </p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'created_at',
+      label: 'Requested',
+      sortable: true,
+      className: 'px-3',
+      render: (w) => (
+        <span className="text-xs text-slate-600 tabular-nums whitespace-nowrap">
+          {formatDate(w.created_at, true)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      align: 'right',
+      className: 'px-3',
+      render: (w) => (
+        <div className="inline-flex items-center justify-end gap-1">
+          {canManageRegistrations && (w.status === 'waiting' || w.status === 'expired') && (
+            <button
+              type="button"
+              onClick={() => setPromoteTarget(w)}
+              className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Send className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Promote &amp; Notify
+            </button>
+          )}
+          {canManageRegistrations && w.status !== 'cancelled' && w.status !== 'registered' && (
+            <button
+              type="button"
+              onClick={() => setWaitlistConfirm({ row: w, action: 'cancel' })}
+              aria-label={`Cancel waitlist entry for ${w.full_name}`}
+              title="Cancel waitlist entry"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Ban className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
+          {canManageEvents && (
+            <button
+              type="button"
+              onClick={() => setWaitlistConfirm({ row: w, action: 'delete' })}
+              aria-label={`Delete waitlist entry for ${w.full_name}`}
+              title="Delete waitlist entry"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+            >
+              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      ),
+    },
+  ];
+
+  // --- Promo Codes Table Columns ---
+  const promoColumns: TableColumn<PromoCodeRow>[] = [
+    {
+      key: 'code',
+      label: 'Voucher Code',
+      sortable: true,
+      isRowHeader: true,
+      render: (p) => (
+        <div className="max-w-[215px] min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span
+              className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-[#EFFDFC] text-[#024526] border border-[#0C6460]/30 tracking-wider"
+              translate="no"
+            >
+              {p.code}
+            </span>
+            <button
+              type="button"
+              onClick={() => void copyText(`promo-${p.id}`, p.code, `promo code ${p.code}`)}
+              aria-label={`Copy promo code ${p.code}`}
+              className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-500 hover:text-[#0C6460] rounded"
+            >
+              {copiedKey === `promo-${p.id}` ? (
+                <Check className="w-3.5 h-3.5 text-emerald-700" strokeWidth={2} aria-hidden="true" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              )}
+            </button>
+          </div>
+          {p.description && (
+            <p className="text-xs text-slate-600 truncate mt-1" title={p.description}>
+              {p.description}
+            </p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'discount_value',
+      label: 'Discount',
+      sortable: true,
+      className: 'px-3',
+      exportValue: (p) =>
+        p.discount_type === 'percent'
+          ? `${p.discount_value}%`
+          : formatCurrency(p.discount_value, 'GHS'),
+      render: (p) => (
+        <div className="tabular-nums whitespace-nowrap">
+          <p className="font-bold text-slate-900">
+            {p.discount_type === 'percent'
+              ? `${p.discount_value}% off`
+              : `${formatCurrency(p.discount_value, 'GHS')} off`}
+          </p>
+          {p.min_delegates > 1 && (
+            <p className="text-[11px] text-slate-600">Min {p.min_delegates} delegates</p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'event_id',
+      label: 'Scope & Partner',
+      sortable: true,
+      className: 'px-3',
+      sortValue: (p) => (p.event_id ? eventTitleMap.get(p.event_id) ?? '' : 'All Events'),
+      exportValue: (p) =>
+        `${p.event_id ? eventTitleMap.get(p.event_id) ?? 'Event' : 'All Events'}${
+          p.partner_id ? ` | Partner: ${partnerNameMap.get(p.partner_id) ?? ''}` : ''
+        }`,
+      render: (p) => (
+        <div className="max-w-[185px] min-w-0 space-y-0.5">
+          <p
+            className="text-xs font-medium text-slate-800 truncate"
+            title={p.event_id ? eventTitleMap.get(p.event_id) ?? 'Event' : 'All Events'}
+          >
+            {p.event_id ? eventTitleMap.get(p.event_id) ?? 'Event' : 'All Events'}
+          </p>
+          {p.partner_id && (
+            <p className="text-[11px] text-[#0C6460] font-semibold truncate">
+              Partner: {partnerNameMap.get(p.partner_id) ?? 'Linked'}
+            </p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'uses_count',
+      label: 'Usage',
+      sortable: true,
+      numeric: true,
+      align: 'right',
+      className: 'px-3',
+      render: (p) => (
+        <span className="text-xs font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+          {formatNumber(p.uses_count)} / {p.max_uses !== null ? formatNumber(p.max_uses) : 'Unlimited'}
+        </span>
+      ),
+    },
+    {
+      key: 'valid_until',
+      label: 'Validity',
+      sortable: true,
+      className: 'px-3',
+      render: (p) => {
+        const isExpired =
+          Boolean(p.valid_until) && new Date(p.valid_until!).getTime() < Date.now();
+        return (
+          <div className="text-xs text-slate-600 tabular-nums whitespace-nowrap space-y-0.5">
+            {p.valid_from || p.valid_until ? (
+              <>
+                {p.valid_from && <p>From: {formatDate(p.valid_from)}</p>}
+                {p.valid_until && <p>Until: {formatDate(p.valid_until)}</p>}
+              </>
+            ) : (
+              <span>No expiry</span>
+            )}
+            {isExpired && <AdminStatusPill label="Expired" tone="rose" />}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'is_active',
+      label: 'Active',
+      sortable: true,
+      className: 'px-3',
+      render: (p) => (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={p.is_active}
+          disabled={!canManageEvents || togglingPromoId === p.id}
+          onClick={() => void handleTogglePromoActive(p)}
+          aria-label={`Toggle promo code ${p.code} active status`}
+          className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold rounded-lg border transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+            p.is_active
+              ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
+              : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+          }`}
+        >
+          <span
+            className={`w-2 h-2 rounded-full ${p.is_active ? 'bg-emerald-600' : 'bg-slate-400'}`}
+          />
+          {p.is_active ? 'Active' : 'Paused'}
+        </button>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      align: 'right',
+      className: 'px-3',
+      render: (p) =>
+        canManageEvents ? (
+          <div className="inline-flex items-center justify-end gap-1">
+            <button
+              type="button"
+              onClick={() => openEditPromo(p)}
+              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => setDeletePromoTarget(p)}
+              aria-label={`Delete promo code ${p.code}`}
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+            >
+              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        ) : (
+          <span className="text-xs text-slate-500">—</span>
         ),
+    },
+  ];
+
+  // --- Post-Event NPS & Evaluation Surveys Table Columns ---
+  const surveyColumns: TableColumn<FeedbackSurveyRow>[] = [
+    {
+      key: 'respondent_name',
+      label: 'Respondent & Event',
+      sortable: true,
+      isRowHeader: true,
+      exportValue: (s) =>
+        `${s.respondent_name} | ${s.respondent_email} | ${eventTitleMap.get(s.event_id) ?? 'Event'}`,
+      render: (s) => (
+        <div className="max-w-[205px] min-w-0">
+          <p className="font-semibold text-slate-900 truncate" title={s.respondent_name}>
+            {s.respondent_name}
+          </p>
+          <p className="text-xs text-slate-600 truncate" title={s.respondent_email}>
+            {s.respondent_email}
+          </p>
+          <p
+            className="text-[11px] font-medium text-[#0C6460] truncate mt-0.5"
+            title={eventTitleMap.get(s.event_id) ?? 'Event'}
+          >
+            {eventTitleMap.get(s.event_id) ?? 'Event'}
+          </p>
+        </div>
+      ),
+    },
+    {
+      key: 'nps_score',
+      label: 'NPS Score',
+      sortable: true,
+      className: 'px-3',
+      render: (s) => {
+        const segment =
+          s.nps_score >= 9
+            ? { label: `${s.nps_score}/10 Promoter`, tone: 'emerald' as AdminTone }
+            : s.nps_score >= 7
+              ? { label: `${s.nps_score}/10 Passive`, tone: 'amber' as AdminTone }
+              : { label: `${s.nps_score}/10 Detractor`, tone: 'rose' as AdminTone };
+        return <AdminStatusPill label={segment.label} tone={segment.tone} />;
+      },
+    },
+    {
+      key: 'content_rating',
+      label: 'Ratings (/5)',
+      sortable: true,
+      className: 'px-3',
+      exportValue: (s) =>
+        `Content ${s.content_rating}/5 | Facilitator ${s.facilitator_rating}/5 | Logistics ${s.logistics_rating}/5`,
+      render: (s) => (
+        <div className="text-xs text-slate-700 tabular-nums whitespace-nowrap space-y-0.5">
+          <p>
+            Content: <strong>{s.content_rating}/5</strong> · Fac: <strong>{s.facilitator_rating}/5</strong>
+          </p>
+          <p className="text-[11px] text-slate-600">
+            Logistics: <strong>{s.logistics_rating}/5</strong>
+          </p>
+        </div>
+      ),
+    },
+    {
+      key: 'key_takeaways',
+      label: 'Key Takeaways & Improvements',
+      className: 'px-3',
+      exportValue: (s) =>
+        `${s.key_takeaways ?? ''}${s.improvement_suggestions ? ` | Improve: ${s.improvement_suggestions}` : ''}`,
+      render: (s) => (
+        <div className="max-w-[260px] min-w-0 space-y-1 text-xs">
+          <p className="text-slate-800 line-clamp-2" title={s.key_takeaways ?? undefined}>
+            {s.key_takeaways || 'No takeaways entered'}
+          </p>
+          {s.improvement_suggestions && (
+            <p
+              className="text-[11px] text-slate-500 line-clamp-1"
+              title={`Improvement: ${s.improvement_suggestions}`}
+            >
+              Improve: {s.improvement_suggestions}
+            </p>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'allow_testimonial_quote',
+      label: 'Quote Consent',
+      sortable: true,
+      className: 'px-3',
+      render: (s) => (
+        <AdminStatusPill
+          label={s.allow_testimonial_quote ? 'Approved Quote' : 'Private'}
+          tone={s.allow_testimonial_quote ? 'emerald' : 'slate'}
+          dot={s.allow_testimonial_quote}
+        />
+      ),
+    },
+    {
+      key: 'submitted_at',
+      label: 'Submitted',
+      sortable: true,
+      className: 'px-3',
+      render: (s) => (
+        <span className="text-xs text-slate-600 tabular-nums whitespace-nowrap">
+          {formatDate(s.submitted_at, true)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Inspect',
+      align: 'right',
+      className: 'px-3',
+      render: (s) => (
+        <button
+          type="button"
+          onClick={() => setInspectSurvey(s)}
+          className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+        >
+          <FileText className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+          Details
+        </button>
+      ),
     },
   ];
 
@@ -2951,7 +4203,18 @@ export function EventsOperationsManager() {
                   Register Walk-In / Manual Delegate
                 </button>
               ) : undefined
-            ) : canManageBadges ? (
+            ) : activeTab === 'promos' ? (
+              canManageEvents ? (
+                <button
+                  type="button"
+                  onClick={openCreatePromo}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Create Promo Code
+                </button>
+              ) : undefined
+            ) : activeTab === 'checkin' && canManageBadges ? (
               <button
                 type="button"
                 onClick={openCreateBadgeTemplate}
@@ -3018,8 +4281,23 @@ export function EventsOperationsManager() {
             },
             {
               key: 'checkin' as const,
-              label: 'QR Attendance & Physical Badge Studio',
+              label: 'QR Attendance & Badge Studio',
               icon: QrCode,
+            },
+            {
+              key: 'waitlist' as const,
+              label: `Waitlist (${waitlist.length})`,
+              icon: Clock,
+            },
+            {
+              key: 'promos' as const,
+              label: `Promo Codes (${promoCodes.length})`,
+              icon: Tag,
+            },
+            {
+              key: 'surveys' as const,
+              label: `NPS & Surveys (${surveys.length})`,
+              icon: BarChart3,
             },
           ].map((t, idx) => {
             const Icon = t.icon;
@@ -3289,8 +4567,14 @@ export function EventsOperationsManager() {
                     </span>
                   </div>
                   <div className="px-3.5 py-2 rounded-lg bg-emerald-50 border border-emerald-200">
-                    <span className="text-emerald-800 block">Checked In</span>
+                    <span className="text-emerald-800 block">In Current Session</span>
                     <span className="text-base font-bold text-emerald-950">
+                      {formatNumber(eventStats.checkedSession)}
+                    </span>
+                  </div>
+                  <div className="px-3.5 py-2 rounded-lg bg-teal-50 border border-teal-200">
+                    <span className="text-teal-800 block">Unique Attended</span>
+                    <span className="text-base font-bold text-teal-950">
                       {formatNumber(eventStats.checked)}
                     </span>
                   </div>
@@ -3577,6 +4861,8 @@ export function EventsOperationsManager() {
                       selectedEventAttendees.map((att) => {
                         const checked = selectedAttendeeIds.has(att.id);
                         const isCancelled = regMap.get(att.registration_id)?.status === 'cancelled';
+                        const inCurrentSession = isCheckedInForCurrentSession(att.id);
+                        const attendedSessions = getAttendeeSessions(att.id);
                         return (
                           <div
                             key={att.id}
@@ -3605,8 +4891,20 @@ export function EventsOperationsManager() {
                                   {isCancelled && (
                                     <AdminStatusPill label="Cancelled" tone="rose" />
                                   )}
-                                  {att.checked_in && (
-                                    <AdminStatusPill label="Checked In" tone="emerald" dot />
+                                  {inCurrentSession && (
+                                    <AdminStatusPill
+                                      label={`In ${effectiveSessionLabel}`}
+                                      tone="emerald"
+                                      dot
+                                    />
+                                  )}
+                                  {attendedSessions.length > 0 && (
+                                    <AdminStatusPill
+                                      label={`${attendedSessions.length} Session${
+                                        attendedSessions.length === 1 ? '' : 's'
+                                      }`}
+                                      tone="teal"
+                                    />
                                   )}
                                   {att.badge_printed && (
                                     <AdminStatusPill label="Badge Printed" tone="sky" />
@@ -3617,6 +4915,9 @@ export function EventsOperationsManager() {
                                   <span className="font-mono text-slate-800" translate="no">
                                     {att.ticket_qr_code}
                                   </span>
+                                  {attendedSessions.length > 0
+                                    ? ` · ${attendedSessions.map((s) => s.sessionLabel).join(', ')}`
+                                    : ''}
                                 </p>
                               </div>
                             </div>
@@ -3640,19 +4941,22 @@ export function EventsOperationsManager() {
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        if (att.checked_in) {
-                                          setUndoCheckInTarget(att);
+                                        if (inCurrentSession) {
+                                          setUndoCheckInTarget({
+                                            attendee: att,
+                                            sessionLabel: effectiveSessionLabel,
+                                          });
                                         } else {
                                           void performCheckIn(att, 'manual', 'check_in');
                                         }
                                       }}
                                       className={`min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
-                                        att.checked_in
+                                        inCurrentSession
                                           ? 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'
                                           : 'bg-[#0C6460] text-white hover:bg-[#094F4C]'
                                       }`}
                                     >
-                                      {att.checked_in ? 'Undo Check-In' : 'Check In'}
+                                      {inCurrentSession ? 'Undo Session' : 'Check In'}
                                     </button>
                                   </>
                                 )}
@@ -3914,6 +5218,348 @@ export function EventsOperationsManager() {
               </div>
               </AdminSectionCard>
             </div>
+          </div>
+        )}
+
+        {/* TAB 4: WAITLIST */}
+        {activeTab === 'waitlist' && (
+          <div role="tabpanel" aria-labelledby={`${fid}-tab-waitlist`} className="space-y-5">
+            <AdminKpiGrid columns={4} ariaLabel="Waitlist summary metrics">
+              <AdminKpiCard
+                label="Waiting Leads"
+                value={formatNumber(waitlistKpis.waitingCount)}
+                hint={`${formatNumber(waitlistKpis.waitingSeats)} requested seat(s)`}
+                icon={<Clock className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="amber"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Promoted (48h Hold)"
+                value={formatNumber(waitlistKpis.promoted)}
+                hint="Priority registration invited"
+                icon={<Send className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="sky"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Converted to Registered"
+                value={formatNumber(waitlistKpis.registered)}
+                hint="Completed enrollment"
+                icon={<CheckCircle2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="emerald"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Total Waitlist Entries"
+                value={formatNumber(waitlistKpis.total)}
+                hint="Across all scheduled cohorts"
+                icon={<Users className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="teal"
+                loading={loading}
+              />
+            </AdminKpiGrid>
+
+            <AdminDataTable
+              caption="Event Waitlist Leads"
+              data={waitlist}
+              columns={waitlistColumns}
+              getRowId={(w) => w.id}
+              loading={loading}
+              searchPlaceholder="Search lead name, email, phone, organization…"
+              searchAccessor={(w) =>
+                `${w.full_name} ${w.email} ${w.phone ?? ''} ${w.organization ?? ''} ${eventTitleMap.get(w.event_id) ?? ''}`
+              }
+              filters={[
+                {
+                  key: 'event',
+                  label: 'Event',
+                  options: events.map((e) => ({ value: e.id, label: e.title })),
+                  predicate: (w, v) => w.event_id === v,
+                },
+                {
+                  key: 'status',
+                  label: 'Status',
+                  options: [
+                    { value: 'waiting', label: 'Waiting' },
+                    { value: 'promoted', label: 'Promoted' },
+                    { value: 'registered', label: 'Registered' },
+                    { value: 'expired', label: 'Expired' },
+                    { value: 'cancelled', label: 'Cancelled' },
+                  ],
+                  predicate: (w, v) => w.status === v,
+                },
+              ]}
+              dateAccessor={(w) => w.created_at}
+              dateFilterLabel="Requested"
+              csvFilename="tsl-event-waitlist.csv"
+              emptyTitle="No waitlist leads yet"
+              emptyDescription="Waitlist sign-ups from sold-out or high-demand cohorts appear here for one-click seat promotion."
+            />
+          </div>
+        )}
+
+        {/* TAB 5: PROMO / VOUCHER CODES */}
+        {activeTab === 'promos' && (
+          <div role="tabpanel" aria-labelledby={`${fid}-tab-promos`} className="space-y-5">
+            <AdminKpiGrid columns={4} ariaLabel="Promo codes summary metrics">
+              <AdminKpiCard
+                label="Active Promo Codes"
+                value={formatNumber(promoKpis.activeCount)}
+                hint={`${formatNumber(promoCodes.length)} total configured`}
+                icon={<Tag className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="emerald"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Total Redemptions"
+                value={formatNumber(promoKpis.totalRedemptions)}
+                hint="Applied on delegate checkouts"
+                icon={<Percent className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="teal"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Event-Scoped Codes"
+                value={formatNumber(promoKpis.eventScoped)}
+                hint="Restricted to specific cohorts"
+                icon={<Calendar className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="sky"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Partner-Linked Vouchers"
+                value={formatNumber(promoKpis.partnerLinked)}
+                hint="Attributed to institutional partners"
+                icon={<Users className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="forest"
+                loading={loading}
+              />
+            </AdminKpiGrid>
+
+            <AdminDataTable
+              caption="Promo and Voucher Codes"
+              data={promoCodes}
+              columns={promoColumns}
+              getRowId={(p) => p.id}
+              loading={loading}
+              searchPlaceholder="Search voucher code, description, event, partner…"
+              searchAccessor={(p) =>
+                `${p.code} ${p.description ?? ''} ${p.event_id ? eventTitleMap.get(p.event_id) ?? '' : 'all events'} ${
+                  p.partner_id ? partnerNameMap.get(p.partner_id) ?? '' : ''
+                }`
+              }
+              filters={[
+                {
+                  key: 'active',
+                  label: 'Status',
+                  options: [
+                    { value: 'active', label: 'Active' },
+                    { value: 'inactive', label: 'Paused' },
+                  ],
+                  predicate: (p, v) => (v === 'active' ? p.is_active : !p.is_active),
+                },
+                {
+                  key: 'type',
+                  label: 'Discount Type',
+                  options: [
+                    { value: 'percent', label: 'Percentage (%)' },
+                    { value: 'fixed', label: 'Fixed Amount' },
+                  ],
+                  predicate: (p, v) => p.discount_type === v,
+                },
+                {
+                  key: 'event',
+                  label: 'Event Scope',
+                  options: events.map((e) => ({ value: e.id, label: e.title })),
+                  predicate: (p, v) => p.event_id === v,
+                },
+              ]}
+              csvFilename="tsl-promo-codes.csv"
+              toolbarExtra={
+                canManageEvents ? (
+                  <button
+                    type="button"
+                    onClick={openCreatePromo}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    New Promo Code
+                  </button>
+                ) : undefined
+              }
+              emptyTitle="No promo codes configured"
+              emptyDescription="Create percentage or fixed-amount vouchers for early corporate groups, institutional partners, or specific events."
+            />
+          </div>
+        )}
+
+        {/* TAB 6: POST-EVENT NPS & EVALUATION SURVEYS */}
+        {activeTab === 'surveys' && (
+          <div role="tabpanel" aria-labelledby={`${fid}-tab-surveys`} className="space-y-5">
+            <AdminSectionCard
+              padding="sm"
+              title="Post-Event Evaluation & Net Promoter Score (NPS)"
+              description="Filter delegate evaluation surveys by event, review executive KPIs, and export consented testimonials or full evaluation data."
+              icon={<BarChart3 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={surveyMetrics.approvedQuotesCount === 0}
+                    onClick={() => handleExportSurveysCsv(true)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#024526] bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Quote className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Export Quotes CSV ({formatNumber(surveyMetrics.approvedQuotesCount)})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scopedSurveys.length === 0}
+                    onClick={() => handleExportSurveysCsv(false)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Export All Surveys CSV ({formatNumber(scopedSurveys.length)})
+                  </button>
+                </div>
+              }
+            >
+              <div className="max-w-md">
+                <label
+                  htmlFor={`${fid}-survey-ev`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Filter Evaluation Metrics by Event
+                </label>
+                <select
+                  id={`${fid}-survey-ev`}
+                  value={surveyEventFilter}
+                  onChange={(e) => setSurveyEventFilter(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="">All Events ({surveys.length} responses)</option>
+                  {events.map((ev) => {
+                    const cnt = surveys.filter((s) => s.event_id === ev.id).length;
+                    return (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.title} ({cnt})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </AdminSectionCard>
+
+            <AdminKpiGrid columns={5} ariaLabel="Post-event NPS and survey KPI metrics">
+              <AdminKpiCard
+                label="Net Promoter Score"
+                value={
+                  surveyMetrics.nps === null
+                    ? '—'
+                    : surveyMetrics.nps > 0
+                      ? `+${surveyMetrics.nps}`
+                      : String(surveyMetrics.nps)
+                }
+                hint={
+                  surveyMetrics.total > 0
+                    ? `${surveyMetrics.promotersPct}% Promoters · ${surveyMetrics.detractorsPct}% Detractors`
+                    : 'No responses yet'
+                }
+                icon={<BarChart3 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone={
+                  surveyMetrics.nps === null
+                    ? 'slate'
+                    : surveyMetrics.nps >= 50
+                      ? 'emerald'
+                      : surveyMetrics.nps >= 0
+                        ? 'teal'
+                        : 'rose'
+                }
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Avg Content Rating"
+                value={surveyMetrics.total > 0 ? `${surveyMetrics.avgContent.toFixed(2)} / 5` : '—'}
+                hint={`Across ${formatNumber(surveyMetrics.total)} survey(s)`}
+                icon={<FileText className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="teal"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Avg Facilitator Rating"
+                value={
+                  surveyMetrics.total > 0 ? `${surveyMetrics.avgFacilitator.toFixed(2)} / 5` : '—'
+                }
+                hint="Faculty & technical delivery"
+                icon={<Star className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="forest"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Avg Logistics Rating"
+                value={
+                  surveyMetrics.total > 0 ? `${surveyMetrics.avgLogistics.toFixed(2)} / 5` : '—'
+                }
+                hint="Venue, registration & support"
+                icon={<CheckCircle2 className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="sky"
+                loading={loading}
+              />
+              <AdminKpiCard
+                label="Approved Quotes"
+                value={formatNumber(surveyMetrics.approvedQuotesCount)}
+                hint="Consented for public testimonials"
+                icon={<Quote className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+                tone="amber"
+                loading={loading}
+              />
+            </AdminKpiGrid>
+
+            <AdminDataTable
+              caption="Post-Event Evaluation & NPS Survey Responses"
+              data={scopedSurveys}
+              columns={surveyColumns}
+              getRowId={(s) => s.id}
+              loading={loading}
+              searchPlaceholder="Search respondent, email, key takeaways, improvement notes…"
+              searchAccessor={(s) =>
+                `${s.respondent_name} ${s.respondent_email} ${s.key_takeaways ?? ''} ${s.improvement_suggestions ?? ''} ${
+                  eventTitleMap.get(s.event_id) ?? ''
+                }`
+              }
+              filters={[
+                {
+                  key: 'nps_segment',
+                  label: 'NPS Segment',
+                  options: [
+                    { value: 'promoter', label: 'Promoter (9–10)' },
+                    { value: 'passive', label: 'Passive (7–8)' },
+                    { value: 'detractor', label: 'Detractor (0–6)' },
+                  ],
+                  predicate: (s, v) =>
+                    v === 'promoter'
+                      ? s.nps_score >= 9
+                      : v === 'passive'
+                        ? s.nps_score >= 7 && s.nps_score <= 8
+                        : s.nps_score <= 6,
+                },
+                {
+                  key: 'testimonial',
+                  label: 'Testimonial Consent',
+                  options: [
+                    { value: 'approved', label: 'Approved Quote' },
+                    { value: 'private', label: 'Private' },
+                  ],
+                  predicate: (s, v) =>
+                    v === 'approved' ? s.allow_testimonial_quote : !s.allow_testimonial_quote,
+                },
+              ]}
+              dateAccessor={(s) => s.submitted_at}
+              dateFilterLabel="Submitted"
+              csvFilename="tsl-event-nps-surveys.csv"
+              emptyTitle="No post-event evaluation surveys submitted yet"
+              emptyDescription="Enable feedback-gated certificates on an event or invite delegates to complete their evaluation in My Pass."
+            />
           </div>
         )}
       </div>
@@ -4614,15 +6260,39 @@ export function EventsOperationsManager() {
             )}
           </div>
 
-          <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={eventForm.is_featured}
-              onChange={(e) => setEventForm((p) => ({ ...p, is_featured: e.target.checked }))}
-              className="w-4 h-4 accent-[#0C6460]"
-            />
-            Feature this event on the homepage
-          </label>
+          <div className="flex flex-col gap-2 pt-1">
+            <label className="flex items-start gap-3 p-3 bg-[#EFFDFC]/60 border border-[#0C6460]/25 rounded-lg min-h-[44px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={eventForm.require_feedback_for_certificate}
+                onChange={(e) =>
+                  setEventForm((p) => ({
+                    ...p,
+                    require_feedback_for_certificate: e.target.checked,
+                  }))
+                }
+                className="mt-0.5 w-4 h-4 accent-[#0C6460] shrink-0"
+              />
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold text-slate-900">
+                  Require Post-Event Evaluation Survey before Certificate Download
+                </span>
+                <span className="block text-xs text-slate-600 mt-0.5">
+                  When enabled, delegates complete a quick NPS and faculty evaluation in My Pass before unlocking their official certificate download.
+                </span>
+              </span>
+            </label>
+
+            <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={eventForm.is_featured}
+                onChange={(e) => setEventForm((p) => ({ ...p, is_featured: e.target.checked }))}
+                className="w-4 h-4 accent-[#0C6460]"
+              />
+              Feature this event on the homepage
+            </label>
+          </div>
         </form>
       </AdminDialog>
 
@@ -4962,46 +6632,59 @@ export function EventsOperationsManager() {
                     No individual delegate records attached to this booking.
                   </p>
                 ) : (
-                  activeRegAttendees.map((att) => (
-                    <div
-                      key={att.id}
-                      className="px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-semibold text-slate-900">{att.full_name}</p>
-                        <p className="text-xs text-slate-600">
-                          {att.job_title ? `${att.job_title} · ` : ''}
-                          {att.organization || 'Individual'}
-                          {att.email ? ` · ${att.email}` : ''}
-                        </p>
-                        <p className="text-xs font-mono text-slate-500 mt-0.5" translate="no">
-                          Ticket: {att.ticket_qr_code}
-                          {att.dietary_requirements ? ` · Dietary: ${att.dietary_requirements}` : ''}
-                        </p>
+                  activeRegAttendees.map((att) => {
+                    const inSession = isCheckedInForCurrentSession(att.id);
+                    const attendedSessions = getAttendeeSessions(att.id);
+                    return (
+                      <div
+                        key={att.id}
+                        className="px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900">{att.full_name}</p>
+                          <p className="text-xs text-slate-600">
+                            {att.job_title ? `${att.job_title} · ` : ''}
+                            {att.organization || 'Individual'}
+                            {att.email ? ` · ${att.email}` : ''}
+                          </p>
+                          <p className="text-xs font-mono text-slate-500 mt-0.5" translate="no">
+                            Ticket: {att.ticket_qr_code}
+                            {att.dietary_requirements ? ` · Dietary: ${att.dietary_requirements}` : ''}
+                          </p>
+                          {attendedSessions.length > 0 && (
+                            <p className="text-[11px] text-[#0C6460] font-medium mt-0.5">
+                              Sessions ({attendedSessions.length}):{' '}
+                              {attendedSessions.map((s) => s.sessionLabel).join(', ')}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <AdminStatusPill
+                            label={inSession ? `In ${effectiveSessionLabel}` : att.checked_in ? 'Earlier Session' : 'Not Checked In'}
+                            tone={inSession ? 'emerald' : att.checked_in ? 'teal' : 'slate'}
+                          />
+                          {canCheckIn && activeReg.status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (inSession) {
+                                  setUndoCheckInTarget({
+                                    attendee: att,
+                                    sessionLabel: effectiveSessionLabel,
+                                  });
+                                } else {
+                                  void performCheckIn(att, 'manual', 'check_in');
+                                }
+                              }}
+                              className="min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                            >
+                              {inSession ? 'Undo Session' : 'Check In'}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <AdminStatusPill
-                          label={att.checked_in ? 'Checked In' : 'Not Checked In'}
-                          tone={att.checked_in ? 'emerald' : 'slate'}
-                        />
-                        {canCheckIn && activeReg.status !== 'cancelled' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (att.checked_in) {
-                                setUndoCheckInTarget(att);
-                              } else {
-                                void performCheckIn(att, 'manual', 'check_in');
-                              }
-                            }}
-                            className="min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
-                          >
-                            {att.checked_in ? 'Undo' : 'Check In'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -6084,10 +7767,490 @@ export function EventsOperationsManager() {
         onConfirm={handleConfirmUndoCheckIn}
         busy={undoingCheckIn}
         variant="warning"
-        title="Undo Delegate Check-In"
-        message={`Record a check-out and revert check-in status for ${undoCheckInTarget?.full_name} (${undoCheckInTarget?.ticket_qr_code})? This will be recorded in attendance logs and audit history.`}
-        confirmLabel="Undo Check-In"
+        title="Undo Session Check-In"
+        message={
+          undoCheckInTarget
+            ? `Record a check-out for ${undoCheckInTarget.attendee.full_name} (${undoCheckInTarget.attendee.ticket_qr_code}) in "${undoCheckInTarget.sessionLabel}"? Earlier session check-ins remain preserved.`
+            : ''
+        }
+        confirmLabel="Undo Session Check-In"
       />
+
+      {/* WAITLIST PROMOTE CONFIRMATION */}
+      <ConfirmDialog
+        open={Boolean(promoteTarget)}
+        onClose={() => setPromoteTarget(null)}
+        onConfirm={handleConfirmPromoteWaitlist}
+        busy={promotingWaitlist}
+        variant="primary"
+        title="Promote Waitlist Lead (48-Hour Priority Hold)"
+        message={
+          promoteTarget
+            ? `Promote ${promoteTarget.full_name} (${promoteTarget.email}) for ${promoteTarget.seats_requested} seat(s) on "${
+                eventTitleMap.get(promoteTarget.event_id) ?? 'Event'
+              }"? Status will update to Promoted with a 48-hour expiry window and notification copy will be prepared.`
+            : ''
+        }
+        confirmLabel="Promote & Prepare Notice"
+      />
+
+      {/* WAITLIST PROMOTED NOTIFICATION GUIDANCE DIALOG */}
+      <AdminDialog
+        open={Boolean(promotedNotice)}
+        onClose={() => setPromotedNotice(null)}
+        title="Waitlist Lead Promoted — Ready to Notify"
+        description={
+          promotedNotice
+            ? `48-hour seat hold expires ${formatDate(promotedNotice.expiresAt, true)}.`
+            : undefined
+        }
+        size="md"
+        footer={
+          promotedNotice ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setPromotedNotice(null)}
+                className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                Close
+              </button>
+              <a
+                href={`mailto:${encodeURIComponent(promotedNotice.lead.email)}?subject=${encodeURIComponent(
+                  `Seat Available: ${promotedNotice.eventTitle}`
+                )}&body=${encodeURIComponent(promotedNotice.messageText)}`}
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100 rounded-lg"
+              >
+                <Mail className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                Open Email Draft
+              </a>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyText(
+                    'waitlist-promoted-msg',
+                    promotedNotice.messageText,
+                    'promotion notification message'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
+              >
+                {copiedKey === 'waitlist-promoted-msg' ? (
+                  <Check className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <Copy className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                )}
+                Copy Message
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        {promotedNotice && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950">
+              <p className="font-semibold">
+                {promotedNotice.lead.full_name} ({promotedNotice.lead.email})
+                {promotedNotice.lead.phone ? ` · ${promotedNotice.lead.phone}` : ''}
+              </p>
+              <p className="mt-0.5 text-emerald-900">
+                {promotedNotice.eventTitle} · {promotedNotice.lead.seats_requested} seat(s) reserved
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 font-mono text-slate-800 leading-relaxed whitespace-pre-wrap">
+              {promotedNotice.messageText}
+            </div>
+          </div>
+        )}
+      </AdminDialog>
+
+      {/* WAITLIST CANCEL / DELETE CONFIRMATION */}
+      <ConfirmDialog
+        open={Boolean(waitlistConfirm)}
+        onClose={() => setWaitlistConfirm(null)}
+        onConfirm={handleConfirmWaitlistAction}
+        busy={mutatingWaitlist}
+        variant={waitlistConfirm?.action === 'delete' ? 'danger' : 'warning'}
+        title={
+          waitlistConfirm?.action === 'delete'
+            ? 'Delete Waitlist Entry'
+            : 'Cancel Waitlist Entry'
+        }
+        message={
+          waitlistConfirm
+            ? waitlistConfirm.action === 'delete'
+              ? `Permanently delete waitlist entry for ${waitlistConfirm.row.full_name} (${waitlistConfirm.row.email})?`
+              : `Mark waitlist entry for ${waitlistConfirm.row.full_name} (${waitlistConfirm.row.email}) as Cancelled?`
+            : ''
+        }
+        confirmLabel={
+          waitlistConfirm?.action === 'delete' ? 'Delete Entry' : 'Cancel Entry'
+        }
+      />
+
+      {/* PROMO CODE CREATE / EDIT MODAL */}
+      <AdminDialog
+        open={promoModalOpen}
+        onClose={() => setPromoModalOpen(false)}
+        title={promoForm.id ? `Edit Promo Code: ${promoForm.code}` : 'Create Promo / Voucher Code'}
+        description="Configure percentage or fixed fee discounts scoped globally, by event, or by institutional partner."
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setPromoModalOpen(false)}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="promo-code-form"
+              disabled={savingPromo}
+              className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60"
+            >
+              <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              {savingPromo ? 'Saving…' : 'Save Promo Code'}
+            </button>
+          </>
+        }
+      >
+        <form id="promo-code-form" onSubmit={(e) => void handleSavePromo(e)} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor={`${fid}-pcode`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Promo / Voucher Code
+              </label>
+              <input
+                id={`${fid}-pcode`}
+                type="text"
+                required
+                spellCheck={false}
+                autoComplete="off"
+                value={promoForm.code}
+                onChange={(e) =>
+                  setPromoForm((p) => ({
+                    ...p,
+                    code: e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+                  }))
+                }
+                placeholder="ICAG2026"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono uppercase border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-pdesc`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Description
+              </label>
+              <input
+                id={`${fid}-pdesc`}
+                type="text"
+                autoComplete="off"
+                value={promoForm.description}
+                onChange={(e) => setPromoForm((p) => ({ ...p, description: e.target.value }))}
+                placeholder="ICAG Member Institutional Discount"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-ptype`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Discount Type
+              </label>
+              <select
+                id={`${fid}-ptype`}
+                value={promoForm.discount_type}
+                onChange={(e) =>
+                  setPromoForm((p) => ({
+                    ...p,
+                    discount_type: e.target.value as PromoCodeDiscountType,
+                  }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="percent">Percentage (%)</option>
+                <option value="fixed">Fixed Currency Amount</option>
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-pval`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                {promoForm.discount_type === 'percent' ? 'Discount Percent (1–100)' : 'Fixed Discount Amount'}
+              </label>
+              <input
+                id={`${fid}-pval`}
+                type="number"
+                required
+                min={0.01}
+                max={promoForm.discount_type === 'percent' ? 100 : undefined}
+                step="0.01"
+                value={promoForm.discount_value}
+                onChange={(e) => setPromoForm((p) => ({ ...p, discount_value: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-pev`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Event Scope (Optional)
+              </label>
+              <select
+                id={`${fid}-pev`}
+                value={promoForm.event_id}
+                onChange={(e) => setPromoForm((p) => ({ ...p, event_id: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="">All Events (Global)</option>
+                {events.map((ev) => (
+                  <option key={ev.id} value={ev.id}>
+                    {ev.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-ppart`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Partner / Sponsor Attribution (Optional)
+              </label>
+              <select
+                id={`${fid}-ppart`}
+                value={promoForm.partner_id}
+                onChange={(e) => setPromoForm((p) => ({ ...p, partner_id: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="">None</option>
+                {partnerOptions.map((partner) => (
+                  <option key={partner.id} value={partner.id}>
+                    {partner.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-pmax`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Max Redemptions (Blank = Unlimited)
+              </label>
+              <input
+                id={`${fid}-pmax`}
+                type="number"
+                min={1}
+                step={1}
+                value={promoForm.max_uses}
+                onChange={(e) => setPromoForm((p) => ({ ...p, max_uses: e.target.value }))}
+                placeholder="Unlimited"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-pmin`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Minimum Delegates Required
+              </label>
+              <input
+                id={`${fid}-pmin`}
+                type="number"
+                required
+                min={1}
+                step={1}
+                value={promoForm.min_delegates}
+                onChange={(e) => setPromoForm((p) => ({ ...p, min_delegates: e.target.value }))}
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-pfrom`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Valid From (Optional)
+              </label>
+              <input
+                id={`${fid}-pfrom`}
+                type="datetime-local"
+                value={promoForm.valid_from}
+                onChange={(e) => setPromoForm((p) => ({ ...p, valid_from: e.target.value }))}
+                className="w-full min-h-[44px] px-2.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`${fid}-puntil`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Valid Until (Optional)
+              </label>
+              <input
+                id={`${fid}-puntil`}
+                type="datetime-local"
+                value={promoForm.valid_until}
+                onChange={(e) => setPromoForm((p) => ({ ...p, valid_until: e.target.value }))}
+                className="w-full min-h-[44px] px-2.5 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={promoForm.is_active}
+              onChange={(e) => setPromoForm((p) => ({ ...p, is_active: e.target.checked }))}
+              className="w-4 h-4 accent-[#0C6460]"
+            />
+            Promo code is active and redeemable on registration checkout
+          </label>
+        </form>
+      </AdminDialog>
+
+      {/* PROMO CODE DELETE CONFIRMATION */}
+      <ConfirmDialog
+        open={Boolean(deletePromoTarget)}
+        onClose={() => setDeletePromoTarget(null)}
+        onConfirm={handleConfirmDeletePromo}
+        busy={savingPromo}
+        title="Delete Promo Code"
+        message={
+          deletePromoTarget
+            ? `Permanently delete promo code "${deletePromoTarget.code}"? Past registrations that already redeemed it retain their recorded discount.`
+            : ''
+        }
+        confirmLabel="Delete Promo Code"
+      />
+
+      {/* SURVEY RESPONSE DETAIL DIALOG */}
+      <AdminDialog
+        open={Boolean(inspectSurvey)}
+        onClose={() => setInspectSurvey(null)}
+        title={inspectSurvey ? `Evaluation Response — ${inspectSurvey.respondent_name}` : 'Evaluation Response'}
+        description={
+          inspectSurvey
+            ? `${eventTitleMap.get(inspectSurvey.event_id) ?? 'Event'} · Submitted ${formatDate(
+                inspectSurvey.submitted_at,
+                true
+              )}`
+            : undefined
+        }
+        size="md"
+        footer={
+          inspectSurvey ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setInspectSurvey(null)}
+                className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                Close
+              </button>
+              {inspectSurvey.allow_testimonial_quote && inspectSurvey.key_takeaways && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      `quote-${inspectSurvey.id}`,
+                      `"${inspectSurvey.key_takeaways}" — ${inspectSurvey.respondent_name}`,
+                      'approved testimonial quote'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg"
+                >
+                  {copiedKey === `quote-${inspectSurvey.id}` ? (
+                    <Check className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  Copy Approved Quote
+                </button>
+              )}
+            </>
+          ) : undefined
+        }
+      >
+        {inspectSurvey && (
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center tabular-nums">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500 uppercase">NPS</p>
+                <p className="text-lg font-bold text-[#024526] mt-0.5">{inspectSurvey.nps_score}/10</p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500 uppercase">Content</p>
+                <p className="text-lg font-bold text-slate-900 mt-0.5">{inspectSurvey.content_rating}/5</p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500 uppercase">Facilitator</p>
+                <p className="text-lg font-bold text-slate-900 mt-0.5">
+                  {inspectSurvey.facilitator_rating}/5
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500 uppercase">Logistics</p>
+                <p className="text-lg font-bold text-slate-900 mt-0.5">
+                  {inspectSurvey.logistics_rating}/5
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span>{inspectSurvey.respondent_email}</span>
+              <AdminStatusPill
+                label={
+                  inspectSurvey.allow_testimonial_quote
+                    ? 'Consented for Public Testimonial'
+                    : 'Private Feedback Only'
+                }
+                tone={inspectSurvey.allow_testimonial_quote ? 'emerald' : 'slate'}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                Key Takeaways
+              </p>
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 leading-relaxed whitespace-pre-wrap">
+                {inspectSurvey.key_takeaways || 'No key takeaways recorded.'}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                Improvement Suggestions
+              </p>
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 leading-relaxed whitespace-pre-wrap">
+                {inspectSurvey.improvement_suggestions || 'No improvement suggestions recorded.'}
+              </div>
+            </div>
+          </div>
+        )}
+      </AdminDialog>
 
       {/* OFFICIAL A4 INVOICE / RECEIPT MODAL */}
       <InvoiceModal

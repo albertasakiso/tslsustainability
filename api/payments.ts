@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type { Json, PaymentProviderKey } from '../src/lib/database.types';
-import { dispatchVerifiedPaymentConfirmation } from './notifications';
+import { ensureInvoiceForRegistration } from './_lib/invoiceHelpers';
+import { applyPromoCodeToRegistration } from './my-pass';
+import { dispatchVerifiedPaymentConfirmation, notifyInternalAlert } from './notifications';
 import {
   applyCors,
   assertBodyWithinLimit,
@@ -32,6 +34,7 @@ const initiateSchema = z
     registration_code: z.string().trim().min(4).optional(),
     provider_key: providerKeyEnum.optional(),
     callback_url: z.string().url().optional(),
+    promo_code: z.string().trim().max(64).optional().nullable(),
   })
   .refine((v) => Boolean(v.registration_id || v.registration_code), {
     message: 'Provide either registration_id or registration_code.',
@@ -188,8 +191,29 @@ async function handleInitiate(
     return;
   }
 
-  const amount = Number(reg.total_amount ?? 0);
+  let amount = Number(reg.total_amount ?? 0);
   const currency = (reg.currency || 'GHS').toUpperCase();
+  let appliedPromoCode: string | null = reg.promo_code ?? null;
+  let appliedPromoDiscount = Number(reg.promo_discount_amount ?? 0);
+
+  // Server-side promo code validation & atomic redemption when supplied at checkout initiation
+  if (payload.promo_code && payload.promo_code.trim()) {
+    const promoRes = await applyPromoCodeToRegistration({
+      registrationId: reg.id,
+      promoCode: payload.promo_code.trim(),
+    });
+    if (!promoRes.applied) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'invalid_promo_code',
+        error: promoRes.reason || 'Promo code could not be applied.',
+      });
+      return;
+    }
+    amount = Number(promoRes.total_amount ?? amount);
+    appliedPromoCode = promoRes.promo_code ?? appliedPromoCode;
+    appliedPromoDiscount = Number(promoRes.promo_discount_amount ?? appliedPromoDiscount);
+  }
 
   // Complimentary / 0-amount registrations settle immediately without invoking online gateways
   if (amount <= 0) {
@@ -209,6 +233,8 @@ async function handleInitiate(
       payment_status: 'waived',
       payment_provider: 'free_registration',
       registration_code: reg.registration_code,
+      promo_code: appliedPromoCode,
+      promo_discount_amount: appliedPromoDiscount,
       payment_instructions: paymentInstructions,
       message: 'No fee is due for this registration. Your seat is confirmed.',
     });
@@ -946,6 +972,13 @@ async function handleVerify(
         })
         .eq('id', tx.registration_id);
 
+      // Keep public.invoices synchronized immediately on verified online payment
+      try {
+        await ensureInvoiceForRegistration(tx.registration_id);
+      } catch {
+        // Non-fatal: invoice can still be generated on demand
+      }
+
       if (transitioned) {
         const conf = await dispatchVerifiedPaymentConfirmation(tx.registration_id);
         confirmationDispatched = conf.emailSent;
@@ -987,18 +1020,297 @@ async function handleVerify(
   });
 }
 
+function getRawBodyString(req: VercelRequest): string {
+  const reqRawBody = (req as unknown as { rawBody?: unknown }).rawBody;
+  if (typeof reqRawBody === 'string') return reqRawBody;
+  if (typeof req.body === 'string') return req.body;
+  if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
+  return JSON.stringify(req.body ?? {});
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function logWebhookEvent(params: {
+  provider: string;
+  externalEventId: string | null;
+  eventType: string;
+  reference: string | null;
+  signatureValid: boolean;
+  status: 'received' | 'processed' | 'ignored' | 'failed';
+  payload: unknown;
+  errorMessage?: string | null;
+}): Promise<{ id: string | null; duplicate: boolean }> {
+  const supabase = getAdminSupabase();
+  const { data, error } = await supabase
+    .from('payment_webhook_events')
+    .insert({
+      provider: params.provider,
+      external_event_id: params.externalEventId,
+      event_type: params.eventType,
+      reference: params.reference,
+      signature_valid: params.signatureValid,
+      status: params.status,
+      payload: (params.payload ?? {}) as Json,
+      error_message: params.errorMessage ?? null,
+      processed_at: params.status === 'processed' ? new Date().toISOString() : null,
+    })
+    .select('id')
+    .single();
+
+  if (error) {
+    if (error.code === '23505') {
+      return { id: null, duplicate: true };
+    }
+    return { id: null, duplicate: false };
+  }
+  return { id: data?.id ?? null, duplicate: false };
+}
+
+async function updateWebhookEventStatus(
+  id: string | null,
+  status: 'processed' | 'ignored' | 'failed',
+  errorMessage?: string | null
+): Promise<void> {
+  if (!id) return;
+  const supabase = getAdminSupabase();
+  await supabase
+    .from('payment_webhook_events')
+    .update({
+      status,
+      error_message: errorMessage ?? null,
+      processed_at: new Date().toISOString(),
+    })
+    .eq('id', id);
+}
+
+async function settleTransactionFromWebhook(params: {
+  providerKey: PaymentProviderKey;
+  reference: string;
+  paidMajor: number;
+  gatewayCurrency: string;
+  gatewayPayload: unknown;
+}): Promise<{
+  ok: boolean;
+  ignored?: boolean;
+  settled: boolean;
+  confirmationDispatched: boolean;
+  reason?: string;
+}> {
+  const supabase = getAdminSupabase();
+  const { data: tx } = await supabase
+    .from('payment_transactions')
+    .select('*')
+    .eq('external_reference', params.reference)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (!tx) {
+    return {
+      ok: true,
+      ignored: true,
+      settled: false,
+      confirmationDispatched: false,
+      reason: 'Transaction reference not found.',
+    };
+  }
+
+  const txCurrency = (tx.currency || 'GHS').toUpperCase();
+  const gwCurrency = (params.gatewayCurrency || txCurrency).toUpperCase();
+  if (gwCurrency !== txCurrency || params.paidMajor + 0.01 < Number(tx.amount)) {
+    return {
+      ok: false,
+      settled: false,
+      confirmationDispatched: false,
+      reason: 'Webhook charge amount or currency did not match expected transaction.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data: transitioned } = await supabase
+    .from('payment_transactions')
+    .update({
+      status: 'succeeded',
+      verified_at: nowIso,
+      raw_payload: params.gatewayPayload as Json,
+    })
+    .eq('id', tx.id)
+    .neq('status', 'succeeded')
+    .select('id')
+    .maybeSingle();
+
+  let confirmationDispatched = false;
+  if (tx.registration_id) {
+    await supabase
+      .from('event_registrations')
+      .update({
+        payment_status: 'paid',
+        status: 'confirmed',
+        payment_provider: params.providerKey,
+        payment_reference: tx.external_reference,
+      })
+      .eq('id', tx.registration_id);
+
+    try {
+      await ensureInvoiceForRegistration(tx.registration_id);
+    } catch {
+      // Non-fatal
+    }
+
+    if (transitioned) {
+      const conf = await dispatchVerifiedPaymentConfirmation(tx.registration_id);
+      confirmationDispatched = conf.emailSent;
+      await logAuditEvent({
+        action: 'payment.webhook_settled',
+        entityType: 'payment_transactions',
+        entityId: tx.id,
+        summary: `${params.providerKey} webhook settled transaction ${params.reference} (${txCurrency} ${tx.amount})`,
+        metadata: {
+          provider_key: params.providerKey,
+          reference: params.reference,
+          registration_id: tx.registration_id,
+          confirmation_dispatched: confirmationDispatched,
+        },
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    settled: Boolean(transitioned),
+    confirmationDispatched,
+  };
+}
+
+async function createChargebackChallengeFromWebhook(params: {
+  providerKey: string;
+  reference: string;
+  amountMajor: number;
+  currency: string;
+  reason: string;
+  disputeId?: string;
+}): Promise<void> {
+  const supabase = getAdminSupabase();
+
+  // Deduplicate existing open chargeback dispute for same reference
+  const { data: existingChallenge } = await supabase
+    .from('payment_challenges')
+    .select('id, case_number')
+    .eq('transaction_reference', params.reference)
+    .eq('challenge_type', 'chargeback_dispute')
+    .limit(1)
+    .maybeSingle();
+
+  if (existingChallenge) return;
+
+  const { data: tx } = await supabase
+    .from('payment_transactions')
+    .select('registration_id, payer_name, payer_email')
+    .eq('external_reference', params.reference)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  let registrationCode: string | null = null;
+  let eventId: string | null = null;
+  let invoiceId: string | null = null;
+  let reporterName = tx?.payer_name || 'Cardholder / Gateway Dispute';
+  let reporterEmail = tx?.payer_email || 'finance@tslsustainability.com';
+  let reporterPhone: string | null = null;
+
+  if (tx?.registration_id) {
+    const [regRes, invRes] = await Promise.all([
+      supabase
+        .from('event_registrations')
+        .select('registration_code, event_id, primary_contact_name, primary_contact_email, primary_contact_phone')
+        .eq('id', tx.registration_id)
+        .maybeSingle(),
+      supabase
+        .from('invoices')
+        .select('id')
+        .eq('registration_id', tx.registration_id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+    if (regRes.data) {
+      registrationCode = regRes.data.registration_code;
+      eventId = regRes.data.event_id;
+      reporterName = regRes.data.primary_contact_name || reporterName;
+      reporterEmail = regRes.data.primary_contact_email || reporterEmail;
+      reporterPhone = regRes.data.primary_contact_phone;
+    }
+    if (invRes.data) invoiceId = invRes.data.id;
+  }
+
+  const { data: created } = await supabase
+    .from('payment_challenges')
+    .insert({
+      registration_id: tx?.registration_id ?? null,
+      invoice_id: invoiceId,
+      event_id: eventId,
+      challenge_type: 'chargeback_dispute',
+      reporter_name: reporterName,
+      reporter_email: reporterEmail,
+      reporter_phone: reporterPhone,
+      registration_code: registrationCode,
+      payment_provider: params.providerKey,
+      transaction_reference: params.reference,
+      amount_claimed: Math.max(0, Number(params.amountMajor) || 0),
+      currency: (params.currency || 'GHS').toUpperCase(),
+      description: `Automated gateway chargeback alert from ${params.providerKey}${params.disputeId ? ` (Dispute ID: ${params.disputeId})` : ''}: ${params.reason}`,
+      policy_acknowledged: true,
+      status: 'awaiting_gateway',
+      priority: 'urgent',
+    })
+    .select('id, case_number')
+    .single();
+
+  await notifyInternalAlert(supabase, {
+    category: 'chargeback_dispute',
+    severity: 'urgent',
+    dedupeKey: `chargeback:${params.providerKey}:${params.reference}`,
+    subject: `URGENT Chargeback Dispute ${created?.case_number ?? ''} (${params.providerKey.toUpperCase()})`,
+    summary: `A formal gateway dispute was opened on ${params.providerKey} for reference ${params.reference} (${params.currency} ${params.amountMajor.toFixed(2)}). Immediate evidence submission may be required.`,
+    details: {
+      case_number: created?.case_number ?? 'Pending',
+      provider: params.providerKey,
+      reference: params.reference,
+      registration_code: registrationCode ?? 'Unlinked',
+      dispute_id: params.disputeId ?? 'N/A',
+      reason: params.reason,
+    },
+  });
+}
+
 async function handlePaystackWebhook(
   req: VercelRequest,
   res: VercelResponse
 ): Promise<void> {
   const sigHeader = req.headers['x-paystack-signature'];
   const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+  const supabase = getAdminSupabase();
+
   if (!signature || !signature.trim()) {
+    await logWebhookEvent({
+      provider: 'paystack',
+      externalEventId: null,
+      eventType: 'missing_signature',
+      reference: null,
+      signatureValid: false,
+      status: 'failed',
+      payload: {},
+      errorMessage: 'Missing x-paystack-signature header.',
+    });
     sendJson(res, 401, { ok: false, error: 'Missing x-paystack-signature header.' });
     return;
   }
 
-  const supabase = getAdminSupabase();
   const { data: provider } = await supabase
     .from('payment_providers')
     .select('*')
@@ -1014,24 +1326,30 @@ async function handlePaystackWebhook(
     return;
   }
 
-  const reqRawBody = (req as unknown as { rawBody?: unknown }).rawBody;
-  const rawBodyStr =
-    typeof reqRawBody === 'string'
-      ? reqRawBody
-      : typeof req.body === 'string'
-        ? req.body
-        : Buffer.isBuffer(req.body)
-          ? req.body.toString('utf8')
-          : JSON.stringify(req.body ?? {});
-
+  const rawBodyStr = getRawBodyString(req);
   const expectedSig = crypto
     .createHmac('sha512', webhookSecret)
     .update(rawBodyStr, 'utf8')
     .digest('hex');
 
-  const sigBuf = Buffer.from(signature.trim().toLowerCase(), 'utf8');
-  const expBuf = Buffer.from(expectedSig.toLowerCase(), 'utf8');
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  if (!timingSafeEqualStr(signature.trim().toLowerCase(), expectedSig.toLowerCase())) {
+    await logWebhookEvent({
+      provider: 'paystack',
+      externalEventId: null,
+      eventType: 'invalid_signature',
+      reference: null,
+      signatureValid: false,
+      status: 'failed',
+      payload: {},
+      errorMessage: 'Invalid Paystack webhook HMAC-SHA512 signature.',
+    });
+    await notifyInternalAlert(supabase, {
+      category: 'webhook_security',
+      severity: 'warning',
+      dedupeKey: 'webhook_sig_fail:paystack',
+      subject: 'Paystack Webhook Signature Verification Failed',
+      summary: 'A webhook POST to /api/payments failed Paystack HMAC-SHA512 signature verification.',
+    });
     sendJson(res, 401, { ok: false, error: 'Invalid Paystack webhook signature.' });
     return;
   }
@@ -1039,10 +1357,16 @@ async function handlePaystackWebhook(
   let eventPayload: {
     event?: string;
     data?: {
+      id?: string | number;
       status?: string;
       reference?: string;
+      transaction_reference?: string;
       amount?: number;
       currency?: string;
+      resolution?: string;
+      category?: string;
+      reason?: string;
+      transaction?: { reference?: string; amount?: number; currency?: string };
     };
   };
   try {
@@ -1055,91 +1379,504 @@ async function handlePaystackWebhook(
     return;
   }
 
-  if (eventPayload.event !== 'charge.success' || !eventPayload.data?.reference) {
-    sendJson(res, 200, { ok: true, ignored: true, event: eventPayload.event ?? 'unknown' });
+  const eventType = String(eventPayload.event ?? 'unknown');
+  const ref = String(
+    eventPayload.data?.reference ||
+      eventPayload.data?.transaction_reference ||
+      eventPayload.data?.transaction?.reference ||
+      ''
+  ).trim();
+  const externalEventId = eventPayload.data?.id
+    ? `${eventType}:${String(eventPayload.data.id)}`
+    : ref
+      ? `${eventType}:${ref}`
+      : null;
+
+  const logged = await logWebhookEvent({
+    provider: 'paystack',
+    externalEventId,
+    eventType,
+    reference: ref || null,
+    signatureValid: true,
+    status: 'received',
+    payload: eventPayload,
+  });
+
+  if (logged.duplicate) {
+    sendJson(res, 200, { ok: true, duplicate: true, event: eventType, reference: ref });
     return;
   }
 
-  const ref = String(eventPayload.data.reference).trim();
-  const { data: tx } = await supabase
-    .from('payment_transactions')
-    .select('*')
-    .eq('external_reference', ref)
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  // 1. Charge success
+  if (eventType === 'charge.success' && ref) {
+    const statusOk = String(eventPayload.data?.status ?? '').toLowerCase() === 'success';
+    if (!statusOk) {
+      await updateWebhookEventStatus(logged.id, 'failed', 'charge.success status was not success');
+      sendJson(res, 200, { ok: false, verified: false, error: 'Charge status was not success.' });
+      return;
+    }
+    const settled = await settleTransactionFromWebhook({
+      providerKey: 'paystack',
+      reference: ref,
+      paidMajor: Number(eventPayload.data?.amount ?? 0) / 100,
+      gatewayCurrency: String(eventPayload.data?.currency ?? 'GHS').toUpperCase(),
+      gatewayPayload: eventPayload,
+    });
 
-  if (!tx) {
-    sendJson(res, 200, { ok: true, ignored: true, reason: 'Transaction reference not found.' });
-    return;
-  }
+    if (settled.ignored) {
+      await updateWebhookEventStatus(logged.id, 'ignored', settled.reason);
+      sendJson(res, 200, { ok: true, ignored: true, reason: settled.reason });
+      return;
+    }
+    if (!settled.ok) {
+      await updateWebhookEventStatus(logged.id, 'failed', settled.reason);
+      sendJson(res, 200, { ok: false, verified: false, error: settled.reason });
+      return;
+    }
 
-  const paidMajor = Number(eventPayload.data.amount ?? 0) / 100;
-  const gwCurrency = String(eventPayload.data.currency ?? '').toUpperCase();
-  const txCurrency = (tx.currency || 'GHS').toUpperCase();
-  const validCharge =
-    String(eventPayload.data.status ?? '').toLowerCase() === 'success' &&
-    gwCurrency === txCurrency &&
-    paidMajor + 0.01 >= Number(tx.amount);
-
-  if (!validCharge) {
+    await updateWebhookEventStatus(logged.id, 'processed');
     sendJson(res, 200, {
-      ok: false,
-      verified: false,
-      error: 'Webhook charge amount, currency, or status did not match expected transaction.',
+      ok: true,
+      verified: true,
+      reference: ref,
+      settled: settled.settled,
+      confirmation_dispatched: settled.confirmationDispatched,
     });
     return;
   }
 
-  const nowIso = new Date().toISOString();
-  const { data: transitioned } = await supabase
-    .from('payment_transactions')
-    .update({
-      status: 'succeeded',
-      verified_at: nowIso,
-      raw_payload: eventPayload as unknown as Json,
-    })
-    .eq('id', tx.id)
-    .neq('status', 'succeeded')
-    .select('id')
-    .maybeSingle();
-
-  let confirmationDispatched = false;
-  if (tx.registration_id) {
-    await supabase
-      .from('event_registrations')
-      .update({
-        payment_status: 'paid',
-        status: 'confirmed',
-        payment_provider: 'paystack',
-        payment_reference: tx.external_reference,
-      })
-      .eq('id', tx.registration_id);
-
-    if (transitioned) {
-      const conf = await dispatchVerifiedPaymentConfirmation(tx.registration_id);
-      confirmationDispatched = conf.emailSent;
-      await logAuditEvent({
-        action: 'payment.webhook_settled',
-        entityType: 'payment_transactions',
-        entityId: tx.id,
-        summary: `Paystack webhook settled transaction ${ref} (${txCurrency} ${tx.amount})`,
-        metadata: {
-          provider_key: 'paystack',
-          reference: ref,
-          registration_id: tx.registration_id,
-          confirmation_dispatched: confirmationDispatched,
-        },
-      });
+  // 2. Refund processed / failed
+  if (eventType === 'refund.processed' || eventType === 'refund.failed') {
+    const isProcessed = eventType === 'refund.processed';
+    if (ref) {
+      if (isProcessed) {
+        await supabase
+          .from('payment_transactions')
+          .update({ status: 'refunded' })
+          .eq('external_reference', ref);
+      }
+      const gatewayRef = eventPayload.data?.id ? `PSK-REF-${eventPayload.data.id}` : ref;
+      await supabase
+        .from('credit_notes')
+        .update({
+          status: isProcessed ? 'refunded' : 'issued',
+          ...(isProcessed ? { refunded_at: new Date().toISOString() } : {}),
+        })
+        .or(`gateway_refund_ref.eq.${gatewayRef},gateway_refund_ref.eq.${ref}`);
     }
+    await updateWebhookEventStatus(logged.id, 'processed');
+    sendJson(res, 200, { ok: true, event: eventType, reference: ref || null });
+    return;
   }
 
-  sendJson(res, 200, {
-    ok: true,
-    verified: true,
+  // 3. Chargeback disputes (create / remind / resolve)
+  if (eventType === 'charge.dispute.create' || eventType === 'charge.dispute.remind') {
+    const amountMajor =
+      Number(eventPayload.data?.amount ?? eventPayload.data?.transaction?.amount ?? 0) / 100;
+    const currency = String(
+      eventPayload.data?.currency ?? eventPayload.data?.transaction?.currency ?? 'GHS'
+    ).toUpperCase();
+    const reason =
+      eventPayload.data?.reason ||
+      eventPayload.data?.category ||
+      'Bank/cardholder dispute logged via Paystack';
+
+    if (ref) {
+      await createChargebackChallengeFromWebhook({
+        providerKey: 'paystack',
+        reference: ref,
+        amountMajor,
+        currency,
+        reason,
+        disputeId: eventPayload.data?.id ? String(eventPayload.data.id) : undefined,
+      });
+    }
+    await updateWebhookEventStatus(logged.id, 'processed');
+    sendJson(res, 200, { ok: true, event: eventType, reference: ref || null });
+    return;
+  }
+
+  if (eventType === 'charge.dispute.resolve') {
+    const resolution = String(eventPayload.data?.resolution ?? '').toLowerCase();
+    const nextChallengeStatus = resolution.includes('merchant') ? 'closed' : 'refunded';
+    if (ref) {
+      await supabase
+        .from('payment_challenges')
+        .update({
+          status: nextChallengeStatus,
+          resolved_at: new Date().toISOString(),
+          resolution_notes: `Paystack dispute resolved (${eventPayload.data?.resolution || eventPayload.data?.status || 'resolved'}).`,
+        })
+        .eq('transaction_reference', ref)
+        .eq('challenge_type', 'chargeback_dispute');
+    }
+    await updateWebhookEventStatus(logged.id, 'processed');
+    sendJson(res, 200, { ok: true, event: eventType, reference: ref || null });
+    return;
+  }
+
+  await updateWebhookEventStatus(logged.id, 'ignored', `Unhandled Paystack event: ${eventType}`);
+  sendJson(res, 200, { ok: true, ignored: true, event: eventType });
+}
+
+async function handleStripeWebhook(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const sigHeader = req.headers['stripe-signature'];
+  const headerVal = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+  const supabase = getAdminSupabase();
+
+  if (!headerVal) {
+    sendJson(res, 401, { ok: false, error: 'Missing stripe-signature header.' });
+    return;
+  }
+
+  const { data: provider } = await supabase
+    .from('payment_providers')
+    .select('*')
+    .eq('provider_key', 'stripe')
+    .maybeSingle();
+
+  const sec = asStringRecord(provider?.secret_config);
+  const webhookSecret = resolveSecret('stripe', sec, 'webhook_secret');
+  if (!webhookSecret) {
+    sendJson(res, 503, { ok: false, error: 'Stripe webhook secret is not configured.' });
+    return;
+  }
+
+  // Parse `t=<unix>,v1=<hex>`
+  const parts = headerVal.split(',').reduce<Record<string, string[]>>((acc, part) => {
+    const [k, v] = part.split('=');
+    if (k && v) {
+      const key = k.trim();
+      acc[key] = acc[key] ? [...acc[key], v.trim()] : [v.trim()];
+    }
+    return acc;
+  }, {});
+
+  const timestampStr = parts.t?.[0] || '';
+  const signatures = parts.v1 ?? [];
+  const timestampSec = Number(timestampStr);
+  const rawBodyStr = getRawBodyString(req);
+
+  const expectedSig = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(`${timestampStr}.${rawBodyStr}`, 'utf8')
+    .digest('hex');
+
+  const timestampValid =
+    Number.isFinite(timestampSec) && Math.abs(Math.floor(Date.now() / 1000) - timestampSec) <= 300;
+  const sigMatch = signatures.some((sig) =>
+    timingSafeEqualStr(sig.toLowerCase(), expectedSig.toLowerCase())
+  );
+
+  if (!timestampValid || !sigMatch) {
+    await logWebhookEvent({
+      provider: 'stripe',
+      externalEventId: null,
+      eventType: 'invalid_signature',
+      reference: null,
+      signatureValid: false,
+      status: 'failed',
+      payload: {},
+      errorMessage: 'Invalid Stripe webhook signature or stale timestamp.',
+    });
+    sendJson(res, 401, { ok: false, error: 'Invalid Stripe webhook signature.' });
+    return;
+  }
+
+  let ev: {
+    id?: string;
+    type?: string;
+    data?: {
+      object?: {
+        id?: string;
+        client_reference_id?: string;
+        payment_status?: string;
+        amount_total?: number;
+        amount?: number;
+        currency?: string;
+        reason?: string;
+        metadata?: Record<string, string>;
+      };
+    };
+  };
+  try {
+    ev = JSON.parse(rawBodyStr) as typeof ev;
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'Invalid JSON webhook body.' });
+    return;
+  }
+
+  const obj = ev.data?.object ?? {};
+  const ref = String(obj.client_reference_id || obj.metadata?.reference || '').trim();
+  const eventType = String(ev.type || 'unknown');
+
+  const logged = await logWebhookEvent({
+    provider: 'stripe',
+    externalEventId: ev.id ?? null,
+    eventType,
+    reference: ref || null,
+    signatureValid: true,
+    status: 'received',
+    payload: ev,
+  });
+
+  if (logged.duplicate) {
+    sendJson(res, 200, { ok: true, duplicate: true, event: eventType });
+    return;
+  }
+
+  if (eventType === 'checkout.session.completed' && ref && obj.payment_status === 'paid') {
+    const settled = await settleTransactionFromWebhook({
+      providerKey: 'stripe',
+      reference: ref,
+      paidMajor: Number(obj.amount_total ?? 0) / 100,
+      gatewayCurrency: String(obj.currency ?? 'USD').toUpperCase(),
+      gatewayPayload: ev,
+    });
+    await updateWebhookEventStatus(
+      logged.id,
+      settled.ignored ? 'ignored' : settled.ok ? 'processed' : 'failed',
+      settled.reason
+    );
+    sendJson(res, 200, {
+      ok: settled.ok,
+      settled: settled.settled,
+      reference: ref,
+      confirmation_dispatched: settled.confirmationDispatched,
+    });
+    return;
+  }
+
+  if (eventType === 'charge.dispute.created' && ref) {
+    await createChargebackChallengeFromWebhook({
+      providerKey: 'stripe',
+      reference: ref,
+      amountMajor: Number(obj.amount ?? 0) / 100,
+      currency: String(obj.currency ?? 'USD').toUpperCase(),
+      reason: obj.reason || 'Stripe chargeback dispute opened',
+      disputeId: obj.id,
+    });
+    await updateWebhookEventStatus(logged.id, 'processed');
+    sendJson(res, 200, { ok: true, event: eventType, reference: ref });
+    return;
+  }
+
+  await updateWebhookEventStatus(logged.id, 'ignored', `Unhandled Stripe event: ${eventType}`);
+  sendJson(res, 200, { ok: true, ignored: true, event: eventType });
+}
+
+async function handleFlutterwaveWebhook(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const hashHeader = req.headers['verif-hash'];
+  const providedHash = Array.isArray(hashHeader) ? hashHeader[0] : hashHeader;
+  const supabase = getAdminSupabase();
+
+  const { data: provider } = await supabase
+    .from('payment_providers')
+    .select('*')
+    .eq('provider_key', 'flutterwave')
+    .maybeSingle();
+
+  const sec = asStringRecord(provider?.secret_config);
+  const expectedHash = resolveSecret('flutterwave', sec, 'webhook_hash');
+  if (!expectedHash) {
+    sendJson(res, 503, { ok: false, error: 'Flutterwave webhook hash is not configured.' });
+    return;
+  }
+
+  if (!providedHash || !timingSafeEqualStr(providedHash.trim(), expectedHash.trim())) {
+    await logWebhookEvent({
+      provider: 'flutterwave',
+      externalEventId: null,
+      eventType: 'invalid_signature',
+      reference: null,
+      signatureValid: false,
+      status: 'failed',
+      payload: {},
+      errorMessage: 'Invalid Flutterwave verif-hash header.',
+    });
+    sendJson(res, 401, { ok: false, error: 'Invalid Flutterwave webhook signature.' });
+    return;
+  }
+
+  let body: {
+    event?: string;
+    data?: {
+      id?: string | number;
+      tx_ref?: string;
+      status?: string;
+      amount?: number;
+      currency?: string;
+    };
+  };
+  try {
+    body =
+      typeof req.body === 'string'
+        ? (JSON.parse(req.body) as typeof body)
+        : ((req.body ?? {}) as typeof body);
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'Invalid JSON webhook body.' });
+    return;
+  }
+
+  const eventType = String(body.event || 'unknown');
+  const ref = String(body.data?.tx_ref || '').trim();
+  const externalId = body.data?.id ? `${eventType}:${String(body.data.id)}` : null;
+
+  const logged = await logWebhookEvent({
+    provider: 'flutterwave',
+    externalEventId: externalId,
+    eventType,
+    reference: ref || null,
+    signatureValid: true,
+    status: 'received',
+    payload: body,
+  });
+
+  if (logged.duplicate) {
+    sendJson(res, 200, { ok: true, duplicate: true, event: eventType });
+    return;
+  }
+
+  if (
+    eventType === 'charge.completed' &&
+    ref &&
+    String(body.data?.status ?? '').toLowerCase() === 'successful'
+  ) {
+    const settled = await settleTransactionFromWebhook({
+      providerKey: 'flutterwave',
+      reference: ref,
+      paidMajor: Number(body.data?.amount ?? 0),
+      gatewayCurrency: String(body.data?.currency ?? 'GHS').toUpperCase(),
+      gatewayPayload: body,
+    });
+    await updateWebhookEventStatus(
+      logged.id,
+      settled.ignored ? 'ignored' : settled.ok ? 'processed' : 'failed',
+      settled.reason
+    );
+    sendJson(res, 200, {
+      ok: settled.ok,
+      settled: settled.settled,
+      reference: ref,
+      confirmation_dispatched: settled.confirmationDispatched,
+    });
+    return;
+  }
+
+  await updateWebhookEventStatus(logged.id, 'ignored', `Unhandled Flutterwave event: ${eventType}`);
+  sendJson(res, 200, { ok: true, ignored: true, event: eventType });
+}
+
+async function handleHubtelWebhook(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const supabase = getAdminSupabase();
+  let body: {
+    ResponseCode?: string;
+    Status?: string;
+    Data?: {
+      CheckoutId?: string;
+      ClientReference?: string;
+      Amount?: number;
+      Status?: string;
+    };
+  };
+  try {
+    body =
+      typeof req.body === 'string'
+        ? (JSON.parse(req.body) as typeof body)
+        : ((req.body ?? {}) as typeof body);
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'Invalid JSON webhook body.' });
+    return;
+  }
+
+  const ref = String(body.Data?.ClientReference || '').trim();
+  const externalId = body.Data?.CheckoutId ? `hubtel:${body.Data.CheckoutId}` : ref ? `hubtel:${ref}` : null;
+
+  if (!ref) {
+    sendJson(res, 400, { ok: false, error: 'Missing Data.ClientReference in Hubtel callback.' });
+    return;
+  }
+
+  const { data: provider } = await supabase
+    .from('payment_providers')
+    .select('*')
+    .eq('provider_key', 'hubtel')
+    .maybeSingle();
+
+  const sec = asStringRecord(provider?.secret_config);
+  const pub = asStringRecord(provider?.public_config);
+  const clientId = resolveSecret('hubtel', sec, 'client_id');
+  const clientSecret = resolveSecret('hubtel', sec, 'client_secret');
+  const posId = resolvePublic('hubtel', pub, 'merchant_account_number');
+
+  if (!clientId || !clientSecret || !posId) {
+    sendJson(res, 503, { ok: false, error: 'Hubtel credentials are not configured for server verification.' });
+    return;
+  }
+
+  // Server-to-server verification against Hubtel Status API (never blindly trust callback POST body)
+  const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+  const statusResp = await fetch(
+    `https://api-txnstatus.hubtel.com/transactions/${encodeURIComponent(posId)}/status?clientReference=${encodeURIComponent(ref)}`,
+    { headers: { Authorization: `Basic ${basicAuth}` } }
+  );
+  const statusJson = (await statusResp.json().catch(() => ({}))) as {
+    data?: { status?: string; amount?: number; currency?: string; clientReference?: string };
+  };
+
+  const verifiedPaid =
+    statusResp.ok && String(statusJson.data?.status ?? '').toLowerCase() === 'paid';
+
+  const logged = await logWebhookEvent({
+    provider: 'hubtel',
+    externalEventId: externalId,
+    eventType: verifiedPaid ? 'payment.paid' : `payment.${String(statusJson.data?.status ?? 'pending').toLowerCase()}`,
     reference: ref,
-    settled: Boolean(transitioned),
-    confirmation_dispatched: confirmationDispatched,
+    signatureValid: verifiedPaid,
+    status: 'received',
+    payload: { callback: body, verified_status: statusJson },
+  });
+
+  if (logged.duplicate) {
+    sendJson(res, 200, { ok: true, duplicate: true, reference: ref });
+    return;
+  }
+
+  if (!verifiedPaid) {
+    await updateWebhookEventStatus(logged.id, 'ignored', 'Hubtel server status check was not paid.');
+    sendJson(res, 200, { ok: true, verified: false, reference: ref });
+    return;
+  }
+
+  const settled = await settleTransactionFromWebhook({
+    providerKey: 'hubtel',
+    reference: ref,
+    paidMajor: Number(statusJson.data?.amount ?? body.Data?.Amount ?? 0),
+    gatewayCurrency: String(statusJson.data?.currency ?? 'GHS').toUpperCase(),
+    gatewayPayload: { callback: body, verified_status: statusJson },
+  });
+
+  await updateWebhookEventStatus(
+    logged.id,
+    settled.ignored ? 'ignored' : settled.ok ? 'processed' : 'failed',
+    settled.reason
+  );
+
+  sendJson(res, 200, {
+    ok: settled.ok,
+    verified: true,
+    settled: settled.settled,
+    reference: ref,
+    confirmation_dispatched: settled.confirmationDispatched,
   });
 }
 
@@ -1425,10 +2162,33 @@ export default async function handler(
       return;
     }
 
-    // Paystack HMAC-SHA512 server-to-server webhook handler
+    // Multi-gateway verified server-to-server webhook handlers
+    const queryAction = getQueryParam(req, 'action');
+    if (
+      Boolean(req.headers['stripe-signature']) ||
+      queryAction === 'stripe_webhook'
+    ) {
+      await handleStripeWebhook(req, res);
+      return;
+    }
+
+    if (
+      Boolean(req.headers['verif-hash']) ||
+      queryAction === 'flutterwave_webhook'
+    ) {
+      await handleFlutterwaveWebhook(req, res);
+      return;
+    }
+
+    if (queryAction === 'hubtel_webhook') {
+      await handleHubtelWebhook(req, res);
+      return;
+    }
+
     if (
       Boolean(req.headers['x-paystack-signature']) ||
-      getQueryParam(req, 'action') === 'webhook'
+      queryAction === 'webhook' ||
+      queryAction === 'paystack_webhook'
     ) {
       await handlePaystackWebhook(req, res);
       return;

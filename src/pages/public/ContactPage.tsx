@@ -1,17 +1,21 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowRight,
   Building2,
   CheckCircle2,
   Copy,
+  FileDown,
   FileText,
+  FileWarning,
   GraduationCap,
   MessageSquare,
   Send,
 } from 'lucide-react';
 import {
   Button,
+  ButtonLink,
   PageHero,
   PublicFormGuard,
   Section,
@@ -31,6 +35,7 @@ import {
   VERIFIED_INDUSTRY_VERTICALS,
 } from '../../components/sections/engage/engageUtils';
 import { useCms } from '../../context/CmsContext';
+import { safeCmsHref } from '../../lib/cmsSafety';
 import type { InquiryType } from '../../lib/database.types';
 import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 import { usePageSeo } from '../../lib/seo';
@@ -50,7 +55,7 @@ interface SubmittedConfirmation {
 }
 
 export function ContactPage() {
-  const { settings, contactVisibility, services, getSection } = useCms();
+  const { settings, contactVisibility, services, programs, getSection } = useCms();
   const [searchParams, setSearchParams] = useSearchParams();
   const { notify } = useToast();
   const errorSummaryRef = useRef<HTMLDivElement>(null);
@@ -58,17 +63,53 @@ export function ContactPage() {
   const heroSection = getSection('contact', 'hero');
   const contactSection = getSection('contact', 'office_and_verticals');
   const heroSource = heroSection ?? contactSection;
+  const companyProfilePdfUrl = safeCmsHref(settings.company_profile_pdf_url, null);
 
-  const rawTab = searchParams.get('tab') || searchParams.get('type') || 'general';
+  const prefilledService = searchParams.get('service') || '';
+  const prefilledProgram = searchParams.get('program') || '';
+  const prefilledDelegatesRaw = searchParams.get('delegates') || '';
+  const prefilledSubject = searchParams.get('subject') || '';
+
+  const rawTab = searchParams.get('tab') || searchParams.get('type') || '';
   const activeTab: ContactTab =
     rawTab === 'rfp' || rawTab === 'esg_advisory' || rawTab === 'assurance'
       ? 'rfp'
       : rawTab === 'academy' || rawTab === 'academy_training'
         ? 'academy'
-        : 'general';
+        : !rawTab && prefilledProgram
+          ? 'academy'
+          : !rawTab && prefilledService
+            ? 'rfp'
+            : 'general';
 
-  const prefilledService = searchParams.get('service') || '';
-  const prefilledSubject = searchParams.get('subject') || '';
+  const matchedServiceRecord = useMemo(() => {
+    if (!prefilledService) return null;
+    const needle = prefilledService.trim().toLowerCase();
+    return (
+      services.find((s) => s.slug.toLowerCase() === needle) ??
+      services.find((s) => s.title.toLowerCase() === needle) ??
+      services.find(
+        (s) =>
+          s.slug.toLowerCase().includes(needle) || s.title.toLowerCase().includes(needle)
+      ) ??
+      null
+    );
+  }, [prefilledService, services]);
+
+  const matchedProgramRecord = useMemo(() => {
+    if (!prefilledProgram) return null;
+    const needle = prefilledProgram.trim().toLowerCase();
+    return (
+      programs.find((p) => p.slug.toLowerCase() === needle) ??
+      programs.find((p) => p.title.toLowerCase() === needle) ??
+      programs.find((p) => (p.code ?? '').toLowerCase() === needle) ??
+      programs.find(
+        (p) =>
+          p.slug.toLowerCase().includes(needle) || p.title.toLowerCase().includes(needle)
+      ) ??
+      null
+    );
+  }, [prefilledProgram, programs]);
 
   const rfpScopeOptions = useMemo(() => {
     const defaults = [
@@ -91,11 +132,13 @@ export function ContactPage() {
     };
     for (const s of services) pushUnique(s.title);
     for (const d of defaults) pushUnique(d);
-    if (prefilledService) pushUnique(prefilledService);
+    if (matchedServiceRecord) pushUnique(matchedServiceRecord.title);
+    else if (prefilledService) pushUnique(prefilledService);
     return list;
-  }, [services, prefilledService]);
+  }, [services, matchedServiceRecord, prefilledService]);
 
   const matchedPrefilledScope = useMemo(() => {
+    if (matchedServiceRecord) return matchedServiceRecord.title;
     if (!prefilledService) return '';
     const needle = prefilledService.trim().toLowerCase();
     return (
@@ -103,7 +146,7 @@ export function ContactPage() {
       rfpScopeOptions.find((opt) => opt.toLowerCase().includes(needle)) ??
       prefilledService.trim()
     );
-  }, [prefilledService, rfpScopeOptions]);
+  }, [matchedServiceRecord, prefilledService, rfpScopeOptions]);
 
   const nameId = useId();
   const emailId = useId();
@@ -171,6 +214,27 @@ export function ContactPage() {
       setSubject((prev) => prev || `RFP: ${matchedPrefilledScope}`);
     }
   }, [matchedPrefilledScope]);
+
+  useEffect(() => {
+    if (matchedProgramRecord) {
+      setSubject(
+        (prev) =>
+          prev ||
+          `TSL Academy Training Enquiry: ${matchedProgramRecord.title}`
+      );
+    } else if (prefilledProgram) {
+      setSubject((prev) => prev || `TSL Academy Training Enquiry: ${prefilledProgram}`);
+    }
+  }, [matchedProgramRecord, prefilledProgram]);
+
+  useEffect(() => {
+    const count = Number(prefilledDelegatesRaw);
+    if (!Number.isFinite(count) || count <= 0) return;
+    if (count <= 2) setDelegateCount('1–2 individuals');
+    else if (count <= 4) setDelegateCount('3–4 delegates (10% group savings)');
+    else if (count <= 15) setDelegateCount('5–15 delegates');
+    else setDelegateCount('16–40 delegates (In-House Cohort)');
+  }, [prefilledDelegatesRaw]);
 
   useEffect(() => {
     if (prefilledSubject) {
@@ -971,6 +1035,49 @@ export function ContactPage() {
               officeHours={officeHours}
               socialLinks={configuredSocials}
             />
+
+            {companyProfilePdfUrl ? (
+              <div className="rounded-2xl border border-[#0C6460]/25 bg-[#EFFDFC]/75 p-5 shadow-[var(--shadow-xs)]">
+                <p className="text-xs font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                  Corporate Capability Document
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-700">
+                  Download the official <span translate="no">TSL Sustainability</span> company
+                  profile for board briefings and procurement vendor onboarding.
+                </p>
+                <div className="mt-3">
+                  <ButtonLink
+                    to={companyProfilePdfUrl}
+                    external
+                    variant="primary"
+                    size="sm"
+                    className="w-full justify-center"
+                    iconLeft={<FileDown className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    Download Official Company Profile (PDF)
+                  </ButtonLink>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="rounded-2xl border border-amber-300/80 bg-amber-50/70 p-5 shadow-[var(--shadow-xs)]">
+              <h3 className="flex items-center gap-2 text-sm font-bold text-amber-950">
+                <FileWarning className="h-4 w-4 shrink-0 text-[#B45309]" strokeWidth={1.75} aria-hidden="true" />
+                <span>Payment Deducted or Refund Inquiry?</span>
+              </h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-amber-950/90">
+                For workshop payments deducted without reflecting, duplicate charges, bank transfer
+                reconciliation, or cancellation refunds, log a trackable Finance case directly for
+                24–48 hour SLA handling.
+              </p>
+              <Link
+                to="/my-pass?tab=dispute"
+                className="mt-3 inline-flex min-h-11 items-center gap-1.5 text-xs font-bold text-[#024526] underline underline-offset-4 hover:text-[#0C6460]"
+              >
+                Open Payment Support &amp; Refund Portal
+                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              </Link>
+            </div>
 
             {visibleAddress ? <ContactMapCard address={visibleAddress} /> : null}
 

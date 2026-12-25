@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Compass,
   Eye,
+  FileDown,
   GraduationCap,
   Mail,
   MapPin,
@@ -36,7 +37,7 @@ import {
   Stat,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
-import { resolveCmsCta } from '../../lib/cmsSafety';
+import { resolveCmsCta, safeCmsHref } from '../../lib/cmsSafety';
 import { asRecordArray, normalizePhoneHref } from '../../lib/format';
 import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
@@ -249,8 +250,9 @@ function splitParagraphs(text: string | null | undefined): string[] {
 }
 
 export function AboutPage() {
-  const { settings, contactVisibility, getSection, isSectionVisible } = useCms();
+  const { settings, contactVisibility, teamMembers, getSection, isSectionVisible } = useCms();
   const [selectedMember, setSelectedMember] = useState<LeadershipMember | null>(null);
+  const companyProfilePdfUrl = safeCmsHref(settings.company_profile_pdf_url, null);
 
   const heroSection = getSection('about', 'hero');
   const overview = getSection('about', 'overview');
@@ -374,7 +376,16 @@ export function AboutPage() {
   const overviewFacts = cmsOverviewFacts.length > 0 ? cmsOverviewFacts : fallbackOverviewFacts;
 
   const cmsTeam = asRecordArray<LeadershipMember & Record<string, unknown>>(teamSection?.items);
-  const team: LeadershipMember[] = cmsTeam.length > 0 ? cmsTeam : VERIFIED_TEAM;
+  const liveDbTeam: LeadershipMember[] = teamMembers.map((m) => ({
+    name: m.full_name,
+    role: m.role_title,
+    photo_url: m.photo_url,
+    bio: m.bio ?? undefined,
+    email: m.email ?? undefined,
+    focus_areas: m.credentials ? [m.credentials] : undefined,
+  }));
+  const team: LeadershipMember[] =
+    liveDbTeam.length > 0 ? liveDbTeam : cmsTeam.length > 0 ? cmsTeam : VERIFIED_TEAM;
 
   const founderItems = asRecordArray<{ label?: string; value?: string; name?: string; role?: string }>(
     founderSection?.items
@@ -470,7 +481,7 @@ export function AboutPage() {
         mediaAlt={heroSource?.media_alt || 'TSL Sustainability delegates and leadership in Accra'}
         breadcrumbs={[{ label: 'Home', to: '/' }, { label: 'About' }]}
         actions={
-          heroPrimaryCta || heroSecondaryCta ? (
+          heroPrimaryCta || heroSecondaryCta || companyProfilePdfUrl ? (
             <>
               {heroPrimaryCta ? (
                 <ButtonLink
@@ -480,6 +491,17 @@ export function AboutPage() {
                   iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
                 >
                   {heroPrimaryCta.label}
+                </ButtonLink>
+              ) : null}
+              {companyProfilePdfUrl ? (
+                <ButtonLink
+                  to={companyProfilePdfUrl}
+                  external
+                  variant="ghost"
+                  className="border border-amber-300/50 bg-amber-400/15 text-white hover:bg-amber-400/25 hover:text-white"
+                  iconLeft={<FileDown className="h-4 w-4 text-amber-200" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  Download Official Company Profile (PDF)
                 </ButtonLink>
               ) : null}
               {heroSecondaryCta ? (
@@ -528,6 +550,20 @@ export function AboutPage() {
                     value={fact.value || ''}
                   />
                 ))}
+              </div>
+            ) : null}
+
+            {companyProfilePdfUrl ? (
+              <div className="mt-6">
+                <ButtonLink
+                  to={companyProfilePdfUrl}
+                  external
+                  variant="secondary"
+                  size="md"
+                  iconLeft={<FileDown className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  Download Official Company Profile (PDF)
+                </ButtonLink>
               </div>
             ) : null}
           </div>

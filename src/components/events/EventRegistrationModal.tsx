@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
@@ -15,6 +16,7 @@ import {
   QrCode,
   Receipt,
   ShieldCheck,
+  Tag as TagIcon,
   Trash2,
   Users,
   X,
@@ -22,6 +24,7 @@ import {
 import type { EventRow } from '../../context/CmsContext';
 import { useCms } from '../../context/CmsContext';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
+import { parseRefundPolicyConfig } from '../../lib/financePolicy';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import {
   calculateEventPricing,
@@ -106,6 +109,13 @@ interface RegistrationConfirmation {
     message?: string;
     bank_details?: Record<string, unknown>;
   };
+}
+
+interface AppliedPromoState {
+  code: string;
+  discount_type: 'percent' | 'fixed';
+  discount_value: number;
+  description?: string | null;
 }
 
 const FALLBACK_PROVIDERS: PublicPaymentProvider[] = [
@@ -204,6 +214,18 @@ export function EventRegistrationModal({
   const [invoiceError, setInvoiceError] = useState<string | null>(null);
   const [activeInvoice, setActiveInvoice] = useState<InvoiceRecord | null>(null);
 
+  // Promo / Voucher Code state
+  const promoInputId = useId();
+  const [promoInput, setPromoInput] = useState('');
+  const [promoChecking, setPromoChecking] = useState(false);
+  const [promoError, setPromoError] = useState<string | null>(null);
+  const [appliedPromo, setAppliedPromo] = useState<AppliedPromoState | null>(null);
+
+  const refundPolicy = useMemo(
+    () => parseRefundPolicyConfig(settings.refund_policy_config),
+    [settings.refund_policy_config]
+  );
+
   const open = Boolean(event);
   const regGuard = usePublicFormGuard({ active: open && step !== 'confirmation' });
 
@@ -213,6 +235,25 @@ export function EventRegistrationModal({
     if (!event) return null;
     return calculateEventPricing(event, participantCount);
   }, [event, participantCount]);
+
+  const promoDiscountAmount = useMemo(() => {
+    if (!quote || !appliedPromo || quote.totalAmount <= 0) return 0;
+    const raw =
+      appliedPromo.discount_type === 'percent'
+        ? quote.totalAmount * (Math.min(100, Math.max(0, appliedPromo.discount_value)) / 100)
+        : Math.max(0, appliedPromo.discount_value);
+    return Math.min(quote.totalAmount, Math.round(raw * 100) / 100);
+  }, [quote, appliedPromo]);
+
+  const finalTotalPayable = useMemo(() => {
+    if (!quote) return 0;
+    return Math.max(0, Math.round((quote.totalAmount - promoDiscountAmount) * 100) / 100);
+  }, [quote, promoDiscountAmount]);
+
+  const finalEffectivePerSeat = useMemo(() => {
+    if (!quote || participantCount <= 0) return 0;
+    return Math.round((finalTotalPayable / participantCount) * 100) / 100;
+  }, [quote, finalTotalPayable, participantCount]);
 
   const requirePayment = Boolean(
     event &&
@@ -289,6 +330,9 @@ export function EventRegistrationModal({
     setInvoiceModalOpen(false);
     setActiveInvoice(null);
     setInvoiceError(null);
+    setPromoInput('');
+    setPromoError(null);
+    setAppliedPromo(null);
     if (open) {
       trackFunnelEvent('registration_started', {
         ctaId: 'event_registration_open',
@@ -416,6 +460,61 @@ export function EventRegistrationModal({
     setLiveStatus('Delegate removed from group list.');
   }
 
+  async function handleApplyPromoCode() {
+    if (!event || promoChecking) return;
+    const code = promoInput.trim().toUpperCase();
+    if (code.length < 2) {
+      setPromoError('Enter a valid promo or partner voucher code.');
+      return;
+    }
+
+    setPromoChecking(true);
+    setPromoError(null);
+    try {
+      const res = await fetch('/api/my-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'validate_promo',
+          code,
+          event_id: event.id,
+          delegate_count: participantCount,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        valid?: boolean;
+        reason?: string;
+        error?: string;
+        code?: string;
+        discount_type?: 'percent' | 'fixed';
+        discount_value?: number;
+        description?: string | null;
+      } | null;
+
+      if (!res.ok || !json || json.valid !== true) {
+        setAppliedPromo(null);
+        setPromoError(
+          json?.reason || json?.error || 'That promo or voucher code is invalid or expired.'
+        );
+        return;
+      }
+
+      const applied: AppliedPromoState = {
+        code: (json.code || code).toUpperCase(),
+        discount_type: json.discount_type === 'fixed' ? 'fixed' : 'percent',
+        discount_value: Number(json.discount_value || 0),
+        description: json.description ?? null,
+      };
+      setAppliedPromo(applied);
+      setPromoInput(applied.code);
+      setLiveStatus(`Promo code ${applied.code} applied.`);
+    } catch {
+      setPromoError('Could not validate promo code right now. Please try again.');
+    } finally {
+      setPromoChecking(false);
+    }
+  }
+
   function validateSingleField(field: 'primaryName' | 'primaryEmail' | 'primaryPhone', val: string): string {
     const trimmed = val.trim();
     if (field === 'primaryName' && trimmed.length < 2) {
@@ -540,6 +639,7 @@ export function EventRegistrationModal({
           marketing_opt_in: marketingOptIn,
           sms_opt_in: smsOptIn,
           notes: notes.trim() || null,
+          promo_code: appliedPromo?.code || null,
           attendees: attendeePayload,
         },
         regGuard.getGuardPayload()
@@ -587,6 +687,7 @@ export function EventRegistrationModal({
               action: 'initiate',
               registration_id: regResult.registration_id,
               provider_key: effectiveProvider,
+              promo_code: appliedPromo?.code || undefined,
               callback_url: `${window.location.origin}/events/${encodeURIComponent(event.slug)}?payment_callback=1&reg=${encodeURIComponent(regResult.registration_code)}`,
             }),
           });
@@ -1459,20 +1560,101 @@ export function EventRegistrationModal({
                             </dd>
                           </div>
                         ) : null}
+                        {appliedPromo && promoDiscountAmount > 0 ? (
+                          <div className="flex justify-between gap-2 font-semibold text-[#024526]">
+                            <dt>
+                              Voucher ({appliedPromo.code}
+                              {appliedPromo.discount_type === 'percent'
+                                ? ` · ${appliedPromo.discount_value}%`
+                                : ''}
+                              )
+                            </dt>
+                            <dd className="tabular-nums">
+                              -{formatCurrency(promoDiscountAmount, quote.currency)}
+                            </dd>
+                          </div>
+                        ) : null}
                         <div className="flex justify-between gap-2 border-t border-[#0C6460]/20 pt-3 text-base font-bold text-slate-900">
                           <dt>Total Payable</dt>
                           <dd className="tabular-nums">
-                            {formatCurrency(quote.totalAmount, quote.currency)}
+                            {formatCurrency(finalTotalPayable, quote.currency)}
                           </dd>
                         </div>
                       </dl>
 
                       {participantCount > 1 ? (
                         <p className="mt-2 text-right text-xs text-[#0C6460] tabular-nums">
-                          Effective fee: {formatCurrency(quote.effectivePerSeat, quote.currency)} per
+                          Effective fee: {formatCurrency(finalEffectivePerSeat, quote.currency)} per
                           delegate
                         </p>
                       ) : null}
+
+                      {/* Promo / Partner Voucher Code Input */}
+                      <div className="mt-4 rounded-xl border border-[#0C6460]/20 bg-white p-3">
+                        <label
+                          htmlFor={promoInputId}
+                          className="flex items-center gap-1.5 text-xs font-bold text-slate-800"
+                        >
+                          <TagIcon className="h-3.5 w-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                          Promo or Partner Voucher Code
+                        </label>
+                        {appliedPromo ? (
+                          <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-xs">
+                            <div className="min-w-0">
+                              <p className="font-mono font-bold text-[#024526]">
+                                {appliedPromo.code}
+                              </p>
+                              <p className="truncate text-[11px] text-emerald-900">
+                                {appliedPromo.description ||
+                                  (appliedPromo.discount_type === 'percent'
+                                    ? `${appliedPromo.discount_value}% voucher applied`
+                                    : `${formatCurrency(appliedPromo.discount_value, quote.currency)} voucher applied`)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAppliedPromo(null);
+                                setPromoInput('');
+                                setPromoError(null);
+                              }}
+                              className="inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="mt-2 flex gap-2">
+                            <input
+                              id={promoInputId}
+                              type="text"
+                              autoCapitalize="characters"
+                              value={promoInput}
+                              onChange={(e) => {
+                                setPromoInput(e.target.value.toUpperCase());
+                                if (promoError) setPromoError(null);
+                              }}
+                              placeholder="Enter code…"
+                              className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 uppercase"
+                            />
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              loading={promoChecking}
+                              loadingText="Checking…"
+                              onClick={() => void handleApplyPromoCode()}
+                            >
+                              Apply
+                            </Button>
+                          </div>
+                        )}
+                        {promoError ? (
+                          <p role="alert" className="mt-1.5 text-[11px] font-medium text-rose-700">
+                            {promoError}
+                          </p>
+                        ) : null}
+                      </div>
 
                       {!quote.groupDiscountApplied && event.group_discount_percent > 0 && quote.regularPrice > 0 ? (
                         <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
@@ -1602,6 +1784,34 @@ export function EventRegistrationModal({
                   <PublicFormGuard guard={regGuard} compact error={guardError} />
                 ) : null}
 
+                {/* Live Refund & Dispute Policy Summary */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 text-xs leading-relaxed text-slate-700">
+                  <p className="font-bold text-[#024526]">
+                    Refund &amp; Payment Dispute Protection
+                  </p>
+                  <p className="mt-1">
+                    {refundPolicy.full_refund_days_before}+ days full refund ·{' '}
+                    {refundPolicy.partial_refund_days_before}–
+                    {Math.max(
+                      refundPolicy.full_refund_days_before - 1,
+                      refundPolicy.partial_refund_days_before
+                    )}{' '}
+                    days {refundPolicy.partial_refund_percent}% refund · Free colleague substitution
+                    · {refundPolicy.allow_credit_transfer_months}-month cohort credit transfer ·
+                    24–{refundPolicy.deducted_not_reflected_sla_hours}h investigation for deducted
+                    payments not automatically reflected.
+                  </p>
+                  <p className="mt-2">
+                    <Link
+                      to="/my-pass?tab=dispute"
+                      onClick={onClose}
+                      className="inline-flex min-h-9 items-center font-semibold text-[#0C6460] underline underline-offset-2 hover:text-[#024526]"
+                    >
+                      Payment deducted or need help? Open Payment Support Portal
+                    </Link>
+                  </p>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <Button variant="secondary" onClick={() => setStep('details')}>
                     Back to Details
@@ -1645,8 +1855,14 @@ export function EventRegistrationModal({
                       <dt className="text-slate-600">Delegates &amp; Total</dt>
                       <dd className="mt-0.5 text-base font-bold text-[#024526] tabular-nums">
                         {participantCount} seat{participantCount > 1 ? 's' : ''} ·{' '}
-                        {formatCurrency(quote.totalAmount, quote.currency)}
+                        {formatCurrency(finalTotalPayable, quote.currency)}
                       </dd>
+                      {appliedPromo && promoDiscountAmount > 0 ? (
+                        <dd className="mt-0.5 text-[11px] font-semibold text-emerald-800">
+                          Includes promo {appliedPromo.code} (-
+                          {formatCurrency(promoDiscountAmount, quote.currency)})
+                        </dd>
+                      ) : null}
                     </div>
                   </dl>
                 </div>
@@ -2066,7 +2282,23 @@ export function EventRegistrationModal({
                 </div>
               ) : null}
 
-              <div className="no-print flex justify-end border-t border-slate-200 pt-4">
+              <div className="no-print flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-xs">
+                <div className="flex flex-wrap items-center gap-4">
+                  <Link
+                    to={`/my-pass?code=${encodeURIComponent(confirmation.registration_code)}&email=${encodeURIComponent(primaryEmail.trim().toLowerCase())}`}
+                    onClick={onClose}
+                    className="inline-flex min-h-11 items-center font-semibold text-[#0C6460] underline underline-offset-2 hover:text-[#024526]"
+                  >
+                    Open in My Pass Portal (Offline Ready)
+                  </Link>
+                  <Link
+                    to="/my-pass?tab=dispute"
+                    onClick={onClose}
+                    className="inline-flex min-h-11 items-center font-semibold text-slate-700 underline underline-offset-2 hover:text-[#0C6460]"
+                  >
+                    Payment deducted or need help?
+                  </Link>
+                </div>
                 <Button variant="primary" size="md" onClick={onClose}>
                   Done
                 </Button>
@@ -2088,6 +2320,8 @@ export function EventRegistrationModal({
       orgEmail={settings.primary_email}
       orgPhone={settings.support_phone}
       orgLogoUrl={settings.logo_url}
+      orgTin={settings.org_tin}
+      refundPolicySummary={refundPolicy.policy_summary}
     />
     </>
   );

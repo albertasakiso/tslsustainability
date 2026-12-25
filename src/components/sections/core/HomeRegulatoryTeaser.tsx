@@ -1,4 +1,4 @@
-import { ArrowRight, CalendarClock } from 'lucide-react';
+import { ArrowRight, CalendarClock, ClipboardCheck } from 'lucide-react';
 import { Badge, ButtonLink, Section, SectionHeader } from '../../ui';
 import { resolveCmsCta } from '../../../lib/cmsSafety';
 import { asRecordArray } from '../../../lib/format';
@@ -102,6 +102,35 @@ export function HomeRegulatoryTeaser({ roadmap }: { roadmap?: CmsSectionRow }) {
           </li>
         ))}
       </ol>
+
+      {/* Interactive Readiness Diagnostic CTA Card */}
+      <div className="mt-8 flex flex-col justify-between gap-5 rounded-2xl border border-amber-300/35 bg-white/[0.07] p-6 sm:flex-row sm:items-center sm:p-7">
+        <div className="min-w-0 max-w-2xl">
+          <p className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-[0.14em] text-amber-200 uppercase">
+            <ClipboardCheck className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>Interactive Compliance Self-Assessment</span>
+          </p>
+          <h3 className="mt-1.5 font-display text-lg font-bold tracking-tight text-white sm:text-xl">
+            Take the 2-Minute IFRS S1/S2 Readiness Check
+          </h3>
+          <p className="mt-1.5 text-sm leading-relaxed text-emerald-100/90">
+            Identify your statutory Ghana ICAG wave (2027 SPIE vs. 2028 OMA), Year-2 ISSA&nbsp;5000
+            limited assurance deadline, and top three priority actions.
+          </p>
+        </div>
+
+        <div className="shrink-0">
+          <ButtonLink
+            to="/esg#readiness-checker"
+            variant="inverse"
+            size="lg"
+            data-cta="home_regulatory_readiness_checker"
+            iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+          >
+            Start 2-Minute Check
+          </ButtonLink>
+        </div>
+      </div>
     </Section>
   );
 }
