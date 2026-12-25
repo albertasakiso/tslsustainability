@@ -510,10 +510,7 @@ export function HomePage() {
         </Container>
       </section>
 
-      {/* 2. Live Strategic Partners & Sponsors Showcase (DB-driven via partners_sponsors) */}
-      <PartnersSponsorsSection mode="home" />
-
-      {/* 3. Advisory Services Overview */}
+      {/* 2. Advisory Services Overview */}
       <Section tone="plain" padding="md" container="default">
         <SectionHeader
           eyebrow={servicesHeader?.eyebrow || 'Advisory Practice Areas'}
@@ -1005,6 +1002,9 @@ export function HomePage() {
           ) : null}
         </Section>
       ) : null}
+
+      {/* 11. Closing Partners, Clients & Corporate Sponsors Carousel (docked directly above Footer) */}
+      <PartnersSponsorsSection mode="home_carousel" id="home-partners-carousel" />
     </>
   );
 }

@@ -293,7 +293,7 @@ export function UnsubscribePage() {
                 <div className="rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC] p-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-bold tracking-[0.12em] text-[#0C6460] uppercase">
-                      Verified Recipient Record
+                      Active Recipient Record
                     </p>
                     <Badge label="One-Click Ready" tone="emerald" />
                   </div>
@@ -567,7 +567,7 @@ export function UnsubscribePage() {
 
                     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
                       <p className="text-xs text-slate-600">
-                        Transactional receipts for verified workshop payments are unaffected.
+                        Transactional receipts for confirmed workshop payments are unaffected.
                       </p>
                       <Button
                         type="submit"

@@ -6,14 +6,17 @@ import {
   Compass,
   Eye,
   FileDown,
+  Globe,
   GraduationCap,
   Mail,
   MapPin,
+  Newspaper,
   Phone,
   Quote,
   Radio,
   ShieldCheck,
   Target,
+  Tv,
   Users,
 } from 'lucide-react';
 import {
@@ -110,7 +113,7 @@ const VERIFIED_TEAM: LeadershipMember[] = [
   },
 ];
 
-const VERIFIED_MEDIA_COVERAGE_PARTNERS = [
+const SUMMIT_MEDIA_COVERAGE_OUTLETS = [
   'Daily Graphic',
   'GBC News',
   'Metro TV',
@@ -118,6 +121,32 @@ const VERIFIED_MEDIA_COVERAGE_PARTNERS = [
   'GhanaWeb',
   'Joy News',
 ];
+
+function getMediaOutletMeta(outletName: string): {
+  medium: string;
+  kind: 'print' | 'tv' | 'radio' | 'digital';
+} {
+  const lower = outletName.trim().toLowerCase();
+  if (lower.includes('graphic') || lower.includes('times') || lower.includes('business')) {
+    return { medium: 'National Daily Print', kind: 'print' };
+  }
+  if (lower.includes('gbc')) {
+    return { medium: 'National Public Broadcast', kind: 'tv' };
+  }
+  if (lower.includes('metro tv')) {
+    return { medium: 'National Television', kind: 'tv' };
+  }
+  if (lower.includes('citi')) {
+    return { medium: 'Broadcast Radio & Digital', kind: 'radio' };
+  }
+  if (lower.includes('ghanaweb') || lower.includes('myjoyonline') || lower.includes('citinewsroom')) {
+    return { medium: 'Digital Newsroom', kind: 'digital' };
+  }
+  if (lower.includes('joy')) {
+    return { medium: 'Television, Radio & Digital', kind: 'tv' };
+  }
+  return { medium: 'Press & Broadcast Coverage', kind: 'print' };
+}
 
 const FALLBACK_FOUNDER_PARAGRAPHS = [
   'Across Africa, sustainability is no longer a peripheral compliance conversation—it is a defining driver of corporate resilience, capital access, and long-term prosperity. At TSL Sustainability Ltd., we believe that tomorrow’s prosperity is built through today’s responsibility.',
@@ -425,13 +454,13 @@ export function AboutPage() {
     { title: 'Our Approach', body: guiding.ourApproach },
   ];
 
-  // Retain ONLY verified Summit Media Coverage (removing duplicate partner/client/sponsor text directory)
+  // Retain Summit Press & Broadcast Coverage outlets (non-duplicative media showcase)
   const cmsPartnerGroups = asRecordArray<PartnerGroupItem>(partnersSection?.items);
   const cmsMediaGroup = cmsPartnerGroups.find((g) => (g.group ?? '').toLowerCase().includes('media'));
   const mediaCoveragePartners =
     cmsMediaGroup?.organizations && cmsMediaGroup.organizations.length > 0
       ? cmsMediaGroup.organizations
-      : VERIFIED_MEDIA_COVERAGE_PARTNERS;
+      : SUMMIT_MEDIA_COVERAGE_OUTLETS;
 
   const hasOfficeLocationCard = Boolean(visibleAddress || visibleGhanaPostGps);
   const hasPhoneCard = visiblePhones.length > 0;
@@ -869,27 +898,62 @@ export function AboutPage() {
         <PartnersSponsorsSection mode="full" id="live-partners" />
       </div>
 
-      {/* 5b. Verified Summit Media Coverage (non-duplicative media strip only) */}
+      {/* 5b. In the Media — Press & Broadcast Coverage */}
       {showPartnersSection && mediaCoveragePartners.length > 0 ? (
-        <Section tone="tint" padding="sm" border="bottom" container="default">
-          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-2.5">
-              <Radio className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-              <h2 className="text-sm font-bold tracking-wider text-[#024526] uppercase">
-                Verified Summit Media Coverage
-              </h2>
-            </div>
-            <ul role="list" className="flex flex-wrap gap-2">
-              {mediaCoveragePartners.map((outlet) => (
+        <Section id="in-the-media" tone="tint" padding="md" border="bottom" container="default" className="scroll-mt-24">
+          <SectionHeader
+            eyebrow="In the Media"
+            title="Press & Broadcast Coverage"
+            lede="National print, television, radio, and digital outlets that covered TSL Sustainability’s 2025 Africa Global ESG & Sustainability Reporting Summit in Accra."
+            action={
+              <ButtonLink
+                to="/news"
+                variant="secondary"
+                size="sm"
+                iconRight={<ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Explore Newsroom &amp; Insights
+              </ButtonLink>
+            }
+          />
+
+          <ul role="list" className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {mediaCoveragePartners.map((outlet) => {
+              const info = getMediaOutletMeta(outlet);
+              const Icon =
+                info.kind === 'tv'
+                  ? Tv
+                  : info.kind === 'radio'
+                    ? Radio
+                    : info.kind === 'digital'
+                      ? Globe
+                      : Newspaper;
+
+              return (
                 <li
                   key={outlet}
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800"
+                  className="flex items-start gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)]"
                 >
-                  {outlet}
+                  <IconBadge
+                    icon={<Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
+                    tone="teal"
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-semibold tracking-[0.12em] text-[#0C6460] uppercase">
+                      {info.medium}
+                    </p>
+                    <h3 className="mt-1 font-display text-base font-bold tracking-tight text-slate-900">
+                      {outlet}
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-600">
+                      2025 Africa Global ESG Summit · Accra
+                    </p>
+                  </div>
                 </li>
-              ))}
-            </ul>
-          </div>
+              );
+            })}
+          </ul>
         </Section>
       ) : null}
 

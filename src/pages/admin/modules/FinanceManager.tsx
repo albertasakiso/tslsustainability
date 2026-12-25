@@ -2897,7 +2897,7 @@ export function FinanceManager() {
                 rows={2}
                 value={instForm.notes}
                 onChange={(e) => setInstForm((p) => ({ ...p, notes: e.target.value }))}
-                placeholder="Bank slip verified, withholding tax note, installment #1…"
+                placeholder="Bank slip confirmed, withholding tax note, installment #1…"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
             </div>
@@ -3545,7 +3545,7 @@ export function FinanceManager() {
               {activeChallenge.challenge_type === 'deducted_not_reflected' ||
               activeChallenge.challenge_type === 'duplicate_charge' ? (
                 <p className="text-slate-700 leading-relaxed">
-                  Under TSL&apos;s Payment Dispute Policy, verified{' '}
+                  Under TSL&apos;s Payment Dispute Policy, confirmed{' '}
                   <strong>{PAYMENT_CHALLENGE_TYPE_LABELS[activeChallenge.challenge_type].label}</strong>{' '}
                   claims qualify for immediate 100% registration reconciliation or full refund
                   within {refundPolicy.deducted_not_reflected_sla_hours} business hours,
@@ -3625,7 +3625,7 @@ export function FinanceManager() {
                   rows={3}
                   value={caseResolutionNotes}
                   onChange={(e) => setCaseResolutionNotes(e.target.value)}
-                  placeholder="Verified Paystack settlement batch / bank statement credit; confirmed seat and dispatched receipt…"
+                  placeholder="Confirmed Paystack settlement batch / bank statement credit; confirmed seat and dispatched receipt…"
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
@@ -3686,7 +3686,7 @@ export function FinanceManager() {
         title="Reconcile & Mark Registration Paid"
         message={
           activeChallenge
-            ? `Confirm that funds for case ${activeChallenge.case_number} (${formatCurrency(activeChallenge.amount_claimed, activeChallenge.currency)}) have been verified on your gateway or bank statement? This marks registration ${activeChallenge.registration_code || ''} as Paid & Confirmed, settles the invoice, dispatches the verified receipt email/SMS, and resolves this case.`
+            ? `Confirm that funds for case ${activeChallenge.case_number} (${formatCurrency(activeChallenge.amount_claimed, activeChallenge.currency)}) have been confirmed on your gateway or bank statement? This marks registration ${activeChallenge.registration_code || ''} as Paid & Confirmed, settles the invoice, dispatches the official receipt email/SMS, and resolves this case.`
             : ''
         }
         confirmLabel="Confirm Reconciliation & Mark Paid"

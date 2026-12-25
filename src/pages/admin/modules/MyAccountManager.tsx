@@ -607,7 +607,7 @@ export function MyAccountManager() {
                             {factor.friendly_name || 'TSL Admin Authenticator'}
                           </p>
                           <p className="text-xs text-emerald-800">
-                            Verified TOTP factor
+                            Active TOTP authenticator
                             {factor.created_at ? ` · Added ${formatDate(factor.created_at)}` : ''}
                           </p>
                         </div>

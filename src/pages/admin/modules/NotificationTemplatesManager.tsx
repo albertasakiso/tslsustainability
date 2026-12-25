@@ -472,7 +472,7 @@ export function NotificationTemplatesManager() {
       body_text: String(res.data.body_text ?? ''),
       sms_metrics: (res.data.sms_metrics as SmsMetrics | null) ?? null,
     });
-    notify('success', 'Server-rendered preview verified with live API token engine.');
+    notify('success', 'Server-rendered preview tested with live API token engine.');
   };
 
   const handleSave = async (e: FormEvent) => {

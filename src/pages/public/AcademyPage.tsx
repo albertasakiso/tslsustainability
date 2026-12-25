@@ -591,7 +591,7 @@ export function AcademyPage() {
   const defaultFacts = [
     { label: 'Accreditation', value: 'ISSB Training Partner' },
     { label: 'Delivery Modes', value: 'In-Person, Virtual & Hybrid' },
-    { label: 'Credentials', value: 'QR-Verified Certificates' },
+    { label: 'Credentials', value: 'QR-Signed Certificates' },
     { label: 'Corporate Groups', value: '10% Off 3+ Delegates' },
   ];
   const accreditationFacts = heroFacts.length > 0 ? heroFacts : defaultFacts;

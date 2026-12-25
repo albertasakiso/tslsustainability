@@ -2688,7 +2688,7 @@ export function PartnersSponsorsManager() {
               ) : form.website_url.trim() ? (
                 <p className="inline-flex items-center gap-1 text-[11px] text-emerald-800 mt-1">
                   <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  Verified safe external URL
+                  Valid external HTTPS URL
                 </p>
               ) : null}
             </div>

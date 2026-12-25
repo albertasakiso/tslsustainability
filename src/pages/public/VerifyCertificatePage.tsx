@@ -157,7 +157,7 @@ export function VerifyCertificatePage() {
         if (first) {
           setLiveStatus(
             first.is_valid
-              ? `Verified authentic credential for ${first.recipient_name}.`
+              ? `Authentic credential confirmed for ${first.recipient_name}.`
               : `Credential found with status ${first.status}.`
           );
         } else {
@@ -472,7 +472,7 @@ export function VerifyCertificatePage() {
                           Official TSL Academy Certificate
                         </h2>
                         <p className="mt-0.5 text-xs text-slate-600">
-                          Verified A4 credential layout ready for institutional archival or printing.
+                          Official A4 credential layout ready for institutional archival or printing.
                         </p>
                       </div>
                     </div>

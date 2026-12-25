@@ -787,7 +787,7 @@ async function executeSmtpOnce(options: {
           }
           finish({
             ok: true,
-            message: `SMTP STARTTLS & AUTH verified cleanly (${options.host}:${options.port}).`,
+            message: `SMTP STARTTLS & AUTH succeeded cleanly (${options.host}:${options.port}).`,
           });
           return;
         }
@@ -1775,7 +1775,7 @@ export async function dispatchVerifiedPaymentConfirmation(
           let text = [
             `Hello ${reg.primary_contact_name},`,
             '',
-            `Your payment for ${eventTitle} with TSL Academy has been verified.`,
+            `Your payment for ${eventTitle} with TSL Academy has been confirmed.`,
             `Registration Code: ${reg.registration_code}`,
             `Invoice Number: ${reg.invoice_number || 'N/A'}`,
             `Delegates: ${reg.participant_count}`,
@@ -1800,16 +1800,16 @@ export async function dispatchVerifiedPaymentConfirmation(
             <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#0f172a;line-height:1.6">
               <div style="background:#0C6460;color:#ffffff;padding:24px;border-radius:8px 8px 0 0">
                 <h1 style="margin:0;font-size:20px">TSL Sustainability &amp; TSL Academy</h1>
-                <p style="margin:6px 0 0;color:#d1fae5">Verified Payment Receipt, Event Pass &amp; Calendar Invite</p>
+                <p style="margin:6px 0 0;color:#d1fae5">Official Payment Receipt, Event Pass &amp; Calendar Invite</p>
               </div>
               <div style="border:1px solid #dde5e1;border-top:0;padding:24px;border-radius:0 0 8px 8px">
                 <p>Hello <strong>${escapeHtml(reg.primary_contact_name)}</strong>,</p>
-                <p>Your payment for <strong>${escapeHtml(eventTitle)}</strong> has been verified. An RFC 5545 calendar invite (<code>tsl-event-invite.ics</code>) is attached.</p>
+                <p>Your payment for <strong>${escapeHtml(eventTitle)}</strong> has been confirmed. An RFC 5545 calendar invite (<code>tsl-event-invite.ics</code>) is attached.</p>
                 <table style="width:100%;border-collapse:collapse;margin:16px 0">
                   <tr><td style="padding:6px 0;color:#475569">Registration Code</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.registration_code)}</td></tr>
                   <tr><td style="padding:6px 0;color:#475569">Invoice Number</td><td style="padding:6px 0;font-weight:600">${escapeHtml(reg.invoice_number || 'N/A')}</td></tr>
                   <tr><td style="padding:6px 0;color:#475569">Delegates</td><td style="padding:6px 0">${reg.participant_count}</td></tr>
-                  <tr><td style="padding:6px 0;color:#475569">Amount Paid</td><td style="padding:6px 0">${escapeHtml(amountText)} (Verified Paid)</td></tr>
+                  <tr><td style="padding:6px 0;color:#475569">Amount Paid</td><td style="padding:6px 0">${escapeHtml(amountText)} (Paid — Confirmed)</td></tr>
                 </table>
                 ${attendeeListHtml ? `<h2 style="font-size:15px;margin-top:20px">Delegate QR Codes &amp; 6-Digit Feature-Phone PINs</h2><ul>${attendeeListHtml}</ul>` : ''}
                 <p style="margin-top:20px">
@@ -1868,7 +1868,7 @@ export async function dispatchVerifiedPaymentConfirmation(
       emailSent,
       smsSent,
       detail: emailSent
-        ? 'Verified payment confirmation dispatched.'
+        ? 'Official payment confirmation dispatched.'
         : 'Confirmation attempted (check mail provider/anti-abuse status).',
     };
   } catch (err) {
@@ -1938,7 +1938,7 @@ async function handleSendConfirmation(
       ok: false,
       code: 'unverified_reply_blocked',
       error:
-        'Automated email and SMS confirmations for unpaid registrations are disabled. External confirmations dispatch strictly after verified online payment or authenticated staff action.',
+        'Automated email and SMS confirmations for unpaid registrations are disabled. External confirmations dispatch strictly after confirmed online payment or authenticated staff action.',
     });
     return;
   }
@@ -2364,7 +2364,7 @@ async function handleTestProvider(
           const resp = await fetch(`${base}/account`, { headers: { 'api-key': apiKey } });
           if (resp.ok) {
             testStatus = 'passed';
-            testMessage = 'Brevo REST API key verified against /v3/account.';
+            testMessage = 'Brevo REST API key validated against /v3/account.';
           } else {
             testStatus = 'failed';
             testMessage = `Brevo REST API rejected key (HTTP ${resp.status}).`;
@@ -2403,7 +2403,7 @@ async function handleTestProvider(
           });
           if (resp.ok) {
             testStatus = 'passed';
-            testMessage = 'Resend API key verified against /domains.';
+            testMessage = 'Resend API key validated against /domains.';
           } else {
             testStatus = 'failed';
             testMessage = `Resend API rejected key (HTTP ${resp.status}).`;

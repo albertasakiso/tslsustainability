@@ -770,7 +770,7 @@ export function CareerApplicationDialog({ role, open, onClose }: CareerApplicati
                   ) : (
                     <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-slate-600">
                       <Upload className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                      Document type and size are verified in your browser before submission.
+                      Document type and size are checked in your browser before submission.
                     </p>
                   )}
 

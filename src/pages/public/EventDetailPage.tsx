@@ -283,7 +283,7 @@ export function EventDetailPage() {
             ok: isVerified,
             message: isVerified
               ? data.message ||
-                `Payment reference ${displayRef} verified (${statusLabel}). Your registration is confirmed.`
+                `Payment reference ${displayRef} confirmed (${statusLabel}). Your registration is active.`
               : data.error ||
                 data.message ||
                 `Payment reference ${displayRef} has not been confirmed yet (status: ${statusLabel}).`,

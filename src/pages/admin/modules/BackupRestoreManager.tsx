@@ -267,7 +267,7 @@ export function BackupRestoreManager() {
       const valData = res.data as unknown as ValidateResponse;
       setValidation(valData);
       if (valData.integrity_ok) {
-        notify('success', 'SHA-256 cryptographic checksum verified. Review table diff before restoring.');
+        notify('success', 'SHA-256 cryptographic checksum confirmed. Review table diff before restoring.');
       } else {
         notify('error', 'SHA-256 integrity mismatch detected. Restore is blocked.');
       }
@@ -338,8 +338,8 @@ export function BackupRestoreManager() {
         </span>
         <h1 className="text-lg font-bold text-slate-900">Super Administrator Clearance Required</h1>
         <p className="text-sm text-slate-600 leading-relaxed">
-          Database snapshot export and verified restore operations are strictly restricted to Super
-          Administrators and verified server-side via JWT role inspection.
+          Database snapshot export and integrity restore operations are strictly restricted to Super
+          Administrators and validated server-side via JWT role inspection.
         </p>
       </div>
     );
@@ -353,7 +353,7 @@ export function BackupRestoreManager() {
           { label: 'Backup & Restore' },
         ]}
         eyebrow="Disaster Recovery & Continuity"
-        title="Enterprise Backup & Verified Restore"
+        title="Enterprise Backup & Integrity Restore"
         description="Export SHA-256 signed JSON snapshots across allowlisted application tables and run dry-run checksum and row-diff validation before executing chunked FK-ordered upserts."
         badge={<AdminStatusPill label={`Schema v${schemaVersion}`} tone="forest" />}
         actions={
@@ -601,7 +601,7 @@ export function BackupRestoreManager() {
                         <ShieldAlert className="w-4 h-4 text-red-700" strokeWidth={1.75} aria-hidden="true" />
                       )}
                       {validation.integrity_ok
-                        ? 'SHA-256 Integrity Verified — Safe to Restore'
+                        ? 'SHA-256 Integrity Confirmed — Safe to Restore'
                         : 'SHA-256 Integrity Check Failed — Restore Blocked'}
                     </span>
                     <AdminStatusPill
@@ -691,7 +691,7 @@ export function BackupRestoreManager() {
                     className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
                   >
                     <RotateCcw className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                    Execute Verified Chunked Restore
+                    Execute Chunked Restore
                   </button>
                 </div>
               </div>
@@ -826,7 +826,7 @@ export function BackupRestoreManager() {
         confirmDisabled={
           !validation?.integrity_ok || confirmPhrase.trim().toUpperCase() !== 'RESTORE'
         }
-        title="Confirm Verified Snapshot Restore"
+        title="Confirm Snapshot Restore"
         message={`Upsert ${formatNumber(validation?.total_incoming_rows ?? 0)} rows across allowlisted tables from "${uploadedFilename}"? Staff accounts, RBAC roles, and provider API secrets remain untouched.`}
         confirmLabel="Execute Restore"
       >

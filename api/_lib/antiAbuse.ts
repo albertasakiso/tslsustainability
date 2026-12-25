@@ -642,7 +642,7 @@ export async function assertOutboundEmailAllowed(params: {
       allowed: false,
       code: 'unverified_reply_blocked',
       reason:
-        'Automated email replies to unverified external submitters are disabled. External confirmations only dispatch after verified payment or authenticated staff action.',
+        'Automated email replies to unconfirmed external submitters are disabled. External confirmations only dispatch after confirmed payment or authenticated staff action.',
     };
   }
 

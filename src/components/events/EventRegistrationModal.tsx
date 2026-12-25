@@ -1180,7 +1180,7 @@ export function EventRegistrationModal({
                         Work Email <span className="text-rose-700" aria-hidden="true">*</span>
                       </label>
                       <p id={`${primaryEmailId}-hint`} className="text-xs text-slate-600">
-                        Used for your registration record, QR pass, and verified payment receipt.
+                        Used for your registration record, QR pass, and official payment receipt.
                       </p>
                       <input
                         id={primaryEmailId}

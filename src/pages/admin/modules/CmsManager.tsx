@@ -3075,7 +3075,7 @@ export function CmsManager() {
                         >
                           Accepts PDF documents up to {formatFileSize(MAX_UPLOAD_BYTES)} stored in{' '}
                           <code className="font-mono text-slate-800">tsl-media/documents/</code>,
-                          or paste a verified HTTPS document URL.
+                          or paste a valid HTTPS document URL.
                         </p>
                       )}
                     </div>

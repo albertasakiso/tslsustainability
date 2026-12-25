@@ -78,7 +78,7 @@ export function AdminLogin({
         setMfaFactorId(verified.id);
       } else {
         setErrorMessage(
-          'No verified authenticator app factor was found for this account. Sign out and try again.'
+          'No active authenticator app factor was found for this account. Sign out and try again.'
         );
       }
     })();
@@ -157,7 +157,7 @@ export function AdminLogin({
         if (factorsErr || !verifiedTotp) {
           setErrorMessage(
             factorsErr?.message ||
-              'Two-factor authentication is required, but no verified authenticator factor could be loaded.'
+              'Two-factor authentication is required, but no active authenticator factor could be loaded.'
           );
           return;
         }

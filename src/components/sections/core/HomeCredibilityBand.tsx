@@ -113,7 +113,7 @@ export function HomeCredibilityBand({
 
           <div className={!hasLiveDirectory ? 'border-t border-slate-100 pt-5' : ''}>
             <p className="text-[11px] font-semibold tracking-[0.12em] text-slate-500 uppercase">
-              2025 Africa Global ESG Summit · Verified Media Coverage Partners
+              2025 Africa Global ESG Summit · Press &amp; Broadcast Coverage
             </p>
             <ul
               role="list"

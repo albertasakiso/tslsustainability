@@ -6560,7 +6560,7 @@ export function EventsOperationsManager() {
                     className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   >
                     <option value="pending">Pending</option>
-                    <option value="paid">Paid (Verified)</option>
+                    <option value="paid">Paid (Confirmed)</option>
                     <option value="partially_paid">Partially Paid</option>
                     <option value="waived">Waived / Complimentary</option>
                     <option value="refunded">Refunded</option>
@@ -7191,7 +7191,7 @@ export function EventsOperationsManager() {
                     className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                   >
                     <option value="pending">Pending (Issue Proforma Invoice)</option>
-                    <option value="paid">Paid at Desk / Verified Transfer (Confirm Now)</option>
+                    <option value="paid">Paid at Desk / Confirmed Transfer (Confirm Now)</option>
                     <option value="waived">Waived / Complimentary Seat (Confirm Now)</option>
                   </select>
                 </div>

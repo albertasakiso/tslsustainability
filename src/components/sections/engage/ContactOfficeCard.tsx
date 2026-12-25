@@ -265,7 +265,7 @@ export function ContactOfficeCard({
       {whatsappLink || otherSocials.length > 0 ? (
         <div className="mt-6 border-t border-white/15 pt-5">
           <p className="text-[11px] font-semibold tracking-[0.14em] text-emerald-200 uppercase">
-            Verified Channels
+            Official Channels
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             {whatsappLink ? (

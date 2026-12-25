@@ -849,7 +849,7 @@ export function SystemConfigManager() {
       notify(
         'success',
         confirmKillSwitchTarget
-          ? 'Master outbound email switch RESUMED. Verified transactional email dispatches are active.'
+          ? 'Master outbound email switch RESUMED. Confirmed transactional email dispatches are active.'
           : 'Master outbound email switch PAUSED (FAIL-CLOSED). All outbound emails are now blocked.'
       );
       setConfirmKillSwitchTarget(null);
@@ -2367,7 +2367,7 @@ export function SystemConfigManager() {
                             }`}
                           >
                             {isActive
-                              ? 'Verified paid confirmations and authenticated staff email actions are allowed up to the daily cap. If the anti-abuse settings table becomes unreachable, the server automatically fails closed and blocks outbound dispatches.'
+                              ? 'Confirmed paid receipts and authenticated staff email actions are allowed up to the daily cap. If the anti-abuse settings table becomes unreachable, the server automatically fails closed and blocks outbound dispatches.'
                               : 'Every automated and manual outbound email dispatch through Brevo, Resend, or Custom SMTP is currently blocked at the server boundary to protect domain and SMTP provider reputation.'}
                           </p>
                         </div>
@@ -2467,7 +2467,7 @@ export function SystemConfigManager() {
                           <AdminStatusPill label="Recommended ON" tone="emerald" />
                         </div>
                         <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                          Blocks automated outbound acknowledgement emails to arbitrary addresses submitted on public forms. External confirmations send only after cryptographically verified online payment or authenticated staff confirmation.
+                          Blocks automated outbound acknowledgement emails to arbitrary addresses submitted on public forms. External confirmations send only after settled online payment or authenticated staff confirmation.
                         </p>
                       </div>
                       <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
@@ -3347,7 +3347,7 @@ export function SystemConfigManager() {
         message={
           confirmKillSwitchTarget === false
             ? 'Immediately halt every automated and staff-initiated outbound email through Brevo, Resend, and Custom SMTP? Inbound form submissions will still be recorded safely in Supabase.'
-            : 'Re-enable outbound email delivery for verified paid transactions and authenticated staff actions up to the configured daily cap?'
+            : 'Re-enable outbound email delivery for confirmed paid transactions and authenticated staff actions up to the configured daily cap?'
         }
         confirmLabel={
           confirmKillSwitchTarget === false ? 'Pause All Outbound Email' : 'Resume Outbound Email'

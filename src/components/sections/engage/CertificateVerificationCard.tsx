@@ -106,7 +106,7 @@ export function CertificateVerificationCard({
       : `Status: ${record.status ? record.status.toUpperCase() : 'UNVERIFIED'}`;
 
   const statusHeading = isValid
-    ? 'Verified Authentic Credential'
+    ? 'Authentic Credential Confirmed'
     : isRevoked
       ? 'Revoked Credential'
       : `Credential Status: ${record.status.toUpperCase()}`;
@@ -361,8 +361,8 @@ export function CertificateVerificationCard({
         <div className="mt-8 flex flex-col justify-between gap-4 border-t border-slate-200 pt-5 text-xs text-slate-600 sm:flex-row sm:items-end">
           <div className="space-y-1">
             <p>
-              Verified against the <strong translate="no">{orgName} / TSL Academy</strong> public
-              certificate registry on <span className="tabular-nums">{verifiedTimestamp}</span>.
+              Confirmed against the <strong translate="no">{orgName} / TSL Academy</strong> public
+              credential registry on <span className="tabular-nums">{verifiedTimestamp}</span>.
             </p>
             <p className="font-mono text-[11px] text-slate-600">
               Registry URL: https://tslsustainability.com/verify/

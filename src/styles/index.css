@@ -609,6 +609,33 @@ dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 /* ==========================================================================
+   Accessible Scroll-Snap Partner Carousel (Modern Web Guidance)
+   Uses overscroll-behavior-x: contain (never shorthand) and preserves full focus rings.
+   ========================================================================== */
+.tsl-partner-carousel-track {
+  display: flex;
+  gap: 1rem;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+  scrollbar-width: thin;
+  padding-block: 0.375rem;
+  padding-inline: 0.25rem;
+}
+
+.tsl-partner-carousel-slide {
+  flex: 0 0 auto;
+  scroll-snap-align: start;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-a11y-motion="reduce"]) .tsl-partner-carousel-track {
+    scroll-behavior: smooth;
+  }
+}
+
+/* ==========================================================================
    Route Loading Bar Animation
    ========================================================================== */
 @keyframes tsl-route-progress {

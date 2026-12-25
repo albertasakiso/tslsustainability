@@ -727,7 +727,7 @@ async function handleVerify(
       payment_status: 'paid',
       reference: tx.external_reference,
       registration_id: tx.registration_id,
-      message: 'Payment already verified.',
+      message: 'Payment already confirmed.',
     });
     return;
   }
@@ -761,9 +761,9 @@ async function handleVerify(
       reference: tx.external_reference,
       registration_id: tx.registration_id,
       error:
-        'Bank transfers are verified manually by TSL Finance once funds clear against your invoice reference.',
+        'Bank transfers are confirmed manually by TSL Finance once funds clear against your invoice reference.',
       message:
-        'Bank transfers are verified manually by TSL Finance once funds clear against your invoice reference.',
+        'Bank transfers are confirmed manually by TSL Finance once funds clear against your invoice reference.',
     });
     return;
   }
@@ -799,7 +799,7 @@ async function handleVerify(
 
     if (verified) {
       gatewayStatus = 'succeeded';
-      verifyMessage = 'Paystack payment verified.';
+      verifyMessage = 'Paystack payment confirmed.';
     } else if (['failed', 'abandoned', 'reversed'].includes(gwStatus)) {
       gatewayStatus = 'failed';
       verifyMessage = `Paystack payment ${gwStatus}.`;
@@ -853,7 +853,7 @@ async function handleVerify(
 
     if (verified) {
       gatewayStatus = 'succeeded';
-      verifyMessage = 'Stripe Checkout session verified as paid.';
+      verifyMessage = 'Stripe Checkout session confirmed as paid.';
     } else if (data.status === 'expired') {
       gatewayStatus = 'failed';
       verifyMessage = 'Stripe Checkout session expired before payment.';
@@ -893,7 +893,7 @@ async function handleVerify(
 
     if (verified) {
       gatewayStatus = 'succeeded';
-      verifyMessage = 'Flutterwave payment verified.';
+      verifyMessage = 'Flutterwave payment confirmed.';
     } else if (['failed', 'cancelled'].includes(gwStatus)) {
       gatewayStatus = 'failed';
       verifyMessage = `Flutterwave payment ${gwStatus}.`;
@@ -934,7 +934,7 @@ async function handleVerify(
 
     if (verified) {
       gatewayStatus = 'succeeded';
-      verifyMessage = 'Hubtel transaction verified as paid.';
+      verifyMessage = 'Hubtel transaction confirmed as paid.';
     } else if (['failed', 'cancelled'].includes(gwStatus)) {
       gatewayStatus = 'failed';
       verifyMessage = `Hubtel transaction ${gwStatus}.`;

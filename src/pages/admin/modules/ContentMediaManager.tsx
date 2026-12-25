@@ -4291,7 +4291,7 @@ export function ContentMediaManager() {
               </div>
             ) : (
               <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900">
-                Verified: 0 active frontend references found. Safe to remove permanently.
+                Confirmed: 0 active frontend references found. Safe to remove permanently.
               </div>
             )}
           </div>
@@ -4461,7 +4461,7 @@ export function ContentMediaManager() {
               </div>
             ) : (
               <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900">
-                Verified: 0 active frontend references found across the selected items. Safe to delete.
+                Confirmed: 0 active frontend references found across the selected items. Safe to delete.
               </div>
             )}
           </div>
