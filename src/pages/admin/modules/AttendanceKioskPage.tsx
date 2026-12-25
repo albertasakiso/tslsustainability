@@ -9,7 +9,7 @@ import {
 } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
-import { Html5Qrcode } from 'html5-qrcode';
+import { NativeQrScanner } from '../../../components/shared/NativeQrScanner';
 import {
   ArrowLeft,
   Camera,
@@ -46,7 +46,10 @@ import type {
   TableRow,
   UserRole,
 } from '../../../lib/database.types';
-import { useAdminOptional } from '../../../components/admin/AdminContext';
+import {
+  useAdminModuleActive,
+  useAdminOptional,
+} from '../../../components/admin/AdminContext';
 import {
   formatDate,
   formatNumber,
@@ -286,6 +289,7 @@ export function AttendanceKioskPage() {
   const { eventId: routeEventId } = useParams<{ eventId?: string }>();
   const navigate = useNavigate();
   const adminCtx = useAdminOptional();
+  const isModuleActive = useAdminModuleActive();
   const fid = useId();
 
   const [fallbackActor, setFallbackActor] = useState<AdminActor>({
@@ -436,10 +440,8 @@ export function AttendanceKioskPage() {
   const [walkInOpen, setWalkInOpen] = useState(false);
 
   const handheldInputRef = useRef<HTMLInputElement | null>(null);
-  const scannerRef = useRef<Html5Qrcode | null>(null);
   const lastScanMapRef = useRef<Map<string, number>>(new Map());
   const inFlightScanRef = useRef<Set<string>>(new Set());
-  const scannerElementId = 'tsl-kiosk-qr-reader';
 
   const effectiveSessionLabel = useMemo(() => {
     if (sessionPreset === 'Custom') {
@@ -949,12 +951,6 @@ export function AttendanceKioskPage() {
     [allKioskAttendees, canCheckIn, checkInAttendee, scopedAttendees, selectedEventId, showNotice, soundMuted]
   );
 
-  // Keep latest scan resolver in a ref so Html5Qrcode never calls stale state closures
-  const resolveCodeRef = useRef(resolveCode);
-  useEffect(() => {
-    resolveCodeRef.current = resolveCode;
-  }, [resolveCode]);
-
   const handleHandheldSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!scannerInput.trim()) return;
@@ -964,73 +960,51 @@ export function AttendanceKioskPage() {
   };
 
   // Camera Scanner Lifecycle
-  const stopCamera = useCallback(async () => {
-    const current = scannerRef.current;
-    scannerRef.current = null;
-    if (current) {
-      try {
-        await current.stop();
-      } catch {
-        // Ignore already stopped
+  const handleQrScan = useCallback(
+    (decodedText: string) => {
+      const cleaned = decodedText.trim();
+      if (!cleaned) return;
+      const key = cleaned.toUpperCase();
+      const now = Date.now();
+      const prevTs = lastScanMapRef.current.get(key) ?? 0;
+      if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
+        return;
       }
-      try {
-        current.clear();
-      } catch {
-        // Ignore clear error
-      }
-    }
+      setCameraError(null);
+      lastScanMapRef.current.set(key, now);
+      inFlightScanRef.current.add(key);
+      void resolveCode(cleaned, 'qr_scan').finally(() => {
+        inFlightScanRef.current.delete(key);
+      });
+    },
+    [resolveCode]
+  );
+
+  const handleCameraError = useCallback((message: string) => {
+    setCameraError(
+      `${message} Use the USB handheld input above or Feature-Phone Station on the right.`
+    );
+  }, []);
+
+  const stopCamera = useCallback(() => {
     setCameraActive(false);
+    setCameraError(null);
   }, []);
 
   useEffect(() => {
-    return () => {
-      void stopCamera();
-    };
-  }, [stopCamera]);
+    if (!isModuleActive && cameraActive) {
+      setCameraActive(false);
+    }
+  }, [isModuleActive, cameraActive]);
 
-  const startCamera = async () => {
+  const startCamera = useCallback(() => {
     if (!canCheckIn) {
       showNotice('error', 'You do not have permission to activate the check-in scanner.');
       return;
     }
     setCameraError(null);
-    try {
-      await stopCamera();
-      setCameraActive(true);
-      await new Promise((resolve) => setTimeout(resolve, 75));
-      const scanner = new Html5Qrcode(scannerElementId);
-      scannerRef.current = scanner;
-      await scanner.start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 230, height: 230 } },
-        (decodedText) => {
-          const cleaned = decodedText.trim();
-          if (!cleaned) return;
-          const key = cleaned.toUpperCase();
-          const now = Date.now();
-          const prevTs = lastScanMapRef.current.get(key) ?? 0;
-          if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
-            return;
-          }
-          lastScanMapRef.current.set(key, now);
-          inFlightScanRef.current.add(key);
-          void resolveCodeRef.current(cleaned, 'qr_scan').finally(() => {
-            inFlightScanRef.current.delete(key);
-          });
-        },
-        () => {
-          // Ignore per-frame decode misses
-        }
-      );
-    } catch (err) {
-      setCameraActive(false);
-      setCameraError(
-        err instanceof Error
-          ? `${err.message}. Use the USB handheld input above or Feature-Phone Station on the right.`
-          : 'Camera permission unavailable. Use the USB handheld input or Feature-Phone Station.'
-      );
-    }
-  };
+    setCameraActive(true);
+  }, [canCheckIn, showNotice]);
 
   // Subscribe to Supabase Realtime so phone self-check-ins push into the Badge Print Queue live
   useEffect(() => {
@@ -1682,7 +1656,7 @@ export function AttendanceKioskPage() {
                 <button
                   type="button"
                   disabled={!canCheckIn && !cameraActive}
-                  onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
+                  onClick={() => (cameraActive ? stopCamera() : startCamera())}
                   className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 text-xs font-bold rounded-xl disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 ${
                     cameraActive
                       ? 'bg-rose-600 hover:bg-rose-500 text-white'
@@ -1703,22 +1677,34 @@ export function AttendanceKioskPage() {
                 </button>
               </div>
 
-              <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-800 min-h-[280px] flex items-center justify-center relative">
-                <div id={scannerElementId} className="w-full" />
-                {!cameraActive && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
-                    <QrCode
-                      className="w-12 h-12 text-emerald-400/80 mb-3"
-                      strokeWidth={1.75}
-                      aria-hidden="true"
-                    />
-                    <p className="text-sm font-semibold text-white">Camera Scanner Standby</p>
-                    <p className="text-xs text-slate-300 mt-1 max-w-xs">
-                      Start the device camera for QR passes, or check in feature-phone delegates directly from the right station.
-                    </p>
-                  </div>
-                )}
-              </div>
+              {cameraActive ? (
+                <div className="rounded-2xl bg-slate-100 p-2.5 border border-slate-700">
+                  <NativeQrScanner
+                    active={cameraActive && isModuleActive && canCheckIn}
+                    paused={
+                      venueQrOpen ||
+                      walkInOpen ||
+                      Boolean(busyAttendeeId) ||
+                      pinDisambiguation.length > 0
+                    }
+                    onScan={handleQrScan}
+                    onError={handleCameraError}
+                    className="w-full"
+                  />
+                </div>
+              ) : (
+                <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-800 min-h-[280px] flex flex-col items-center justify-center p-6 text-center">
+                  <QrCode
+                    className="w-12 h-12 text-emerald-400/80 mb-3"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <p className="text-sm font-semibold text-white">Camera Scanner Standby</p>
+                  <p className="text-xs text-slate-300 mt-1 max-w-xs">
+                    Start the device camera for QR passes, or check in feature-phone delegates directly from the right station.
+                  </p>
+                </div>
+              )}
 
               {cameraError && (
                 <div

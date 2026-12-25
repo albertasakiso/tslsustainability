@@ -1,6 +1,13 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import type { Json } from '../src/lib/database.types';
+import {
+  dispatchOpsAlert,
+  parseAlertWebhookConfig,
+  type AlertWebhookConfig,
+} from './_lib/opsAlerts';
+import { maskSecretPreview, readVaultSecrets, writeVaultSecrets } from './_lib/secretVault';
 import {
   applyCors,
   getAdminSupabase,
@@ -12,6 +19,52 @@ import {
   verifyAdminRequest,
   verifyAnyPermissionRequest,
 } from './_lib/supabase';
+
+const alertEventsSchema = z.object({
+  payment_challenge_created: z.boolean().optional(),
+  po_submitted: z.boolean().optional(),
+  webhook_signature_failed: z.boolean().optional(),
+  health_degraded: z.boolean().optional(),
+  offsite_backup_completed: z.boolean().optional(),
+});
+
+const alertConfigFieldsSchema = z.object({
+  enabled: z.boolean().optional(),
+  slack_enabled: z.boolean().optional(),
+  teams_enabled: z.boolean().optional(),
+  whatsapp_enabled: z.boolean().optional(),
+  events: alertEventsSchema.optional(),
+});
+
+const saveAlertConfigSchema = z.object({
+  action: z.literal('save_alert_config'),
+  config: alertConfigFieldsSchema.optional(),
+  secrets: z
+    .object({
+      slack_webhook_url: z.string().max(600).optional().nullable(),
+      teams_webhook_url: z.string().max(600).optional().nullable(),
+      whatsapp_phone_number_id: z.string().max(80).optional().nullable(),
+      whatsapp_access_token: z.string().max(600).optional().nullable(),
+      whatsapp_recipient_phone: z.string().max(40).optional().nullable(),
+    })
+    .optional(),
+  // Also accept flat fields for ergonomic admin UI calls
+  enabled: z.boolean().optional(),
+  slack_enabled: z.boolean().optional(),
+  teams_enabled: z.boolean().optional(),
+  whatsapp_enabled: z.boolean().optional(),
+  events: alertEventsSchema.optional(),
+  slack_webhook_url: z.string().max(600).optional().nullable(),
+  teams_webhook_url: z.string().max(600).optional().nullable(),
+  whatsapp_phone_number_id: z.string().max(80).optional().nullable(),
+  whatsapp_access_token: z.string().max(600).optional().nullable(),
+  whatsapp_recipient_phone: z.string().max(40).optional().nullable(),
+});
+
+const testOpsAlertSchema = z.object({
+  action: z.literal('test_ops_alert'),
+  channel: z.enum(['all', 'slack', 'teams', 'whatsapp']).optional().default('all'),
+});
 
 const purgeOrphansSchema = z.object({
   action: z.literal('purge_orphans'),
@@ -137,6 +190,231 @@ export default async function handler(
     req.method === 'POST' && req.body && typeof req.body === 'object' && 'action' in req.body
       ? String((req.body as { action?: unknown }).action ?? '')
       : '';
+
+  if (queryAction === 'get_alert_config' || bodyAction === 'get_alert_config') {
+    const settingsAuth = await verifyAnyPermissionRequest(req, ['settings.view', 'settings.manage']);
+    if (!settingsAuth.ok) {
+      sendJson(res, settingsAuth.status, { ok: false, error: settingsAuth.error });
+      return;
+    }
+    const [{ data: siteRow }, vault] = await Promise.all([
+      supabase
+        .from('site_settings')
+        .select('alert_webhook_config')
+        .eq('singleton_key', 'default')
+        .maybeSingle(),
+      readVaultSecrets('ops_alerts', supabase),
+    ]);
+    const config = parseAlertWebhookConfig(siteRow?.alert_webhook_config);
+    const slackUrl = (vault.slack_webhook_url || process.env.SLACK_WEBHOOK_URL || '').trim();
+    const teamsUrl = (vault.teams_webhook_url || process.env.TEAMS_WEBHOOK_URL || '').trim();
+    const waPhoneId = (
+      vault.whatsapp_phone_number_id ||
+      process.env.WHATSAPP_PHONE_NUMBER_ID ||
+      ''
+    ).trim();
+    const waToken = (vault.whatsapp_access_token || process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+    const waRecipient = (
+      vault.whatsapp_recipient_phone ||
+      process.env.WHATSAPP_RECIPIENT_PHONE ||
+      ''
+    ).trim();
+
+    sendJson(res, 200, {
+      ok: true,
+      config,
+      secrets_configured: {
+        slack_webhook_url: Boolean(slackUrl),
+        teams_webhook_url: Boolean(teamsUrl),
+        whatsapp_phone_number_id: Boolean(waPhoneId),
+        whatsapp_access_token: Boolean(waToken),
+        whatsapp_recipient_phone: Boolean(waRecipient),
+      },
+      masked: {
+        slack_webhook_url: maskSecretPreview(slackUrl),
+        teams_webhook_url: maskSecretPreview(teamsUrl),
+        whatsapp_phone_number_id: waPhoneId || null,
+        whatsapp_access_token: waToken ? '••••••••' : null,
+        whatsapp_recipient_phone: maskSecretPreview(waRecipient),
+      },
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && bodyAction === 'save_alert_config') {
+    const manageAuth = await verifyAnyPermissionRequest(req, ['settings.manage']);
+    if (!manageAuth.ok) {
+      sendJson(res, manageAuth.status, { ok: false, error: manageAuth.error });
+      return;
+    }
+    const parsed = parseBody(req, saveAlertConfigSchema);
+    if (!parsed.ok) {
+      sendJson(res, parsed.status ?? 400, {
+        ok: false,
+        error: parsed.error,
+        issues: parsed.issues,
+      });
+      return;
+    }
+    const p = parsed.data;
+    const { data: siteRow } = await supabase
+      .from('site_settings')
+      .select('alert_webhook_config')
+      .eq('singleton_key', 'default')
+      .maybeSingle();
+
+    const current = parseAlertWebhookConfig(siteRow?.alert_webhook_config);
+    const cfgIn = p.config ?? {};
+    const eventsIn = cfgIn.events ?? p.events ?? {};
+
+    const nextConfig: AlertWebhookConfig = {
+      enabled: cfgIn.enabled ?? p.enabled ?? current.enabled,
+      slack_enabled: cfgIn.slack_enabled ?? p.slack_enabled ?? current.slack_enabled,
+      teams_enabled: cfgIn.teams_enabled ?? p.teams_enabled ?? current.teams_enabled,
+      whatsapp_enabled: cfgIn.whatsapp_enabled ?? p.whatsapp_enabled ?? current.whatsapp_enabled,
+      events: {
+        payment_challenge_created:
+          eventsIn.payment_challenge_created ?? current.events.payment_challenge_created,
+        po_submitted: eventsIn.po_submitted ?? current.events.po_submitted,
+        webhook_signature_failed:
+          eventsIn.webhook_signature_failed ?? current.events.webhook_signature_failed,
+        health_degraded: eventsIn.health_degraded ?? current.events.health_degraded,
+        offsite_backup_completed:
+          eventsIn.offsite_backup_completed ?? current.events.offsite_backup_completed,
+      },
+    };
+
+    const { error: updErr } = await supabase
+      .from('site_settings')
+      .update({ alert_webhook_config: nextConfig as unknown as Json })
+      .eq('singleton_key', 'default');
+
+    if (updErr) {
+      sendJson(res, 500, { ok: false, error: updErr.message });
+      return;
+    }
+
+    const secretUpdates: Record<string, string | null | undefined> = {
+      slack_webhook_url: p.secrets?.slack_webhook_url ?? p.slack_webhook_url,
+      teams_webhook_url: p.secrets?.teams_webhook_url ?? p.teams_webhook_url,
+      whatsapp_phone_number_id: p.secrets?.whatsapp_phone_number_id ?? p.whatsapp_phone_number_id,
+      whatsapp_access_token: p.secrets?.whatsapp_access_token ?? p.whatsapp_access_token,
+      whatsapp_recipient_phone: p.secrets?.whatsapp_recipient_phone ?? p.whatsapp_recipient_phone,
+    };
+
+    const hasSecretChange = Object.values(secretUpdates).some((v) => v !== undefined);
+    const savedVault = hasSecretChange
+      ? await writeVaultSecrets('ops_alerts', secretUpdates, supabase)
+      : await readVaultSecrets('ops_alerts', supabase);
+
+    await logAuditEvent({
+      actorId: manageAuth.user.id,
+      actorEmail: manageAuth.user.email,
+      action: 'ops_alerts.config_updated',
+      entityType: 'site_settings',
+      entityId: 'default',
+      summary: `Updated Real-Time Ops Alerting (enabled=${nextConfig.enabled}, slack=${nextConfig.slack_enabled}, teams=${nextConfig.teams_enabled}, whatsapp=${nextConfig.whatsapp_enabled})`,
+      metadata: {
+        enabled: nextConfig.enabled,
+        slack_enabled: nextConfig.slack_enabled,
+        teams_enabled: nextConfig.teams_enabled,
+        whatsapp_enabled: nextConfig.whatsapp_enabled,
+      },
+    });
+
+    const slackUrl = (savedVault.slack_webhook_url || process.env.SLACK_WEBHOOK_URL || '').trim();
+    const teamsUrl = (savedVault.teams_webhook_url || process.env.TEAMS_WEBHOOK_URL || '').trim();
+    const waPhoneId = (
+      savedVault.whatsapp_phone_number_id ||
+      process.env.WHATSAPP_PHONE_NUMBER_ID ||
+      ''
+    ).trim();
+    const waToken = (
+      savedVault.whatsapp_access_token ||
+      process.env.WHATSAPP_ACCESS_TOKEN ||
+      ''
+    ).trim();
+    const waRecipient = (
+      savedVault.whatsapp_recipient_phone ||
+      process.env.WHATSAPP_RECIPIENT_PHONE ||
+      ''
+    ).trim();
+
+    sendJson(res, 200, {
+      ok: true,
+      config: nextConfig,
+      secrets_configured: {
+        slack_webhook_url: Boolean(slackUrl),
+        teams_webhook_url: Boolean(teamsUrl),
+        whatsapp_phone_number_id: Boolean(waPhoneId),
+        whatsapp_access_token: Boolean(waToken),
+        whatsapp_recipient_phone: Boolean(waRecipient),
+      },
+      masked: {
+        slack_webhook_url: maskSecretPreview(slackUrl),
+        teams_webhook_url: maskSecretPreview(teamsUrl),
+        whatsapp_phone_number_id: waPhoneId || null,
+        whatsapp_access_token: waToken ? '••••••••' : null,
+        whatsapp_recipient_phone: maskSecretPreview(waRecipient),
+      },
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && bodyAction === 'test_ops_alert') {
+    const manageAuth = await verifyAnyPermissionRequest(req, ['settings.manage']);
+    if (!manageAuth.ok) {
+      sendJson(res, manageAuth.status, { ok: false, error: manageAuth.error });
+      return;
+    }
+    const parsed = parseBody(req, testOpsAlertSchema);
+    if (!parsed.ok) {
+      sendJson(res, parsed.status ?? 400, {
+        ok: false,
+        error: parsed.error,
+        issues: parsed.issues,
+      });
+      return;
+    }
+    const result = await dispatchOpsAlert(supabase, 'health_degraded', {
+      title: 'TSL Sustainability Ops Alert Test',
+      summary: 'Live test dispatch triggered from System Configuration to confirm Slack, Microsoft Teams, and WhatsApp Business alert delivery.',
+      severity: 'info',
+      fields: {
+        TriggeredBy: manageAuth.user.email,
+        TargetChannel: parsed.data.channel,
+        Timestamp: new Date().toISOString(),
+      },
+      url: `${siteUrl}/admin/system`,
+      force: true,
+      channelFilter: parsed.data.channel,
+    });
+
+    await logAuditEvent({
+      actorId: manageAuth.user.id,
+      actorEmail: manageAuth.user.email,
+      action: 'ops_alerts.test_sent',
+      entityType: 'site_settings',
+      entityId: 'default',
+      summary: `Triggered test ops alert (${parsed.data.channel}): dispatched=${result.dispatched}`,
+      metadata: { channel: parsed.data.channel, channels: result.channels },
+    });
+
+    sendJson(res, 200, {
+      ok: result.dispatched,
+      dispatched: result.dispatched,
+      channels: result.channels,
+      skipped_reason: result.skippedReason ?? null,
+      ...(result.dispatched
+        ? {}
+        : {
+            error:
+              result.skippedReason ||
+              'No configured alert channel succeeded. Check webhook URLs or WhatsApp Business credentials.',
+          }),
+    });
+    return;
+  }
 
   if (queryAction === 'storage_orphans' || bodyAction === 'storage_orphans') {
     const settingsAuth = await verifyAnyPermissionRequest(req, ['settings.view', 'settings.manage']);

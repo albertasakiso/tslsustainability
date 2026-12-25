@@ -23,6 +23,10 @@ import {
   renderPremiumInvoiceText,
   type InvoiceEventSummary,
 } from './_lib/invoiceHelpers';
+import {
+  generateOfficialCertificatePdf,
+  generateOfficialInvoicePdf,
+} from './_lib/pdfGenerator';
 import { createUnsubscribeToken } from './_lib/unsubscribeToken';
 import {
   applyCors,
@@ -851,13 +855,28 @@ async function executeSmtp(
   let targetHosts: string[] = [options.host];
   if (!net.isIP(options.host)) {
     try {
-      const addrs = await dns.promises.resolve4(options.host);
+      const addrs = await dns.promises.lookup(options.host, { all: true, family: 4 });
       if (addrs.length > 0) {
-        targetHosts = addrs.slice(0, 3);
+        targetHosts = Array.from(new Set(addrs.map((a) => a.address))).slice(0, 3);
       }
     } catch {
       // Fall back to direct hostname resolution
     }
+  }
+
+  // Build resilient (connectHost, port) attempt plan:
+  // If Brevo port 587 stalls at greeting (ISP/edge rate-limit), automatically fail over
+  // to Brevo's official alternate STARTTLS submission port 2525.
+  const attempts: { connectHost: string; port: number }[] = [
+    { connectHost: targetHosts[0], port: options.port },
+  ];
+  if (targetHosts.length > 1) {
+    attempts.push({ connectHost: targetHosts[1], port: options.port });
+  }
+  if (!options.secure && options.port === 587 && options.host.toLowerCase().includes('brevo.com')) {
+    attempts.push({ connectHost: targetHosts[0], port: 2525 });
+  } else if (attempts.length < 2) {
+    attempts.push({ connectHost: targetHosts[0], port: options.port });
   }
 
   let last: { ok: boolean; message: string; messageId?: string; retryable?: boolean } = {
@@ -865,10 +884,12 @@ async function executeSmtp(
     message: 'SMTP execution failed.',
   };
 
-  const maxAttempts = Math.max(2, Math.min(3, targetHosts.length));
-  for (let i = 0; i < maxAttempts; i += 1) {
-    const connectHost = targetHosts[i % targetHosts.length];
-    last = await executeSmtpOnce({ ...options, connectHost });
+  for (const attempt of attempts) {
+    last = await executeSmtpOnce({
+      ...options,
+      port: attempt.port,
+      connectHost: attempt.connectHost,
+    });
     if (last.ok || !last.retryable) {
       return { ok: last.ok, message: last.message, messageId: last.messageId };
     }
@@ -1830,6 +1851,31 @@ export async function dispatchVerifiedPaymentConfirmation(
             }
           }
 
+          const attachments: EmailBinaryAttachment[] = [];
+          try {
+            const ensured = await ensureInvoiceForRegistration(reg.id);
+            const [site, financial] = await Promise.all([
+              loadInvoiceSiteSummary(),
+              loadInvoiceFinancialRecords(ensured.invoice.id, { publicSanitized: true }),
+            ]);
+            const pdfBytes = await generateOfficialInvoicePdf({
+              invoice: ensured.invoice,
+              event: ensured.event,
+              site,
+              payments: financial.payments,
+              creditNotes: financial.credit_notes,
+              siteUrl,
+            });
+            const safeInvNum = ensured.invoice.invoice_number.replace(/[^a-zA-Z0-9._-]/g, '-');
+            attachments.push({
+              filename: `tsl-invoice-${safeInvNum}.pdf`,
+              contentType: 'application/pdf',
+              base64Content: Buffer.from(pdfBytes).toString('base64'),
+            });
+          } catch {
+            // Non-fatal: still deliver confirmation email even if PDF attachment fails
+          }
+
           const outcome = await dispatchEmail(emailProvider, {
             to: reg.primary_contact_email,
             toName: reg.primary_contact_name,
@@ -1837,6 +1883,7 @@ export async function dispatchVerifiedPaymentConfirmation(
             html,
             text,
             calendar,
+            attachments: attachments.length > 0 ? attachments : undefined,
           });
           emailSent = outcome.ok;
         }
@@ -3662,12 +3709,33 @@ async function handleSendInvoiceEmail(
   });
   const subject = `${invoice.status === 'paid' ? 'Payment Receipt & Invoice' : 'Official Invoice'} ${invoice.invoice_number} — ${eventSummary?.title || site.org_name}`;
 
+  const invoiceAttachments: EmailBinaryAttachment[] = [];
+  try {
+    const pdfBytes = await generateOfficialInvoicePdf({
+      invoice,
+      event: eventSummary,
+      site,
+      payments: financial.payments,
+      creditNotes: financial.credit_notes,
+      siteUrl,
+    });
+    const safeInvNum = invoice.invoice_number.replace(/[^a-zA-Z0-9._-]/g, '-');
+    invoiceAttachments.push({
+      filename: `tsl-invoice-${safeInvNum}.pdf`,
+      contentType: 'application/pdf',
+      base64Content: Buffer.from(pdfBytes).toString('base64'),
+    });
+  } catch {
+    // Non-fatal fallback: HTML invoice still sends cleanly
+  }
+
   const delivery = await dispatchEmail(emailProvider, {
     to: safeRecipient,
     toName: invoice.bill_to_name,
     subject,
     html,
     text,
+    attachments: invoiceAttachments.length > 0 ? invoiceAttachments : undefined,
   });
 
   await logAuditEvent({
@@ -3821,6 +3889,43 @@ async function handleSendCertificateEmail(
       contentType: 'application/pdf',
       base64Content: payload.pdf_base64,
     });
+  } else {
+    // Auto-generate official archival Certificate PDF on server when client PDF is omitted
+    try {
+      const [tplRes, siteRes] = await Promise.all([
+        cert.template_id
+          ? supabase
+              .from('certificate_templates')
+              .select('orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories')
+              .eq('id', cert.template_id)
+              .maybeSingle()
+          : supabase
+              .from('certificate_templates')
+              .select('orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories')
+              .eq('is_default', true)
+              .limit(1)
+              .maybeSingle(),
+        supabase
+          .from('site_settings')
+          .select('org_name, address')
+          .eq('singleton_key', 'default')
+          .maybeSingle(),
+      ]);
+      const pdfBytes = await generateOfficialCertificatePdf({
+        certificate: cert,
+        template: tplRes.data ?? null,
+        site: siteRes.data ?? null,
+        siteUrl,
+      });
+      const safeCode = cert.certificate_code.replace(/[^a-zA-Z0-9._-]/g, '-');
+      attachments.push({
+        filename: `TSL-Certificate-${safeCode}.pdf`,
+        contentType: 'application/pdf',
+        base64Content: Buffer.from(pdfBytes).toString('base64'),
+      });
+    } catch {
+      // Non-fatal: still send certificate issuance email
+    }
   }
 
   const delivery = await dispatchEmail(emailProvider, {

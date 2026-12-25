@@ -88,6 +88,13 @@ export interface InvoiceRecord {
   status: 'draft' | 'issued' | 'paid' | 'partially_paid' | 'overdue' | 'void';
   payment_method: string | null;
   payment_reference: string | null;
+  po_number: string | null;
+  po_document_url: string | null;
+  payment_terms: 'immediate' | 'net_15' | 'net_30';
+  po_approval_status: 'not_required' | 'pending_review' | 'approved' | 'rejected';
+  po_reviewed_by: string | null;
+  po_reviewed_at: string | null;
+  po_review_notes: string | null;
   due_date: string | null;
   issued_at: string;
   paid_at: string | null;
@@ -189,6 +196,21 @@ export function normalizeInvoiceRecord(raw: Record<string, unknown>): InvoiceRec
     status: String(raw.status ?? 'issued') as InvoiceRecord['status'],
     payment_method: raw.payment_method ? String(raw.payment_method) : null,
     payment_reference: raw.payment_reference ? String(raw.payment_reference) : null,
+    po_number: raw.po_number ? String(raw.po_number) : null,
+    po_document_url: raw.po_document_url ? String(raw.po_document_url) : null,
+    payment_terms:
+      raw.payment_terms === 'net_15' || raw.payment_terms === 'net_30'
+        ? raw.payment_terms
+        : 'immediate',
+    po_approval_status:
+      raw.po_approval_status === 'pending_review' ||
+      raw.po_approval_status === 'approved' ||
+      raw.po_approval_status === 'rejected'
+        ? raw.po_approval_status
+        : 'not_required',
+    po_reviewed_by: raw.po_reviewed_by ? String(raw.po_reviewed_by) : null,
+    po_reviewed_at: raw.po_reviewed_at ? String(raw.po_reviewed_at) : null,
+    po_review_notes: raw.po_review_notes ? String(raw.po_review_notes) : null,
     due_date: raw.due_date ? String(raw.due_date) : null,
     issued_at: String(raw.issued_at ?? new Date().toISOString()),
     paid_at: raw.paid_at ? String(raw.paid_at) : null,
@@ -352,6 +374,10 @@ export async function ensureInvoiceForRegistration(
     notes?: string | null;
     billToTin?: string | null;
     billToAddress?: string | null;
+    poNumber?: string | null;
+    poDocumentUrl?: string | null;
+    paymentTerms?: 'immediate' | 'net_15' | 'net_30';
+    poApprovalStatus?: 'not_required' | 'pending_review' | 'approved' | 'rejected';
   } = {}
 ): Promise<{
   invoice: InvoiceRecord;
@@ -435,6 +461,10 @@ export async function ensureInvoiceForRegistration(
     if (options.billToAddress !== undefined && options.billToAddress !== null) {
       patch.bill_to_address = options.billToAddress;
     }
+    if (options.poNumber !== undefined) patch.po_number = options.poNumber;
+    if (options.poDocumentUrl !== undefined) patch.po_document_url = options.poDocumentUrl;
+    if (options.paymentTerms !== undefined) patch.payment_terms = options.paymentTerms;
+    if (options.poApprovalStatus !== undefined) patch.po_approval_status = options.poApprovalStatus;
 
     if (Object.keys(patch).length > 0) {
       const { data: synced, error: syncErr } = await untyped
@@ -524,8 +554,27 @@ export async function ensureInvoiceForRegistration(
       ? 'paid'
       : 'issued';
 
+  const resolvedTerms: 'immediate' | 'net_15' | 'net_30' =
+    options.paymentTerms ??
+    (reg.payment_terms === 'net_15' || reg.payment_terms === 'net_30'
+      ? reg.payment_terms
+      : 'immediate');
+  const resolvedPoNumber =
+    options.poNumber !== undefined ? options.poNumber : reg.po_number ?? null;
+  const resolvedPoUrl =
+    options.poDocumentUrl !== undefined ? options.poDocumentUrl : reg.po_document_url ?? null;
+  const resolvedPoStatus: 'not_required' | 'pending_review' | 'approved' | 'rejected' =
+    options.poApprovalStatus ??
+    (resolvedPoNumber || resolvedTerms !== 'immediate' ? 'pending_review' : 'not_required');
+
   const defaultDue = (() => {
     if (options.dueDate) return options.dueDate;
+    if (resolvedTerms === 'net_15') {
+      return new Date(Date.now() + 15 * 86400e3).toISOString().slice(0, 10);
+    }
+    if (resolvedTerms === 'net_30') {
+      return new Date(Date.now() + 30 * 86400e3).toISOString().slice(0, 10);
+    }
     const base = event?.start_date ? new Date(event.start_date) : new Date(Date.now() + 7 * 86400e3);
     if (Number.isNaN(base.getTime()) || base.getTime() < Date.now()) {
       return new Date(Date.now() + 7 * 86400e3).toISOString().slice(0, 10);
@@ -567,6 +616,10 @@ export async function ensureInvoiceForRegistration(
     status,
     payment_method: reg.payment_provider || latestTx?.provider_key || null,
     payment_reference: latestTx?.external_reference || reg.payment_reference || reg.registration_code,
+    po_number: resolvedPoNumber,
+    po_document_url: resolvedPoUrl,
+    payment_terms: resolvedTerms,
+    po_approval_status: resolvedPoStatus,
     due_date: defaultDue,
     issued_at: reg.created_at || new Date().toISOString(),
     paid_at: isPaidOrWaived ? new Date().toISOString() : null,
@@ -807,6 +860,8 @@ export function renderPremiumInvoiceHtml(options: {
             <span style="display:inline-block;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.05em;background:${badge.bg};color:${badge.color};border:1px solid ${badge.border}">${badge.label}</span>
             <div style="font-size:12px;color:#475569;margin-top:10px">Issued: <strong>${escapeHtml(issuedDate)}</strong></div>
             ${invoice.due_date ? `<div style="font-size:12px;color:#475569;margin-top:2px">Due Date: <strong>${escapeHtml(invoice.due_date)}</strong></div>` : ''}
+            ${invoice.payment_terms && invoice.payment_terms !== 'immediate' ? `<div style="font-size:12px;color:#475569;margin-top:2px">Terms: <strong>${escapeHtml(invoice.payment_terms === 'net_15' ? 'Net-15' : 'Net-30')}</strong></div>` : ''}
+            ${invoice.po_number ? `<div style="font-size:12px;color:#475569;margin-top:2px">PO Number: <strong>${escapeHtml(invoice.po_number)}</strong>${invoice.po_approval_status && invoice.po_approval_status !== 'not_required' ? ` (${escapeHtml(invoice.po_approval_status.replace(/_/g, ' '))})` : ''}</div>` : ''}
             ${invoice.payment_reference ? `<div style="font-size:12px;color:#475569;margin-top:2px">Ref: <strong>${escapeHtml(invoice.payment_reference)}</strong></div>` : ''}
           </td>
         </tr>
@@ -876,6 +931,12 @@ export function renderPremiumInvoiceText(options: {
     `Billed To: ${invoice.bill_to_name}${invoice.bill_to_organization ? ` (${invoice.bill_to_organization})` : ''}`,
     event ? `Programme / Event: ${event.title}` : '',
     invoice.due_date ? `Due Date: ${invoice.due_date}` : '',
+    invoice.payment_terms && invoice.payment_terms !== 'immediate'
+      ? `Payment Terms: ${invoice.payment_terms === 'net_15' ? 'Net-15' : 'Net-30'}`
+      : '',
+    invoice.po_number
+      ? `Purchase Order: ${invoice.po_number}${invoice.po_approval_status && invoice.po_approval_status !== 'not_required' ? ` (${invoice.po_approval_status})` : ''}`
+      : '',
     '',
     'Itemized Breakdown:',
     ...invoice.line_items.map(

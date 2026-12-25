@@ -3,6 +3,8 @@ import QRCode from 'qrcode';
 import {
   AlertCircle,
   CheckCircle2,
+  FileDown,
+  FileText,
   Landmark,
   Mail,
   Printer,
@@ -11,7 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { useOptionalCms } from '../../context/CmsContext';
+import { safeCmsHref } from '../../lib/cmsSafety';
+import type { PaymentTerms, PoApprovalStatus } from '../../lib/database.types';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import {
   CREDIT_NOTE_POLICY_TIER_LABELS,
   CREDIT_NOTE_STATUS_META,
@@ -116,6 +121,11 @@ export interface InvoiceRecord {
   credit_notes?: InvoiceCreditNoteEntry[] | null;
   org_tin?: string | null;
   refund_policy_summary?: string | null;
+  po_number?: string | null;
+  po_document_url?: string | null;
+  payment_terms?: PaymentTerms | string | null;
+  po_approval_status?: PoApprovalStatus | string | null;
+  po_review_notes?: string | null;
 }
 
 export interface InvoiceDocumentProps {
@@ -155,6 +165,8 @@ export interface InvoiceModalProps {
   onEmailInvoice?: () => void | Promise<void>;
   emailing?: boolean;
   emailStatus?: string | null;
+  /** Optional authenticated alumni OTP session token for server-generated PDF download. */
+  alumniToken?: string | null;
 }
 
 function getStatusPresentation(statusRaw: string): {
@@ -215,6 +227,39 @@ function getStatusPresentation(statusRaw: string): {
         bannerTone: 'bg-amber-50 text-amber-950 border-amber-200',
       };
   }
+}
+
+function formatPaymentTermsLabel(terms: string | null | undefined): string {
+  const clean = (terms || 'immediate').trim().toLowerCase();
+  if (clean === 'net_15') return 'Net-15 Corporate PO';
+  if (clean === 'net_30') return 'Net-30 Corporate PO';
+  return 'Immediate Settlement';
+}
+
+function getPoStatusBadge(status: string | null | undefined): {
+  label: string;
+  classes: string;
+} | null {
+  const clean = (status || '').trim().toLowerCase();
+  if (clean === 'pending_review') {
+    return {
+      label: 'PO Pending Review',
+      classes: 'border-amber-300 bg-amber-50 text-amber-900',
+    };
+  }
+  if (clean === 'approved') {
+    return {
+      label: 'PO Approved',
+      classes: 'border-emerald-300 bg-emerald-50 text-emerald-900',
+    };
+  }
+  if (clean === 'rejected') {
+    return {
+      label: 'PO Rejected',
+      classes: 'border-rose-300 bg-rose-50 text-rose-900',
+    };
+  }
+  return null;
 }
 
 function formatPaymentMethod(method: string | null | undefined): string {
@@ -504,6 +549,14 @@ export function InvoiceDocument({
     : formatDate(new Date().toISOString());
   const dueDate = invoice.due_date ? formatDate(invoice.due_date) : null;
   const paidDate = invoice.paid_at ? formatDate(invoice.paid_at) : null;
+  const poStatusBadge = getPoStatusBadge(invoice.po_approval_status);
+  const safePoDocumentUrl = safeCmsHref(invoice.po_document_url, null);
+  const hasPoInfo = Boolean(
+    invoice.po_number?.trim() ||
+      (invoice.payment_terms && invoice.payment_terms !== 'immediate') ||
+      poStatusBadge ||
+      safePoDocumentUrl
+  );
 
   return (
     <article
@@ -649,6 +702,43 @@ export function InvoiceDocument({
                 </dt>
                 <dd className="mt-0.5 font-mono text-xs font-semibold break-all text-slate-800">
                   {invoice.payment_reference}
+                </dd>
+              </div>
+            ) : null}
+            {hasPoInfo ? (
+              <div className="col-span-2 rounded-lg border border-[#0C6460]/20 bg-white px-3 py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <dt className="text-[11px] font-bold tracking-wider text-[#024526] uppercase">
+                    Corporate Purchase Order &amp; Terms
+                  </dt>
+                  {poStatusBadge ? (
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${poStatusBadge.classes}`}
+                    >
+                      {poStatusBadge.label}
+                    </span>
+                  ) : null}
+                </div>
+                <dd className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-800">
+                  {invoice.po_number?.trim() ? (
+                    <span>
+                      PO #: <strong className="font-mono text-[#024526]">{invoice.po_number.trim()}</strong>
+                    </span>
+                  ) : null}
+                  <span>
+                    Terms: <strong>{formatPaymentTermsLabel(invoice.payment_terms)}</strong>
+                  </span>
+                  {safePoDocumentUrl ? (
+                    <a
+                      href={safePoDocumentUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="no-print inline-flex items-center gap-1 font-semibold text-[#0C6460] underline underline-offset-2 hover:text-[#024526]"
+                    >
+                      <FileText className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <span>View PO PDF</span>
+                    </a>
+                  ) : null}
                 </dd>
               </div>
             ) : null}
@@ -1058,12 +1148,61 @@ export function InvoiceModal({
   onEmailInvoice,
   emailing = false,
   emailStatus = null,
+  alumniToken = null,
 }: InvoiceModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const headingId = useId();
   const sheetId = `tsl-invoice-sheet-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   useModalDialog(dialogRef, open, onClose, { lightDismiss: true });
+
+  async function handleDownloadOfficialPdf() {
+    if (!invoice || downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      const params = new URLSearchParams({ action: 'download_pdf' });
+      if (invoice.id) params.set('id', invoice.id);
+      if (invoice.invoice_number) params.set('invoice_number', invoice.invoice_number);
+      if (invoice.registration_code) params.set('registration_code', invoice.registration_code);
+      if (invoice.bill_to_email) params.set('email', invoice.bill_to_email);
+      if (alumniToken) params.set('alumni_token', alumniToken);
+
+      const headers: Record<string, string> = {};
+      if (isSupabaseConfigured) {
+        const { data: sessionData } = await supabase.auth.getSession().catch(() => ({
+          data: { session: null },
+        }));
+        if (sessionData.session?.access_token) {
+          headers.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      }
+
+      const res = await fetch(`/api/invoices?${params.toString()}`, {
+        method: 'GET',
+        headers,
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.toLowerCase().includes('application/pdf')) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `tsl-invoice-${invoice.invoice_number}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+        return;
+      }
+      // Graceful Print fallback when server PDF is unavailable (e.g., offline preview)
+      triggerInvoicePrint(sheetId);
+    } catch {
+      triggerInvoicePrint(sheetId);
+    } finally {
+      setDownloadingPdf(false);
+    }
+  }
 
   if (!open) return null;
 
@@ -1112,10 +1251,24 @@ export function InvoiceModal({
                 type="button"
                 variant="primary"
                 size="sm"
+                loading={downloadingPdf}
+                loadingText="Preparing PDF…"
+                onClick={() => void handleDownloadOfficialPdf()}
+                iconLeft={<FileDown className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Download Official PDF
+              </Button>
+            ) : null}
+
+            {invoice ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
                 onClick={() => triggerInvoicePrint(sheetId)}
                 iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
               >
-                Print / Save PDF
+                Print A4
               </Button>
             ) : null}
 

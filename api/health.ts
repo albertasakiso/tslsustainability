@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { dispatchOpsAlert } from './_lib/opsAlerts';
 import { applyCors, getAdminSupabase, sendJson } from './_lib/supabase';
 
 /**
@@ -38,6 +39,12 @@ export default async function handler(
     const dbLatencyMs = Math.max(0, Date.now() - startedAt);
 
     if (siteRes.error && antiAbuseRes.error) {
+      void dispatchOpsAlert(null, 'health_degraded', {
+        title: 'Health Check Degraded (503)',
+        summary: 'GET /api/health could not read site_settings or email_anti_abuse_settings.',
+        severity: 'critical',
+        fields: { LatencyMs: dbLatencyMs, Timestamp: timestamp },
+      });
       sendJson(
         res,
         503,
@@ -60,6 +67,15 @@ export default async function handler(
     const status: 'ok' | 'degraded' =
       hasPartialError || maintenanceMode ? 'degraded' : 'ok';
 
+    if (hasPartialError) {
+      void dispatchOpsAlert(supabase, 'health_degraded', {
+        title: 'Health Check Partial DB Failure',
+        summary: 'GET /api/health reported a partial PostgreSQL read failure.',
+        severity: 'warning',
+        fields: { LatencyMs: dbLatencyMs, Timestamp: timestamp },
+      });
+    }
+
     sendJson(
       res,
       200,
@@ -75,6 +91,12 @@ export default async function handler(
     );
   } catch {
     const dbLatencyMs = Math.max(0, Date.now() - startedAt);
+    void dispatchOpsAlert(null, 'health_degraded', {
+      title: 'Health Check Unreachable (503)',
+      summary: 'GET /api/health encountered an unexpected PostgreSQL connectivity error.',
+      severity: 'critical',
+      fields: { LatencyMs: dbLatencyMs, Timestamp: timestamp },
+    });
     sendJson(
       res,
       503,

@@ -11,6 +11,10 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
+[[edge_functions]]
+  path = "/*"
+  function = "csp-nonce"
+
 # Note: API endpoints (/api/*) and discovery endpoints (/robots.txt, /llms.txt,
 # /llms-full.txt, /sitemap.xml, /calendar.ics, /.well-known/*) are routed natively
 # by Netlify Functions v2 `export const config = { path: [...] }` in netlify/functions/api.ts.

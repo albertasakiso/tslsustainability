@@ -4,18 +4,29 @@ import QRCode from 'qrcode';
 import {
   AlertCircle,
   Award,
+  BookOpen,
   Calendar,
   CheckCircle2,
   ClipboardCheck,
   Clock,
   Copy,
+  ExternalLink,
+  FileDown,
+  FileText,
   FileWarning,
+  FolderLock,
+  GraduationCap,
   HelpCircle,
+  KeyRound,
   Loader2,
+  LogOut,
+  Mail,
   MapPin,
   MessageSquare,
+  Printer,
   QrCode,
   Receipt,
+  RefreshCw,
   Search,
   ShieldCheck,
   Star,
@@ -26,6 +37,7 @@ import {
 import { CalendarSyncMenu } from '../../components/events/CalendarSyncMenu';
 import {
   InvoiceModal,
+  triggerInvoicePrint,
   type InvoiceRecord,
 } from '../../components/shared/InvoiceModal';
 import {
@@ -43,7 +55,13 @@ import {
   type TabItem,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
-import type { PaymentChallengeStatus, PaymentChallengeType } from '../../lib/database.types';
+import { safeCmsHref } from '../../lib/cmsSafety';
+import type {
+  CourseMaterialType,
+  PaymentChallengeStatus,
+  PaymentChallengeType,
+} from '../../lib/database.types';
+import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import {
   DEFAULT_REFUND_POLICY_CONFIG,
   PAYMENT_CHALLENGE_STATUS_META,
@@ -61,9 +79,141 @@ import {
 } from '../../lib/format';
 import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
-type PortalTab = 'pass' | 'survey' | 'dispute';
+type PortalTab = 'pass' | 'survey' | 'dispute' | 'alumni';
 
 const OFFLINE_CACHE_KEY = 'tsl_my_pass_offline_cache_v1';
+const ALUMNI_SESSION_KEY = 'tsl_alumni_otp_session_v1';
+
+const MATERIAL_TYPE_LABELS: Record<CourseMaterialType, { label: string; tone: BadgeTone }> = {
+  slides: { label: 'Slide Deck', tone: 'teal' },
+  workbook: { label: 'Workbook', tone: 'emerald' },
+  template: { label: 'Disclosure Template', tone: 'amber' },
+  checklist: { label: 'Assurance Checklist', tone: 'teal' },
+  recording_link: { label: 'Session Recording', tone: 'slate' },
+  reference: { label: 'Reference Guide', tone: 'slate' },
+};
+
+interface AlumniSessionState {
+  token: string;
+  email: string;
+  expires_at?: string | null;
+}
+
+interface AlumniTranscriptRow {
+  id?: string;
+  year?: number | string | null;
+  program_title: string;
+  event_title?: string | null;
+  completion_date?: string | null;
+  issue_date?: string | null;
+  delivery_mode?: string | null;
+  certificate_code?: string | null;
+  cpd_credits?: number | string | null;
+  cpd_hours?: number | null;
+  status?: string | null;
+}
+
+interface AlumniCourseMaterial {
+  id: string;
+  title: string;
+  description?: string | null;
+  material_type: CourseMaterialType | string;
+  program_title?: string | null;
+  event_title?: string | null;
+  file_name?: string | null;
+  file_size_bytes?: number | null;
+  mime_type?: string | null;
+  signed_url?: string | null;
+  download_url?: string | null;
+  external_url?: string | null;
+  expires_in_seconds?: number | null;
+}
+
+interface AlumniCertificateRow extends PassCertificate {
+  pdf_url?: string | null;
+  cpd_credits?: number | string | null;
+}
+
+interface AlumniInvoiceRow {
+  id?: string;
+  invoice_number: string;
+  event_title?: string | null;
+  registration_code?: string | null;
+  total_amount: number;
+  amount_paid?: number;
+  currency: string;
+  status: string;
+  issued_at?: string | null;
+  paid_at?: string | null;
+  due_date?: string | null;
+  po_number?: string | null;
+  payment_terms?: string | null;
+  po_approval_status?: string | null;
+  pdf_url?: string | null;
+  raw_invoice?: InvoiceRecord | null;
+}
+
+interface AlumniTranscriptPayload {
+  alumni_name?: string | null;
+  alumni_email?: string | null;
+  organization?: string | null;
+  total_cpd_credits: number;
+  programs_completed_count: number;
+  transcript_rows: AlumniTranscriptRow[];
+  course_materials: AlumniCourseMaterial[];
+  certificates: AlumniCertificateRow[];
+  invoices: AlumniInvoiceRow[];
+  generated_at?: string | null;
+}
+
+function readAlumniSession(): AlumniSessionState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(ALUMNI_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AlumniSessionState> | null;
+    if (!parsed?.token || !parsed?.email) return null;
+    if (parsed.expires_at) {
+      const expTs = Date.parse(parsed.expires_at);
+      if (Number.isFinite(expTs) && expTs <= Date.now()) {
+        window.sessionStorage.removeItem(ALUMNI_SESSION_KEY);
+        return null;
+      }
+    }
+    return {
+      token: parsed.token,
+      email: parsed.email,
+      expires_at: parsed.expires_at ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeAlumniSession(session: AlumniSessionState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(ALUMNI_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+function clearAlumniSession(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(ALUMNI_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+function formatByteSize(bytes: number | null | undefined): string | null {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const PUBLIC_CHALLENGE_TYPES: readonly PaymentChallengeType[] = [
   'deducted_not_reflected',
@@ -190,6 +340,9 @@ function parseTabParam(raw: string | null): PortalTab {
   }
   if (val === 'dispute' || val === 'refund' || val === 'challenge' || val === 'payment') {
     return 'dispute';
+  }
+  if (val === 'alumni' || val === 'cpd' || val === 'transcript' || val === 'materials' || val === 'vault') {
+    return 'alumni';
   }
   return 'pass';
 }
@@ -355,12 +508,31 @@ export function MyPassPortalPage() {
   const [trackError, setTrackError] = useState<string | null>(null);
   const [trackedChallenge, setTrackedChallenge] = useState<PassChallengeSummary | null>(null);
 
+  // Tab 4: Alumni Passwordless OTP, Multi-Year CPD Transcript & Course Materials Vault
+  const [alumniSession, setAlumniSession] = useState<AlumniSessionState | null>(() =>
+    readAlumniSession()
+  );
+  const [alumniEmailInput, setAlumniEmailInput] = useState(initialEmail);
+  const [alumniOtpStep, setAlumniOtpStep] = useState<'email' | 'otp'>('email');
+  const [alumniOtpCode, setAlumniOtpCode] = useState('');
+  const [alumniOtpNotice, setAlumniOtpNotice] = useState<string | null>(null);
+  const [alumniOtpError, setAlumniOtpError] = useState<string | null>(null);
+  const [alumniGuardError, setAlumniGuardError] = useState<string | null>(null);
+  const [alumniAuthBusy, setAlumniAuthBusy] = useState(false);
+  const [alumniLoading, setAlumniLoading] = useState(false);
+  const [alumniError, setAlumniError] = useState<string | null>(null);
+  const [alumniData, setAlumniData] = useState<AlumniTranscriptPayload | null>(null);
+  const [previewAlumniInvoice, setPreviewAlumniInvoice] = useState<InvoiceRecord | null>(null);
+
   const hasVerifiedPassSession = Boolean(
     passData?.registration.registration_code && passData.registration.primary_contact_email
   );
   const requiresCaptchaForChallenge = !hasRegCodeMode || !hasVerifiedPassSession;
   const challengeGuard = usePublicFormGuard({
     active: activeTab === 'dispute' && requiresCaptchaForChallenge && !submittedCase,
+  });
+  const alumniGuard = usePublicFormGuard({
+    active: activeTab === 'alumni' && !alumniSession && alumniOtpStep === 'email',
   });
 
   const autoLookupAttemptedRef = useRef(false);
@@ -386,6 +558,9 @@ export function MyPassPortalPage() {
   const chEvidenceId = useId();
   const trackCaseId = useId();
   const trackEmailId = useId();
+  const alumniEmailId = useId();
+  const alumniOtpId = useId();
+  const cpdTranscriptSheetId = `tsl-cpd-transcript-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   usePageSeo({
     title: 'My Delegate Pass, Receipts, Evaluation & Payment Support',
@@ -899,6 +1074,238 @@ export function MyPassPortalPage() {
     } finally {
       setTrackLoading(false);
     }
+  }
+
+  const fetchAlumniTranscript = useCallback(
+    async (session: AlumniSessionState, silent = false) => {
+      if (!silent) setAlumniLoading(true);
+      setAlumniError(null);
+      try {
+        const res = await fetch('/api/my-pass', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'get_alumni_transcript',
+            session_token: session.token,
+          }),
+        });
+        const json = (await res.json().catch(() => null)) as
+          | (Partial<AlumniTranscriptPayload> & {
+              ok?: boolean;
+              error?: string;
+              code?: string;
+              email?: string | null;
+              full_name?: string | null;
+              programs_completed_count?: number;
+            })
+          | null;
+
+        if (res.status === 401 || json?.code === 'session_expired' || json?.code === 'invalid_session') {
+          clearAlumniSession();
+          setAlumniSession(null);
+          setAlumniData(null);
+          setAlumniOtpStep('email');
+          setAlumniOtpError('Your alumni session expired. Request a fresh 6-digit code to sign in.');
+          return;
+        }
+        if (!res.ok || !json || json.ok === false) {
+          setAlumniError(
+            json?.error || 'Unable to load your Alumni CPD transcript and materials right now.'
+          );
+          return;
+        }
+
+        const transcriptRows = Array.isArray(json.transcript_rows) ? json.transcript_rows : [];
+        const courseMaterials = Array.isArray(json.course_materials) ? json.course_materials : [];
+        const certificates = Array.isArray(json.certificates) ? json.certificates : [];
+        const invoices = Array.isArray(json.invoices) ? json.invoices : [];
+        const totalCpd = Number(json.total_cpd_credits ?? 0);
+        const programsCompletedCount = Number(
+          json.programs_completed_count ?? transcriptRows.length
+        );
+
+        setAlumniData({
+          alumni_name: json.full_name ?? json.alumni_name ?? null,
+          alumni_email: json.email ?? json.alumni_email ?? session.email,
+          organization: json.organization ?? null,
+          total_cpd_credits: Number.isFinite(totalCpd) ? totalCpd : 0,
+          programs_completed_count: Number.isFinite(programsCompletedCount)
+            ? programsCompletedCount
+            : transcriptRows.length,
+          transcript_rows: transcriptRows,
+          course_materials: courseMaterials,
+          certificates,
+          invoices,
+          generated_at: json.generated_at ?? new Date().toISOString(),
+        });
+      } catch {
+        setAlumniError('Network error while contacting the Alumni Portal. Please retry.');
+      } finally {
+        setAlumniLoading(false);
+      }
+    },
+    []
+  );
+
+  // Hydrate authenticated alumni portal automatically when opening Tab 4 with active session
+  useEffect(() => {
+    if (activeTab === 'alumni' && alumniSession && !alumniData && !alumniLoading) {
+      void fetchAlumniTranscript(alumniSession);
+    }
+  }, [activeTab, alumniSession, alumniData, alumniLoading, fetchAlumniTranscript]);
+
+  async function handleRequestAlumniOtp(e: React.FormEvent) {
+    e.preventDefault();
+    if (alumniAuthBusy) return;
+    setAlumniOtpError(null);
+    setAlumniGuardError(null);
+    setAlumniOtpNotice(null);
+
+    const cleanEmail = alumniEmailInput.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+      setAlumniOtpError('Enter the work or personal email address used for your TSL Academy enrolments.');
+      return;
+    }
+
+    const captchaErr = alumniGuard.validateBeforeSubmit();
+    if (captchaErr) {
+      setAlumniGuardError(captchaErr);
+      return;
+    }
+
+    setAlumniAuthBusy(true);
+    try {
+      const res = await fetch('/api/my-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'request_alumni_otp',
+          email: cleanEmail,
+          guard: alumniGuard.getGuardPayload(),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        code?: string;
+        error?: string;
+        message?: string;
+      } | null;
+
+      if (!res.ok || !json || json.ok === false) {
+        const msg = json?.error || 'Could not process your sign-in code request right now.';
+        if (json?.code === 'captcha_failed') {
+          setAlumniGuardError(msg);
+          void alumniGuard.resetChallenge(true);
+        } else {
+          setAlumniOtpError(msg);
+          if (json?.code !== 'rate_limited') void alumniGuard.resetChallenge(true);
+        }
+        return;
+      }
+
+      setAlumniOtpCode('');
+      setAlumniOtpStep('otp');
+      setAlumniOtpNotice(
+        json.message ||
+          `If ${cleanEmail} has TSL Academy enrolments or certificates on file, a 6-digit single-use sign-in code has been sent (valid for 10 minutes).`
+      );
+      void alumniGuard.resetChallenge(false);
+    } catch {
+      setAlumniOtpError('Network error while requesting your 6-digit sign-in code.');
+    } finally {
+      setAlumniAuthBusy(false);
+    }
+  }
+
+  async function handleConfirmAlumniOtp(e: React.FormEvent) {
+    e.preventDefault();
+    if (alumniAuthBusy) return;
+    setAlumniOtpError(null);
+
+    const cleanEmail = alumniEmailInput.trim().toLowerCase();
+    const cleanOtp = alumniOtpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanOtp.length !== 6) {
+      setAlumniOtpError('Enter the 6-digit numeric sign-in code sent to your email.');
+      return;
+    }
+
+    setAlumniAuthBusy(true);
+    try {
+      const res = await fetch('/api/my-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'verify_alumni_otp',
+          email: cleanEmail,
+          otp_code: cleanOtp,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        session_token?: string;
+        token?: string;
+        expires_at?: string | null;
+      } | null;
+
+      const token = json?.session_token || json?.token;
+      if (!res.ok || !json || json.ok === false || !token) {
+        setAlumniOtpError(
+          json?.error || 'That 6-digit code is invalid or expired. Check your email or request a new code.'
+        );
+        return;
+      }
+
+      const nextSession: AlumniSessionState = {
+        token,
+        email: cleanEmail,
+        expires_at: json.expires_at ?? null,
+      };
+      writeAlumniSession(nextSession);
+      setAlumniSession(nextSession);
+      setAlumniOtpCode('');
+      setAlumniOtpNotice(null);
+      notify({
+        title: 'Signed in to Alumni Portal',
+        description: `Loaded CPD transcript and course materials for ${cleanEmail}.`,
+        tone: 'success',
+      });
+      await fetchAlumniTranscript(nextSession);
+    } catch {
+      setAlumniOtpError('Network error while confirming your sign-in code.');
+    } finally {
+      setAlumniAuthBusy(false);
+    }
+  }
+
+  function handleAlumniSignOut() {
+    const tokenToRevoke = alumniSession?.token;
+    if (tokenToRevoke) {
+      void fetch('/api/my-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'sign_out_alumni',
+          session_token: tokenToRevoke,
+        }),
+      }).catch(() => {
+        // Ignore network errors during client session teardown
+      });
+    }
+    clearAlumniSession();
+    setAlumniSession(null);
+    setAlumniData(null);
+    setAlumniOtpStep('email');
+    setAlumniOtpCode('');
+    setAlumniOtpNotice(null);
+    setAlumniOtpError(null);
+    setAlumniError(null);
+    setPreviewAlumniInvoice(null);
+    notify({
+      title: 'Signed out',
+      description: 'Your Alumni Portal session has been cleared from this browser.',
+      tone: 'info',
+    });
   }
 
   async function handleCopyText(text: string, label: string) {
@@ -2306,6 +2713,693 @@ export function MyPassPortalPage() {
     </div>
   );
 
+  // TAB 4 CONTENT: Alumni CPD Transcript & Private Course Materials Vault
+  const tabAlumniContent = (
+    <div className="space-y-6">
+      {!alumniSession ? (
+        <div className="grid gap-6 lg:grid-cols-12">
+          <Card tone="plain" padding="lg" className="lg:col-span-7">
+            <div className="border-b border-slate-200 pb-4">
+              <p className="inline-flex items-center gap-1.5 text-xs font-bold tracking-[0.14em] text-[#0C6460] uppercase">
+                <GraduationCap className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                <span>TSL Academy Alumni Vault</span>
+              </p>
+              <h2 className="mt-1 text-xl font-bold text-slate-900">
+                Passwordless Alumni Sign-In (6-Digit Email Code)
+              </h2>
+              <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                Access your cumulative multi-year ICAG / CPD transcript, private workshop slides and
+                disclosure workbooks, historical certificates, and archival tax invoice PDFs.
+              </p>
+            </div>
+
+            {alumniOtpError ? (
+              <div
+                role="alert"
+                className="mt-5 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <p>{alumniOtpError}</p>
+              </div>
+            ) : null}
+
+            {alumniOtpNotice ? (
+              <div
+                role="status"
+                className="mt-5 flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-[#024526]"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <p>{alumniOtpNotice}</p>
+              </div>
+            ) : null}
+
+            {alumniOtpStep === 'email' ? (
+              <form onSubmit={(e) => void handleRequestAlumniOtp(e)} noValidate className="mt-5 space-y-4">
+                <div>
+                  <label htmlFor={alumniEmailId} className="block text-sm font-semibold text-slate-800">
+                    Registered Delegate Email <span className="text-rose-700">*</span>
+                  </label>
+                  <input
+                    id={alumniEmailId}
+                    type="email"
+                    inputMode="email"
+                    required
+                    autoComplete="email"
+                    spellCheck={false}
+                    value={alumniEmailInput}
+                    onChange={(e) => {
+                      setAlumniEmailInput(e.target.value);
+                      if (alumniOtpError) setAlumniOtpError(null);
+                    }}
+                    placeholder="name@organization.com"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900"
+                  />
+                </div>
+
+                <PublicFormGuard guard={alumniGuard} compact error={alumniGuardError} />
+
+                <div className="pt-1">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="lg"
+                    loading={alumniAuthBusy}
+                    loadingText="Sending Sign-In Code…"
+                    iconLeft={<Mail className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    Email 6-Digit Sign-In Code
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={(e) => void handleConfirmAlumniOtp(e)} noValidate className="mt-5 space-y-4">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                  Signing in as <strong className="text-slate-900">{alumniEmailInput.trim().toLowerCase()}</strong>
+                </div>
+
+                <div>
+                  <label htmlFor={alumniOtpId} className="block text-sm font-semibold text-slate-800">
+                    6-Digit Sign-In Code <span className="text-rose-700">*</span>
+                  </label>
+                  <input
+                    id={alumniOtpId}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={alumniOtpCode}
+                    onChange={(e) => {
+                      setAlumniOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      if (alumniOtpError) setAlumniOtpError(null);
+                    }}
+                    placeholder="000000"
+                    className="mt-1.5 w-full max-w-xs rounded-xl border border-slate-300 bg-white px-4 py-3 font-mono text-xl font-bold tracking-[0.35em] text-[#024526] tabular-nums"
+                  />
+                  <p className="mt-1.5 text-xs text-slate-600">
+                    Codes expire after 10 minutes and allow up to 5 attempts.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="lg"
+                    loading={alumniAuthBusy}
+                    loadingText="Opening Portal…"
+                    iconLeft={<KeyRound className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    Open Alumni Portal
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="md"
+                    onClick={() => {
+                      setAlumniOtpStep('email');
+                      setAlumniOtpCode('');
+                      setAlumniOtpError(null);
+                      setAlumniOtpNotice(null);
+                    }}
+                  >
+                    Use Different Email / Resend
+                  </Button>
+                </div>
+              </form>
+            )}
+          </Card>
+
+          <aside className="space-y-4 lg:col-span-5">
+            <Card tone="subtle" padding="lg">
+              <h3 className="flex items-center gap-2 text-base font-bold text-[#024526]">
+                <FolderLock className="h-5 w-5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <span>What You Unlock Inside</span>
+              </h3>
+              <ul role="list" className="mt-4 space-y-3 text-sm text-slate-700">
+                <li className="flex items-start gap-2.5">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    <strong className="text-slate-900">Multi-Year Official CPD Transcript:</strong>{' '}
+                    Print-ready A4 record of all completed TSL Academy programmes and ICAG/CPD
+                    credits for annual licensing renewals.
+                  </span>
+                </li>
+                <li className="flex items-start gap-2.5">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    <strong className="text-slate-900">Private Course Materials Vault:</strong>{' '}
+                    Time-limited 5-minute signed downloads for workshop slide decks, IFRS S1 &amp; S2
+                    disclosure workbooks, and Scope 1 &amp; 2 templates.
+                  </span>
+                </li>
+                <li className="flex items-start gap-2.5">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    <strong className="text-slate-900">Archival Certificates &amp; Tax Invoices:</strong>{' '}
+                    Direct server-generated PDF downloads for HR, audit, and corporate finance files.
+                  </span>
+                </li>
+              </ul>
+            </Card>
+          </aside>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {/* Authenticated Alumni Session Banner */}
+          <div className="flex flex-col justify-between gap-4 rounded-2xl border border-[#0C6460]/30 bg-[#024526] p-5 text-white sm:flex-row sm:items-center sm:p-6">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold tracking-[0.14em] text-amber-200 uppercase">
+                Authenticated Alumni Session
+              </p>
+              <h2 className="mt-1 font-display text-xl font-bold text-white sm:text-2xl">
+                {alumniData?.alumni_name || alumniSession.email}
+              </h2>
+              <p className="mt-0.5 text-xs text-emerald-100/90">
+                {[alumniSession.email, alumniData?.organization].filter(Boolean).join(' · ')}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="inverse"
+                size="sm"
+                onClick={() => triggerInvoicePrint(cpdTranscriptSheetId)}
+                iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Print Official CPD Transcript (A4)
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                loading={alumniLoading}
+                loadingText="Refreshing…"
+                onClick={() => void fetchAlumniTranscript(alumniSession)}
+                className="border border-white/25 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                iconLeft={<RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Refresh Links
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={handleAlumniSignOut}
+                className="border border-white/25 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                iconLeft={<LogOut className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Sign Out
+              </Button>
+            </div>
+          </div>
+
+          {alumniError ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <p>{alumniError}</p>
+            </div>
+          ) : null}
+
+          {alumniLoading && !alumniData ? (
+            <Card tone="plain" padding="lg">
+              <div className="flex items-center justify-center gap-3 py-10 text-sm font-medium text-slate-600">
+                <Loader2 className="h-5 w-5 motion-safe:animate-spin text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <span>Loading your CPD transcript, course materials, and credentials…</span>
+              </div>
+            </Card>
+          ) : alumniData ? (
+            <>
+              {/* 4 Alumni Executive KPIs */}
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <Card tone="plain" padding="md">
+                  <p className="text-[11px] font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                    Total ICAG / CPD Credits
+                  </p>
+                  <p className="mt-2 font-display text-3xl font-extrabold text-[#024526] tabular-nums">
+                    {alumniData.total_cpd_credits}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-600">Cumulative accredited hours</p>
+                </Card>
+
+                <Card tone="plain" padding="md">
+                  <p className="text-[11px] font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                    Programmes Completed
+                  </p>
+                  <p className="mt-2 font-display text-3xl font-extrabold text-slate-900 tabular-nums">
+                    {alumniData.programs_completed_count}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-600">Recorded academy cohorts</p>
+                </Card>
+
+                <Card tone="plain" padding="md">
+                  <p className="text-[11px] font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                    Issued Certificates
+                  </p>
+                  <p className="mt-2 font-display text-3xl font-extrabold text-slate-900 tabular-nums">
+                    {alumniData.certificates.length}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-600">Archival PDF &amp; registry codes</p>
+                </Card>
+
+                <Card tone="plain" padding="md">
+                  <p className="text-[11px] font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                    Private Course Materials
+                  </p>
+                  <p className="mt-2 font-display text-3xl font-extrabold text-slate-900 tabular-nums">
+                    {alumniData.course_materials.length}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-600">Slides, workbooks &amp; templates</p>
+                </Card>
+              </div>
+
+              {/* Multi-Year Official CPD Transcript Sheet (Scoped A4 Printable) */}
+              <div
+                id={cpdTranscriptSheetId}
+                className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-[var(--shadow-xs)]"
+              >
+                <div className="h-1.5 w-full bg-gradient-to-r from-[#024526] via-[#0C6460] to-[#B45309]" />
+                <div className="p-5 sm:p-7">
+                  <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-start">
+                    <div className="flex items-start gap-3.5">
+                      <img
+                        src={settings.logo_url || TSL_DEFAULT_LOGO_URL}
+                        alt={`${settings.org_name || 'TSL Sustainability'} logo`}
+                        width={48}
+                        height={48}
+                        decoding="async"
+                        className="h-12 w-12 shrink-0 rounded-xl border border-slate-200 bg-white object-contain p-1"
+                      />
+                      <div>
+                        <p className="text-[11px] font-bold tracking-[0.14em] text-[#0C6460] uppercase">
+                          TSL Academy · Official Multi-Year Record
+                        </p>
+                        <h3 className="mt-0.5 font-display text-xl font-bold text-[#024526]">
+                          Continuing Professional Development (CPD) Transcript
+                        </h3>
+                        <p className="mt-1 text-xs text-slate-600">
+                          Delegate:{' '}
+                          <strong className="text-slate-900">
+                            {alumniData.alumni_name || alumniSession.email}
+                          </strong>{' '}
+                          ({alumniSession.email})
+                          {alumniData.organization ? ` · ${alumniData.organization}` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="text-left sm:text-right">
+                      <p className="text-[11px] font-bold tracking-wider text-slate-500 uppercase">
+                        Cumulative Credits
+                      </p>
+                      <p className="mt-0.5 font-display text-2xl font-extrabold text-[#024526] tabular-nums">
+                        {alumniData.total_cpd_credits} CPD Credits
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                        Generated {formatDate(alumniData.generated_at || new Date().toISOString())}
+                      </p>
+                    </div>
+                  </div>
+
+                  {alumniData.transcript_rows.length === 0 ? (
+                    <p className="py-6 text-sm text-slate-600">
+                      Completed programmes and recorded CPD hours will appear here automatically as
+                      you finish TSL Academy workshops and cohorts.
+                    </p>
+                  ) : (
+                    <div className="mt-5 overflow-x-auto rounded-xl border border-slate-200">
+                      <table className="w-full border-collapse text-left text-xs sm:text-sm">
+                        <caption className="visually-hidden">
+                          Multi-year TSL Academy CPD transcript
+                        </caption>
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold tracking-wider text-slate-600 uppercase">
+                            <th scope="col" className="px-4 py-3">Year</th>
+                            <th scope="col" className="px-4 py-3">Programme / Cohort</th>
+                            <th scope="col" className="px-4 py-3">Completion Date</th>
+                            <th scope="col" className="px-4 py-3">Certificate Serial</th>
+                            <th scope="col" className="px-4 py-3 text-right">CPD Credits</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 bg-white">
+                          {alumniData.transcript_rows.map((row, idx) => (
+                            <tr key={row.id || `${row.program_title}-${idx}`}>
+                              <td className="px-4 py-3 font-mono text-xs font-bold text-[#024526] tabular-nums">
+                                {row.year ||
+                                  (row.completion_date || row.issue_date || '').slice(0, 4) ||
+                                  '—'}
+                              </td>
+                              <th scope="row" className="px-4 py-3 font-semibold text-slate-900">
+                                <span className="block">{row.program_title}</span>
+                                {row.event_title && row.event_title !== row.program_title ? (
+                                  <span className="mt-0.5 block text-xs font-normal text-slate-600">
+                                    {row.event_title}
+                                  </span>
+                                ) : null}
+                              </th>
+                              <td className="px-4 py-3 text-slate-700 tabular-nums">
+                                {row.completion_date
+                                  ? formatDate(row.completion_date)
+                                  : row.issue_date
+                                    ? formatDate(row.issue_date)
+                                    : '—'}
+                              </td>
+                              <td className="px-4 py-3 font-mono text-xs font-semibold text-[#0C6460]">
+                                {row.certificate_code || 'Pending Issuance'}
+                              </td>
+                              <td className="px-4 py-3 text-right font-bold text-[#024526] tabular-nums">
+                                {row.cpd_hours ?? row.cpd_credits ?? '—'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div className="no-print mt-4 flex justify-end">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => triggerInvoicePrint(cpdTranscriptSheetId)}
+                      iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                    >
+                      Print Official CPD Transcript (A4)
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Private Course Materials Vault */}
+              <Card tone="plain" padding="lg">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+                  <div className="flex items-center gap-2.5">
+                    <FolderLock className="h-5 w-5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                    <div>
+                      <h3 className="text-lg font-bold text-slate-900">
+                        Private Course Materials Vault
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        Protected download links remain active for 5 minutes. Click Refresh Links
+                        anytime to generate fresh secure URLs.
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    loading={alumniLoading}
+                    loadingText="Refreshing…"
+                    onClick={() => void fetchAlumniTranscript(alumniSession)}
+                    iconLeft={<RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    Refresh 5-Min Links
+                  </Button>
+                </div>
+
+                {alumniData.course_materials.length === 0 ? (
+                  <p className="mt-4 text-sm text-slate-600">
+                    No private course materials are currently published for your enrolled programmes.
+                    Materials uploaded by TSL Academy faculty appear here automatically.
+                  </p>
+                ) : (
+                  <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {alumniData.course_materials.map((mat) => {
+                      const typeMeta =
+                        MATERIAL_TYPE_LABELS[mat.material_type as CourseMaterialType] ?? {
+                          label: 'Resource',
+                          tone: 'slate' as BadgeTone,
+                        };
+                      const secureHref = safeCmsHref(
+                        mat.signed_url || mat.download_url || mat.external_url,
+                        null
+                      );
+                      const sizeLabel = formatByteSize(mat.file_size_bytes);
+                      const isExternalOnly = Boolean(!mat.signed_url && !mat.download_url && mat.external_url);
+
+                      return (
+                        <div
+                          key={mat.id}
+                          className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-slate-50/70 p-4"
+                        >
+                          <div>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <Badge label={typeMeta.label} tone={typeMeta.tone} />
+                              {sizeLabel ? (
+                                <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                                  {sizeLabel}
+                                </span>
+                              ) : null}
+                            </div>
+                            <h4 className="mt-2.5 text-sm font-bold text-slate-900">
+                              {mat.title}
+                            </h4>
+                            {mat.program_title || mat.event_title ? (
+                              <p className="mt-0.5 text-xs font-medium text-[#0C6460]">
+                                {mat.program_title || mat.event_title}
+                              </p>
+                            ) : null}
+                            {mat.description ? (
+                              <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                                {mat.description}
+                              </p>
+                            ) : null}
+                          </div>
+
+                          <div className="mt-4 border-t border-slate-200/80 pt-3">
+                            {secureHref ? (
+                              <a
+                                href={secureHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                download={!isExternalOnly ? mat.file_name || undefined : undefined}
+                                className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#0C6460] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#024526]"
+                              >
+                                {isExternalOnly ? (
+                                  <>
+                                    <ExternalLink className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>Open Resource</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <FileDown className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>Secure Download</span>
+                                  </>
+                                )}
+                              </a>
+                            ) : (
+                              <p className="text-xs font-medium text-slate-500">
+                                File pending upload by TSL Academy faculty.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Card>
+
+              {/* Historical Certificates & Historical Tax Invoices Grid */}
+              <div className="grid gap-6 lg:grid-cols-2">
+                <Card tone="plain" padding="lg">
+                  <div className="flex items-center gap-2 border-b border-slate-200 pb-3.5">
+                    <Award className="h-5 w-5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                    <h3 className="text-base font-bold text-slate-900">Historical Certificates</h3>
+                  </div>
+
+                  {alumniData.certificates.length === 0 ? (
+                    <p className="mt-4 text-sm text-slate-600">
+                      No issued certificates are linked to this email address yet.
+                    </p>
+                  ) : (
+                    <ul role="list" className="mt-4 divide-y divide-slate-200">
+                      {alumniData.certificates.map((cert) => {
+                        const serverPdfUrl =
+                          safeCmsHref(cert.pdf_url, null) ||
+                          `/api/my-pass?action=download_certificate_pdf&code=${encodeURIComponent(cert.certificate_code)}`;
+                        return (
+                          <li
+                            key={cert.certificate_code}
+                            className="flex flex-col justify-between gap-3 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-slate-900">
+                                {cert.program_title || 'TSL Academy Executive Programme'}
+                              </p>
+                              <p className="mt-0.5 font-mono text-xs font-semibold text-[#024526]">
+                                {cert.certificate_code}
+                              </p>
+                              {cert.issue_date ? (
+                                <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                                  Issued {formatDate(cert.issue_date)}
+                                </p>
+                              ) : null}
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              <a
+                                href={serverPdfUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                download={`TSL-Certificate-${cert.certificate_code}.pdf`}
+                                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#024526] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0C6460]"
+                              >
+                                <FileDown className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                <span>Server PDF</span>
+                              </a>
+                              <ButtonLink
+                                to={`/verify/${encodeURIComponent(cert.certificate_code)}`}
+                                variant="secondary"
+                                size="sm"
+                              >
+                                Registry
+                              </ButtonLink>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </Card>
+
+                <Card tone="plain" padding="lg">
+                  <div className="flex items-center gap-2 border-b border-slate-200 pb-3.5">
+                    <Receipt className="h-5 w-5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                    <h3 className="text-base font-bold text-slate-900">Historical Tax Invoices</h3>
+                  </div>
+
+                  {alumniData.invoices.length === 0 ? (
+                    <p className="mt-4 text-sm text-slate-600">
+                      No historical tax or proforma invoices are linked to this email address yet.
+                    </p>
+                  ) : (
+                    <ul role="list" className="mt-4 divide-y divide-slate-200">
+                      {alumniData.invoices.map((inv) => {
+                        const pdfParams = new URLSearchParams({ action: 'download_pdf' });
+                        if (inv.id) pdfParams.set('id', inv.id);
+                        pdfParams.set('invoice_number', inv.invoice_number);
+                        pdfParams.set('email', alumniSession.email);
+                        pdfParams.set('alumni_token', alumniSession.token);
+                        const serverInvoiceUrl =
+                          safeCmsHref(inv.pdf_url, null) || `/api/invoices?${pdfParams.toString()}`;
+                        const statusBadge = formatPaymentStatusBadge(inv.status);
+                        const modalInvoice: InvoiceRecord = inv.raw_invoice ?? {
+                          id: inv.id,
+                          invoice_number: inv.invoice_number,
+                          event_title: inv.event_title || 'TSL Academy Enrolment',
+                          bill_to_name: alumniData.alumni_name || alumniSession.email,
+                          bill_to_email: alumniSession.email,
+                          bill_to_organization: alumniData.organization ?? null,
+                          currency: inv.currency || 'GHS',
+                          line_items: [
+                            {
+                              description: inv.event_title || 'TSL Academy Enrolment',
+                              quantity: 1,
+                              unit_price: Number(inv.total_amount || 0),
+                              total: Number(inv.total_amount || 0),
+                            },
+                          ],
+                          subtotal: Number(inv.total_amount || 0),
+                          discount_total: 0,
+                          total_amount: Number(inv.total_amount || 0),
+                          amount_paid:
+                            inv.amount_paid !== undefined && inv.amount_paid !== null
+                              ? Number(inv.amount_paid)
+                              : inv.status === 'paid'
+                                ? Number(inv.total_amount || 0)
+                                : 0,
+                          status: inv.status || 'issued',
+                          issued_at: inv.issued_at ?? null,
+                          po_number: inv.po_number ?? null,
+                          payment_terms: inv.payment_terms ?? 'immediate',
+                          org_tin: liveOrgTin,
+                          refund_policy_summary: policy.policy_summary,
+                        };
+
+                        return (
+                          <li
+                            key={inv.id || inv.invoice_number}
+                            className="flex flex-col justify-between gap-3 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-xs font-bold text-[#024526]">
+                                  {inv.invoice_number}
+                                </span>
+                                <Badge label={statusBadge.label} tone={statusBadge.tone} />
+                              </div>
+                              <p className="mt-1 truncate text-sm font-semibold text-slate-900">
+                                {inv.event_title || 'TSL Academy Enrolment'}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                                {formatCurrency(Number(inv.total_amount || 0), inv.currency || 'GHS')}
+                                {inv.issued_at ? ` · ${formatDate(inv.issued_at)}` : ''}
+                                {inv.po_number ? ` · PO ${inv.po_number}` : ''}
+                              </p>
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              <a
+                                href={serverInvoiceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                download={`tsl-invoice-${inv.invoice_number}.pdf`}
+                                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#0C6460] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#024526]"
+                              >
+                                <FileDown className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                <span>Server PDF</span>
+                              </a>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => {
+                                  setPreviewAlumniInvoice(modalInvoice);
+                                  setInvoiceModalOpen(true);
+                                }}
+                                iconLeft={<FileText className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                              >
+                                View A4
+                              </Button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </Card>
+              </div>
+            </>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+
   const portalTabs: TabItem[] = [
     {
       id: 'pass',
@@ -2324,6 +3418,12 @@ export function MyPassPortalPage() {
       label: 'Report Payment Challenge / Refund',
       icon: <FileWarning className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
       content: tabDisputeContent,
+    },
+    {
+      id: 'alumni',
+      label: 'Alumni CPD & Materials',
+      icon: <BookOpen className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
+      content: tabAlumniContent,
     },
   ];
 
@@ -2374,8 +3474,12 @@ export function MyPassPortalPage() {
 
       <InvoiceModal
         open={invoiceModalOpen}
-        invoice={invoiceRecordForModal}
-        onClose={() => setInvoiceModalOpen(false)}
+        invoice={previewAlumniInvoice ?? invoiceRecordForModal}
+        alumniToken={alumniSession?.token ?? null}
+        onClose={() => {
+          setInvoiceModalOpen(false);
+          setPreviewAlumniInvoice(null);
+        }}
         orgName={settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd'}
         orgAddress={settings.address}
         orgGhanaPostGps={settings.ghana_post_gps}

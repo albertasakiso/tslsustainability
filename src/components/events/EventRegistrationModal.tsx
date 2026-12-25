@@ -10,7 +10,10 @@ import {
   CheckCircle2,
   CreditCard,
   ExternalLink,
+  FileText,
+  FileUp,
   Landmark,
+  Loader2,
   Plus,
   Printer,
   QrCode,
@@ -34,7 +37,12 @@ import {
 } from '../../lib/format';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { trackFunnelEvent } from '../../lib/telemetry';
-import type { AttendanceMode, BookingType, PaymentProviderKey } from '../../lib/database.types';
+import type {
+  AttendanceMode,
+  BookingType,
+  PaymentProviderKey,
+  PaymentTerms,
+} from '../../lib/database.types';
 import {
   Badge,
   Button,
@@ -182,6 +190,9 @@ export function EventRegistrationModal({
   const notesId = useId();
   const attendeesHeadingId = useId();
   const invoiceCaptionId = useId();
+  const poTermsId = useId();
+  const poNumberId = useId();
+  const poFileId = useId();
 
   const [step, setStep] = useState<'details' | 'payment' | 'confirmation'>('details');
   const [bookingType, setBookingType] = useState<BookingType>('individual');
@@ -220,6 +231,14 @@ export function EventRegistrationModal({
   const [promoChecking, setPromoChecking] = useState(false);
   const [promoError, setPromoError] = useState<string | null>(null);
   const [appliedPromo, setAppliedPromo] = useState<AppliedPromoState | null>(null);
+
+  // Corporate PO & Net-15/Net-30 Payment Terms state
+  const [paymentTerms, setPaymentTerms] = useState<PaymentTerms>('immediate');
+  const [poNumber, setPoNumber] = useState('');
+  const [poDocumentUrl, setPoDocumentUrl] = useState<string | null>(null);
+  const [poDocumentName, setPoDocumentName] = useState<string | null>(null);
+  const [poUploading, setPoUploading] = useState(false);
+  const [poError, setPoError] = useState<string | null>(null);
 
   const refundPolicy = useMemo(
     () => parseRefundPolicyConfig(settings.refund_policy_config),
@@ -333,6 +352,12 @@ export function EventRegistrationModal({
     setPromoInput('');
     setPromoError(null);
     setAppliedPromo(null);
+    setPaymentTerms('immediate');
+    setPoNumber('');
+    setPoDocumentUrl(null);
+    setPoDocumentName(null);
+    setPoUploading(false);
+    setPoError(null);
     if (open) {
       trackFunnelEvent('registration_started', {
         ctaId: 'event_registration_open',
@@ -583,10 +608,77 @@ export function EventRegistrationModal({
     setLiveStatus('Step 2 of 3: Select payment or settlement method.');
   }
 
+  async function handlePoFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPoError(null);
+
+    const isPdf =
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      setPoError('Upload a PDF document (.pdf) for your Corporate Purchase Order.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setPoError('Purchase Order PDF must be 10 MB or smaller.');
+      e.target.value = '';
+      return;
+    }
+    if (!isSupabaseConfigured) {
+      setPoError('File storage is unavailable right now. Enter your PO Number and email the PDF to our finance desk.');
+      e.target.value = '';
+      return;
+    }
+
+    setPoUploading(true);
+    try {
+      const safeName = file.name
+        .toLowerCase()
+        .replace(/[^a-z0-9.-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 72);
+      const storagePath = `purchase-orders/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName || 'corporate-po.pdf'}`;
+      const { error: uploadErr } = await supabase.storage
+        .from('tsl-media')
+        .upload(storagePath, file, {
+          contentType: 'application/pdf',
+          upsert: false,
+        });
+      if (uploadErr) {
+        setPoError(
+          'Unable to upload the PO PDF directly. Enter your PO Number below and email the PO PDF to our Accra finance desk.'
+        );
+        return;
+      }
+      const { data: pub } = supabase.storage.from('tsl-media').getPublicUrl(storagePath);
+      setPoDocumentUrl(pub.publicUrl);
+      setPoDocumentName(file.name);
+      setLiveStatus(`Purchase Order PDF ${file.name} attached.`);
+    } catch {
+      setPoError('Network error while uploading the PO PDF. Please try again.');
+    } finally {
+      setPoUploading(false);
+      e.target.value = '';
+    }
+  }
+
   async function handleFinalizeRegistration() {
     if (!event || submitting) return;
     setErrorMessage(null);
     setGuardError(null);
+    setPoError(null);
+
+    const isCorporateInvoicePath =
+      requirePayment && (!onlinePaymentEnabled || selectedProvider === 'bank_transfer');
+    const cleanPoNumber = isCorporateInvoicePath ? poNumber.trim() : '';
+    const effectiveTerms: PaymentTerms = isCorporateInvoicePath ? paymentTerms : 'immediate';
+
+    if (isCorporateInvoicePath && effectiveTerms !== 'immediate' && cleanPoNumber.length < 2) {
+      setPoError('Enter your Corporate Purchase Order (PO) Number for Net-15 or Net-30 terms.');
+      document.getElementById(poNumberId)?.focus();
+      return;
+    }
 
     const captchaErr = regGuard.validateBeforeSubmit();
     if (captchaErr) {
@@ -640,6 +732,9 @@ export function EventRegistrationModal({
           sms_opt_in: smsOptIn,
           notes: notes.trim() || null,
           promo_code: appliedPromo?.code || null,
+          po_number: cleanPoNumber || null,
+          po_document_url: isCorporateInvoicePath ? poDocumentUrl : null,
+          payment_terms: effectiveTerms,
           attendees: attendeePayload,
         },
         regGuard.getGuardPayload()
@@ -688,6 +783,9 @@ export function EventRegistrationModal({
               registration_id: regResult.registration_id,
               provider_key: effectiveProvider,
               promo_code: appliedPromo?.code || undefined,
+              po_number: cleanPoNumber || undefined,
+              po_document_url: isCorporateInvoicePath && poDocumentUrl ? poDocumentUrl : undefined,
+              payment_terms: effectiveTerms,
               callback_url: `${window.location.origin}/events/${encodeURIComponent(event.slug)}?payment_callback=1&reg=${encodeURIComponent(regResult.registration_code)}`,
             }),
           });
@@ -715,6 +813,27 @@ export function EventRegistrationModal({
             message:
               'Your registration and proforma invoice are recorded, though online checkout could not be reached. Use the invoice details below for corporate settlement or contact info@tslsustainability.com.',
           };
+        }
+
+        // Explicitly register Corporate PO & Net-15/Net-30 workflow with Finance Desk when a PO Number is supplied
+        if (isCorporateInvoicePath && cleanPoNumber.length >= 2) {
+          try {
+            await fetch('/api/finance', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'submit_po',
+                registration_id: regResult.registration_id,
+                registration_code: regResult.registration_code,
+                email: primaryEmail.trim().toLowerCase(),
+                po_number: cleanPoNumber,
+                po_document_url: poDocumentUrl || undefined,
+                payment_terms: effectiveTerms,
+              }),
+            });
+          } catch {
+            // Non-fatal: PO metadata is already attached to registration/payment initiation
+          }
         }
       }
 
@@ -802,6 +921,15 @@ export function EventRegistrationModal({
       issued_at: new Date().toISOString(),
       notes: customPaymentInstructions,
       bank_details: fallbackBankDetails,
+      po_number: poNumber.trim() || null,
+      po_document_url: poDocumentUrl,
+      payment_terms:
+        selectedProvider === 'bank_transfer' || !onlinePaymentEnabled ? paymentTerms : 'immediate',
+      po_approval_status:
+        (selectedProvider === 'bank_transfer' || !onlinePaymentEnabled) &&
+        (poNumber.trim() || paymentTerms !== 'immediate')
+          ? 'pending_review'
+          : 'not_required',
     };
 
     setActiveInvoice(fallbackRecord);
@@ -1779,6 +1907,142 @@ export function EventRegistrationModal({
                     );
                   })}
                 </fieldset>
+
+                {/* Corporate Purchase Order (PO) & Net-15 / Net-30 Payment Terms */}
+                {selectedProvider === 'bank_transfer' || !onlinePaymentEnabled ? (
+                  <div className="rounded-2xl border border-[#0C6460]/25 bg-white p-4 sm:p-5">
+                    <div className="flex items-start gap-2.5">
+                      <Building2
+                        className="mt-0.5 h-5 w-5 shrink-0 text-[#0C6460]"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-bold text-[#024526]">
+                          Corporate Purchase Order (PO) &amp; Settlement Terms
+                        </h3>
+                        <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
+                          Organizations paying via Corporate EFT may submit an official Purchase
+                          Order for Net-15 or Net-30 settlement. Seats are confirmed once our
+                          Finance Desk approves your PO and dispatches your official invoice PDF.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                      <div>
+                        <label
+                          htmlFor={poTermsId}
+                          className="block text-xs font-semibold text-slate-800"
+                        >
+                          Payment Terms
+                        </label>
+                        <select
+                          id={poTermsId}
+                          value={paymentTerms}
+                          onChange={(e) => {
+                            setPaymentTerms(e.target.value as PaymentTerms);
+                            if (poError) setPoError(null);
+                          }}
+                          className="mt-1 min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900"
+                        >
+                          <option value="immediate">Immediate Settlement (Standard Proforma)</option>
+                          <option value="net_15">Net-15 Corporate PO (Due in 15 Days)</option>
+                          <option value="net_30">Net-30 Corporate PO (Due in 30 Days)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor={poNumberId}
+                          className="block text-xs font-semibold text-slate-800"
+                        >
+                          Purchase Order (PO) Number
+                          {paymentTerms !== 'immediate' ? (
+                            <span className="ml-1 text-rose-700" aria-hidden="true">*</span>
+                          ) : (
+                            <span className="ml-1 font-normal text-slate-500">(optional)</span>
+                          )}
+                        </label>
+                        <input
+                          id={poNumberId}
+                          type="text"
+                          value={poNumber}
+                          onChange={(e) => {
+                            setPoNumber(e.target.value);
+                            if (poError) setPoError(null);
+                          }}
+                          placeholder="e.g. PO-2027-0418"
+                          className="mt-1 min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <p className="block text-xs font-semibold text-slate-800">
+                          Upload Official Purchase Order PDF{' '}
+                          <span className="font-normal text-slate-500">(optional · PDF up to 10 MB)</span>
+                        </p>
+
+                        {poDocumentUrl ? (
+                          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs">
+                            <span className="inline-flex min-w-0 items-center gap-2 font-semibold text-[#024526]">
+                              <FileText className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              <span className="truncate">{poDocumentName || 'Corporate PO Attached'}</span>
+                            </span>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <a
+                                href={poDocumentUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex min-h-9 items-center font-semibold text-[#0C6460] underline underline-offset-2"
+                              >
+                                Open PDF
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPoDocumentUrl(null);
+                                  setPoDocumentName(null);
+                                }}
+                                className="inline-flex min-h-9 items-center rounded-lg px-2 font-semibold text-rose-700 hover:bg-rose-50"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="mt-1.5">
+                            <label
+                              htmlFor={poFileId}
+                              className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-dashed border-slate-400 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
+                            >
+                              {poUploading ? (
+                                <Loader2 className="h-4 w-4 motion-safe:animate-spin text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              ) : (
+                                <FileUp className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              )}
+                              <span>{poUploading ? 'Uploading PO PDF…' : 'Attach Purchase Order PDF'}</span>
+                              <input
+                                id={poFileId}
+                                type="file"
+                                accept="application/pdf,.pdf"
+                                disabled={poUploading}
+                                onChange={(e) => void handlePoFileChange(e)}
+                                className="visually-hidden"
+                              />
+                            </label>
+                          </div>
+                        )}
+
+                        {poError ? (
+                          <p role="alert" className="mt-1.5 text-xs font-medium text-rose-700">
+                            {poError}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
 
                 {step2ReverifyNeeded ? (
                   <PublicFormGuard guard={regGuard} compact error={guardError} />

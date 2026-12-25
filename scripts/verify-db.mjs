@@ -93,9 +93,15 @@ const EXPECTED_TABLES = [
   'team_members',
   'scheduled_notification_runs',
   'newsletter_issues',
+  'alumni_otp_sessions',
+  'course_materials',
 ];
 
-const SERVER_ONLY_TABLES = new Set(['captcha_challenges', 'form_rate_limits']);
+const SERVER_ONLY_TABLES = new Set([
+  'captcha_challenges',
+  'form_rate_limits',
+  'alumni_otp_sessions',
+]);
 
 const EXPECTED_REALTIME_TABLES = [
   'site_settings',
@@ -111,6 +117,7 @@ const EXPECTED_REALTIME_TABLES = [
   'partners_sponsors',
   'team_members',
   'newsletter_issues',
+  'course_materials',
 ];
 
 const EXPECTED_VIEWS = [
@@ -2096,6 +2103,165 @@ async function run() {
           partnersAllJson.length >= 38 &&
           partnersAllJson.filter((p) => p.category === 'media_partner').length === 6,
         `public_newsletters=${Array.isArray(nlPubJson) ? nlPubJson.length : 0}, partners=${Array.isArray(partnersAllJson) ? partnersAllJson.length : 0}`
+      );
+    }
+
+    // 21. Verify Migration 019: FX Auto-Sync / Alert Webhooks / Offsite Backups, Corporate PO & Net-15/30,
+    //     Alumni OTP Sessions, Private Course Materials Vault & `tsl-course-materials` Private Storage Bucket
+    const m19SchemaRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'site_settings'
+           AND column_name IN ('fx_auto_sync_enabled','fx_locked_manual','fx_last_synced_at','fx_source_label','alert_webhook_config','offsite_backup_config')) AS site_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'invoices'
+           AND column_name IN ('po_number','po_document_url','payment_terms','po_approval_status','po_reviewed_by','po_reviewed_at','po_review_notes')) AS inv_po_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'event_registrations'
+           AND column_name IN ('po_number','po_document_url','payment_terms')) AS reg_po_cols,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'invoices'
+           AND indexname IN ('idx_invoices_po_approval_status','idx_invoices_po_reviewed_by')) AS inv_po_indexes,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'alumni_otp_sessions'
+           AND indexname IN ('idx_alumni_otp_sessions_email','idx_alumni_otp_sessions_session_token_hash','idx_alumni_otp_sessions_otp_expires_at')) AS otp_indexes,
+        (SELECT count(*)::int FROM public.course_materials WHERE is_published = true) AS seeded_materials
+    `);
+    const m19s = m19SchemaRes.rows[0];
+    check(
+      'Migration 019 (21a): site_settings (6 cols), invoices PO/terms (7 cols + 2 indexes), event_registrations PO/terms (3 cols), alumni_otp_sessions indexes & 2 seeded course_materials',
+      m19s.site_cols === 6 &&
+        m19s.inv_po_cols === 7 &&
+        m19s.reg_po_cols === 3 &&
+        m19s.inv_po_indexes === 2 &&
+        m19s.otp_indexes === 3 &&
+        m19s.seeded_materials >= 2,
+      JSON.stringify(m19s)
+    );
+
+    const m19BucketRes = await client.query(`
+      SELECT id, public, file_size_limit, allowed_mime_types
+      FROM storage.buckets
+      WHERE id = 'tsl-course-materials'
+    `);
+    const m19b = m19BucketRes.rows[0];
+    const m19StoragePolicies = await client.query(`
+      SELECT policyname, cmd, roles
+      FROM pg_policies
+      WHERE schemaname = 'storage'
+        AND tablename = 'objects'
+        AND policyname LIKE 'tsl_course_materials_%'
+      ORDER BY policyname
+    `);
+    const m19PolicyCmds = new Set(m19StoragePolicies.rows.map((r) => r.cmd));
+    const m19HasAnonStoragePolicy = m19StoragePolicies.rows.some(
+      (r) => Array.isArray(r.roles) && r.roles.includes('anon')
+    );
+    check(
+      'Migration 019 (21b): private storage bucket `tsl-course-materials` (public=false, 25MB, 9 MIMEs) & 4 staff-only RLS policies (0 anon)',
+      Boolean(m19b) &&
+        m19b.public === false &&
+        Number(m19b.file_size_limit) === 26214400 &&
+        Array.isArray(m19b.allowed_mime_types) &&
+        m19b.allowed_mime_types.includes('application/pdf') &&
+        m19b.allowed_mime_types.includes('application/vnd.openxmlformats-officedocument.presentationml.presentation') &&
+        m19b.allowed_mime_types.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') &&
+        m19StoragePolicies.rows.length === 4 &&
+        m19PolicyCmds.has('SELECT') &&
+        m19PolicyCmds.has('INSERT') &&
+        m19PolicyCmds.has('UPDATE') &&
+        m19PolicyCmds.has('DELETE') &&
+        !m19HasAnonStoragePolicy,
+      m19b
+        ? `public=${m19b.public}, limit=${m19b.file_size_limit}, mimes=${m19b.allowed_mime_types?.length}, policies=${m19StoragePolicies.rows.length}, anon_leak=${m19HasAnonStoragePolicy}`
+        : 'bucket missing'
+    );
+
+    // 21c. Role-impersonated RLS & CHECK constraint + check_media_references PO URL coverage (rolled back)
+    let m19PoChecksOk = false;
+    let m19AnonBlocked = false;
+    let m19MemberBlocked = false;
+    let m19MediaRefPoOk = false;
+    await client.query('BEGIN');
+    try {
+      const testPoUrl = 'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/po/qa-verify-019.pdf';
+      const anyEvt = await client.query('SELECT id FROM public.events LIMIT 1');
+      const testEvtId = anyEvt.rows[0]?.id;
+
+      const blkBadTerms = await expectError(
+        client,
+        `INSERT INTO public.invoices (invoice_number, bill_to_name, payment_terms) VALUES ('INV-QA-019-BAD1', 'QA Bad Terms', 'net_90')`,
+        [],
+        'sp_m19_bad_terms'
+      );
+      const blkBadPoStatus = await expectError(
+        client,
+        `INSERT INTO public.invoices (invoice_number, bill_to_name, po_approval_status) VALUES ('INV-QA-019-BAD2', 'QA Bad PO Status', 'invalid_status')`,
+        [],
+        'sp_m19_bad_po_status'
+      );
+      m19PoChecksOk = blkBadTerms.blocked && blkBadPoStatus.blocked;
+
+      const insInv = await client.query(
+        `INSERT INTO public.invoices (invoice_number, bill_to_name, po_number, po_document_url, payment_terms, po_approval_status)
+         VALUES ('INV-QA-019-OK', 'QA Corporate PO', 'PO-QA-2026-019', $1, 'net_30', 'pending_review')
+         RETURNING id`,
+        [testPoUrl]
+      );
+      const insReg = await client.query(
+        `INSERT INTO public.event_registrations (registration_code, event_id, primary_contact_name, primary_contact_email, primary_contact_phone, po_number, po_document_url, payment_terms)
+         VALUES ('TSL-REG-QA-019', $1, 'QA Corporate PO', 'qa-po-019@example.com', '+233240000019', 'PO-QA-2026-019', $2, 'net_15')
+         RETURNING id`,
+        [testEvtId, testPoUrl]
+      );
+      const poRefs = await client.query(
+        'SELECT entity_type, field_name FROM public.check_media_references($1::text[])',
+        [[testPoUrl]]
+      );
+      m19MediaRefPoOk =
+        Boolean(insInv.rows[0]?.id) &&
+        Boolean(insReg.rows[0]?.id) &&
+        poRefs.rows.some((r) => r.entity_type === 'invoice' && r.field_name === 'po_document_url') &&
+        poRefs.rows.some((r) => r.entity_type === 'event_registration' && r.field_name === 'po_document_url');
+
+      await client.query('SET LOCAL ROLE anon');
+      const blkAnonOtp = await expectError(client, 'SELECT * FROM public.alumni_otp_sessions', [], 'sp_m19_anon_otp');
+      const blkAnonMat = await expectError(client, 'SELECT * FROM public.course_materials', [], 'sp_m19_anon_mat');
+      m19AnonBlocked = blkAnonOtp.blocked && blkAnonMat.blocked;
+
+      await client.query('RESET ROLE');
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true)");
+      await client.query("SELECT set_config('request.jwt.claims', $1, true)", [
+        JSON.stringify({ sub: '00000000-0000-4000-8000-000000000099', role: 'authenticated' }),
+      ]);
+      const blkAuthOtp = await expectError(client, 'SELECT * FROM public.alumni_otp_sessions', [], 'sp_m19_auth_otp');
+      const memberMatRes = await client.query('SELECT id FROM public.course_materials');
+      m19MemberBlocked = blkAuthOtp.blocked && memberMatRes.rows.length === 0;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 019 (21c): PO CHECK guards, check_media_references() PO URLs (invoices + registrations), anon & unprivileged member blocked on alumni_otp_sessions + course_materials',
+      m19PoChecksOk && m19MediaRefPoOk && m19AnonBlocked && m19MemberBlocked,
+      `po_checks=${m19PoChecksOk}, po_media_refs=${m19MediaRefPoOk}, anon_blocked=${m19AnonBlocked}, member_blocked=${m19MemberBlocked}`
+    );
+
+    if (supabaseUrl && publishableKey) {
+      const m19Headers = {
+        apikey: publishableKey,
+        Authorization: `Bearer ${publishableKey}`,
+        'Content-Type': 'application/json',
+      };
+      const [otpResp, matResp] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/alumni_otp_sessions?select=*`, { headers: m19Headers }),
+        fetch(`${supabaseUrl}/rest/v1/course_materials?select=*`, { headers: m19Headers }),
+      ]);
+      check(
+        'Migration 019 (21d) PostgREST: anon strictly BLOCKED from alumni_otp_sessions & course_materials',
+        !otpResp.ok && !matResp.ok,
+        `statuses=${otpResp.status}/${matResp.status}`
       );
     }
 

@@ -521,6 +521,18 @@ export function VerifyCertificatePage() {
                         Print
                       </Button>
 
+                      <a
+                        href={`/api/my-pass?action=download_certificate_pdf&code=${encodeURIComponent(record.certificate_code)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={`TSL-Certificate-${record.certificate_code}.pdf`}
+                        data-cta="verify_download_archival_server_pdf"
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#024526] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0C6460]"
+                      >
+                        <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        <span>Download Archival PDF</span>
+                      </a>
+
                       <Button
                         type="button"
                         variant="primary"
@@ -532,7 +544,7 @@ export function VerifyCertificatePage() {
                         onClick={() => void handleVerifiedCertExport('pdf')}
                         iconLeft={<Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
                       >
-                        Download PDF
+                        High-Res PDF
                       </Button>
 
                       <Button

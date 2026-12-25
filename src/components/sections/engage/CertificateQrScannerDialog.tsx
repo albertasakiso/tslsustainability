@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useId, useRef, useState } from 'react';
 import {
   AlertCircle,
-  Camera,
   ImageUp,
   Keyboard,
   Loader2,
   QrCode,
-  RefreshCw,
   X,
 } from 'lucide-react';
 import { getClosedByProps, useModalDialog } from '../../../lib/dialog';
+import {
+  decodeQrFromImageFile,
+  NativeQrScanner,
+} from '../../shared/NativeQrScanner';
 import { Button } from '../../ui';
 import { extractCertificateCode, formatFileSize } from './engageUtils';
 
@@ -18,11 +20,6 @@ interface CertificateQrScannerDialogProps {
   onClose: () => void;
   onCodeDetected: (code: string) => void;
   onFallbackToManual: () => void;
-}
-
-interface CameraOption {
-  id: string;
-  label: string;
 }
 
 const MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -34,182 +31,41 @@ export function CertificateQrScannerDialog({
   onFallbackToManual,
 }: CertificateQrScannerDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const scannerRef = useRef<import('html5-qrcode').Html5Qrcode | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const isOpenRef = useRef(open);
-  const startSeqRef = useRef(0);
   const titleId = useId();
   const fileInputId = useId();
-  const cameraSelectId = useId();
-  const regionId = useId().replace(/:/g, '-');
 
-  isOpenRef.current = open;
-
-  const [cameraState, setCameraState] = useState<'idle' | 'starting' | 'scanning' | 'unavailable'>(
-    'idle'
-  );
-  const [cameras, setCameras] = useState<CameraOption[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [scanningFile, setScanningFile] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
 
-  const stopCamera = useCallback(async () => {
-    startSeqRef.current += 1;
-    const instance = scannerRef.current;
-    scannerRef.current = null;
-    if (!instance) return;
-    try {
-      if (instance.isScanning) {
-        await instance.stop();
-      }
-    } catch {
-      // Ignore already-stopped errors
-    }
-    try {
-      instance.clear();
-    } catch {
-      // Ignore DOM clear errors
-    }
-  }, []);
-
   const handleClose = useCallback(() => {
-    isOpenRef.current = false;
-    void stopCamera();
+    setErrorMessage(null);
     onClose();
-  }, [stopCamera, onClose]);
+  }, [onClose]);
 
   useModalDialog(dialogRef, open, handleClose, { lightDismiss: true });
 
-  const startScanner = useCallback(
-    async (preferredCameraId?: string) => {
-      if (typeof window === 'undefined' || !isOpenRef.current) return;
-      await stopCamera();
-      if (!isOpenRef.current) return;
-      const seq = ++startSeqRef.current;
-
-      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-        setCameraState('unavailable');
+  const handleCameraScan = useCallback(
+    (decodedText: string) => {
+      const extracted = extractCertificateCode(decodedText);
+      if (extracted.length >= 4) {
+        setErrorMessage(null);
+        setLiveStatus(`QR code read: ${extracted}. Checking certificate…`);
+        onCodeDetected(extracted);
+      } else {
         setErrorMessage(
-          'Camera access is not available in this browser. Upload a certificate image containing the QR code or enter the code manually.'
+          'A QR code was detected, but it does not contain a valid TSL certificate code. Enter the code manually instead.'
         );
-        setLiveStatus('Camera unavailable. File upload and manual entry are available.');
-        return;
-      }
-
-      setCameraState('starting');
-      setErrorMessage(null);
-      setLiveStatus('Starting camera for QR code scanning…');
-
-      try {
-        const { Html5Qrcode } = await import('html5-qrcode');
-        if (!isOpenRef.current || seq !== startSeqRef.current) return;
-
-        const regionEl = document.getElementById(`tsl-qr-reader-${regionId}`);
-        if (!regionEl) return;
-
-        // Discover available cameras (may trigger browser permission prompt)
-        let cameraList: CameraOption[] = [];
-        try {
-          const devices = await Html5Qrcode.getCameras();
-          if (!isOpenRef.current || seq !== startSeqRef.current) return;
-          cameraList = devices.map((d, idx) => ({
-            id: d.id,
-            label: d.label || `Camera ${idx + 1}`,
-          }));
-          setCameras(cameraList);
-        } catch {
-          if (!isOpenRef.current || seq !== startSeqRef.current) return;
-          // Proceed with facingMode constraint even if enumeration is restricted
-        }
-
-        const scanner = new Html5Qrcode(`tsl-qr-reader-${regionId}`, { verbose: false });
-        scannerRef.current = scanner;
-
-        const chosenId =
-          preferredCameraId ||
-          cameraList.find((c) => /back|rear|environment/i.test(c.label))?.id ||
-          cameraList[0]?.id;
-
-        if (chosenId) {
-          setSelectedCameraId(chosenId);
-        }
-
-        const cameraConstraint: string | MediaTrackConstraints = chosenId
-          ? chosenId
-          : { facingMode: 'environment' };
-
-        await scanner.start(
-          cameraConstraint,
-          {
-            fps: 10,
-            qrbox: { width: 220, height: 220 },
-            aspectRatio: 1.333,
-          },
-          (decodedText) => {
-            if (!isOpenRef.current || seq !== startSeqRef.current) return;
-            const extracted = extractCertificateCode(decodedText);
-            if (extracted.length >= 4) {
-              setLiveStatus(`QR code read: ${extracted}. Verifying certificate…`);
-              void stopCamera();
-              onCodeDetected(extracted);
-            }
-          },
-          () => {
-            // Normal per-frame no-QR-found callback; ignore noise
-          }
-        );
-
-        // If dialog closed or another start superseded while scanner.start() was awaiting permission/stream, stop immediately
-        if (!isOpenRef.current || seq !== startSeqRef.current) {
-          try {
-            if (scanner.isScanning) await scanner.stop();
-          } catch {
-            // ignore
-          }
-          try {
-            scanner.clear();
-          } catch {
-            // ignore
-          }
-          if (scannerRef.current === scanner) {
-            scannerRef.current = null;
-          }
-          return;
-        }
-
-        setCameraState('scanning');
-        setLiveStatus('Camera active. Position the certificate QR code inside the frame.');
-      } catch {
-        await stopCamera();
-        if (!isOpenRef.current || seq !== startSeqRef.current) return;
-        setCameraState('unavailable');
-        setErrorMessage(
-          'Camera permission was declined or no camera was detected. You can upload an image of the certificate QR code or enter the code manually.'
-        );
-        setLiveStatus('Camera could not be started.');
       }
     },
-    [regionId, stopCamera, onCodeDetected]
+    [onCodeDetected]
   );
 
-  useEffect(() => {
-    if (!open) {
-      void stopCamera();
-      setCameraState('idle');
-      setErrorMessage(null);
-      return;
-    }
-
-    const timer = window.setTimeout(() => {
-      void startScanner();
-    }, 80);
-
-    return () => {
-      window.clearTimeout(timer);
-      void stopCamera();
-    };
-  }, [open, startScanner, stopCamera]);
+  const handleCameraError = useCallback((err: string) => {
+    setErrorMessage(err);
+    setLiveStatus('Camera unavailable. Image upload and manual entry are available.');
+  }, []);
 
   async function handleFileScan(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -233,26 +89,22 @@ export function CertificateQrScannerDialog({
     setLiveStatus('Scanning uploaded image for QR code…');
 
     try {
-      await stopCamera();
-      const { Html5Qrcode } = await import('html5-qrcode');
-      const fileScanner = new Html5Qrcode(`tsl-qr-file-${regionId}`, { verbose: false });
-      try {
-        const decodedText = await fileScanner.scanFile(file, false);
+      const decodedText = await decodeQrFromImageFile(file);
+      if (decodedText) {
         const extracted = extractCertificateCode(decodedText);
         if (extracted.length >= 4) {
           setLiveStatus(`QR code read from image: ${extracted}.`);
           onCodeDetected(extracted);
-        } else {
-          setErrorMessage(
-            'A QR code was detected, but it does not contain a valid TSL certificate code. Enter the code manually instead.'
-          );
+          return;
         }
-      } finally {
-        try {
-          fileScanner.clear();
-        } catch {
-          // Ignore clear errors
-        }
+        setErrorMessage(
+          'A QR code was detected, but it does not contain a valid TSL certificate code. Enter the code manually instead.'
+        );
+      } else {
+        setErrorMessage(
+          'No readable QR code was found in that image. Ensure the QR seal is clear and well lit, or enter the certificate code manually.'
+        );
+        setLiveStatus('No readable QR code found in image.');
       }
     } catch {
       setErrorMessage(
@@ -303,63 +155,12 @@ export function CertificateQrScannerDialog({
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5 sm:p-6">
-          {/* Camera Selector when multiple cameras exist */}
-          {cameras.length > 1 && cameraState === 'scanning' ? (
-            <div>
-              <label htmlFor={cameraSelectId} className="block text-xs font-semibold text-slate-700">
-                Active Camera
-              </label>
-              <select
-                id={cameraSelectId}
-                value={selectedCameraId}
-                onChange={(e) => {
-                  const nextCam = e.target.value;
-                  setSelectedCameraId(nextCam);
-                  void startScanner(nextCam);
-                }}
-                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
-              >
-                {cameras.map((cam) => (
-                  <option key={cam.id} value={cam.id}>
-                    {cam.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : null}
-
-          {/* Camera Viewport */}
-          <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-slate-950">
-            <div
-              id={`tsl-qr-reader-${regionId}`}
-              className="min-h-[260px] w-full"
-            />
-
-            {cameraState === 'starting' ? (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/90 p-6 text-center text-sm text-slate-100">
-                <Loader2 className="h-6 w-6 text-emerald-300 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
-                <span>Starting camera…</span>
-              </div>
-            ) : null}
-
-            {cameraState === 'unavailable' ? (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-900 p-6 text-center text-white">
-                <Camera className="h-6 w-6 text-slate-300" strokeWidth={1.75} aria-hidden="true" />
-                <p className="max-w-xs text-sm font-semibold">Camera Scanner Unavailable</p>
-                <Button
-                  variant="inverse"
-                  size="md"
-                  onClick={() => void startScanner()}
-                  iconLeft={<RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
-                >
-                  Retry Camera Access
-                </Button>
-              </div>
-            ) : null}
-          </div>
-
-          {/* Hidden scratch target required by html5-qrcode scanFile */}
-          <div id={`tsl-qr-file-${regionId}`} className="hidden" aria-hidden="true" />
+          <NativeQrScanner
+            active={open && !scanningFile}
+            paused={scanningFile}
+            onScan={handleCameraScan}
+            onError={handleCameraError}
+          />
 
           {errorMessage ? (
             <div
@@ -373,7 +174,7 @@ export function CertificateQrScannerDialog({
 
           {/* Fallback Options: Image Upload & Manual Entry */}
           <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-            <p className="text-xs font-semibold text-slate-800">Alternative Verification Options</p>
+            <p className="text-xs font-semibold text-slate-800">Alternative Credential Lookup</p>
             <p className="mt-1 text-xs leading-relaxed text-slate-600">
               If your device does not have a camera or permission is restricted, upload a screenshot
               or photo of the QR seal, or enter the printed certificate code directly.
@@ -396,7 +197,7 @@ export function CertificateQrScannerDialog({
                   type="file"
                   accept="image/*"
                   disabled={scanningFile}
-                  onChange={handleFileScan}
+                  onChange={(e) => void handleFileScan(e)}
                   className="visually-hidden"
                 />
               </label>
@@ -405,7 +206,6 @@ export function CertificateQrScannerDialog({
                 variant="ghost"
                 size="md"
                 onClick={() => {
-                  void stopCamera();
                   onFallbackToManual();
                 }}
                 iconLeft={<Keyboard className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}

@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import QRCode from 'qrcode';
-import { Html5Qrcode } from 'html5-qrcode';
+import { NativeQrScanner } from '../../../components/shared/NativeQrScanner';
 import {
   Ban,
   BarChart3,
@@ -715,10 +715,8 @@ export function EventsOperationsManager() {
   } | null>(null);
   const [undoingCheckIn, setUndoingCheckIn] = useState(false);
   const [pinCandidates, setPinCandidates] = useState<AttendeeRow[]>([]);
-  const scannerRef = useRef<Html5Qrcode | null>(null);
   const lastScanMapRef = useRef<Map<string, number>>(new Map());
   const inFlightScanRef = useRef<Set<string>>(new Set());
-  const scannerElementId = 'tsl-admin-qr-reader';
 
   // Badge Designer & Print Studio
   const [activeBadgeTemplateId, setActiveBadgeTemplateId] = useState<string>('');
@@ -855,33 +853,17 @@ export function EventsOperationsManager() {
     return () => window.cancelAnimationFrame(frame);
   }, [rawTab, loading]);
 
-  // Stop camera on tab leave or unmount
-  const stopCamera = useCallback(async () => {
-    const inst = scannerRef.current;
-    scannerRef.current = null;
-    if (inst) {
-      try {
-        await inst.stop();
-      } catch {
-        // Ignore if already stopped
-      }
-      try {
-        inst.clear();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+  // Stop camera on tab leave or module switch
+  const stopCamera = useCallback(() => {
     setCameraActive(false);
+    setCameraError(null);
   }, []);
 
   useEffect(() => {
-    if (!isModuleActive || activeTab !== 'checkin') {
-      void stopCamera();
+    if ((!isModuleActive || activeTab !== 'checkin') && cameraActive) {
+      setCameraActive(false);
     }
-    return () => {
-      void stopCamera();
-    };
-  }, [isModuleActive, activeTab, stopCamera]);
+  }, [isModuleActive, activeTab, cameraActive]);
 
   const setTab = (tab: EventsTab) => {
     const next = new URLSearchParams(searchParams);
@@ -1721,63 +1703,38 @@ export function EventsOperationsManager() {
     ]
   );
 
-  // Store latest QR decode callback in a ref so Html5Qrcode.start() never uses stale closures
-  const handleQrDecodedRef = useRef(handleQrDecoded);
-  useEffect(() => {
-    handleQrDecodedRef.current = handleQrDecoded;
-  }, [handleQrDecoded]);
+  const handleQrScan = useCallback(
+    (decodedText: string) => {
+      const cleaned = decodedText.trim();
+      if (!cleaned) return;
+      const key = cleaned.toUpperCase();
+      const now = Date.now();
+      const prevTs = lastScanMapRef.current.get(key) ?? 0;
+      if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
+        return;
+      }
+      setCameraError(null);
+      lastScanMapRef.current.set(key, now);
+      inFlightScanRef.current.add(key);
+      void handleQrDecoded(cleaned, 'qr_scan').finally(() => {
+        inFlightScanRef.current.delete(key);
+      });
+    },
+    [handleQrDecoded]
+  );
 
-  const startCamera = async () => {
+  const handleCameraError = useCallback((message: string) => {
+    setCameraError(`${message} Use manual QR ticket lookup below.`);
+  }, []);
+
+  const startCamera = useCallback(() => {
     if (!canCheckIn) {
       notify('error', 'You do not have permission to activate the QR scanner.');
       return;
     }
     setCameraError(null);
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setCameraError(
-        'Camera access is unavailable in this browser context (HTTPS required). Use manual QR lookup below.'
-      );
-      return;
-    }
-
-    try {
-      await stopCamera();
-      setCameraActive(true);
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      const scanner = new Html5Qrcode(scannerElementId);
-      scannerRef.current = scanner;
-      await scanner.start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 220, height: 220 } },
-        (decodedText) => {
-          const cleaned = decodedText.trim();
-          if (!cleaned) return;
-          const key = cleaned.toUpperCase();
-          const now = Date.now();
-          const prevTs = lastScanMapRef.current.get(key) ?? 0;
-          if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
-            return;
-          }
-          lastScanMapRef.current.set(key, now);
-          inFlightScanRef.current.add(key);
-          void handleQrDecodedRef.current(cleaned, 'qr_scan').finally(() => {
-            inFlightScanRef.current.delete(key);
-          });
-        },
-        () => {
-          // Ignore per-frame non-match noise
-        }
-      );
-    } catch (err) {
-      setCameraActive(false);
-      scannerRef.current = null;
-      setCameraError(
-        err instanceof Error
-          ? `Camera unavailable: ${err.message}. Use manual QR ticket lookup below.`
-          : 'Unable to access camera. Check permissions or use manual QR lookup.'
-      );
-    }
-  };
+    setCameraActive(true);
+  }, [canCheckIn, notify]);
 
   // --- Badge Template CRUD ---
   const openCreateBadgeTemplate = () => {
@@ -4751,7 +4708,7 @@ export function EventsOperationsManager() {
                   canCheckIn ? (
                     <button
                       type="button"
-                      onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
+                      onClick={() => (cameraActive ? stopCamera() : startCamera())}
                       className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                         cameraActive
                           ? 'bg-red-700 hover:bg-red-800 text-white'
@@ -4783,10 +4740,27 @@ export function EventsOperationsManager() {
                     </div>
                   )}
 
-                  <div className="rounded-xl border border-dashed border-slate-300 bg-slate-950 min-h-[230px] flex items-center justify-center overflow-hidden">
-                    {cameraActive ? (
-                      <div id={scannerElementId} className="w-full" />
-                    ) : (
+                  {cameraActive ? (
+                    <NativeQrScanner
+                      active={cameraActive && isModuleActive && activeTab === 'checkin' && canCheckIn}
+                      paused={
+                        eventModalOpen ||
+                        walkInOpen ||
+                        badgeModalOpen ||
+                        printModalOpen ||
+                        invoiceModalOpen ||
+                        promoModalOpen ||
+                        Boolean(activeReg) ||
+                        Boolean(undoCheckInTarget) ||
+                        bulkCheckingIn ||
+                        pinCandidates.length > 0
+                      }
+                      onScan={handleQrScan}
+                      onError={handleCameraError}
+                      className="w-full"
+                    />
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-slate-950 min-h-[230px] flex items-center justify-center overflow-hidden">
                       <div className="text-center p-6 text-slate-200 space-y-2">
                         <QrCode
                           className="w-10 h-10 mx-auto text-emerald-300"
@@ -4798,8 +4772,8 @@ export function EventsOperationsManager() {
                           a delegate ticket code below.
                         </p>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   <form
                     onSubmit={(e) => {

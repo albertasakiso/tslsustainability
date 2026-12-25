@@ -180,6 +180,15 @@ export type NewsletterIssueStatus =
   | 'sending'
   | 'sent'
   | 'archived';
+export type PaymentTerms = 'immediate' | 'net_15' | 'net_30';
+export type PoApprovalStatus = 'not_required' | 'pending_review' | 'approved' | 'rejected';
+export type CourseMaterialType =
+  | 'slides'
+  | 'workbook'
+  | 'template'
+  | 'checklist'
+  | 'recording_link'
+  | 'reference';
 
 export interface Database {
   public: {
@@ -317,9 +326,15 @@ export interface Database {
           org_tin?: string | null;
           tax_config?: Json;
           fx_usd_rate?: number;
+          fx_auto_sync_enabled?: boolean;
+          fx_locked_manual?: boolean;
+          fx_last_synced_at?: string | null;
+          fx_source_label?: string;
           company_profile_pdf_url?: string | null;
           mfa_required_roles?: string[];
           refund_policy_config?: Json;
+          alert_webhook_config?: Json;
+          offsite_backup_config?: Json;
           updated_at: string;
         };
         Insert: {
@@ -350,9 +365,15 @@ export interface Database {
           org_tin?: string | null;
           tax_config?: Json;
           fx_usd_rate?: number;
+          fx_auto_sync_enabled?: boolean;
+          fx_locked_manual?: boolean;
+          fx_last_synced_at?: string | null;
+          fx_source_label?: string;
           company_profile_pdf_url?: string | null;
           mfa_required_roles?: string[];
           refund_policy_config?: Json;
+          alert_webhook_config?: Json;
+          offsite_backup_config?: Json;
           updated_at?: string;
         };
         Update: Partial<Database['public']['Tables']['site_settings']['Insert']>;
@@ -743,6 +764,9 @@ export interface Database {
           payment_provider: string | null;
           payment_reference: string | null;
           invoice_number: string | null;
+          po_number?: string | null;
+          po_document_url?: string | null;
+          payment_terms?: PaymentTerms;
           status: RegistrationStatus;
           marketing_opt_in: boolean;
           sms_opt_in: boolean;
@@ -772,6 +796,9 @@ export interface Database {
           payment_provider?: string | null;
           payment_reference?: string | null;
           invoice_number?: string | null;
+          po_number?: string | null;
+          po_document_url?: string | null;
+          payment_terms?: PaymentTerms;
           status?: RegistrationStatus;
           marketing_opt_in?: boolean;
           sms_opt_in?: boolean;
@@ -1630,6 +1657,13 @@ export interface Database {
           status: InvoiceStatus;
           payment_method: string | null;
           payment_reference: string | null;
+          po_number?: string | null;
+          po_document_url?: string | null;
+          payment_terms?: PaymentTerms;
+          po_approval_status?: PoApprovalStatus;
+          po_reviewed_by?: string | null;
+          po_reviewed_at?: string | null;
+          po_review_notes?: string | null;
           due_date: string | null;
           issued_at: string;
           paid_at: string | null;
@@ -1662,6 +1696,13 @@ export interface Database {
           status?: InvoiceStatus;
           payment_method?: string | null;
           payment_reference?: string | null;
+          po_number?: string | null;
+          po_document_url?: string | null;
+          payment_terms?: PaymentTerms;
+          po_approval_status?: PoApprovalStatus;
+          po_reviewed_by?: string | null;
+          po_reviewed_at?: string | null;
+          po_review_notes?: string | null;
           due_date?: string | null;
           issued_at?: string;
           paid_at?: string | null;
@@ -2196,6 +2237,78 @@ export interface Database {
           updated_at?: string;
         };
         Update: Partial<Database['public']['Tables']['newsletter_issues']['Insert']>;
+        Relationships: [];
+      };
+      alumni_otp_sessions: {
+        Row: {
+          id: string;
+          email: string;
+          otp_hash: string;
+          session_token_hash: string | null;
+          attempts: number;
+          otp_expires_at: string;
+          session_expires_at: string | null;
+          verified_at: string | null;
+          revoked_at: string | null;
+          ip_hash: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          email: string;
+          otp_hash: string;
+          session_token_hash?: string | null;
+          attempts?: number;
+          otp_expires_at: string;
+          session_expires_at?: string | null;
+          verified_at?: string | null;
+          revoked_at?: string | null;
+          ip_hash?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['alumni_otp_sessions']['Insert']>;
+        Relationships: [];
+      };
+      course_materials: {
+        Row: {
+          id: string;
+          program_id: string | null;
+          event_id: string | null;
+          title: string;
+          description: string | null;
+          material_type: CourseMaterialType;
+          storage_bucket: string;
+          storage_path: string | null;
+          external_url: string | null;
+          file_name: string | null;
+          file_size_bytes: number | null;
+          mime_type: string | null;
+          sort_order: number;
+          is_published: boolean;
+          created_by: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          program_id?: string | null;
+          event_id?: string | null;
+          title: string;
+          description?: string | null;
+          material_type?: CourseMaterialType;
+          storage_bucket?: string;
+          storage_path?: string | null;
+          external_url?: string | null;
+          file_name?: string | null;
+          file_size_bytes?: number | null;
+          mime_type?: string | null;
+          sort_order?: number;
+          is_published?: boolean;
+          created_by?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['course_materials']['Insert']>;
         Relationships: [];
       };
     };

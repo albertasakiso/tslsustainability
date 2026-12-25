@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { Link } from 'react-router-dom';
 import QRCode from 'qrcode';
-import { Html5Qrcode } from 'html5-qrcode';
+import { NativeQrScanner } from '../../../components/shared/NativeQrScanner';
 import {
   Camera,
   CameraOff,
@@ -323,10 +323,8 @@ export function AttendancePassManager() {
 
   const tabRefs = useRef<Partial<Record<AttendanceTab, HTMLButtonElement | null>>>({});
   const expressInputRef = useRef<HTMLInputElement | null>(null);
-  const scannerRef = useRef<Html5Qrcode | null>(null);
   const lastScanMapRef = useRef<Map<string, number>>(new Map());
   const inFlightScanRef = useRef<Set<string>>(new Set());
-  const scannerElementId = 'tsl-attendance-pass-qr-reader';
 
   const [loading, setLoading] = useState(true);
   const [events, setEvents] = useState<EventRow[]>([]);
@@ -750,35 +748,16 @@ export function AttendancePassManager() {
       .catch(() => setViewPassQrUrl(''));
   }, [viewPassAttendee]);
 
-  const stopCamera = useCallback(async () => {
-    const current = scannerRef.current;
-    scannerRef.current = null;
-    if (current) {
-      try {
-        await current.stop();
-      } catch {
-        // Ignore already stopped scanner
-      }
-      try {
-        current.clear();
-      } catch {
-        // Ignore cleanup failure
-      }
-    }
+  const stopCamera = useCallback(() => {
     setCameraActive(false);
+    setCameraError(null);
   }, []);
 
   useEffect(() => {
     if ((!isModuleActive || activeTab !== 'scanner') && cameraActive) {
-      void stopCamera();
+      setCameraActive(false);
     }
-  }, [isModuleActive, activeTab, cameraActive, stopCamera]);
-
-  useEffect(() => {
-    return () => {
-      void stopCamera();
-    };
-  }, [stopCamera]);
+  }, [isModuleActive, activeTab, cameraActive]);
 
   // Core Single Check-In Mutation (Sequential, Atomic, Immediate Attendance Log Sync)
   const performCheckIn = useCallback(
@@ -1050,6 +1029,7 @@ export function AttendancePassManager() {
       if (now - prevTs < 3500 || inFlightScanRef.current.has(key)) {
         return;
       }
+      setCameraError(null);
       lastScanMapRef.current.set(key, now);
       inFlightScanRef.current.add(key);
       try {
@@ -1061,43 +1041,20 @@ export function AttendancePassManager() {
     [resolveAndProcessExpressCode]
   );
 
-  // Store latest QR decode handler in a ref so Html5Qrcode.start() never invokes stale closures
-  const handleQrDecodedRef = useRef(handleQrDecoded);
-  useEffect(() => {
-    handleQrDecodedRef.current = handleQrDecoded;
-  }, [handleQrDecoded]);
+  const handleCameraError = useCallback((message: string) => {
+    setCameraError(
+      `${message} You can continue checking in delegates via the USB scanner or 6-digit Feature-Phone PIN input.`
+    );
+  }, []);
 
-  const startCamera = async () => {
+  const startCamera = useCallback(() => {
     if (!canCheckIn) {
       notify('error', 'You do not have permission to activate the QR scanner.');
       return;
     }
     setCameraError(null);
-    try {
-      await stopCamera();
-      setCameraActive(true);
-      await new Promise((resolve) => setTimeout(resolve, 75));
-      const scanner = new Html5Qrcode(scannerElementId);
-      scannerRef.current = scanner;
-      await scanner.start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 220, height: 220 } },
-        (decodedText) => {
-          void handleQrDecodedRef.current(decodedText);
-        },
-        () => {
-          // Ignore per-frame decode misses
-        }
-      );
-    } catch (err) {
-      setCameraActive(false);
-      setCameraError(
-        err instanceof Error
-          ? `${err.message}. You can continue checking in delegates via the USB scanner or 6-digit Feature-Phone PIN input.`
-          : 'Camera unavailable. Use the USB scanner or 6-digit Feature-Phone PIN desk.'
-      );
-    }
-  };
+    setCameraActive(true);
+  }, [canCheckIn, notify]);
 
   const handleExpressSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -2608,7 +2565,7 @@ export function AttendancePassManager() {
                   canCheckIn ? (
                     <button
                       type="button"
-                      onClick={() => (cameraActive ? void stopCamera() : void startCamera())}
+                      onClick={() => (cameraActive ? stopCamera() : startCamera())}
                       className={`inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                         cameraActive
                           ? 'text-rose-800 bg-rose-50 border border-rose-300 hover:bg-rose-100'
@@ -2631,22 +2588,35 @@ export function AttendancePassManager() {
                 }
               >
                 <div className="space-y-3">
-                  <div className="rounded-xl overflow-hidden bg-slate-900 border border-slate-800 min-h-[260px] flex items-center justify-center relative">
-                    <div id={scannerElementId} className="w-full" />
-                    {!cameraActive && (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center text-slate-300">
-                        <QrCode
-                          className="w-10 h-10 text-emerald-400 mb-2"
-                          strokeWidth={1.75}
-                          aria-hidden="true"
-                        />
-                        <p className="text-sm font-semibold text-white">Camera Ready on Standby</p>
-                        <p className="text-xs text-slate-300 mt-1 max-w-xs">
-                          Click &ldquo;Start Camera&rdquo; to activate live QR scanning, or use a USB barcode scanner in the express desk.
-                        </p>
-                      </div>
-                    )}
-                  </div>
+                  {cameraActive ? (
+                    <NativeQrScanner
+                      active={cameraActive && isModuleActive && activeTab === 'scanner' && canCheckIn}
+                      paused={
+                        Boolean(viewPassAttendee) ||
+                        printModalOpen ||
+                        Boolean(undoTarget) ||
+                        markAllPrintedConfirmOpen ||
+                        venueQrOpen ||
+                        walkInOpen ||
+                        groupCandidates.length > 0
+                      }
+                      onScan={(decodedText) => void handleQrDecoded(decodedText)}
+                      onError={handleCameraError}
+                      className="w-full"
+                    />
+                  ) : (
+                    <div className="rounded-xl overflow-hidden bg-slate-900 border border-slate-800 min-h-[260px] flex flex-col items-center justify-center p-6 text-center text-slate-300">
+                      <QrCode
+                        className="w-10 h-10 text-emerald-400 mb-2"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      <p className="text-sm font-semibold text-white">Camera Ready on Standby</p>
+                      <p className="text-xs text-slate-300 mt-1 max-w-xs">
+                        Click &ldquo;Start Camera&rdquo; to activate live QR scanning, or use a USB barcode scanner in the express desk.
+                      </p>
+                    </div>
+                  )}
                   {cameraError && (
                     <div
                       role="alert"

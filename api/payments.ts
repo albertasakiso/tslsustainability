@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type { Json, PaymentProviderKey } from '../src/lib/database.types';
+import { isAllowedTslMediaUrl } from './_lib/alumniAuth';
 import { ensureInvoiceForRegistration } from './_lib/invoiceHelpers';
+import { dispatchOpsAlert } from './_lib/opsAlerts';
 import { applyPromoCodeToRegistration } from './my-pass';
 import { dispatchVerifiedPaymentConfirmation, notifyInternalAlert } from './notifications';
 import {
@@ -35,6 +37,9 @@ const initiateSchema = z
     provider_key: providerKeyEnum.optional(),
     callback_url: z.string().url().optional(),
     promo_code: z.string().trim().max(64).optional().nullable(),
+    po_number: z.string().trim().max(80).optional().nullable(),
+    po_document_url: z.string().trim().max(600).optional().nullable(),
+    payment_terms: z.enum(['immediate', 'net_15', 'net_30']).optional(),
   })
   .refine((v) => Boolean(v.registration_id || v.registration_code), {
     message: 'Provide either registration_id or registration_code.',
@@ -345,25 +350,115 @@ async function handleInitiate(
     })
     .eq('id', reg.id);
 
-  // 1. Offline Bank Transfer / Corporate Invoice
+  // 1. Offline Bank Transfer / Corporate Invoice / Corporate PO
   if (providerKey === 'bank_transfer') {
     await supabase
       .from('payment_transactions')
       .update({ status: 'pending' })
       .eq('id', tx.id);
 
+    const cleanPoNumber = payload.po_number?.trim() || null;
+    const cleanPoUrl = payload.po_document_url?.trim() || null;
+    const paymentTerms = payload.payment_terms ?? 'immediate';
+
+    if (cleanPoUrl && !isAllowedTslMediaUrl(cleanPoUrl)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'PO document URL must be an uploaded PDF hosted in official TSL Storage.',
+      });
+      return;
+    }
+
+    let invoiceId: string | null = null;
+    let invoiceNumber = reg.invoice_number;
+    let dueDate: string | null = null;
+    let poApprovalStatus: 'not_required' | 'pending_review' | 'approved' | 'rejected' =
+      'not_required';
+
+    if (cleanPoNumber || cleanPoUrl || paymentTerms !== 'immediate') {
+      dueDate =
+        paymentTerms === 'net_15'
+          ? new Date(Date.now() + 15 * 86400_000).toISOString().slice(0, 10)
+          : paymentTerms === 'net_30'
+            ? new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10)
+            : null;
+      poApprovalStatus = 'pending_review';
+
+      await supabase
+        .from('event_registrations')
+        .update({
+          po_number: cleanPoNumber,
+          po_document_url: cleanPoUrl,
+          payment_terms: paymentTerms,
+        })
+        .eq('id', reg.id);
+
+      try {
+        const ensured = await ensureInvoiceForRegistration(reg.id, {
+          dueDate: dueDate ?? undefined,
+          poNumber: cleanPoNumber,
+          poDocumentUrl: cleanPoUrl,
+          paymentTerms,
+          poApprovalStatus: 'pending_review',
+        });
+        invoiceId = ensured.invoice.id;
+        invoiceNumber = ensured.invoice.invoice_number;
+        dueDate = ensured.invoice.due_date;
+      } catch {
+        // Non-fatal
+      }
+
+      await Promise.allSettled([
+        notifyInternalAlert(supabase, {
+          category: 'corporate_po',
+          severity: 'info',
+          dedupeKey: `po_submit:${reg.id}`,
+          subject: `Corporate PO Submitted (${cleanPoNumber || paymentTerms.toUpperCase()}) - ${reg.registration_code}`,
+          summary: `${reg.primary_contact_name}${reg.organization ? ` (${reg.organization})` : ''} submitted a ${paymentTerms.replace('_', '-').toUpperCase()} Purchase Order for ${currency} ${amount.toFixed(2)}.`,
+          details: {
+            registration_code: reg.registration_code,
+            invoice_number: invoiceNumber ?? 'Pending',
+            po_number: cleanPoNumber ?? 'N/A',
+            payment_terms: paymentTerms,
+            amount: `${currency} ${amount.toFixed(2)}`,
+          },
+        }),
+        dispatchOpsAlert(supabase, 'po_submitted', {
+          title: `Corporate PO Submitted (${cleanPoNumber || paymentTerms.toUpperCase()})`,
+          summary: `${reg.primary_contact_name}${reg.organization ? ` (${reg.organization})` : ''} submitted a ${paymentTerms.replace('_', '-').toUpperCase()} corporate PO for review.`,
+          severity: 'info',
+          fields: {
+            Registration: reg.registration_code,
+            Invoice: invoiceNumber ?? 'Pending',
+            PONumber: cleanPoNumber ?? 'Not supplied',
+            Terms: paymentTerms.toUpperCase(),
+            Amount: `${currency} ${amount.toFixed(2)}`,
+          },
+          url: `${siteUrl}/admin/finance`,
+        }),
+      ]);
+    }
+
     sendJson(res, 200, {
       ok: true,
       provider_key: 'bank_transfer',
       mode: provider.mode,
       reference,
-      invoice_number: reg.invoice_number,
+      invoice_id: invoiceId,
+      invoice_number: invoiceNumber,
+      po_number: cleanPoNumber,
+      po_document_url: cleanPoUrl,
+      payment_terms: paymentTerms,
+      po_approval_status: poApprovalStatus,
+      due_date: dueDate,
       amount,
       currency,
       bank_details: provider.public_config,
       payment_instructions: paymentInstructions,
       message:
-        'Corporate invoice generated. Quote your invoice number when completing bank transfer or cheque settlement.',
+        poApprovalStatus === 'pending_review'
+          ? 'Corporate Purchase Order logged for Finance review. Seats will be confirmed as soon as your PO is approved.'
+          : 'Corporate invoice generated. Quote your invoice number when completing bank transfer or cheque settlement.',
     });
     return;
   }
@@ -1271,21 +1366,36 @@ async function createChargebackChallengeFromWebhook(params: {
     .select('id, case_number')
     .single();
 
-  await notifyInternalAlert(supabase, {
-    category: 'chargeback_dispute',
-    severity: 'urgent',
-    dedupeKey: `chargeback:${params.providerKey}:${params.reference}`,
-    subject: `URGENT Chargeback Dispute ${created?.case_number ?? ''} (${params.providerKey.toUpperCase()})`,
-    summary: `A formal gateway dispute was opened on ${params.providerKey} for reference ${params.reference} (${params.currency} ${params.amountMajor.toFixed(2)}). Immediate evidence submission may be required.`,
-    details: {
-      case_number: created?.case_number ?? 'Pending',
-      provider: params.providerKey,
-      reference: params.reference,
-      registration_code: registrationCode ?? 'Unlinked',
-      dispute_id: params.disputeId ?? 'N/A',
-      reason: params.reason,
-    },
-  });
+  await Promise.allSettled([
+    notifyInternalAlert(supabase, {
+      category: 'chargeback_dispute',
+      severity: 'urgent',
+      dedupeKey: `chargeback:${params.providerKey}:${params.reference}`,
+      subject: `URGENT Chargeback Dispute ${created?.case_number ?? ''} (${params.providerKey.toUpperCase()})`,
+      summary: `A formal gateway dispute was opened on ${params.providerKey} for reference ${params.reference} (${params.currency} ${params.amountMajor.toFixed(2)}). Immediate evidence submission may be required.`,
+      details: {
+        case_number: created?.case_number ?? 'Pending',
+        provider: params.providerKey,
+        reference: params.reference,
+        registration_code: registrationCode ?? 'Unlinked',
+        dispute_id: params.disputeId ?? 'N/A',
+        reason: params.reason,
+      },
+    }),
+    dispatchOpsAlert(supabase, 'payment_challenge_created', {
+      title: `URGENT Chargeback Dispute ${created?.case_number ?? ''}`,
+      summary: `Gateway chargeback opened on ${params.providerKey.toUpperCase()} for ${params.reference} (${params.currency} ${params.amountMajor.toFixed(2)}).`,
+      severity: 'critical',
+      fields: {
+        CaseNumber: created?.case_number ?? 'Pending',
+        Provider: params.providerKey.toUpperCase(),
+        Reference: params.reference,
+        Amount: `${params.currency} ${params.amountMajor.toFixed(2)}`,
+        Reason: params.reason,
+      },
+      url: `${getSiteUrl()}/admin/finance`,
+    }),
+  ]);
 }
 
 async function handlePaystackWebhook(
@@ -1343,13 +1453,21 @@ async function handlePaystackWebhook(
       payload: {},
       errorMessage: 'Invalid Paystack webhook HMAC-SHA512 signature.',
     });
-    await notifyInternalAlert(supabase, {
-      category: 'webhook_security',
-      severity: 'warning',
-      dedupeKey: 'webhook_sig_fail:paystack',
-      subject: 'Paystack Webhook Signature Verification Failed',
-      summary: 'A webhook POST to /api/payments failed Paystack HMAC-SHA512 signature verification.',
-    });
+    await Promise.allSettled([
+      notifyInternalAlert(supabase, {
+        category: 'webhook_security',
+        severity: 'warning',
+        dedupeKey: 'webhook_sig_fail:paystack',
+        subject: 'Paystack Webhook Signature Verification Failed',
+        summary: 'A webhook POST to /api/payments failed Paystack HMAC-SHA512 signature verification.',
+      }),
+      dispatchOpsAlert(supabase, 'webhook_signature_failed', {
+        title: 'Paystack Webhook Signature Failure',
+        summary: 'Incoming POST /api/payments failed Paystack HMAC-SHA512 signature check.',
+        severity: 'warning',
+        fields: { Provider: 'Paystack', Endpoint: '/api/payments' },
+      }),
+    ]);
     sendJson(res, 401, { ok: false, error: 'Invalid Paystack webhook signature.' });
     return;
   }
@@ -1582,6 +1700,12 @@ async function handleStripeWebhook(
       payload: {},
       errorMessage: 'Invalid Stripe webhook signature or stale timestamp.',
     });
+    await dispatchOpsAlert(supabase, 'webhook_signature_failed', {
+      title: 'Stripe Webhook Signature Failure',
+      summary: 'Incoming POST /api/payments failed Stripe HMAC-SHA256 signature or replay timestamp check.',
+      severity: 'warning',
+      fields: { Provider: 'Stripe', Endpoint: '/api/payments' },
+    });
     sendJson(res, 401, { ok: false, error: 'Invalid Stripe webhook signature.' });
     return;
   }
@@ -1699,6 +1823,12 @@ async function handleFlutterwaveWebhook(
       status: 'failed',
       payload: {},
       errorMessage: 'Invalid Flutterwave verif-hash header.',
+    });
+    await dispatchOpsAlert(supabase, 'webhook_signature_failed', {
+      title: 'Flutterwave Webhook Signature Failure',
+      summary: 'Incoming POST /api/payments failed Flutterwave verif-hash header check.',
+      severity: 'warning',
+      fields: { Provider: 'Flutterwave', Endpoint: '/api/payments' },
     });
     sendJson(res, 401, { ok: false, error: 'Invalid Flutterwave webhook signature.' });
     return;

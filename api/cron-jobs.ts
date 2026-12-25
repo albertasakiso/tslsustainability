@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { Json } from '../src/lib/database.types';
+import { dispatchOpsAlert } from './_lib/opsAlerts';
 import { createUnsubscribeToken } from './_lib/unsubscribeToken';
 import {
   applyCors,
@@ -13,6 +14,8 @@ import {
   sendJson,
   verifyAdminRequest,
 } from './_lib/supabase';
+import { parseOffsiteBackupConfig, runOffsiteBackupPush } from './backup-restore';
+import { syncLiveFxRate } from './finance';
 import {
   executeMarketingCampaignBatch,
   loadActiveDefaultTemplate,
@@ -582,6 +585,158 @@ async function runScheduledNewsletters(
   };
 }
 
+function getIsoWeekKey(date: Date): string {
+  const target = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const dayNum = target.getUTCDay() || 7;
+  target.setUTCDate(target.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((target.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+  return `${target.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+async function runDailyFxAutoSync(actor: { id: string | null; email: string }): Promise<{
+  attempted: boolean;
+  synced: boolean;
+  skipped?: boolean;
+  fx_usd_rate?: number;
+  reason?: string;
+}> {
+  const supabase = getAdminSupabase();
+  const { data: site } = await supabase
+    .from('site_settings')
+    .select('fx_auto_sync_enabled, fx_locked_manual, fx_usd_rate')
+    .eq('singleton_key', 'default')
+    .maybeSingle();
+
+  if (!site?.fx_auto_sync_enabled || site?.fx_locked_manual) {
+    return {
+      attempted: false,
+      synced: false,
+      skipped: true,
+      fx_usd_rate: Number(site?.fx_usd_rate) || undefined,
+      reason: site?.fx_locked_manual ? 'fx_locked_manual' : 'fx_auto_sync_disabled',
+    };
+  }
+
+  const todayKey = `fx_sync:${new Date().toISOString().slice(0, 10)}`;
+  const claimed = await claimJobKey(todayKey, 'fx_auto_sync', null, { date: todayKey });
+  if (!claimed) {
+    return {
+      attempted: false,
+      synced: false,
+      skipped: true,
+      fx_usd_rate: Number(site?.fx_usd_rate) || undefined,
+      reason: 'already_synced_today',
+    };
+  }
+
+  const res = await syncLiveFxRate({
+    force: false,
+    actorId: actor.id,
+    actorEmail: actor.email,
+  });
+
+  await finalizeJobKey(todayKey, res.synced ? 'sent' : 'failed', {
+    fx_usd_rate: res.fx_usd_rate,
+    reason: res.reason ?? null,
+  });
+
+  return {
+    attempted: true,
+    synced: res.synced,
+    skipped: res.skipped,
+    fx_usd_rate: res.fx_usd_rate,
+    reason: res.reason,
+  };
+}
+
+async function runScheduledOffsiteBackup(actor: { id: string | null; email: string }): Promise<{
+  attempted: boolean;
+  uploaded: boolean;
+  skipped?: boolean;
+  object_key?: string;
+  reason?: string;
+}> {
+  const supabase = getAdminSupabase();
+  const { data: site } = await supabase
+    .from('site_settings')
+    .select('offsite_backup_config')
+    .eq('singleton_key', 'default')
+    .maybeSingle();
+
+  const cfg = parseOffsiteBackupConfig(site?.offsite_backup_config);
+  if (!cfg.enabled || cfg.schedule === 'manual') {
+    return { attempted: false, uploaded: false, skipped: true, reason: 'offsite_schedule_disabled' };
+  }
+
+  const now = new Date();
+  const minElapsedMs = cfg.schedule === 'daily' ? 23 * 3_600_000 : 6.9 * 86_400_000;
+  if (cfg.last_pushed_at) {
+    const lastMs = Date.parse(cfg.last_pushed_at);
+    if (Number.isFinite(lastMs) && now.getTime() - lastMs < minElapsedMs) {
+      return {
+        attempted: false,
+        uploaded: false,
+        skipped: true,
+        reason: `not_due_yet (${cfg.schedule})`,
+      };
+    }
+  }
+
+  const periodTag =
+    cfg.schedule === 'daily' ? now.toISOString().slice(0, 10) : getIsoWeekKey(now);
+  const jobKey = `offsite_backup:${cfg.schedule}:${periodTag}`;
+  const claimed = await claimJobKey(jobKey, 'offsite_backup', null, { schedule: cfg.schedule });
+  if (!claimed) {
+    return { attempted: false, uploaded: false, skipped: true, reason: 'already_ran_for_period' };
+  }
+
+  const pushRes = await runOffsiteBackupPush(actor, { source: 'cron' });
+  await finalizeJobKey(jobKey, pushRes.ok ? 'sent' : 'failed', {
+    object_key: pushRes.object_key ?? null,
+    error: pushRes.error ?? null,
+  });
+
+  return {
+    attempted: true,
+    uploaded: pushRes.ok,
+    object_key: pushRes.object_key,
+    reason: pushRes.error,
+  };
+}
+
+async function runCronHealthCheck(): Promise<{
+  status: 'ok' | 'degraded';
+  db_latency_ms: number;
+  alerted: boolean;
+}> {
+  const supabase = getAdminSupabase();
+  const started = Date.now();
+  const [siteRes, abRes] = await Promise.all([
+    supabase.from('site_settings').select('maintenance_mode').eq('singleton_key', 'default').maybeSingle(),
+    supabase.from('email_anti_abuse_settings').select('outbound_email_enabled').eq('id', 1).maybeSingle(),
+  ]);
+  const dbLatencyMs = Math.max(0, Date.now() - started);
+  const degraded = Boolean(siteRes.error || abRes.error || dbLatencyMs > 3000);
+
+  let alerted = false;
+  if (degraded) {
+    const alertRes = await dispatchOpsAlert(supabase, 'health_degraded', {
+      title: 'Scheduled Health Probe Degraded',
+      summary: `Cron health check detected DB error or elevated latency (${dbLatencyMs}ms).`,
+      severity: siteRes.error || abRes.error ? 'critical' : 'warning',
+      fields: {
+        LatencyMs: dbLatencyMs,
+        SiteError: siteRes.error?.message || 'None',
+        AntiAbuseError: abRes.error?.message || 'None',
+      },
+    });
+    alerted = alertRes.dispatched;
+  }
+
+  return { status: degraded ? 'degraded' : 'ok', db_latency_ms: dbLatencyMs, alerted };
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -621,17 +776,23 @@ export default async function handler(
   const budgetDeadlineMs = startedAt + 24_000;
 
   try {
+    const healthCheck = await runCronHealthCheck();
     const maintenance = await runLapsedEventsAndAdsMaintenance();
-    const reminders = await runEventReminders(startedAt + 7_000);
-    const overdueInvoices = await runOverdueInvoiceChecks(startedAt + 13_000);
-    const newsletters = await runScheduledNewsletters(startedAt + 19_000, {
+    const fxSync = await runDailyFxAutoSync({ id: actor.id, email: actor.email });
+    const reminders = await runEventReminders(startedAt + 6_500);
+    const overdueInvoices = await runOverdueInvoiceChecks(startedAt + 12_000);
+    const newsletters = await runScheduledNewsletters(startedAt + 17_000, {
       id: actor.id,
       email: actor.email,
     });
-    const campaigns = await runScheduledCampaigns(budgetDeadlineMs, {
+    const campaigns = await runScheduledCampaigns(startedAt + 20_500, {
       id: actor.id,
       email: actor.email,
     });
+    const offsiteBackup =
+      Date.now() < budgetDeadlineMs - 2_000
+        ? await runScheduledOffsiteBackup({ id: actor.id, email: actor.email })
+        : { attempted: false, uploaded: false, skipped: true, reason: 'time_budget_deferred' };
 
     const executedAt = new Date().toISOString();
     const durationMs = Date.now() - startedAt;
@@ -642,11 +803,14 @@ export default async function handler(
       action: 'cron_jobs.executed',
       entityType: 'scheduled_notification_runs',
       entityId: null,
-      summary: `Cron automation run (${actor.mode}): ${maintenance.completed_events} lapsed events closed, ${maintenance.deactivated_ads} expired ads paused, ${reminders.sent_email} reminder emails, ${overdueInvoices.transitioned_to_overdue} overdue invoices, ${newsletters.processed_issues} newsletters, ${campaigns.processed_campaigns} campaigns (${durationMs}ms)`,
+      summary: `Cron automation run (${actor.mode}): ${maintenance.completed_events} lapsed events closed, ${maintenance.deactivated_ads} expired ads paused, fx_synced=${fxSync.synced}, offsite_backup=${offsiteBackup.uploaded}, ${reminders.sent_email} reminder emails, ${overdueInvoices.transitioned_to_overdue} overdue invoices, ${newsletters.processed_issues} newsletters, ${campaigns.processed_campaigns} campaigns (${durationMs}ms)`,
       metadata: {
         mode: actor.mode,
         duration_ms: durationMs,
+        health_check: healthCheck,
         maintenance,
+        fx_sync: fxSync,
+        offsite_backup: offsiteBackup,
         reminders,
         overdue_invoices: overdueInvoices,
         newsletters,
@@ -659,7 +823,10 @@ export default async function handler(
       mode: actor.mode,
       executed_at: executedAt,
       duration_ms: durationMs,
+      health_check: healthCheck,
       maintenance,
+      fx_sync: fxSync,
+      offsite_backup: offsiteBackup,
       reminders,
       overdue_invoices: overdueInvoices,
       newsletters,

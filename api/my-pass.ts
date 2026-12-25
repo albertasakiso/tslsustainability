@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type { PaymentChallengeType } from '../src/lib/database.types';
@@ -6,8 +7,17 @@ import {
   PAYMENT_CHALLENGE_TYPE_LABELS,
 } from '../src/lib/financePolicy';
 import {
+  generateAlumniSessionToken,
+  hashAlumniOtp,
+  hashAlumniSessionToken,
+  parseCpdCredits,
+  timingSafeEqualHex,
+  verifyAlumniSessionToken,
+} from './_lib/alumniAuth';
+import {
   enforcePersistentRateLimit,
   extractGuardPayload,
+  hashClientIp,
   verifyPublicFormGuard,
 } from './_lib/antiAbuse';
 import {
@@ -15,16 +25,21 @@ import {
   loadInvoiceFinancialRecords,
   loadInvoiceSiteSummary,
 } from './_lib/invoiceHelpers';
+import { dispatchOpsAlert } from './_lib/opsAlerts';
+import { generateOfficialCertificatePdf } from './_lib/pdfGenerator';
 import {
   applyCors,
   assertBodyWithinLimit,
   checkRateLimit,
+  escapeHtml,
   escapeLikeExact,
   getAdminSupabase,
   getClientIp,
+  getQueryParam,
+  getSiteUrl,
   sendJson,
 } from './_lib/supabase';
-import { notifyInternalAlert } from './notifications';
+import { notifyInternalAlert, sendGuardedSystemEmail } from './notifications';
 
 const challengeTypeEnum = z.enum(
   PAYMENT_CHALLENGE_TYPES as unknown as [PaymentChallengeType, ...PaymentChallengeType[]]
@@ -86,6 +101,32 @@ const joinWaitlistSchema = z.object({
   organization: z.string().trim().max(180).optional().nullable(),
   seats_requested: z.number().int().min(1).max(50).optional().default(1),
   notes: z.string().trim().max(1000).optional().nullable(),
+});
+
+const requestAlumniOtpSchema = z.object({
+  action: z.literal('request_alumni_otp'),
+  email: z.string().trim().email('Enter a valid email address.').max(200),
+});
+
+const verifyAlumniOtpSchema = z
+  .object({
+    action: z.literal('verify_alumni_otp'),
+    email: z.string().trim().email('Enter your email address.').max(200),
+    otp_code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code.').optional(),
+    code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code.').optional(),
+  })
+  .refine((v) => Boolean(v.otp_code || v.code), {
+    message: 'Enter the 6-digit verification code.',
+  });
+
+const getAlumniTranscriptSchema = z.object({
+  action: z.literal('get_alumni_transcript'),
+  session_token: z.string().trim().min(16).max(200).optional(),
+});
+
+const signOutAlumniSchema = z.object({
+  action: z.literal('sign_out_alumni'),
+  session_token: z.string().trim().min(16).max(200).optional(),
 });
 
 export interface ValidatedPromoCodeResult {
@@ -714,23 +755,38 @@ async function handleReportChallenge(
     return;
   }
 
-  // Notify Finance & Admin alert recipients (rate-limited & fail-closed guarded)
-  await notifyInternalAlert(supabase, {
-    category: 'payment_challenge',
-    severity: priority === 'urgent' ? 'urgent' : 'warning',
-    dedupeKey: `challenge:${inserted.id}`,
-    subject: `New Payment Challenge ${inserted.case_number} (${PAYMENT_CHALLENGE_TYPE_LABELS[payload.challenge_type].shortLabel})`,
-    summary: `${payload.reporter_name} (${normalizedEmail}) submitted a ${PAYMENT_CHALLENGE_TYPE_LABELS[payload.challenge_type].label} claim for ${inserted.currency} ${amountClaimed.toFixed(2)}.`,
-    details: {
-      case_number: inserted.case_number,
-      challenge_type: inserted.challenge_type,
-      priority: inserted.priority,
-      registration_code: inserted.registration_code ?? 'Unlinked',
-      payment_provider: inserted.payment_provider ?? 'Unspecified',
-      transaction_reference: inserted.transaction_reference ?? 'None provided',
-      amount_claimed: `${inserted.currency} ${amountClaimed.toFixed(2)}`,
-    },
-  });
+  // Notify Finance & Admin alert recipients (email + real-time Slack/Teams/WhatsApp)
+  await Promise.allSettled([
+    notifyInternalAlert(supabase, {
+      category: 'payment_challenge',
+      severity: priority === 'urgent' ? 'urgent' : 'warning',
+      dedupeKey: `challenge:${inserted.id}`,
+      subject: `New Payment Challenge ${inserted.case_number} (${PAYMENT_CHALLENGE_TYPE_LABELS[payload.challenge_type].shortLabel})`,
+      summary: `${payload.reporter_name} (${normalizedEmail}) submitted a ${PAYMENT_CHALLENGE_TYPE_LABELS[payload.challenge_type].label} claim for ${inserted.currency} ${amountClaimed.toFixed(2)}.`,
+      details: {
+        case_number: inserted.case_number,
+        challenge_type: inserted.challenge_type,
+        priority: inserted.priority,
+        registration_code: inserted.registration_code ?? 'Unlinked',
+        payment_provider: inserted.payment_provider ?? 'Unspecified',
+        transaction_reference: inserted.transaction_reference ?? 'None provided',
+        amount_claimed: `${inserted.currency} ${amountClaimed.toFixed(2)}`,
+      },
+    }),
+    dispatchOpsAlert(supabase, 'payment_challenge_created', {
+      title: `New Payment Challenge ${inserted.case_number}`,
+      summary: `${payload.reporter_name} (${normalizedEmail}) logged ${PAYMENT_CHALLENGE_TYPE_LABELS[payload.challenge_type].label} for ${inserted.currency} ${amountClaimed.toFixed(2)}.`,
+      severity: priority === 'urgent' ? 'critical' : 'warning',
+      fields: {
+        CaseNumber: inserted.case_number,
+        Type: inserted.challenge_type,
+        Priority: inserted.priority,
+        Registration: inserted.registration_code ?? 'Unlinked',
+        Amount: `${inserted.currency} ${amountClaimed.toFixed(2)}`,
+      },
+      url: `${getSiteUrl()}/admin/finance`,
+    }),
+  ]);
 
   sendJson(res, 201, {
     ok: true,
@@ -811,14 +867,711 @@ async function handleJoinWaitlist(
   });
 }
 
+async function handleDownloadCertificatePdf(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const ip = getClientIp(req);
+  const limit = checkRateLimit(`cert_pdf:${ip}`, 30, 60_000);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    sendJson(res, 429, { ok: false, error: 'Too many certificate PDF requests. Please retry shortly.' });
+    return;
+  }
+
+  const code = (
+    getQueryParam(req, 'code') ||
+    getQueryParam(req, 'certificate_code') ||
+    ''
+  ).trim();
+  const inlineMode = getQueryParam(req, 'inline') === '1' || getQueryParam(req, 'inline') === 'true';
+
+  if (!code || code.length < 4) {
+    sendJson(res, 400, { ok: false, error: 'Provide a valid certificate code.' });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const { data: cert, error } = await supabase
+    .from('issued_certificates')
+    .select(
+      'id, certificate_code, template_id, recipient_name, organization, program_title, completion_date, issue_date, status, rendered_metadata'
+    )
+    .ilike('certificate_code', escapeLikeExact(code))
+    .maybeSingle();
+
+  if (error || !cert || cert.status !== 'valid') {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'No active certificate matched that serial code.',
+    });
+    return;
+  }
+
+  const [tplRes, siteRes] = await Promise.all([
+    cert.template_id
+      ? supabase
+          .from('certificate_templates')
+          .select(
+            'orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories'
+          )
+          .eq('id', cert.template_id)
+          .maybeSingle()
+      : supabase
+          .from('certificate_templates')
+          .select(
+            'orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories'
+          )
+          .eq('is_default', true)
+          .limit(1)
+          .maybeSingle(),
+    supabase
+      .from('site_settings')
+      .select('org_name, address')
+      .eq('singleton_key', 'default')
+      .maybeSingle(),
+  ]);
+
+  const pdfBytes = await generateOfficialCertificatePdf({
+    certificate: cert,
+    template: tplRes.data ?? null,
+    site: siteRes.data ?? null,
+    siteUrl: getSiteUrl(),
+  });
+
+  const safeCode = cert.certificate_code.replace(/[^a-zA-Z0-9._-]/g, '-');
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `${inlineMode ? 'inline' : 'attachment'}; filename="TSL-Certificate-${safeCode}.pdf"`
+  );
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.status(200).send(Buffer.from(pdfBytes));
+}
+
+async function handleRequestAlumniOtp(
+  req: VercelRequest,
+  rawBody: Record<string, unknown>,
+  payload: z.infer<typeof requestAlumniOtpSchema>,
+  res: VercelResponse
+): Promise<void> {
+  // Enforce full PublicFormGuard (CAPTCHA + honeypot + fill-time + persistent IP rate limit)
+  const guardInput = extractGuardPayload('alumni_otp', rawBody);
+  const guard = await verifyPublicFormGuard(req, guardInput);
+  if (!guard.ok) {
+    if (guard.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(guard.retryAfterSeconds));
+    }
+    sendJson(res, guard.status, {
+      ok: false,
+      code: guard.code,
+      error: guard.error,
+      ...(guard.retryAfterSeconds ? { retry_after_seconds: guard.retryAfterSeconds } : {}),
+    });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const normalizedEmail = payload.email.trim().toLowerCase();
+  const safePattern = escapeLikeExact(normalizedEmail);
+  const genericMsg =
+    'If this email address matches a TSL Academy registration or certificate record, a 6-digit sign-in code has been sent. Codes remain valid for 10 minutes.';
+
+  // Check whether this email exists in event_registrations, registration_attendees, or issued_certificates
+  const [regRes, attRes, certRes] = await Promise.all([
+    supabase
+      .from('event_registrations')
+      .select('id, primary_contact_name')
+      .ilike('primary_contact_email', safePattern)
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from('registration_attendees')
+      .select('id, full_name')
+      .ilike('email', safePattern)
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from('issued_certificates')
+      .select('id, recipient_name')
+      .ilike('recipient_email', safePattern)
+      .eq('status', 'valid')
+      .limit(1)
+      .maybeSingle(),
+  ]);
+
+  const foundRecord = regRes.data || attRes.data || certRes.data;
+  if (!foundRecord) {
+    // Anti-enumeration + zero outbound email spam to unknown addresses
+    sendJson(res, 200, {
+      ok: true,
+      expires_in_seconds: 600,
+      message: genericMsg,
+    });
+    return;
+  }
+
+  const recipientName =
+    regRes.data?.primary_contact_name ||
+    attRes.data?.full_name ||
+    certRes.data?.recipient_name ||
+    'TSL Academy Delegate';
+
+  // Generate 6-digit single-use OTP (10-minute TTL)
+  const otpCode = String(crypto.randomInt(100000, 999999));
+  const otpHash = hashAlumniOtp(normalizedEmail, otpCode);
+  const expiresAtIso = new Date(Date.now() + 10 * 60_000).toISOString();
+  const ipHash = hashClientIp(getClientIp(req));
+
+  // Revoke any unverified earlier codes for this email cleanly
+  await supabase
+    .from('alumni_otp_sessions')
+    .update({ revoked_at: new Date().toISOString() })
+    .eq('email', normalizedEmail)
+    .is('verified_at', null)
+    .is('revoked_at', null);
+
+  const { error: insErr } = await supabase.from('alumni_otp_sessions').insert({
+    email: normalizedEmail,
+    otp_hash: otpHash,
+    attempts: 0,
+    otp_expires_at: expiresAtIso,
+    ip_hash: ipHash,
+  });
+
+  if (insErr) {
+    sendJson(res, 500, { ok: false, error: 'Unable to issue sign-in code right now.' });
+    return;
+  }
+
+  const siteUrl = getSiteUrl();
+  const subject = `Your TSL Academy Alumni Portal Code: ${otpCode}`;
+  const text = [
+    `Hello ${recipientName},`,
+    '',
+    `Your single-use 6-digit sign-in code for the TSL Academy Alumni CPD & Materials Portal is: ${otpCode}`,
+    '',
+    'This code expires in 10 minutes and can be used once. If you did not request access, you may safely disregard this email.',
+    '',
+    `Portal: ${siteUrl}/my-pass?tab=alumni`,
+    'TSL Sustainability & TSL Academy',
+  ].join('\n');
+
+  const html = `
+    <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;color:#0f172a;line-height:1.6">
+      <div style="background:#024526;color:#ffffff;padding:20px 24px;border-radius:8px 8px 0 0">
+        <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#a7f3d0">TSL Academy Alumni Portal</div>
+        <h1 style="margin:6px 0 0;font-size:19px">Your 6-Digit Sign-In Code</h1>
+      </div>
+      <div style="border:1px solid #e2e8f0;border-top:0;padding:22px 24px;border-radius:0 0 8px 8px">
+        <p>Hello <strong>${escapeHtml(recipientName)}</strong>,</p>
+        <p>Enter the single-use code below to access your multi-year ICAG/CPD transcript, official certificates, tax invoices, and private course materials vault:</p>
+        <div style="margin:18px 0;padding:16px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;text-align:center;font-family:monospace;font-size:30px;font-weight:700;letter-spacing:0.25em;color:#024526">${escapeHtml(otpCode)}</div>
+        <p style="font-size:13px;color:#475569">This code expires in <strong>10 minutes</strong>. If you did not request this code, no action is needed.</p>
+      </div>
+    </div>`;
+
+  await sendGuardedSystemEmail({
+    to: normalizedEmail,
+    toName: recipientName,
+    subject,
+    html,
+    text,
+    context: `alumni_otp:${normalizedEmail}`,
+    isAdminAction: false,
+    isVerifiedPaidTransaction: true,
+  });
+
+  sendJson(res, 200, {
+    ok: true,
+    expires_in_seconds: 600,
+    message: genericMsg,
+  });
+}
+
+async function handleVerifyAlumniOtp(
+  req: VercelRequest,
+  payload: z.infer<typeof verifyAlumniOtpSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const ip = getClientIp(req);
+  const limit = checkRateLimit(`alumni_otp_verify:${ip}`, 15, 15 * 60_000);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    sendJson(res, 429, {
+      ok: false,
+      error: 'Too many code attempts. Please wait a few minutes before retrying.',
+    });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const normalizedEmail = payload.email.trim().toLowerCase();
+  const submittedCode = (payload.otp_code || payload.code || '').trim();
+  const nowIso = new Date().toISOString();
+
+  const { data: session, error } = await supabase
+    .from('alumni_otp_sessions')
+    .select('*')
+    .eq('email', normalizedEmail)
+    .is('verified_at', null)
+    .is('revoked_at', null)
+    .gt('otp_expires_at', nowIso)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error || !session) {
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Invalid or expired sign-in code. Please request a fresh 6-digit code.',
+    });
+    return;
+  }
+
+  if (session.attempts >= 5) {
+    await supabase
+      .from('alumni_otp_sessions')
+      .update({ revoked_at: nowIso })
+      .eq('id', session.id);
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Maximum attempts reached for this code. Please request a new code.',
+    });
+    return;
+  }
+
+  const expectedHash = hashAlumniOtp(normalizedEmail, submittedCode);
+  if (!timingSafeEqualHex(expectedHash, session.otp_hash)) {
+    const nextAttempts = session.attempts + 1;
+    await supabase
+      .from('alumni_otp_sessions')
+      .update({
+        attempts: nextAttempts,
+        ...(nextAttempts >= 5 ? { revoked_at: nowIso } : {}),
+      })
+      .eq('id', session.id);
+
+    sendJson(res, 401, {
+      ok: false,
+      error:
+        nextAttempts >= 5
+          ? 'Code invalidated after 5 failed attempts. Please request a new code.'
+          : `Incorrect 6-digit code (${5 - nextAttempts} attempt(s) remaining).`,
+    });
+    return;
+  }
+
+  const sessionToken = generateAlumniSessionToken();
+  const sessionTokenHash = hashAlumniSessionToken(sessionToken);
+  const sessionExpiresAt = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+
+  const { error: updErr } = await supabase
+    .from('alumni_otp_sessions')
+    .update({
+      session_token_hash: sessionTokenHash,
+      verified_at: nowIso,
+      session_expires_at: sessionExpiresAt,
+    })
+    .eq('id', session.id);
+
+  if (updErr) {
+    sendJson(res, 500, { ok: false, error: 'Unable to activate alumni session.' });
+    return;
+  }
+
+  sendJson(res, 200, {
+    ok: true,
+    session_token: sessionToken,
+    expires_at: sessionExpiresAt,
+    email: normalizedEmail,
+  });
+}
+
+async function handleGetAlumniTranscript(
+  req: VercelRequest,
+  payload: z.infer<typeof getAlumniTranscriptSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const token =
+    payload.session_token ||
+    (typeof req.headers['x-alumni-token'] === 'string' ? req.headers['x-alumni-token'].trim() : '');
+
+  const supabase = getAdminSupabase();
+  const auth = await verifyAlumniSessionToken(supabase, token);
+  if (!auth.valid) {
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Your alumni session has expired or is invalid. Please sign in with a fresh 6-digit code.',
+    });
+    return;
+  }
+
+  const email = auth.email;
+  const safePattern = escapeLikeExact(email);
+
+  const [primaryRegsRes, attendeeRowsRes, certsRes, directInvoicesRes] = await Promise.all([
+    supabase
+      .from('event_registrations')
+      .select(
+        'id, registration_code, event_id, primary_contact_name, organization, participant_count, total_amount, currency, payment_status, status, created_at'
+      )
+      .ilike('primary_contact_email', safePattern)
+      .order('created_at', { ascending: false })
+      .limit(100),
+    supabase
+      .from('registration_attendees')
+      .select('id, registration_id, event_id, full_name, organization, checked_in, checked_in_at')
+      .ilike('email', safePattern)
+      .order('created_at', { ascending: false })
+      .limit(100),
+    supabase
+      .from('issued_certificates')
+      .select(
+        'id, certificate_code, event_id, program_id, recipient_name, organization, program_title, completion_date, issue_date, status, rendered_metadata'
+      )
+      .ilike('recipient_email', safePattern)
+      .eq('status', 'valid')
+      .order('issue_date', { ascending: false })
+      .limit(100),
+    supabase
+      .from('invoices')
+      .select(
+        'id, invoice_number, registration_id, event_id, bill_to_name, bill_to_organization, currency, total_amount, amount_paid, status, po_number, payment_terms, po_approval_status, due_date, issued_at, paid_at'
+      )
+      .ilike('bill_to_email', safePattern)
+      .order('issued_at', { ascending: false })
+      .limit(100),
+  ]);
+
+  const primaryRegs = primaryRegsRes.data ?? [];
+  const attendeeRows = attendeeRowsRes.data ?? [];
+  const certs = certsRes.data ?? [];
+
+  const regIdSet = new Set<string>(primaryRegs.map((r) => r.id));
+  const missingRegIds = attendeeRows
+    .map((a) => a.registration_id)
+    .filter((id) => id && !regIdSet.has(id));
+
+  let allRegs = [...primaryRegs];
+  if (missingRegIds.length > 0) {
+    const { data: extraRegs } = await supabase
+      .from('event_registrations')
+      .select(
+        'id, registration_code, event_id, primary_contact_name, organization, participant_count, total_amount, currency, payment_status, status, created_at'
+      )
+      .in('id', Array.from(new Set(missingRegIds)));
+    if (extraRegs) {
+      allRegs = [...allRegs, ...extraRegs];
+      for (const r of extraRegs) regIdSet.add(r.id);
+    }
+  }
+
+  type AlumniInvoiceItem = NonNullable<typeof directInvoicesRes.data>[number];
+  const invoiceMap = new Map<string, AlumniInvoiceItem>();
+  for (const inv of directInvoicesRes.data ?? []) {
+    invoiceMap.set(inv.id, inv);
+  }
+  if (regIdSet.size > 0) {
+    const { data: regInvoices } = await supabase
+      .from('invoices')
+      .select(
+        'id, invoice_number, registration_id, event_id, bill_to_name, bill_to_organization, currency, total_amount, amount_paid, status, po_number, payment_terms, po_approval_status, due_date, issued_at, paid_at'
+      )
+      .in('registration_id', Array.from(regIdSet));
+    for (const inv of regInvoices ?? []) {
+      invoiceMap.set(inv.id, inv);
+    }
+  }
+
+  const eventIds = Array.from(
+    new Set(
+      [
+        ...allRegs.map((r) => r.event_id),
+        ...certs.map((c) => c.event_id),
+        ...Array.from(invoiceMap.values()).map((i) => i.event_id),
+      ].filter((id): id is string => Boolean(id))
+    )
+  );
+
+  const eventsRes =
+    eventIds.length > 0
+      ? await supabase
+          .from('events')
+          .select('id, slug, title, program_id, start_date, end_date, location_name, delivery_mode')
+          .in('id', eventIds)
+      : { data: [] };
+
+  const eventMap = new Map((eventsRes.data ?? []).map((ev) => [ev.id, ev]));
+
+  const programIds = Array.from(
+    new Set(
+      [
+        ...(eventsRes.data ?? []).map((ev) => ev.program_id),
+        ...certs.map((c) => c.program_id),
+      ].filter((id): id is string => Boolean(id))
+    )
+  );
+
+  const programsRes =
+    programIds.length > 0
+      ? await supabase
+          .from('academy_programs')
+          .select('id, slug, code, title, cpd_credits, duration_label')
+          .in('id', programIds)
+      : { data: [] };
+
+  const programMap = new Map((programsRes.data ?? []).map((p) => [p.id, p]));
+
+  const eligibleEventIds = new Set<string>();
+  const eligibleProgramIds = new Set<string>();
+
+  for (const reg of allRegs) {
+    const eligible =
+      reg.status === 'confirmed' ||
+      reg.status === 'attended' ||
+      reg.payment_status === 'paid' ||
+      reg.payment_status === 'waived';
+    if (!eligible) continue;
+    eligibleEventIds.add(reg.event_id);
+    const ev = eventMap.get(reg.event_id);
+    if (ev?.program_id) eligibleProgramIds.add(ev.program_id);
+  }
+  for (const cert of certs) {
+    if (cert.event_id) eligibleEventIds.add(cert.event_id);
+    if (cert.program_id) eligibleProgramIds.add(cert.program_id);
+  }
+
+  const materialFilters: string[] = [];
+  if (eligibleProgramIds.size > 0) {
+    materialFilters.push(`program_id.in.(${Array.from(eligibleProgramIds).join(',')})`);
+  }
+  if (eligibleEventIds.size > 0) {
+    materialFilters.push(`event_id.in.(${Array.from(eligibleEventIds).join(',')})`);
+  }
+
+  const rawMaterials =
+    materialFilters.length > 0
+      ? (
+          await supabase
+            .from('course_materials')
+            .select('*')
+            .eq('is_published', true)
+            .or(materialFilters.join(','))
+            .order('sort_order', { ascending: true })
+            .order('created_at', { ascending: false })
+        ).data ?? []
+      : [];
+
+  // Fresh 5-minute (300s) signed Storage URLs from private `tsl-course-materials` bucket
+  const courseMaterials = await Promise.all(
+    rawMaterials.map(async (m) => {
+      let signedUrl: string | null = null;
+      if (m.storage_path) {
+        const bucket = m.storage_bucket || 'tsl-course-materials';
+        const { data: signed } = await supabase.storage
+          .from(bucket)
+          .createSignedUrl(m.storage_path, 300, {
+            download: m.file_name || undefined,
+          });
+        signedUrl = signed?.signedUrl ?? null;
+      }
+      const ev = m.event_id ? eventMap.get(m.event_id) : null;
+      const prog = m.program_id ? programMap.get(m.program_id) : null;
+      return {
+        id: m.id,
+        title: m.title,
+        description: m.description,
+        material_type: m.material_type,
+        file_name: m.file_name,
+        file_size_bytes: m.file_size_bytes,
+        mime_type: m.mime_type,
+        program_id: m.program_id,
+        program_title: prog?.title ?? null,
+        event_id: m.event_id,
+        event_title: ev?.title ?? null,
+        external_url: m.external_url,
+        signed_url: signedUrl,
+        expires_in_seconds: signedUrl ? 300 : null,
+      };
+    })
+  );
+
+  const transcriptRows: {
+    id: string;
+    year: number;
+    program_title: string;
+    event_title: string | null;
+    completion_date: string;
+    cpd_credits: number;
+    cpd_label: string;
+    certificate_code: string | null;
+    status: string;
+    certificate_pdf_url: string | null;
+  }[] = [];
+
+  const certEventIdsCovered = new Set<string>();
+  for (const cert of certs) {
+    if (cert.event_id) certEventIdsCovered.add(cert.event_id);
+    const ev = cert.event_id ? eventMap.get(cert.event_id) : null;
+    const prog =
+      (cert.program_id ? programMap.get(cert.program_id) : null) ??
+      (ev?.program_id ? programMap.get(ev.program_id) : null);
+    const meta =
+      cert.rendered_metadata &&
+      typeof cert.rendered_metadata === 'object' &&
+      !Array.isArray(cert.rendered_metadata)
+        ? (cert.rendered_metadata as Record<string, unknown>)
+        : {};
+    const cpdRaw = meta.cpd_hours || prog?.cpd_credits || '';
+    const credits = parseCpdCredits(cpdRaw);
+    const dateStr = cert.completion_date || cert.issue_date;
+    const year = new Date(dateStr).getUTCFullYear() || new Date().getUTCFullYear();
+
+    transcriptRows.push({
+      id: cert.id,
+      year,
+      program_title: cert.program_title,
+      event_title: ev?.title ?? null,
+      completion_date: dateStr,
+      cpd_credits: credits,
+      cpd_label:
+        typeof cpdRaw === 'string' && cpdRaw.trim()
+          ? cpdRaw.trim()
+          : credits > 0
+            ? `${credits} CPD Hours`
+            : 'Executive Attendance',
+      certificate_code: cert.certificate_code,
+      status: 'Certified',
+      certificate_pdf_url: `/api/my-pass?action=download_certificate_pdf&code=${encodeURIComponent(cert.certificate_code)}`,
+    });
+  }
+
+  for (const reg of allRegs) {
+    if (certEventIdsCovered.has(reg.event_id) || reg.status === 'cancelled') continue;
+    const ev = eventMap.get(reg.event_id);
+    if (!ev) continue;
+    const prog = ev.program_id ? programMap.get(ev.program_id) : null;
+    const dateStr = ev.end_date || ev.start_date || reg.created_at;
+    const year = new Date(dateStr).getUTCFullYear() || new Date().getUTCFullYear();
+    const isAttended = reg.status === 'attended';
+    const credits = isAttended ? parseCpdCredits(prog?.cpd_credits) : 0;
+
+    transcriptRows.push({
+      id: reg.id,
+      year,
+      program_title: prog?.title || ev.title,
+      event_title: ev.title,
+      completion_date: dateStr.slice(0, 10),
+      cpd_credits: credits,
+      cpd_label: prog?.cpd_credits || (credits > 0 ? `${credits} CPD Hours` : 'Enrolled'),
+      certificate_code: null,
+      status: isAttended ? 'Completed' : reg.status === 'confirmed' ? 'Confirmed' : 'Pending',
+      certificate_pdf_url: null,
+    });
+  }
+
+  transcriptRows.sort((a, b) => b.completion_date.localeCompare(a.completion_date));
+  const totalCpdCredits =
+    Math.round(transcriptRows.reduce((acc, r) => acc + r.cpd_credits, 0) * 10) / 10;
+
+  const fullName =
+    certs[0]?.recipient_name ||
+    attendeeRows[0]?.full_name ||
+    allRegs[0]?.primary_contact_name ||
+    email;
+  const organization =
+    certs[0]?.organization ||
+    attendeeRows[0]?.organization ||
+    allRegs[0]?.organization ||
+    null;
+
+  const encodedToken = encodeURIComponent(token);
+
+  sendJson(res, 200, {
+    ok: true,
+    email,
+    full_name: fullName,
+    organization,
+    total_cpd_credits: totalCpdCredits,
+    programs_completed_count: transcriptRows.filter(
+      (r) => r.status === 'Certified' || r.status === 'Completed'
+    ).length,
+    transcript_rows: transcriptRows,
+    certificates: certs.map((c) => ({
+      ...c,
+      pdf_url: `/api/my-pass?action=download_certificate_pdf&code=${encodeURIComponent(c.certificate_code)}`,
+      verify_url: `/verify/${encodeURIComponent(c.certificate_code)}`,
+    })),
+    invoices: Array.from(invoiceMap.values())
+      .sort((a, b) => b.issued_at.localeCompare(a.issued_at))
+      .map((inv) => ({
+        ...inv,
+        total_amount: Number(inv.total_amount) || 0,
+        amount_paid: Number(inv.amount_paid) || 0,
+        event_title: inv.event_id ? eventMap.get(inv.event_id)?.title ?? null : null,
+        pdf_url: `/api/invoices?action=download_pdf&id=${encodeURIComponent(inv.id)}&alumni_token=${encodedToken}`,
+      })),
+    course_materials: courseMaterials,
+  });
+}
+
+async function handleSignOutAlumni(
+  req: VercelRequest,
+  payload: z.infer<typeof signOutAlumniSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const token =
+    payload.session_token ||
+    (typeof req.headers['x-alumni-token'] === 'string' ? req.headers['x-alumni-token'].trim() : '');
+
+  if (token) {
+    const supabase = getAdminSupabase();
+    const tokenHash = hashAlumniSessionToken(token);
+    await supabase
+      .from('alumni_otp_sessions')
+      .update({ revoked_at: new Date().toISOString() })
+      .eq('session_token_hash', tokenHash);
+  }
+
+  sendJson(res, 200, { ok: true, signed_out: true });
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
 ): Promise<void> {
-  if (applyCors(req, res, { methods: 'POST, OPTIONS' })) return;
+  if (
+    applyCors(req, res, {
+      methods: 'GET, POST, OPTIONS',
+      headers: 'Content-Type, Accept, Authorization, X-Alumni-Token',
+    })
+  ) {
+    return;
+  }
+
+  if (req.method === 'GET') {
+    const action = getQueryParam(req, 'action');
+    if (action === 'download_certificate_pdf') {
+      try {
+        await handleDownloadCertificatePdf(req, res);
+      } catch (err) {
+        sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to generate certificate PDF.',
+        });
+      }
+      return;
+    }
+    sendJson(res, 400, {
+      ok: false,
+      error: 'Unsupported GET action. Use ?action=download_certificate_pdf&code=<serial>.',
+    });
+    return;
+  }
 
   if (req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: 'Method not allowed. Use POST.' });
+    sendJson(res, 405, { ok: false, error: 'Method not allowed. Use GET or POST.' });
     return;
   }
 
@@ -905,11 +1658,60 @@ export default async function handler(
         await handleJoinWaitlist(req, rawBody, parsed.data, res);
         return;
       }
+      case 'request_alumni_otp': {
+        const parsed = requestAlumniOtpSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'validation_failed',
+            error: parsed.error.issues[0]?.message || 'Enter a valid email address.',
+            issues: parsed.error.issues,
+          });
+          return;
+        }
+        await handleRequestAlumniOtp(req, rawBody, parsed.data, res);
+        return;
+      }
+      case 'verify_alumni_otp': {
+        const parsed = verifyAlumniOtpSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'validation_failed',
+            error: parsed.error.issues[0]?.message || 'Enter your email and 6-digit code.',
+            issues: parsed.error.issues,
+          });
+          return;
+        }
+        await handleVerifyAlumniOtp(req, parsed.data, res);
+        return;
+      }
+      case 'get_alumni_transcript': {
+        const parsed = getAlumniTranscriptSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(res, 400, {
+            ok: false,
+            error: parsed.error.issues[0]?.message || 'Invalid alumni session request.',
+          });
+          return;
+        }
+        await handleGetAlumniTranscript(req, parsed.data, res);
+        return;
+      }
+      case 'sign_out_alumni': {
+        const parsed = signOutAlumniSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(res, 400, { ok: false, error: 'Invalid sign-out request.' });
+          return;
+        }
+        await handleSignOutAlumni(req, parsed.data, res);
+        return;
+      }
       default:
         sendJson(res, 400, {
           ok: false,
           error:
-            'Unsupported action. Expected one of: lookup, validate_promo, submit_feedback, report_challenge, join_waitlist.',
+            'Unsupported action. Expected one of: lookup, validate_promo, submit_feedback, report_challenge, join_waitlist, request_alumni_otp, verify_alumni_otp, get_alumni_transcript, sign_out_alumni.',
         });
     }
   } catch (err) {

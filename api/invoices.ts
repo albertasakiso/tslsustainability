@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import { verifyAlumniSessionToken } from './_lib/alumniAuth';
 import {
   ensureInvoiceForRegistration,
   loadInvoiceFinancialRecords,
@@ -12,6 +13,7 @@ import {
   type InvoiceRecord,
   type InvoiceSiteSummary,
 } from './_lib/invoiceHelpers';
+import { generateOfficialInvoicePdf } from './_lib/pdfGenerator';
 import {
   applyCors,
   checkRateLimit,
@@ -19,6 +21,7 @@ import {
   getAdminSupabase,
   getClientIp,
   getQueryParam,
+  getSiteUrl,
   logAuditEvent,
   parseBody,
   sendJson,
@@ -554,6 +557,197 @@ async function handlePublicGet(
   }
 }
 
+async function handleDownloadPdf(
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  const supabase = getAdminSupabase();
+  const untyped = supabase as unknown as SupabaseClient;
+
+  const idParam = getQueryParam(req, 'id') || getQueryParam(req, 'invoice_id');
+  const invoiceNumberParam = getQueryParam(req, 'invoice_number');
+  const registrationIdParam = getQueryParam(req, 'registration_id');
+  const registrationCodeParam = getQueryParam(req, 'registration_code');
+  const emailParam = getQueryParam(req, 'email');
+  const alumniTokenParam =
+    getQueryParam(req, 'alumni_token') ||
+    (typeof req.headers['x-alumni-token'] === 'string' ? req.headers['x-alumni-token'].trim() : '');
+  const inlineMode = getQueryParam(req, 'inline') === '1' || getQueryParam(req, 'inline') === 'true';
+
+  if (!idParam && !invoiceNumberParam && !registrationIdParam && !registrationCodeParam) {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'Provide id, invoice_number, registration_id, or registration_code to download PDF.',
+    });
+    return;
+  }
+
+  let authorized = false;
+  let authorizedAdminId: string | null = null;
+  let authorizedAlumniEmail: string | null = null;
+
+  // 1. Admin JWT authorization
+  if (req.headers.authorization && req.headers.authorization.toLowerCase().startsWith('bearer ')) {
+    const auth = await verifyAnyPermissionRequest(req, [
+      'finance.view',
+      'finance.manage',
+      'events.manage',
+      'events.view',
+      'settings.manage',
+    ]);
+    if (auth.ok) {
+      authorized = true;
+      authorizedAdminId = auth.user.id;
+    }
+  }
+
+  // 2. Alumni OTP session token authorization
+  if (!authorized && alumniTokenParam) {
+    const alumni = await verifyAlumniSessionToken(supabase, alumniTokenParam);
+    if (alumni.valid) {
+      authorized = true;
+      authorizedAlumniEmail = alumni.email;
+    }
+  }
+
+  // 3. Public delegate proof-of-possession (registration_code + invoice_number/id OR registration_code + email)
+  if (!authorized && registrationCodeParam) {
+    const ip = getClientIp(req);
+    const limit = checkRateLimit(`invoices_pdf_public:${ip}`, 30, 60_000);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+      sendJson(res, 429, { ok: false, error: 'Too many PDF download requests. Please retry shortly.' });
+      return;
+    }
+  } else if (!authorized) {
+    sendJson(res, 401, {
+      ok: false,
+      error:
+        'Authentication required. Supply an Admin Bearer token, valid alumni_token, or registration_code with matching invoice reference.',
+    });
+    return;
+  }
+
+  let invoice: InvoiceRecord | null = null;
+  let event: InvoiceEventSummary | null = null;
+  let linkedReg: {
+    id: string;
+    registration_code: string;
+    primary_contact_email: string;
+  } | null = null;
+
+  if (registrationCodeParam) {
+    const { data: regRow } = await supabase
+      .from('event_registrations')
+      .select('id, registration_code, primary_contact_email')
+      .eq('registration_code', registrationCodeParam.trim().toUpperCase())
+      .maybeSingle();
+
+    if (!regRow) {
+      sendJson(res, 404, { ok: false, error: 'Registration not found.' });
+      return;
+    }
+    linkedReg = regRow;
+
+    if (!authorized) {
+      if (emailParam) {
+        if (regRow.primary_contact_email.trim().toLowerCase() !== emailParam.trim().toLowerCase()) {
+          sendJson(res, 403, { ok: false, error: 'Email does not match the supplied registration code.' });
+          return;
+        }
+        authorized = true;
+      } else if (idParam || invoiceNumberParam) {
+        // Must verify below that the resolved invoice belongs to this exact registration_id
+        authorized = true;
+      } else {
+        sendJson(res, 401, {
+          ok: false,
+          error: 'Provide invoice_number (or email) alongside registration_code.',
+        });
+        return;
+      }
+    }
+
+    if (!idParam && !invoiceNumberParam) {
+      const ensured = await ensureInvoiceForRegistration(regRow.id, {
+        createdBy: authorizedAdminId ?? undefined,
+      });
+      invoice = ensured.invoice;
+      event = ensured.event;
+    }
+  }
+
+  if (!invoice) {
+    if (registrationIdParam && !idParam && !invoiceNumberParam) {
+      const ensured = await ensureInvoiceForRegistration(registrationIdParam, {
+        createdBy: authorizedAdminId ?? undefined,
+      });
+      invoice = ensured.invoice;
+      event = ensured.event;
+    } else {
+      let q = untyped.from('invoices').select('*').limit(1);
+      if (idParam) q = q.eq('id', idParam);
+      else if (invoiceNumberParam) q = q.eq('invoice_number', invoiceNumberParam.trim().toUpperCase());
+      else if (registrationIdParam) q = q.eq('registration_id', registrationIdParam);
+
+      const { data, error } = await q.maybeSingle();
+      if (error || !data) {
+        sendJson(res, 404, { ok: false, error: 'Invoice not found.' });
+        return;
+      }
+      invoice = normalizeInvoiceRecord(data as Record<string, unknown>);
+      event = await fetchEventSummary(invoice.event_id);
+    }
+  }
+
+  // Enforce ownership for public registration_code or Alumni OTP callers
+  if (linkedReg && !authorizedAdminId && !authorizedAlumniEmail) {
+    if (invoice.registration_id !== linkedReg.id) {
+      sendJson(res, 403, { ok: false, error: 'Invoice does not belong to the supplied registration code.' });
+      return;
+    }
+  }
+
+  if (authorizedAlumniEmail && !authorizedAdminId) {
+    const emailMatchesInvoice =
+      (invoice.bill_to_email || '').trim().toLowerCase() === authorizedAlumniEmail;
+    let emailMatchesReg = false;
+    if (!emailMatchesInvoice && invoice.registration_id) {
+      const { data: regCheck } = await supabase
+        .from('event_registrations')
+        .select('primary_contact_email')
+        .eq('id', invoice.registration_id)
+        .maybeSingle();
+      emailMatchesReg =
+        (regCheck?.primary_contact_email || '').trim().toLowerCase() === authorizedAlumniEmail;
+    }
+    if (!emailMatchesInvoice && !emailMatchesReg) {
+      sendJson(res, 403, { ok: false, error: 'This invoice does not belong to the signed-in alumni account.' });
+      return;
+    }
+  }
+
+  const [site, financial] = await Promise.all([
+    loadInvoiceSiteSummary(),
+    loadInvoiceFinancialRecords(invoice.id, { publicSanitized: !authorizedAdminId }),
+  ]);
+
+  const pdfBytes = await generateOfficialInvoicePdf({
+    invoice,
+    event,
+    site,
+    payments: financial.payments,
+    creditNotes: financial.credit_notes,
+    siteUrl: getSiteUrl(),
+  });
+
+  const safeFile = `tsl-invoice-${invoice.invoice_number.replace(/[^a-zA-Z0-9._-]/g, '-')}.pdf`;
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `${inlineMode ? 'inline' : 'attachment'}; filename="${safeFile}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.status(200).send(Buffer.from(pdfBytes));
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -563,6 +757,10 @@ export default async function handler(
   try {
     if (req.method === 'GET') {
       const action = getQueryParam(req, 'action') || 'list';
+      if (action === 'download_pdf') {
+        await handleDownloadPdf(req, res);
+        return;
+      }
       if (action === 'get') {
         const parsed = getInvoiceSchema.safeParse({
           action: 'get',

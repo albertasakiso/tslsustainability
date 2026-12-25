@@ -50,7 +50,7 @@ function crc32(bytes: Uint8Array): number {
 }
 
 /**
- * Injects or replaces the PNG `pHYs` chunk so Photoshop, print shops, and OS inspectors
+ * Injects or replaces the PNG `pHYs` chunk so Photoshop, print shops, and OS file viewers
  * read the exact physical print density (300 DPI = 11811 px/meter).
  */
 export function injectPngDpi(pngBytes: Uint8Array, dpi = 300): Uint8Array {
@@ -118,7 +118,7 @@ async function loadSafeImage(url: string | null | undefined): Promise<HTMLImageE
   if (!url || !url.trim()) return null;
   const trimmed = url.trim();
 
-  const decodeFromSrc = (src: string, crossOrigin?: string) =>
+  const decodeFromSrc = (src: string, crossOrigin?: 'anonymous' | 'use-credentials' | null) =>
     new Promise<HTMLImageElement>((resolve, reject) => {
       const img = new Image();
       if (crossOrigin) img.crossOrigin = crossOrigin;

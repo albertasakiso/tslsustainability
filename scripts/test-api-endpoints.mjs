@@ -1759,7 +1759,27 @@ async function main() {
             });
           }
 
-          return `${rCreate.body.invoice.invoice_number} created, public_get verified, status->paid synced, send_invoice_email gated`;
+          // Verify server-side archival PDF generation (GET /api/invoices?action=download_pdf)
+          const rPdfUnauth = await invokeHandler(handlers.invoices, {
+            method: 'GET',
+            query: { action: 'download_pdf', id: invoiceId },
+          });
+          assert(rPdfUnauth.statusCode === 401, `Expected 401 for unauth invoice PDF, got ${rPdfUnauth.statusCode}`);
+
+          const rPdf = await invokeHandler(handlers.invoices, {
+            method: 'GET',
+            headers: authHeaders,
+            query: { action: 'download_pdf', id: invoiceId },
+          });
+          assert(
+            rPdf.statusCode === 200 &&
+              String(rPdf.headers['content-type'] || '').includes('application/pdf') &&
+              Buffer.isBuffer(rPdf.body) &&
+              rPdf.body.subarray(0, 5).toString('utf8') === '%PDF-',
+            `Invoice PDF download failed: status=${rPdf.statusCode}, ct=${rPdf.headers['content-type']}`
+          );
+
+          return `${rCreate.body.invoice.invoice_number} created, public_get + Server PDF (${rPdf.body.byteLength}B) verified, status->paid synced, send_invoice_email gated`;
         } finally {
           if (invoiceId) {
             try { await adminClient.from('invoices').delete().eq('id', invoiceId); } catch {}
@@ -1781,18 +1801,28 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
-            rExp.body?.snapshot?.schema_version === '018' &&
+            rExp.body?.snapshot?.schema_version === '019' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
-            rExp.body?.snapshot?.tables?.length === 37,
+            rExp.body?.snapshot?.tables?.length === 38,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
         );
         cleanupIds.backupId = rExp.body.backup?.id || null;
 
         const snap = rExp.body.snapshot;
         // Confirm zero forbidden tables & zero generated search_vector columns exported
-        for (const forbidden of ['user_profiles', 'roles', 'role_permissions', 'payment_providers', 'notification_providers', 'captcha_challenges', 'audit_logs']) {
+        for (const forbidden of [
+          'user_profiles',
+          'roles',
+          'role_permissions',
+          'payment_providers',
+          'notification_providers',
+          'captcha_challenges',
+          'alumni_otp_sessions',
+          'audit_logs',
+        ]) {
           assert(!(forbidden in snap.data), `SECURITY FAILURE: forbidden table ${forbidden} exported!`);
         }
+        assert('course_materials' in snap.data, 'course_materials missing from schema 019 backup');
         assert(
           !(snap.data.services?.[0] && 'search_vector' in snap.data.services[0]),
           'Generated column search_vector should be stripped from backup'
@@ -1836,7 +1866,81 @@ async function main() {
           `Scoped restore failed: ${JSON.stringify(rRes.body)}`
         );
 
-        return `37 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
+        return `38 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
+      });
+
+      await runCheck('POST /api/backup-restore (AES-256-GCM encrypted .tslbackup.enc round-trip + get_offsite_config)', async () => {
+        const qaPass = 'TSL-QA-AES256-Passphrase-2026!';
+        let encBackupId = null;
+        try {
+          const rEnc = await invokeHandler(handlers['backup-restore'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'export', label: 'QA Encrypted Snapshot', encrypt: true, passphrase: qaPass },
+          });
+          assert(
+            rEnc.statusCode === 200 &&
+              rEnc.body?.ok === true &&
+              rEnc.body?.encrypted === true &&
+              String(rEnc.body?.filename || '').endsWith('.tslbackup.enc') &&
+              rEnc.body?.encrypted_envelope?.cipher === 'aes-256-gcm' &&
+              rEnc.body?.encrypted_envelope?.iterations === 210000,
+            `Encrypted export failed: ${rEnc.statusCode} ${JSON.stringify(rEnc.body?.error || rEnc.body)}`
+          );
+          encBackupId = rEnc.body.backup?.id || null;
+
+          const rBadPass = await invokeHandler(handlers['backup-restore'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'validate',
+              encrypted_envelope: rEnc.body.encrypted_envelope,
+              passphrase: 'Wrong-Passphrase-Value!',
+            },
+          });
+          assert(
+            rBadPass.statusCode === 400 && rBadPass.body?.code === 'decryption_failed',
+            `Expected 400 decryption_failed on wrong passphrase, got ${rBadPass.statusCode}`
+          );
+
+          const rGoodPass = await invokeHandler(handlers['backup-restore'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'validate',
+              encrypted_envelope: rEnc.body.encrypted_envelope,
+              passphrase: qaPass,
+            },
+          });
+          assert(
+            rGoodPass.statusCode === 200 &&
+              rGoodPass.body?.valid === true &&
+              rGoodPass.body?.encrypted === true &&
+              rGoodPass.body?.integrity_ok === true,
+            `Encrypted validate failed: ${rGoodPass.statusCode} ${JSON.stringify(rGoodPass.body)}`
+          );
+
+          const rOff = await invokeHandler(handlers['backup-restore'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'get_offsite_config' },
+          });
+          assert(
+            rOff.statusCode === 200 &&
+              rOff.body?.ok === true &&
+              rOff.body?.config &&
+              rOff.body?.secrets_configured,
+            `get_offsite_config failed: ${rOff.statusCode} ${JSON.stringify(rOff.body)}`
+          );
+          return `AES-256-GCM (PBKDF2 210k) round-trip + wrong-passphrase 400 + get_offsite_config passed`;
+        } finally {
+          if (encBackupId) {
+            const adminClient = createClient(supabaseUrl, secretKey, {
+              auth: { persistSession: false, autoRefreshToken: false },
+            });
+            try { await adminClient.from('system_backups').delete().eq('id', encBackupId); } catch {}
+          }
+        }
       });
 
       // 8l. First-Party Telemetry (/api/telemetry) + Unified Monitoring & Funnels (/api/monitoring)
@@ -1942,6 +2046,36 @@ async function main() {
         return `DB=${d.db_storage.database_size_pretty} (${d.db_storage.total_public_tables} tables, 100% RLS), storage=${d.db_storage.storage.object_count} objs, sitemap=${d.seo.sitemap_url_count}, vitals=${d.performance.total_samples}`;
       });
 
+      await runCheck('POST /api/monitoring (Real-Time Ops Alerting get_alert_config + save_alert_config round-trip)', async () => {
+        const rGet = await invokeHandler(handlers.monitoring, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'get_alert_config' },
+        });
+        assert(
+          rGet.statusCode === 200 &&
+            rGet.body?.ok === true &&
+            rGet.body?.config &&
+            rGet.body?.secrets_configured &&
+            typeof rGet.body.config.events?.po_submitted === 'boolean',
+          `get_alert_config failed: ${rGet.statusCode} ${JSON.stringify(rGet.body)}`
+        );
+
+        const rSave = await invokeHandler(handlers.monitoring, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'save_alert_config',
+            config: rGet.body.config,
+          },
+        });
+        assert(
+          rSave.statusCode === 200 && rSave.body?.ok === true,
+          `save_alert_config failed: ${rSave.statusCode} ${JSON.stringify(rSave.body)}`
+        );
+        return `enabled=${rSave.body.config.enabled}, channels(slack=${rSave.body.config.slack_enabled}, teams=${rSave.body.config.teams_enabled}, wa=${rSave.body.config.whatsapp_enabled})`;
+      });
+
       // 8m. Finance Operations Dashboard API (/api/finance)
       await runCheck('POST /api/finance (admin dashboard with finance.view JWT)', async () => {
         const r = await invokeHandler(handlers.finance, {
@@ -1960,6 +2094,69 @@ async function main() {
           'Missing required Finance dashboard collections'
         );
         return `invoices=${r.body.invoices.length}, payments=${r.body.payments.length}, credit_notes=${r.body.credit_notes.length}, challenges=${r.body.challenges.length}, webhooks=${r.body.webhook_events.length}`;
+      });
+
+      await runCheck('POST /api/finance (FX manual lock guard + save_fx_settings round-trip + PO URL validation & auth gate)', async () => {
+        const rDash = await invokeHandler(handlers.finance, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'dashboard' },
+        });
+        const origAuto = Boolean(rDash.body?.fx_auto_sync_enabled);
+        const origLocked = Boolean(rDash.body?.fx_locked_manual);
+
+        try {
+          const rLock = await invokeHandler(handlers.finance, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'save_fx_settings', fx_locked_manual: true },
+          });
+          assert(rLock.statusCode === 200 && rLock.body?.fx_locked_manual === true, `Lock FX failed: ${JSON.stringify(rLock.body)}`);
+
+          const rSkip = await invokeHandler(handlers.finance, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'sync_fx_rate', force: false },
+          });
+          assert(
+            rSkip.statusCode === 200 && rSkip.body?.skipped === true && rSkip.body?.synced === false,
+            `Expected sync_fx_rate to respect fx_locked_manual: ${JSON.stringify(rSkip.body)}`
+          );
+
+          // PO external SSRF URL must be rejected
+          const rPoBadUrl = await invokeHandler(handlers.finance, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'submit_po',
+              registration_code: 'TSL-REG-NONEXISTENT',
+              email: 'qa@example.com',
+              po_number: 'PO-2026-001',
+              po_document_url: 'https://evil.example/fake.pdf',
+              payment_terms: 'net_30',
+            },
+          });
+          assert(rPoBadUrl.statusCode === 400, `Expected 400 on external po_document_url, got ${rPoBadUrl.statusCode}`);
+
+          // Unauthenticated approve_po must return 401
+          const rApproveUnauth = await invokeHandler(handlers.finance, {
+            method: 'POST',
+            body: { action: 'approve_po', invoice_id: '00000000-0000-0000-0000-000000000000' },
+          });
+          assert(rApproveUnauth.statusCode === 401, `Expected 401 for unauth approve_po, got ${rApproveUnauth.statusCode}`);
+        } finally {
+          await invokeHandler(handlers.finance, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'save_fx_settings',
+              fx_auto_sync_enabled: origAuto,
+              fx_locked_manual: origLocked,
+            },
+          });
+        }
+
+        return 'FX manual-lock guard + settings round-trip + PO Storage URL guard (400) + approve_po 401 gate passed';
       });
 
       // 8n. Company Newsletters Admin CRUD, Preview & Cron Maintenance (/api/newsletters & /api/cron-jobs)
@@ -2469,6 +2666,101 @@ async function main() {
       });
       assert(rUnauth.statusCode === 401, `Expected 401 for unauthenticated POST /api/newsletters, got ${rUnauth.statusCode}`);
       return `${rPub.body.issues.length} public edition(s) served (draft hidden), POST list 401 gated`;
+    });
+
+    // 15. Server-Side Archival Certificate PDF & Alumni Passwordless OTP Gates (/api/my-pass)
+    await runCheck('GET /api/my-pass?action=download_certificate_pdf (valid archival PDF + 404 on unknown code)', async () => {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: certRow } = await adminClient
+        .from('issued_certificates')
+        .select('certificate_code')
+        .eq('status', 'valid')
+        .limit(1)
+        .maybeSingle();
+      assert(Boolean(certRow?.certificate_code), 'No valid issued_certificates row found for PDF test');
+
+      const rPdf = await invokeHandler(handlers['my-pass'], {
+        method: 'GET',
+        headers: { 'x-forwarded-for': qaIp },
+        query: { action: 'download_certificate_pdf', code: certRow.certificate_code },
+      });
+      assert(
+        rPdf.statusCode === 200 &&
+          String(rPdf.headers['content-type'] || '').includes('application/pdf') &&
+          Buffer.isBuffer(rPdf.body) &&
+          rPdf.body.subarray(0, 5).toString('utf8') === '%PDF-' &&
+          rPdf.body.byteLength > 1500,
+        `Certificate PDF download failed: status=${rPdf.statusCode}, ct=${rPdf.headers['content-type']}`
+      );
+
+      const rMiss = await invokeHandler(handlers['my-pass'], {
+        method: 'GET',
+        headers: { 'x-forwarded-for': qaIp },
+        query: { action: 'download_certificate_pdf', code: 'TSL-CERT-DOES-NOT-EXIST-9999' },
+      });
+      assert(rMiss.statusCode === 404, `Expected 404 for unknown certificate code, got ${rMiss.statusCode}`);
+      return `${certRow.certificate_code} -> ${rPdf.body.byteLength}B PDF (with embedded QR), unknown -> 404`;
+    });
+
+    await runCheck('POST /api/my-pass (Alumni OTP CAPTCHA gate + anti-enumeration 200 + verify/transcript 401 guards)', async () => {
+      const rNoCap = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          action: 'request_alumni_otp',
+          email: 'unknown-alumni-qa@example.com',
+          started_at: Date.now() - 10_000,
+          captcha_mode: 'svg_math',
+          challenge_id: 'invalid',
+          challenge_answer: '999',
+        },
+      });
+      assert(rNoCap.statusCode === 400 && rNoCap.body?.code === 'captcha_failed', `Expected 400 captcha_failed, got ${rNoCap.statusCode}`);
+
+      const ch = await mintQaChallenge('42');
+      const unknownEmail = `qa-unknown-alumni-${Date.now()}@example.com`;
+      const rUnknown = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: {
+          action: 'request_alumni_otp',
+          email: unknownEmail,
+          guard: {
+            honeypot: '',
+            started_at: Date.now() - 10_000,
+            captcha_mode: 'svg_math',
+            challenge_id: ch.token,
+            challenge_answer: ch.answer,
+          },
+        },
+      });
+      assert(rUnknown.statusCode === 200 && rUnknown.body?.ok === true, `Expected generic 200 on unknown alumni email, got ${rUnknown.statusCode}`);
+
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { count: otpCount } = await adminClient
+        .from('alumni_otp_sessions')
+        .select('id', { count: 'exact', head: true })
+        .eq('email', unknownEmail);
+      assert((otpCount ?? 0) === 0, 'SECURITY FAILURE: OTP session created for unknown email!');
+
+      const rBadOtp = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: { action: 'verify_alumni_otp', email: unknownEmail, otp_code: '123456' },
+      });
+      assert(rBadOtp.statusCode === 401, `Expected 401 for invalid OTP, got ${rBadOtp.statusCode}`);
+
+      const rBadTok = await invokeHandler(handlers['my-pass'], {
+        method: 'POST',
+        headers: { 'x-forwarded-for': qaIp },
+        body: { action: 'get_alumni_transcript', session_token: 'al_00000000000000000000000000000000' },
+      });
+      assert(rBadTok.statusCode === 401, `Expected 401 for invalid alumni token, got ${rBadTok.statusCode}`);
+      return 'CAPTCHA gate (400) + anti-enumeration 200 (0 OTP rows) + verify/transcript 401 gates verified';
     });
 
     const passed = results.filter((r) => r.ok).length;

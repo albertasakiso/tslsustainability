@@ -348,6 +348,9 @@ function localApiDevPlugin(): Plugin {
         '/api/newsletters': { file: 'api/newsletters.ts' },
         '/api/finance': { file: 'api/finance.ts' },
         '/api/my-pass': { file: 'api/my-pass.ts' },
+        '/api/invoices': { file: 'api/invoices.ts' },
+        '/api/monitoring': { file: 'api/monitoring.ts' },
+        '/api/backup-restore': { file: 'api/backup-restore.ts' },
         '/api/captcha': { file: 'api/captcha.ts' },
       };
 
@@ -718,7 +721,7 @@ export default defineConfig(({ mode }) => {
             }
             if (normalizedId.includes('/node_modules/@supabase/')) return 'vendor-supabase';
             if (normalizedId.includes('/node_modules/react-router')) return 'vendor-router';
-            if (normalizedId.includes('/node_modules/html5-qrcode')) return 'vendor-qr-scan';
+            if (normalizedId.includes('/node_modules/jsqr')) return 'vendor-qr-fallback';
             if (normalizedId.includes('/node_modules/qrcode')) return 'vendor-qr-gen';
             if (normalizedId.includes('/node_modules/lucide-react')) return 'vendor-icons';
             return undefined;

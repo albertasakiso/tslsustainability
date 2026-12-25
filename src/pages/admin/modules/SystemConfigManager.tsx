@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Bell,
   Calendar,
   Check,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   CreditCard,
   ExternalLink,
   Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Mail,
@@ -60,7 +62,202 @@ type SiteSettingsRow = TableRow<'site_settings'>;
 type AuditLogRow = TableRow<'audit_logs'>;
 type AntiAbuseSettingsRow = TableRow<'email_anti_abuse_settings'>;
 type AntiAbuseLogRow = TableRow<'email_anti_abuse_logs'>;
-type SystemTab = 'payments' | 'email' | 'anti-abuse' | 'sms' | 'maintenance' | 'audit';
+type SystemTab = 'payments' | 'email' | 'anti-abuse' | 'sms' | 'alerts' | 'maintenance' | 'audit';
+
+type OpsAlertEventKey =
+  | 'payment_challenge_created'
+  | 'po_submitted'
+  | 'webhook_signature_failed'
+  | 'health_degraded'
+  | 'offsite_backup_completed';
+
+interface OpsAlertConfigState {
+  enabled: boolean;
+  slack_enabled: boolean;
+  teams_enabled: boolean;
+  whatsapp_enabled: boolean;
+  events: Record<OpsAlertEventKey, boolean>;
+}
+
+interface OpsAlertSecretsSavedState {
+  slack_webhook_url: boolean;
+  teams_webhook_url: boolean;
+  whatsapp_phone_number_id: boolean;
+  whatsapp_access_token: boolean;
+  whatsapp_recipient_phone: boolean;
+  previews: Partial<
+    Record<
+      | 'slack_webhook_url'
+      | 'teams_webhook_url'
+      | 'whatsapp_phone_number_id'
+      | 'whatsapp_access_token'
+      | 'whatsapp_recipient_phone',
+      string | null
+    >
+  >;
+}
+
+interface OpsAlertChannelResult {
+  attempted: boolean;
+  ok: boolean;
+  status?: number;
+  message: string;
+}
+
+interface OpsAlertTestSummary {
+  testedAt: string;
+  dispatched: boolean;
+  skippedReason?: string;
+  channels: {
+    slack: OpsAlertChannelResult;
+    teams: OpsAlertChannelResult;
+    whatsapp: OpsAlertChannelResult;
+  };
+}
+
+const INTERNAL_VAULT_PROVIDER_KEYS = new Set<string>(['backup_s3', 'ops_alerts']);
+
+const DEFAULT_OPS_ALERT_CONFIG: OpsAlertConfigState = {
+  enabled: false,
+  slack_enabled: false,
+  teams_enabled: false,
+  whatsapp_enabled: false,
+  events: {
+    payment_challenge_created: true,
+    po_submitted: true,
+    webhook_signature_failed: true,
+    health_degraded: true,
+    offsite_backup_completed: true,
+  },
+};
+
+const OPS_ALERT_EVENT_META: {
+  key: OpsAlertEventKey;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: 'payment_challenge_created',
+    label: 'Payment Challenge Created',
+    description:
+      'Notify finance and operations when a delegate or client opens a payment dispute or mismatch case.',
+  },
+  {
+    key: 'po_submitted',
+    label: 'Corporate PO Submitted',
+    description:
+      'Notify finance immediately when an organisation submits a Purchase Order for Net-15 or Net-30 review.',
+  },
+  {
+    key: 'webhook_signature_failed',
+    label: 'Webhook Signature Failure',
+    description:
+      'Trigger a high-priority security alert whenever a payment gateway webhook fails HMAC signature checks.',
+  },
+  {
+    key: 'health_degraded',
+    label: 'Platform Health Degraded',
+    description:
+      'Alert technical leads if health endpoints or scheduled jobs detect database or API degradation.',
+  },
+  {
+    key: 'offsite_backup_completed',
+    label: 'Off-Site Backup Completed',
+    description:
+      'Confirm whenever an encrypted S3 or Cloudflare R2 off-site snapshot upload finishes.',
+  },
+];
+
+function normalizeOpsAlertConfig(raw: unknown): OpsAlertConfigState {
+  const rec = asRecord(raw);
+  const ev = asRecord(rec.events);
+  return {
+    enabled: Boolean(rec.enabled),
+    slack_enabled: Boolean(rec.slack_enabled),
+    teams_enabled: Boolean(rec.teams_enabled),
+    whatsapp_enabled: Boolean(rec.whatsapp_enabled),
+    events: {
+      payment_challenge_created:
+        typeof ev.payment_challenge_created === 'boolean' ? ev.payment_challenge_created : true,
+      po_submitted: typeof ev.po_submitted === 'boolean' ? ev.po_submitted : true,
+      webhook_signature_failed:
+        typeof ev.webhook_signature_failed === 'boolean' ? ev.webhook_signature_failed : true,
+      health_degraded: typeof ev.health_degraded === 'boolean' ? ev.health_degraded : true,
+      offsite_backup_completed:
+        typeof ev.offsite_backup_completed === 'boolean' ? ev.offsite_backup_completed : true,
+    },
+  };
+}
+
+function parseOpsAlertSecretsStatus(data: Record<string, unknown>): OpsAlertSecretsSavedState {
+  const configuredKeys = Array.isArray(data.configured_secrets)
+    ? data.configured_secrets.map((v) => String(v))
+    : Array.isArray(data.configured_keys)
+      ? data.configured_keys.map((v) => String(v))
+      : [];
+  const secObj = asRecord(
+    data.secrets_configured ?? data.secrets_status ?? data.secrets ?? data.secret_status
+  );
+  const prevObj = asRecord(
+    data.masked ?? data.secret_previews ?? data.previews ?? secObj.previews
+  );
+
+  const readPrev = (
+    key:
+      | 'slack_webhook_url'
+      | 'teams_webhook_url'
+      | 'whatsapp_phone_number_id'
+      | 'whatsapp_access_token'
+      | 'whatsapp_recipient_phone'
+  ): string | null => {
+    const val = prevObj[key];
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
+  };
+
+  const hasKey = (
+    key:
+      | 'slack_webhook_url'
+      | 'teams_webhook_url'
+      | 'whatsapp_phone_number_id'
+      | 'whatsapp_access_token'
+      | 'whatsapp_recipient_phone',
+    altFlag?: string
+  ): boolean => {
+    return Boolean(
+      secObj[key] ??
+        (altFlag ? data[altFlag] : undefined) ??
+        data[`has_${key}`] ??
+        secObj[`has_${key}`] ??
+        readPrev(key) ??
+        configuredKeys.includes(key)
+    );
+  };
+
+  return {
+    slack_webhook_url: hasKey('slack_webhook_url', 'slack_configured'),
+    teams_webhook_url: hasKey('teams_webhook_url', 'teams_configured'),
+    whatsapp_phone_number_id: hasKey('whatsapp_phone_number_id'),
+    whatsapp_access_token: hasKey('whatsapp_access_token'),
+    whatsapp_recipient_phone: hasKey('whatsapp_recipient_phone'),
+    previews: {
+      slack_webhook_url: readPrev('slack_webhook_url'),
+      teams_webhook_url: readPrev('teams_webhook_url'),
+      whatsapp_phone_number_id: readPrev('whatsapp_phone_number_id'),
+      whatsapp_access_token: readPrev('whatsapp_access_token'),
+      whatsapp_recipient_phone: readPrev('whatsapp_recipient_phone'),
+    },
+  };
+}
+
+function parseChannelDeliveryStatus(raw: unknown): OpsAlertChannelResult {
+  const rec = asRecord(raw);
+  return {
+    attempted: Boolean(rec.attempted),
+    ok: Boolean(rec.ok),
+    status: typeof rec.status === 'number' ? rec.status : undefined,
+    message: typeof rec.message === 'string' ? rec.message : 'No status message returned.',
+  };
+}
 
 type AntiAbuseStatusPayload = {
   ok: boolean;
@@ -388,6 +585,7 @@ export function SystemConfigManager() {
     rawTab === 'email' ||
     rawTab === 'anti-abuse' ||
     rawTab === 'sms' ||
+    rawTab === 'alerts' ||
     rawTab === 'maintenance' ||
     rawTab === 'audit'
       ? rawTab
@@ -396,6 +594,7 @@ export function SystemConfigManager() {
         : 'payments';
 
   const canManageSettings = isSuperAdmin || hasPermission('settings.manage');
+  const canViewSettings = canManageSettings || hasPermission('settings.view');
   const canManageFinance = isSuperAdmin || hasPermission('finance.manage');
   const canManageMarketing = isSuperAdmin || hasPermission('marketing.manage');
   const canEditPayments = canManageFinance || canManageSettings;
@@ -460,6 +659,31 @@ export function SystemConfigManager() {
   const [cronResult, setCronResult] = useState<CronExecutionSummary | null>(null);
   const [cronError, setCronError] = useState<string | null>(null);
 
+  // Real-Time Ops Alerting (Slack, Microsoft Teams & WhatsApp Business) state
+  const [alertConfig, setAlertConfig] = useState<OpsAlertConfigState>(DEFAULT_OPS_ALERT_CONFIG);
+  const [alertSecretsSaved, setAlertSecretsSaved] = useState<OpsAlertSecretsSavedState>({
+    slack_webhook_url: false,
+    teams_webhook_url: false,
+    whatsapp_phone_number_id: false,
+    whatsapp_access_token: false,
+    whatsapp_recipient_phone: false,
+    previews: {},
+  });
+  const [slackWebhookDraft, setSlackWebhookDraft] = useState('');
+  const [teamsWebhookDraft, setTeamsWebhookDraft] = useState('');
+  const [waPhoneIdDraft, setWaPhoneIdDraft] = useState('');
+  const [waAccessTokenDraft, setWaAccessTokenDraft] = useState('');
+  const [waRecipientDraft, setWaRecipientDraft] = useState('');
+  const [showSlackWebhook, setShowSlackWebhook] = useState(false);
+  const [showTeamsWebhook, setShowTeamsWebhook] = useState(false);
+  const [showWaToken, setShowWaToken] = useState(false);
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [testingAlerts, setTestingAlerts] = useState(false);
+  const [testAlertChannel, setTestAlertChannel] = useState<
+    'all' | 'slack' | 'teams' | 'whatsapp'
+  >('all');
+  const [alertTestResult, setAlertTestResult] = useState<OpsAlertTestSummary | null>(null);
+
   // Email Security & Anti-Abuse state
   const [antiAbuseStatus, setAntiAbuseStatus] = useState<AntiAbuseStatusPayload | null>(null);
   const [antiAbuseLogs, setAntiAbuseLogs] = useState<AntiAbuseLogRow[]>([]);
@@ -492,31 +716,47 @@ export function SystemConfigManager() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [payRes, notifRes, secRes, setRes, audRes, aaApiRes, aaLogsRes] = await Promise.all([
-      fetchAdminPaymentProviders(),
-      fetchAdminNotificationProviders(),
-      supabase.rpc('admin_get_provider_secret_status'),
-      supabase.from('site_settings').select('*').limit(1).maybeSingle(),
-      canViewAudit
-        ? supabase
-            .from('audit_logs')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(500)
-        : Promise.resolve({ data: [] as AuditLogRow[], error: null }),
-      canManageAntiAbuse
-        ? callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
-            action: 'get_anti_abuse_status',
-          })
-        : Promise.resolve({ ok: false as const, error: 'restricted', status: 403, data: undefined }),
-      canManageAntiAbuse
-        ? supabase
-            .from('email_anti_abuse_logs')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(500)
-        : Promise.resolve({ data: [] as AntiAbuseLogRow[], error: null }),
-    ]);
+    const [payRes, notifRes, secRes, setRes, audRes, aaApiRes, aaLogsRes, alertApiRes] =
+      await Promise.all([
+        fetchAdminPaymentProviders(),
+        fetchAdminNotificationProviders(),
+        supabase.rpc('admin_get_provider_secret_status'),
+        supabase.from('site_settings').select('*').limit(1).maybeSingle(),
+        canViewAudit
+          ? supabase
+              .from('audit_logs')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(500)
+          : Promise.resolve({ data: [] as AuditLogRow[], error: null }),
+        canManageAntiAbuse
+          ? callAdminApi<AntiAbuseStatusPayload>('/api/notifications', {
+              action: 'get_anti_abuse_status',
+            })
+          : Promise.resolve({
+              ok: false as const,
+              error: 'restricted',
+              status: 403,
+              data: undefined,
+            }),
+        canManageAntiAbuse
+          ? supabase
+              .from('email_anti_abuse_logs')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(500)
+          : Promise.resolve({ data: [] as AntiAbuseLogRow[], error: null }),
+        canViewSettings
+          ? callAdminApi<Record<string, unknown>>('/api/monitoring', {
+              action: 'get_alert_config',
+            })
+          : Promise.resolve({
+              ok: false as const,
+              error: 'restricted',
+              status: 403,
+              data: undefined,
+            }),
+      ]);
 
     if (payRes.error) notify('error', `Payment providers: ${payRes.error}`);
     if (notifRes.error) notify('error', `Notification providers: ${notifRes.error}`);
@@ -621,6 +861,17 @@ export function SystemConfigManager() {
       }
     }
 
+    if (canViewSettings) {
+      if (alertApiRes.ok && alertApiRes.data) {
+        const rawAlertCfg =
+          alertApiRes.data.config ?? alertApiRes.data.alert_webhook_config ?? alertApiRes.data;
+        setAlertConfig(normalizeOpsAlertConfig(rawAlertCfg));
+        setAlertSecretsSaved(parseOpsAlertSecretsStatus(alertApiRes.data));
+      } else if (setRes.data?.alert_webhook_config) {
+        setAlertConfig(normalizeOpsAlertConfig(setRes.data.alert_webhook_config));
+      }
+    }
+
     if (canViewAudit) {
       if (audRes.error) {
         notify('error', `Audit logs: ${audRes.error.message}`);
@@ -631,7 +882,7 @@ export function SystemConfigManager() {
       setAudits([]);
     }
     setLoading(false);
-  }, [canManageAntiAbuse, canViewAudit, hydrateAntiAbuseState, notify]);
+  }, [canManageAntiAbuse, canViewAudit, canViewSettings, hydrateAntiAbuseState, notify]);
 
   useEffect(() => {
     void loadAll();
@@ -648,6 +899,7 @@ export function SystemConfigManager() {
     { key: 'email', label: 'Email & Calendar', icon: Mail },
     { key: 'anti-abuse', label: 'Email Anti-Abuse', icon: ShieldAlert },
     { key: 'sms', label: 'SMS', icon: MessageSquare },
+    { key: 'alerts', label: 'Ops Alerts', icon: Bell },
     { key: 'maintenance', label: 'Maintenance', icon: Wrench },
     { key: 'audit', label: 'Audit Logs', icon: Shield },
   ];
@@ -938,6 +1190,108 @@ export function SystemConfigManager() {
     }
   };
 
+  // --- Save & Test Real-Time Ops Alerting (Slack, Microsoft Teams & WhatsApp Business) ---
+  const handleSaveAlertConfig = async () => {
+    if (!canManageSettings) {
+      notify('error', 'Your account does not have permission to modify operational alert settings.');
+      return;
+    }
+
+    setSavingAlerts(true);
+    try {
+      const secrets: Record<string, string> = {};
+      if (slackWebhookDraft.trim()) secrets.slack_webhook_url = slackWebhookDraft.trim();
+      if (teamsWebhookDraft.trim()) secrets.teams_webhook_url = teamsWebhookDraft.trim();
+      if (waPhoneIdDraft.trim()) secrets.whatsapp_phone_number_id = waPhoneIdDraft.trim();
+      if (waAccessTokenDraft.trim()) secrets.whatsapp_access_token = waAccessTokenDraft.trim();
+      if (waRecipientDraft.trim()) secrets.whatsapp_recipient_phone = waRecipientDraft.trim();
+
+      const res = await callAdminApi<Record<string, unknown>>('/api/monitoring', {
+        action: 'save_alert_config',
+        config: alertConfig,
+        ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+      });
+
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to save real-time ops alerting configuration.');
+        return;
+      }
+
+      setSlackWebhookDraft('');
+      setTeamsWebhookDraft('');
+      setWaPhoneIdDraft('');
+      setWaAccessTokenDraft('');
+      setWaRecipientDraft('');
+      setShowSlackWebhook(false);
+      setShowTeamsWebhook(false);
+      setShowWaToken(false);
+
+      if (res.data) {
+        const rawCfg = res.data.config ?? res.data.alert_webhook_config;
+        if (rawCfg) setAlertConfig(normalizeOpsAlertConfig(rawCfg));
+        setAlertSecretsSaved(parseOpsAlertSecretsStatus(res.data));
+      }
+
+      notify('success', 'Real-time operational alerting configuration saved.');
+      await loadAll();
+    } finally {
+      setSavingAlerts(false);
+    }
+  };
+
+  const handleSendTestAlert = async (channel: 'all' | 'slack' | 'teams' | 'whatsapp' = 'all') => {
+    if (!canManageSettings) {
+      notify('error', 'Your account does not have permission to send test operational alerts.');
+      return;
+    }
+
+    setTestingAlerts(true);
+    try {
+      const res = await callAdminApi<Record<string, unknown>>('/api/monitoring', {
+        action: 'test_ops_alert',
+        channel,
+      });
+
+      const testedAt = new Date().toISOString();
+      if (!res.data) {
+        notify('error', res.error || 'Test alert dispatch failed.');
+        return;
+      }
+
+      const rawResult = asRecord(res.data.result ?? res.data);
+      const channelsObj = asRecord(rawResult.channels ?? res.data.channels);
+      const skippedVal =
+        rawResult.skipped_reason ??
+        rawResult.skippedReason ??
+        res.data.skipped_reason ??
+        res.data.skippedReason;
+      const parsed: OpsAlertTestSummary = {
+        testedAt,
+        dispatched: Boolean(rawResult.dispatched ?? res.data.dispatched),
+        skippedReason: typeof skippedVal === 'string' && skippedVal.trim() ? skippedVal : undefined,
+        channels: {
+          slack: parseChannelDeliveryStatus(channelsObj.slack),
+          teams: parseChannelDeliveryStatus(channelsObj.teams),
+          whatsapp: parseChannelDeliveryStatus(channelsObj.whatsapp),
+        },
+      };
+      setAlertTestResult(parsed);
+
+      if (parsed.dispatched) {
+        notify('success', 'Test alert delivered. Review per-channel results below.');
+      } else {
+        notify(
+          'error',
+          parsed.skippedReason ||
+            res.error ||
+            'No alert channel succeeded. Review per-channel delivery results below.'
+        );
+      }
+    } finally {
+      setTestingAlerts(false);
+    }
+  };
+
   // --- Manual Trigger: Scheduled Automation & Cron Runner (Super Admin) ---
   const handleRunCronNow = async () => {
     if (!isSuperAdmin) {
@@ -1052,8 +1406,11 @@ export function SystemConfigManager() {
   const summaryKpis = useMemo(() => {
     const defPay = paymentProviders.find((p) => p.is_default && p.is_active) ??
       paymentProviders.find((p) => p.is_default);
-    const emailProvs = notifProviders.filter((n) => n.channel === 'email');
-    const smsProvs = notifProviders.filter((n) => n.channel === 'sms');
+    const visibleNotifs = notifProviders.filter(
+      (n) => !INTERNAL_VAULT_PROVIDER_KEYS.has(n.provider_key)
+    );
+    const emailProvs = visibleNotifs.filter((n) => n.channel === 'email');
+    const smsProvs = visibleNotifs.filter((n) => n.channel === 'sms');
     const defEmail = emailProvs.find((p) => p.is_default && p.is_active) ??
       emailProvs.find((p) => p.is_default);
     const defSms = smsProvs.find((p) => p.is_default && p.is_active) ??
@@ -1322,7 +1679,9 @@ export function SystemConfigManager() {
   };
 
   const renderNotifCards = (channel: 'sms' | 'email') => {
-    const list = notifProviders.filter((p) => p.channel === channel);
+    const list = notifProviders.filter(
+      (p) => p.channel === channel && !INTERNAL_VAULT_PROVIDER_KEYS.has(p.provider_key)
+    );
     const canEditNotif = canEditNotifs;
 
     return (
@@ -1952,6 +2311,11 @@ export function SystemConfigManager() {
               {t.key === 'anti-abuse' && canManageAntiAbuse && !aaOutboundEnabled && (
                 <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-red-100 text-red-800 border border-red-200">
                   Paused
+                </span>
+              )}
+              {t.key === 'alerts' && canViewSettings && alertConfig.enabled && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-emerald-100 text-emerald-900 border border-emerald-200">
+                  On
                 </span>
               )}
             </button>
@@ -2715,6 +3079,627 @@ export function SystemConfigManager() {
       {activeTab === 'sms' && (
         <div role="tabpanel" aria-labelledby={`${fid}-tab-sms`}>
           {renderNotifCards('sms')}
+        </div>
+      )}
+
+      {/* TAB 3B: REAL-TIME OPS ALERTING (SLACK, MICROSOFT TEAMS & WHATSAPP BUSINESS) */}
+      {activeTab === 'alerts' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-alerts`} className="space-y-6">
+          {!canViewSettings ? (
+            <AdminSectionCard
+              title="Settings Access Required"
+              description="Viewing or managing Real-Time Ops Alerting webhooks requires settings.view or settings.manage permission."
+              icon={<Bell className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            >
+              <p className="text-sm text-slate-700">
+                Contact a Super Administrator if your role requires access to real-time operational
+                alerting settings.
+              </p>
+            </AdminSectionCard>
+          ) : (
+            <AdminSectionCard
+              title="Real-Time Ops Alerting (Slack, Microsoft Teams & WhatsApp Business)"
+              description="Route high-priority finance, security, health, and off-site backup notifications to operations channels in real time. Secrets are encrypted server-side and never exposed back to the browser."
+              icon={<Bell className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  {!canManageSettings && (
+                    <AdminStatusPill label="Read-Only (settings.view)" tone="slate" />
+                  )}
+                  <AdminStatusPill
+                    label={alertConfig.enabled ? 'Alerts Active' : 'Alerts Disabled'}
+                    tone={alertConfig.enabled ? 'emerald' : 'slate'}
+                    dot
+                  />
+                </div>
+              }
+              footer={
+                <>
+                  <span className="text-xs text-slate-600">
+                    {canManageSettings
+                      ? 'Leave any secret input blank to preserve the saved credential on the server.'
+                      : 'Read-only mode: settings.manage permission is required to save or send test alerts.'}
+                  </span>
+                  {canManageSettings && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Test alert target channel"
+                        disabled={savingAlerts || testingAlerts}
+                        value={testAlertChannel}
+                        onChange={(e) =>
+                          setTestAlertChannel(
+                            e.target.value as 'all' | 'slack' | 'teams' | 'whatsapp'
+                          )
+                        }
+                        className="min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="all">All Configured Channels</option>
+                        <option value="slack">Slack Only</option>
+                        <option value="teams">Microsoft Teams Only</option>
+                        <option value="whatsapp">WhatsApp Business Only</option>
+                      </select>
+
+                      <button
+                        type="button"
+                        disabled={savingAlerts || testingAlerts}
+                        onClick={() => void handleSendTestAlert(testAlertChannel)}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        {testingAlerts ? (
+                          <Loader2
+                            className="w-3.5 h-3.5 motion-safe:animate-spin"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        {testingAlerts ? 'Sending Test Alert…' : 'Send Test Alert'}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={savingAlerts || testingAlerts}
+                        onClick={() => void handleSaveAlertConfig()}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        {savingAlerts ? (
+                          <Loader2
+                            className="w-3.5 h-3.5 motion-safe:animate-spin"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        {savingAlerts ? 'Saving Alert Config…' : 'Save Alert Config'}
+                      </button>
+                    </div>
+                  )}
+                </>
+              }
+            >
+              <div className="space-y-6">
+                {/* Master Enable Real-Time Ops Alerts Switch */}
+                <div
+                  className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 p-4 rounded-xl border ${
+                    alertConfig.enabled
+                      ? 'border-emerald-300 bg-emerald-50/60'
+                      : 'border-slate-200 bg-slate-50/70'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Master Real-Time Ops Alert Switch
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      Controls live alert fan-out across all enabled channels below. Disabling this
+                      switch pauses automated alerts without clearing saved webhook credentials.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2.5 min-h-[44px] px-3.5 py-2 text-xs font-bold text-slate-900 bg-white border border-slate-300 rounded-lg shrink-0 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canManageSettings}
+                      checked={alertConfig.enabled}
+                      onChange={(e) =>
+                        setAlertConfig((prev) => ({ ...prev, enabled: e.target.checked }))
+                      }
+                      className="w-4 h-4 accent-[#0C6460]"
+                    />
+                    Enable Real-Time Ops Alerts
+                  </label>
+                </div>
+
+                {/* Channel Configuration Cards */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  {/* 1. Slack Incoming Webhook */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">Slack Incoming Webhook</h3>
+                        <p className="text-xs text-slate-600">
+                          Delivers structured Slack Block Kit cards with direct admin links.
+                        </p>
+                      </div>
+                      <AdminStatusPill
+                        label={alertSecretsSaved.slack_webhook_url ? 'Saved' : 'Not set'}
+                        tone={alertSecretsSaved.slack_webhook_url ? 'emerald' : 'slate'}
+                        dot
+                      />
+                    </div>
+
+                    <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={!canManageSettings}
+                        checked={alertConfig.slack_enabled}
+                        onChange={(e) =>
+                          setAlertConfig((prev) => ({
+                            ...prev,
+                            slack_enabled: e.target.checked,
+                          }))
+                        }
+                        className="w-4 h-4 accent-[#0C6460]"
+                      />
+                      Enable Slack Alert Channel
+                    </label>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`${fid}-alert-slack`}
+                          className="text-xs font-semibold text-slate-700 flex items-center gap-1"
+                        >
+                          <KeyRound
+                            className="w-3.5 h-3.5 text-slate-600 shrink-0"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Slack Webhook URL</span>
+                        </label>
+                        {alertSecretsSaved.previews.slack_webhook_url && (
+                          <span
+                            className="font-mono text-[11px] text-slate-500"
+                            translate="no"
+                          >
+                            {alertSecretsSaved.previews.slack_webhook_url}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id={`${fid}-alert-slack`}
+                          type={showSlackWebhook ? 'text' : 'password'}
+                          disabled={!canManageSettings}
+                          autoComplete="new-password"
+                          value={slackWebhookDraft}
+                          onChange={(e) => setSlackWebhookDraft(e.target.value)}
+                          placeholder={
+                            alertSecretsSaved.slack_webhook_url
+                              ? 'Leave blank to preserve saved webhook URL…'
+                              : 'https://hooks.slack.com/services/…'
+                          }
+                          className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg disabled:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!canManageSettings}
+                          onClick={() => setShowSlackWebhook((v) => !v)}
+                          aria-label={
+                            showSlackWebhook
+                              ? 'Hide Slack webhook URL'
+                              : 'Show Slack webhook URL'
+                          }
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] px-2.5 bg-white border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          {showSlackWebhook ? (
+                            <EyeOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 2. Microsoft Teams Incoming Webhook */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          Microsoft Teams Incoming Webhook
+                        </h3>
+                        <p className="text-xs text-slate-600">
+                          Posts Adaptive Card notifications into your operations Teams channel.
+                        </p>
+                      </div>
+                      <AdminStatusPill
+                        label={alertSecretsSaved.teams_webhook_url ? 'Saved' : 'Not set'}
+                        tone={alertSecretsSaved.teams_webhook_url ? 'emerald' : 'slate'}
+                        dot
+                      />
+                    </div>
+
+                    <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={!canManageSettings}
+                        checked={alertConfig.teams_enabled}
+                        onChange={(e) =>
+                          setAlertConfig((prev) => ({
+                            ...prev,
+                            teams_enabled: e.target.checked,
+                          }))
+                        }
+                        className="w-4 h-4 accent-[#0C6460]"
+                      />
+                      Enable Microsoft Teams Alert Channel
+                    </label>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`${fid}-alert-teams`}
+                          className="text-xs font-semibold text-slate-700 flex items-center gap-1"
+                        >
+                          <KeyRound
+                            className="w-3.5 h-3.5 text-slate-600 shrink-0"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Microsoft Teams Webhook URL</span>
+                        </label>
+                        {alertSecretsSaved.previews.teams_webhook_url && (
+                          <span
+                            className="font-mono text-[11px] text-slate-500"
+                            translate="no"
+                          >
+                            {alertSecretsSaved.previews.teams_webhook_url}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id={`${fid}-alert-teams`}
+                          type={showTeamsWebhook ? 'text' : 'password'}
+                          disabled={!canManageSettings}
+                          autoComplete="new-password"
+                          value={teamsWebhookDraft}
+                          onChange={(e) => setTeamsWebhookDraft(e.target.value)}
+                          placeholder={
+                            alertSecretsSaved.teams_webhook_url
+                              ? 'Leave blank to preserve saved webhook URL…'
+                              : 'https://…webhook.office.com/webhookb2/…'
+                          }
+                          className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg disabled:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!canManageSettings}
+                          onClick={() => setShowTeamsWebhook((v) => !v)}
+                          aria-label={
+                            showTeamsWebhook
+                              ? 'Hide Microsoft Teams webhook URL'
+                              : 'Show Microsoft Teams webhook URL'
+                          }
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] px-2.5 bg-white border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          {showTeamsWebhook ? (
+                            <EyeOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. WhatsApp Business Cloud API */}
+                <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        WhatsApp Business Cloud API
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        Sends urgent operational alerts via Meta Graph API v21.0 directly to the
+                        on-call WhatsApp number.
+                      </p>
+                    </div>
+                    <AdminStatusPill
+                      label={
+                        alertSecretsSaved.whatsapp_phone_number_id &&
+                        alertSecretsSaved.whatsapp_access_token &&
+                        alertSecretsSaved.whatsapp_recipient_phone
+                          ? 'Saved'
+                          : alertSecretsSaved.whatsapp_access_token ||
+                              alertSecretsSaved.whatsapp_phone_number_id
+                            ? 'Partially Saved'
+                            : 'Not set'
+                      }
+                      tone={
+                        alertSecretsSaved.whatsapp_phone_number_id &&
+                        alertSecretsSaved.whatsapp_access_token &&
+                        alertSecretsSaved.whatsapp_recipient_phone
+                          ? 'emerald'
+                          : alertSecretsSaved.whatsapp_access_token ||
+                              alertSecretsSaved.whatsapp_phone_number_id
+                            ? 'amber'
+                            : 'slate'
+                      }
+                      dot
+                    />
+                  </div>
+
+                  <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canManageSettings}
+                      checked={alertConfig.whatsapp_enabled}
+                      onChange={(e) =>
+                        setAlertConfig((prev) => ({
+                          ...prev,
+                          whatsapp_enabled: e.target.checked,
+                        }))
+                      }
+                      className="w-4 h-4 accent-[#0C6460]"
+                    />
+                    Enable WhatsApp Business Alert Channel
+                  </label>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`${fid}-alert-wa-pid`}
+                          className="text-xs font-semibold text-slate-700"
+                        >
+                          Phone Number ID
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          {alertSecretsSaved.previews.whatsapp_phone_number_id && (
+                            <span
+                              className="font-mono text-[11px] text-slate-500"
+                              translate="no"
+                            >
+                              {alertSecretsSaved.previews.whatsapp_phone_number_id}
+                            </span>
+                          )}
+                          <AdminStatusPill
+                            label={alertSecretsSaved.whatsapp_phone_number_id ? 'Saved' : 'Not set'}
+                            tone={alertSecretsSaved.whatsapp_phone_number_id ? 'emerald' : 'slate'}
+                          />
+                        </div>
+                      </div>
+                      <input
+                        id={`${fid}-alert-wa-pid`}
+                        type="text"
+                        disabled={!canManageSettings}
+                        spellCheck={false}
+                        value={waPhoneIdDraft}
+                        onChange={(e) => setWaPhoneIdDraft(e.target.value)}
+                        placeholder={
+                          alertSecretsSaved.whatsapp_phone_number_id
+                            ? 'Leave blank to keep saved ID…'
+                            : 'e.g. 123456789012345'
+                        }
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg disabled:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`${fid}-alert-wa-token`}
+                          className="text-xs font-semibold text-slate-700"
+                        >
+                          Cloud API Access Token
+                        </label>
+                        <AdminStatusPill
+                          label={alertSecretsSaved.whatsapp_access_token ? 'Saved' : 'Not set'}
+                          tone={alertSecretsSaved.whatsapp_access_token ? 'emerald' : 'slate'}
+                        />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id={`${fid}-alert-wa-token`}
+                          type={showWaToken ? 'text' : 'password'}
+                          disabled={!canManageSettings}
+                          autoComplete="new-password"
+                          value={waAccessTokenDraft}
+                          onChange={(e) => setWaAccessTokenDraft(e.target.value)}
+                          placeholder={
+                            alertSecretsSaved.whatsapp_access_token
+                              ? 'Leave blank to keep saved token…'
+                              : 'EAAG…'
+                          }
+                          className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg disabled:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!canManageSettings}
+                          onClick={() => setShowWaToken((v) => !v)}
+                          aria-label={
+                            showWaToken
+                              ? 'Hide WhatsApp access token'
+                              : 'Show WhatsApp access token'
+                          }
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] px-2.5 bg-white border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          {showWaToken ? (
+                            <EyeOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`${fid}-alert-wa-phone`}
+                          className="text-xs font-semibold text-slate-700"
+                        >
+                          Recipient Phone Number
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          {alertSecretsSaved.previews.whatsapp_recipient_phone && (
+                            <span
+                              className="font-mono text-[11px] text-slate-500"
+                              translate="no"
+                            >
+                              {alertSecretsSaved.previews.whatsapp_recipient_phone}
+                            </span>
+                          )}
+                          <AdminStatusPill
+                            label={alertSecretsSaved.whatsapp_recipient_phone ? 'Saved' : 'Not set'}
+                            tone={alertSecretsSaved.whatsapp_recipient_phone ? 'emerald' : 'slate'}
+                          />
+                        </div>
+                      </div>
+                      <input
+                        id={`${fid}-alert-wa-phone`}
+                        type="tel"
+                        disabled={!canManageSettings}
+                        spellCheck={false}
+                        value={waRecipientDraft}
+                        onChange={(e) => setWaRecipientDraft(e.target.value)}
+                        placeholder={
+                          alertSecretsSaved.whatsapp_recipient_phone
+                            ? 'Leave blank to keep saved number…'
+                            : '+233240000000'
+                        }
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg disabled:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Alert Event Triggers */}
+                <fieldset className="space-y-3">
+                  <legend className="text-sm font-bold text-slate-900">
+                    Alert Event Triggers
+                  </legend>
+                  <p className="text-xs text-slate-600">
+                    Choose which operational events dispatch real-time notifications to the enabled
+                    channels above.
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {OPS_ALERT_EVENT_META.map((ev) => (
+                      <label
+                        key={ev.key}
+                        className="flex items-start gap-3 min-h-[44px] p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={!canManageSettings}
+                          checked={Boolean(alertConfig.events[ev.key])}
+                          onChange={(e) =>
+                            setAlertConfig((prev) => ({
+                              ...prev,
+                              events: {
+                                ...prev.events,
+                                [ev.key]: e.target.checked,
+                              },
+                            }))
+                          }
+                          className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900">{ev.label}</p>
+                          <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                            {ev.description}
+                          </p>
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+
+                {/* Per-Channel Test Alert Delivery Results */}
+                {alertTestResult && (
+                  <div
+                    role="status"
+                    className={`rounded-xl border p-4 space-y-3 ${
+                      alertTestResult.dispatched
+                        ? 'border-emerald-200 bg-emerald-50/60'
+                        : 'border-amber-200 bg-amber-50/60'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                        {alertTestResult.dispatched ? (
+                          <CheckCircle2
+                            className="w-4 h-4 text-emerald-700"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <AlertTriangle
+                            className="w-4 h-4 text-amber-700"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        )}
+                        Test Alert Delivery Results
+                      </span>
+                      <span className="text-xs font-mono text-slate-600 tabular-nums">
+                        {formatDate(alertTestResult.testedAt, true)}
+                      </span>
+                    </div>
+
+                    {alertTestResult.skippedReason && (
+                      <p className="text-xs font-medium text-amber-950">
+                        {alertTestResult.skippedReason}
+                      </p>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {(
+                        [
+                          { key: 'slack', label: 'Slack Webhook' },
+                          { key: 'teams', label: 'Microsoft Teams' },
+                          { key: 'whatsapp', label: 'WhatsApp Business' },
+                        ] as const
+                      ).map((item) => {
+                        const ch = alertTestResult.channels[item.key];
+                        const tone: AdminTone = ch.ok
+                          ? 'emerald'
+                          : ch.attempted
+                            ? 'rose'
+                            : 'slate';
+                        const statusLabel = ch.ok
+                          ? 'Delivered'
+                          : ch.attempted
+                            ? 'Failed'
+                            : 'Skipped';
+                        return (
+                          <div
+                            key={item.key}
+                            className="rounded-lg bg-white border border-slate-200 p-3 space-y-1.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-900">{item.label}</span>
+                              <AdminStatusPill label={statusLabel} tone={tone} dot />
+                            </div>
+                            <p className="text-slate-700 leading-snug">{ch.message}</p>
+                            {typeof ch.status === 'number' && (
+                              <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                HTTP {ch.status}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </AdminSectionCard>
+          )}
         </div>
       )}
 

@@ -18,8 +18,13 @@ import {
   ExternalLink,
   Eye,
   FileCheck2,
+  FileDown,
   FileSpreadsheet,
+  FileText,
+  Globe,
   Landmark,
+  Loader2,
+  Lock,
   Plus,
   Printer,
   Receipt,
@@ -32,6 +37,7 @@ import {
   ShieldCheck,
   Wallet,
   Webhook,
+  XCircle,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type {
@@ -41,6 +47,8 @@ import type {
   PaymentChallengePriority,
   PaymentChallengeStatus,
   PaymentChallengeType,
+  PaymentTerms,
+  PoApprovalStatus,
   TableRow,
 } from '../../../lib/database.types';
 import {
@@ -88,6 +96,7 @@ import {
   formatDate,
   formatNumber,
   fromLocalDateTimeInput,
+  getAccessToken,
   toLocalDateTimeInput,
 } from '../../../components/admin/adminUtils';
 
@@ -186,7 +195,24 @@ interface FinanceDashboardResponse extends Record<string, unknown> {
   org_tin?: string | null;
   refund_policy_config?: unknown;
   fx_usd_rate?: number | null;
+  fx_auto_sync_enabled?: boolean | null;
+  fx_locked_manual?: boolean | null;
+  fx_last_synced_at?: string | null;
+  fx_source_label?: string | null;
 }
+
+const PAYMENT_TERMS_LABELS: Record<PaymentTerms, string> = {
+  immediate: 'Immediate',
+  net_15: 'Net-15',
+  net_30: 'Net-30',
+};
+
+const PO_APPROVAL_META: Record<PoApprovalStatus, { label: string; tone: AdminTone }> = {
+  not_required: { label: 'No PO', tone: 'slate' },
+  pending_review: { label: 'Pending PO Review', tone: 'amber' },
+  approved: { label: 'PO Approved', tone: 'emerald' },
+  rejected: { label: 'PO Rejected', tone: 'rose' },
+};
 
 const TAB_KEYS: readonly FinanceTab[] = [
   'invoices',
@@ -416,6 +442,11 @@ function normalizeInvoiceToModalRecord(
     })),
     org_tin: orgTin || null,
     refund_policy_summary: refundPolicySummary || null,
+    po_number: inv.po_number ?? null,
+    po_document_url: inv.po_document_url ?? null,
+    payment_terms: inv.payment_terms ?? 'immediate',
+    po_approval_status: inv.po_approval_status ?? 'not_required',
+    po_review_notes: inv.po_review_notes ?? null,
   };
 }
 
@@ -469,9 +500,15 @@ export function FinanceManager() {
     { id: string; title: string; start_date: string; end_date: string; location_name: string | null }[]
   >([]);
 
-  // Policy & GRA Tax state
+  // Policy, GRA Tax & Live FX Feed state
   const [orgTin, setOrgTin] = useState('');
   const [fxUsdRate, setFxUsdRate] = useState<number>(DEFAULT_FX_USD_RATE);
+  const [fxAutoSyncEnabled, setFxAutoSyncEnabled] = useState(false);
+  const [fxLockedManual, setFxLockedManual] = useState(false);
+  const [fxLastSyncedAt, setFxLastSyncedAt] = useState<string | null>(null);
+  const [fxSourceLabel, setFxSourceLabel] = useState('Manual / Bank of Ghana Indicative');
+  const [syncingFx, setSyncingFx] = useState(false);
+  const [savingFxSettings, setSavingFxSettings] = useState(false);
   const [taxConfig, setTaxConfig] = useState<TaxConfig>({ ...DEFAULT_TAX_CONFIG });
   const [refundPolicy, setRefundPolicy] = useState<RefundPolicyConfig>({
     ...DEFAULT_REFUND_POLICY_CONFIG,
@@ -481,12 +518,19 @@ export function FinanceManager() {
   // Filters, Sort & Pagination: Tab 1 (Invoices)
   const [invSearch, setInvSearch] = useState('');
   const [invStatusFilter, setInvStatusFilter] = useState<'all' | InvoiceStatus>('all');
+  const [invPoFilter, setInvPoFilter] = useState<'all' | 'has_po' | PoApprovalStatus>('all');
   const [invMethodFilter, setInvMethodFilter] = useState<string>('all');
   const [invDateFrom, setInvDateFrom] = useState('');
   const [invDateTo, setInvDateTo] = useState('');
   const [invSort, setInvSort] = useState<InvoiceSortOption>('issued_desc');
   const [invPage, setInvPage] = useState(1);
   const [invPageSize, setInvPageSize] = useState(10);
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
+
+  // Corporate PO Review Modal state
+  const [poReviewInvoice, setPoReviewInvoice] = useState<InvoiceRow | null>(null);
+  const [poReviewNotes, setPoReviewNotes] = useState('');
+  const [savingPoReview, setSavingPoReview] = useState(false);
 
   // Filters, Sort & Pagination: Tab 2 (Challenges)
   const [chalSearch, setChalSearch] = useState('');
@@ -612,6 +656,32 @@ export function FinanceManager() {
             ? d.fx_usd_rate
             : DEFAULT_FX_USD_RATE
         );
+        if (typeof d.fx_auto_sync_enabled === 'boolean') {
+          setFxAutoSyncEnabled(d.fx_auto_sync_enabled);
+        }
+        if (typeof d.fx_locked_manual === 'boolean') {
+          setFxLockedManual(d.fx_locked_manual);
+        }
+        if (d.fx_last_synced_at !== undefined) {
+          setFxLastSyncedAt(d.fx_last_synced_at ?? null);
+        }
+        if (typeof d.fx_source_label === 'string' && d.fx_source_label.trim()) {
+          setFxSourceLabel(d.fx_source_label);
+        }
+        // Hydrate FX feed metadata from site_settings if dashboard response did not include it
+        if (d.fx_auto_sync_enabled === undefined) {
+          const { data: fxRow } = await supabase
+            .from('site_settings')
+            .select('fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label')
+            .limit(1)
+            .maybeSingle();
+          if (fxRow) {
+            setFxAutoSyncEnabled(Boolean(fxRow.fx_auto_sync_enabled));
+            setFxLockedManual(Boolean(fxRow.fx_locked_manual));
+            setFxLastSyncedAt(fxRow.fx_last_synced_at ?? null);
+            if (fxRow.fx_source_label) setFxSourceLabel(fxRow.fx_source_label);
+          }
+        }
         return;
       }
 
@@ -640,7 +710,9 @@ export function FinanceManager() {
           .limit(200),
         supabase
           .from('site_settings')
-          .select('org_tin, tax_config, refund_policy_config, fx_usd_rate')
+          .select(
+            'org_tin, tax_config, refund_policy_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label'
+          )
           .limit(1)
           .maybeSingle(),
       ]);
@@ -662,6 +734,10 @@ export function FinanceManager() {
             ? setRes.data.fx_usd_rate
             : DEFAULT_FX_USD_RATE
         );
+        setFxAutoSyncEnabled(Boolean(setRes.data.fx_auto_sync_enabled));
+        setFxLockedManual(Boolean(setRes.data.fx_locked_manual));
+        setFxLastSyncedAt(setRes.data.fx_last_synced_at ?? null);
+        if (setRes.data.fx_source_label) setFxSourceLabel(setRes.data.fx_source_label);
       }
     } finally {
       setLoading(false);
@@ -712,6 +788,7 @@ export function FinanceManager() {
     const overdueCount = invoices.filter((i) => i.status === 'overdue').length;
     const partialCount = invoices.filter((i) => i.status === 'partially_paid').length;
     const paidCount = invoices.filter((i) => i.status === 'paid').length;
+    const pendingPoCount = invoices.filter((i) => i.po_approval_status === 'pending_review').length;
     return {
       totalBilled,
       totalCollected,
@@ -722,6 +799,7 @@ export function FinanceManager() {
       overdueCount,
       partialCount,
       paidCount,
+      pendingPoCount,
     };
   }, [invoices, creditNotes, challenges]);
 
@@ -730,6 +808,14 @@ export function FinanceManager() {
     const q = invSearch.trim().toLowerCase();
     const matched = invoices.filter((inv) => {
       if (invStatusFilter !== 'all' && inv.status !== invStatusFilter) return false;
+      if (invPoFilter !== 'all') {
+        const poStatus = inv.po_approval_status ?? 'not_required';
+        if (invPoFilter === 'has_po') {
+          if (!inv.po_number && !inv.po_document_url && poStatus === 'not_required') return false;
+        } else if (poStatus !== invPoFilter) {
+          return false;
+        }
+      }
       if (invMethodFilter !== 'all') {
         const methodKey = (inv.payment_method ?? '').trim().toLowerCase();
         if (invMethodFilter === 'unassigned') {
@@ -743,7 +829,7 @@ export function FinanceManager() {
       }
       if (!q) return true;
       const evTitle = inv.event_title ?? (inv.event_id ? eventMap.get(inv.event_id)?.title ?? '' : '');
-      return `${inv.invoice_number} ${inv.bill_to_name} ${inv.bill_to_email ?? ''} ${inv.bill_to_organization ?? ''} ${inv.payment_reference ?? ''} ${inv.registration_code ?? ''} ${inv.payment_method ?? ''} ${evTitle}`
+      return `${inv.invoice_number} ${inv.bill_to_name} ${inv.bill_to_email ?? ''} ${inv.bill_to_organization ?? ''} ${inv.payment_reference ?? ''} ${inv.registration_code ?? ''} ${inv.payment_method ?? ''} ${inv.po_number ?? ''} ${inv.payment_terms ?? ''} ${evTitle}`
         .toLowerCase()
         .includes(q);
     });
@@ -776,7 +862,7 @@ export function FinanceManager() {
           return bIssued - aIssued;
       }
     });
-  }, [invoices, invSearch, invStatusFilter, invMethodFilter, invDateFrom, invDateTo, invSort, eventMap]);
+  }, [invoices, invSearch, invStatusFilter, invPoFilter, invMethodFilter, invDateFrom, invDateTo, invSort, eventMap]);
 
   const invSlice = useMemo(
     () => paginateItems(filteredInvoices, invPage, invPageSize),
@@ -1254,23 +1340,214 @@ export function FinanceManager() {
 
     setSavingPolicy(true);
     try {
-      const res = await callAdminApi('/api/finance', {
-        action: 'update_finance_policy',
-        org_tin: orgTin.trim() || null,
-        tax_config: taxConfig,
-        refund_policy_config: refundPolicy,
-        fx_usd_rate: Number(fxUsdRate),
-      });
+      const [res, fxRes] = await Promise.all([
+        callAdminApi('/api/finance', {
+          action: 'update_finance_policy',
+          org_tin: orgTin.trim() || null,
+          tax_config: taxConfig,
+          refund_policy_config: refundPolicy,
+          fx_usd_rate: Number(fxUsdRate),
+        }),
+        callAdminApi('/api/finance', {
+          action: 'save_fx_settings',
+          fx_usd_rate: Number(fxUsdRate),
+          fx_auto_sync_enabled: fxAutoSyncEnabled,
+          fx_locked_manual: fxLockedManual,
+          fx_source_label: fxSourceLabel.trim() || 'Manual / Bank of Ghana Indicative',
+        }),
+      ]);
 
       if (!res.ok) {
         notify('error', res.error || 'Unable to save finance and tax policy.');
         return;
       }
-
-      notify('success', 'Saved Refund, Payment Dispute, Ghana GRA Tax, and FX configuration live.');
+      if (!fxRes.ok) {
+        notify('info', fxRes.error || 'Saved tax/refund policy, but FX feed toggles could not be updated.');
+      } else {
+        notify('success', 'Saved Refund, Payment Dispute, Ghana GRA Tax, and FX configuration live.');
+      }
       await loadDashboard();
     } finally {
       setSavingPolicy(false);
+    }
+  };
+
+  // Save Live Multi-Currency FX Feed Settings
+  const handleSaveFxSettings = async () => {
+    if (!canManage) return;
+    if (!Number.isFinite(fxUsdRate) || fxUsdRate <= 0) {
+      notify('error', 'Indicative USD exchange rate must be a positive number.');
+      return;
+    }
+    setSavingFxSettings(true);
+    try {
+      const res = await callAdminApi<{
+        fx_usd_rate?: number;
+        fx_auto_sync_enabled?: boolean;
+        fx_locked_manual?: boolean;
+        fx_source_label?: string;
+      }>('/api/finance', {
+        action: 'save_fx_settings',
+        fx_usd_rate: Number(fxUsdRate),
+        fx_auto_sync_enabled: fxAutoSyncEnabled,
+        fx_locked_manual: fxLockedManual,
+        fx_source_label: fxSourceLabel.trim() || 'Manual / Bank of Ghana Indicative',
+      });
+
+      if (!res.ok) {
+        // Direct fallback when running without serverless middleware
+        const { error } = await supabase
+          .from('site_settings')
+          .update({
+            fx_usd_rate: Number(fxUsdRate),
+            fx_auto_sync_enabled: fxAutoSyncEnabled,
+            fx_locked_manual: fxLockedManual,
+            fx_source_label: fxSourceLabel.trim() || 'Manual / Bank of Ghana Indicative',
+          })
+          .eq('singleton_key', 'default');
+        if (error) {
+          notify('error', res.error || error.message);
+          return;
+        }
+      }
+      notify('success', 'Saved Multi-Currency FX feed preferences.');
+      await loadDashboard();
+    } finally {
+      setSavingFxSettings(false);
+    }
+  };
+
+  // Trigger Live USD/GHS FX Rate Sync Now
+  const handleSyncLiveFxNow = async () => {
+    if (!canManage) return;
+    setSyncingFx(true);
+    try {
+      const res = await callAdminApi<{
+        rate?: number;
+        fx_usd_rate?: number;
+        fx_last_synced_at?: string;
+        fx_source_label?: string;
+        message?: string;
+      }>('/api/finance', {
+        action: 'sync_fx_rate',
+        force: true,
+      });
+
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to sync live USD/GHS exchange rate.');
+        return;
+      }
+
+      const nextRate = res.data?.fx_usd_rate ?? res.data?.rate;
+      if (typeof nextRate === 'number' && Number.isFinite(nextRate) && nextRate > 0) {
+        setFxUsdRate(nextRate);
+      }
+      if (res.data?.fx_last_synced_at) setFxLastSyncedAt(res.data.fx_last_synced_at);
+      if (res.data?.fx_source_label) setFxSourceLabel(res.data.fx_source_label);
+
+      notify(
+        'success',
+        res.data?.message ||
+          (nextRate
+            ? `Synced live exchange rate: 1 USD = GHS ${nextRate.toFixed(2)}.`
+            : 'Synced live USD/GHS exchange rate.')
+      );
+      await loadDashboard();
+    } finally {
+      setSyncingFx(false);
+    }
+  };
+
+  // Corporate PO Review Actions
+  const openPoReviewModal = (inv: InvoiceRow) => {
+    setPoReviewInvoice(inv);
+    setPoReviewNotes(inv.po_review_notes ?? '');
+  };
+
+  const handlePoDecision = async (decision: 'approve_po' | 'reject_po') => {
+    if (!poReviewInvoice || !canManage) return;
+    const notes = poReviewNotes.trim();
+    if (decision === 'reject_po' && !notes) {
+      notify('error', 'Provide clear rejection notes so the corporate client knows how to resubmit.');
+      return;
+    }
+
+    setSavingPoReview(true);
+    try {
+      const res = await callAdminApi<{
+        message?: string;
+        seats_confirmed?: number;
+        email_sent?: boolean;
+      }>('/api/finance', {
+        action: decision,
+        invoice_id: poReviewInvoice.id,
+        review_notes: notes || undefined,
+        ...(decision === 'approve_po' ? { send_email: true } : {}),
+      });
+      if (!res.ok) {
+        notify(
+          'error',
+          res.error ||
+            (decision === 'approve_po' ? 'Unable to approve Corporate PO.' : 'Unable to reject Corporate PO.')
+        );
+        return;
+      }
+
+      notify(
+        'success',
+        res.data?.message ||
+          (decision === 'approve_po'
+            ? `Approved PO ${poReviewInvoice.po_number || ''} for ${poReviewInvoice.invoice_number}, confirmed delegate seats, and emailed official Net invoice PDF.`
+            : `Rejected PO for ${poReviewInvoice.invoice_number}.`)
+      );
+      setPoReviewInvoice(null);
+      setPoReviewNotes('');
+      await loadDashboard();
+    } finally {
+      setSavingPoReview(false);
+    }
+  };
+
+  // Download Official Server-Generated Invoice PDF (pdf-lib)
+  const handleDownloadServerPdf = async (inv: InvoiceRow) => {
+    setDownloadingPdfId(inv.id);
+    try {
+      const token = await getAccessToken();
+      const response = await fetch(
+        `/api/invoices?action=download_pdf&id=${encodeURIComponent(inv.id)}`,
+        {
+          method: 'GET',
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
+      );
+      if (!response.ok) {
+        let errText = `Server PDF failed (${response.status}).`;
+        try {
+          const json = (await response.json()) as { error?: string };
+          if (json?.error) errText = json.error;
+        } catch {
+          // non-JSON response
+        }
+        throw new Error(errText);
+      }
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/pdf')) {
+        throw new Error('Server PDF endpoint is unavailable in standalone dev mode. Use View / A4 print.');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `tsl-invoice-${inv.invoice_number}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      notify('success', `Downloaded official PDF for ${inv.invoice_number}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to download server PDF.');
+    } finally {
+      setDownloadingPdfId(null);
     }
   };
 
@@ -1671,6 +1948,29 @@ export function FinanceManager() {
             description="Review issued proforma and tax invoices, print official A4 documents, allocate partial payments, and issue credit notes."
             padding="none"
           >
+            {/* Pending Corporate PO Alert Strip */}
+            {kpis.pendingPoCount > 0 && invPoFilter !== 'pending_review' && (
+              <div className="px-4 py-2.5 border-b border-amber-200 bg-amber-50/90 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                <div className="flex items-center gap-2 font-semibold">
+                  <FileText className="w-4 h-4 text-[#B45309] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>
+                    {formatNumber(kpis.pendingPoCount)} corporate Purchase Order
+                    {kpis.pendingPoCount === 1 ? '' : 's'} awaiting Finance approval (Net-15 / Net-30 terms).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInvPoFilter('pending_review');
+                    setInvPage(1);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
+                >
+                  Filter Pending PO Queue
+                </button>
+              </div>
+            )}
+
             {/* Search, Filter, Date Range & Sort Toolbar */}
             <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
               <div className="relative flex-1 min-w-[200px]">
@@ -1691,7 +1991,7 @@ export function FinanceManager() {
                       setInvSearch(e.target.value);
                       setInvPage(1);
                     }}
-                    placeholder="Invoice #, client, org, ref…"
+                    placeholder="Invoice #, PO #, client, org, ref…"
                     className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   />
                 </div>
@@ -1716,6 +2016,27 @@ export function FinanceManager() {
                       {INVOICE_STATUS_META[st].label}
                     </option>
                   ))}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor={`${fid}-inv-po`} className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  PO Approval
+                </label>
+                <select
+                  id={`${fid}-inv-po`}
+                  value={invPoFilter}
+                  onChange={(e) => {
+                    setInvPoFilter(e.target.value as 'all' | 'has_po' | PoApprovalStatus);
+                    setInvPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Invoices</option>
+                  <option value="pending_review">Pending PO Review ({formatNumber(kpis.pendingPoCount)})</option>
+                  <option value="approved">PO Approved</option>
+                  <option value="rejected">PO Rejected</option>
+                  <option value="has_po">Any Corporate PO</option>
                 </select>
               </div>
 
@@ -1799,6 +2120,7 @@ export function FinanceManager() {
 
               {(invSearch ||
                 invStatusFilter !== 'all' ||
+                invPoFilter !== 'all' ||
                 invMethodFilter !== 'all' ||
                 invDateFrom ||
                 invDateTo ||
@@ -1808,6 +2130,7 @@ export function FinanceManager() {
                   onClick={() => {
                     setInvSearch('');
                     setInvStatusFilter('all');
+                    setInvPoFilter('all');
                     setInvMethodFilter('all');
                     setInvDateFrom('');
                     setInvDateTo('');
@@ -1852,6 +2175,18 @@ export function FinanceManager() {
                         tone: 'slate' as AdminTone,
                       };
                       const instList = installmentsByInvoice.get(inv.id) ?? [];
+                      const poStatus: PoApprovalStatus = inv.po_approval_status ?? 'not_required';
+                      const poMeta = PO_APPROVAL_META[poStatus] ?? PO_APPROVAL_META.not_required;
+                      const safePoUrl = inv.po_document_url
+                        ? safeCmsHref(inv.po_document_url, null)
+                        : null;
+                      const hasCorporatePo = Boolean(
+                        inv.po_number || safePoUrl || poStatus !== 'not_required'
+                      );
+                      const termsLabel =
+                        inv.payment_terms && inv.payment_terms !== 'immediate'
+                          ? PAYMENT_TERMS_LABELS[inv.payment_terms]
+                          : null;
                       return (
                         <tr key={inv.id} className="hover:bg-slate-50/70">
                           <th scope="row" className="px-4 py-3 font-normal align-top">
@@ -1865,6 +2200,19 @@ export function FinanceManager() {
                               <p className="text-[11px] text-slate-500">
                                 Due {formatDate(inv.due_date)}
                               </p>
+                            )}
+                            {(inv.po_number || termsLabel) && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                {termsLabel && <AdminStatusPill label={termsLabel} tone="sky" />}
+                                {inv.po_number && (
+                                  <span
+                                    className="font-mono text-[10px] font-semibold text-slate-800 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded"
+                                    translate="no"
+                                  >
+                                    PO: {inv.po_number}
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </th>
                           <td className="px-3 py-3 align-top max-w-[240px]">
@@ -1881,6 +2229,18 @@ export function FinanceManager() {
                               <p className="font-mono text-[10px] text-slate-500 truncate mt-0.5">
                                 Ref: {inv.payment_reference}
                               </p>
+                            )}
+                            {safePoUrl && (
+                              <a
+                                href={safePoUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 mt-1 text-[11px] font-semibold text-[#0C6460] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
+                              >
+                                <FileText className="w-3 h-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                PO PDF
+                                <ExternalLink className="w-3 h-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                              </a>
                             )}
                           </td>
                           <td className="px-3 py-3 text-right font-semibold text-slate-900 align-top whitespace-nowrap">
@@ -1905,10 +2265,43 @@ export function FinanceManager() {
                             </span>
                           </td>
                           <td className="px-3 py-3 align-top">
-                            <AdminStatusPill label={statusMeta.label} tone={statusMeta.tone} dot />
+                            <div className="flex flex-col items-start gap-1">
+                              <AdminStatusPill label={statusMeta.label} tone={statusMeta.tone} dot />
+                              {poStatus !== 'not_required' && (
+                                <AdminStatusPill label={poMeta.label} tone={poMeta.tone} />
+                              )}
+                            </div>
                           </td>
                           <td className="px-4 py-3 text-right align-top">
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {canManage && hasCorporatePo && (
+                                <button
+                                  type="button"
+                                  onClick={() => openPoReviewModal(inv)}
+                                  className={`inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309] ${
+                                    poStatus === 'pending_review'
+                                      ? 'text-white bg-[#B45309] hover:bg-[#92400E]'
+                                      : 'text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-[#d8f8f5]'
+                                  }`}
+                                >
+                                  <FileCheck2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  Review PO
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={downloadingPdfId === inv.id}
+                                onClick={() => void handleDownloadServerPdf(inv)}
+                                title="Download archival server-generated PDF"
+                                className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-[#d8f8f5] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                {downloadingPdfId === inv.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                                ) : (
+                                  <FileDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                )}
+                                Server PDF
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -2965,6 +3358,111 @@ export function FinanceManager() {
               </fieldset>
             </AdminSectionCard>
           </div>
+
+          {/* Live Multi-Currency FX Feed Card */}
+          <AdminSectionCard
+            title="Live Multi-Currency FX Feed (USD / GHS)"
+            description="Synchronize indicative USD/GHS rates automatically via daily cron or lock an explicit Bank of Ghana / institutional treasury rate."
+            icon={<Globe className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              canManage ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingFxSettings || syncingFx}
+                    onClick={() => void handleSaveFxSettings()}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    {savingFxSettings ? 'Saving FX…' : 'Save FX Settings'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingFx || savingFxSettings}
+                    onClick={() => void handleSyncLiveFxNow()}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01331c] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${syncingFx ? 'motion-safe:animate-spin' : ''}`}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    {syncingFx ? 'Syncing Live USD/GHS…' : 'Sync Live USD/GHS Now'}
+                  </button>
+                </div>
+              ) : undefined
+            }
+          >
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-5 rounded-xl border border-[#0C6460]/25 bg-[#EFFDFC]/55 p-4 space-y-2 tabular-nums">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#0C6460]">
+                    Active Reference Rate
+                  </span>
+                  <AdminStatusPill
+                    label={
+                      fxLockedManual
+                        ? 'Locked Manual'
+                        : fxAutoSyncEnabled
+                          ? 'Auto-Sync Daily'
+                          : 'Manual Mode'
+                    }
+                    tone={fxLockedManual ? 'amber' : fxAutoSyncEnabled ? 'emerald' : 'slate'}
+                    dot
+                  />
+                </div>
+                <p className="text-2xl font-bold text-[#024526]">
+                  1 USD = GHS {Number.isFinite(fxUsdRate) ? fxUsdRate.toFixed(2) : DEFAULT_FX_USD_RATE.toFixed(2)}
+                </p>
+                <div className="text-xs text-slate-700 space-y-1 pt-1 border-t border-[#0C6460]/15">
+                  <p>
+                    <strong className="text-slate-900">Source:</strong> {fxSourceLabel}
+                  </p>
+                  <p>
+                    <strong className="text-slate-900">Last Synced:</strong>{' '}
+                    {fxLastSyncedAt ? formatDate(fxLastSyncedAt, true) : 'Not synced via live feed yet'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="flex items-start gap-3 min-h-[44px] p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManage}
+                    checked={fxAutoSyncEnabled}
+                    onChange={(e) => setFxAutoSyncEnabled(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                  />
+                  <span className="text-xs leading-snug">
+                    <strong className="block text-slate-900">Auto-Sync Daily</strong>
+                    <span className="text-slate-600">
+                      Refresh USD/GHS automatically each day from open exchange rate feeds during scheduled cron runs.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-3 min-h-[44px] p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canManage}
+                    checked={fxLockedManual}
+                    onChange={(e) => setFxLockedManual(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 accent-[#B45309] shrink-0"
+                  />
+                  <span className="text-xs leading-snug">
+                    <strong className="inline-flex items-center gap-1 text-slate-900">
+                      <Lock className="w-3 h-3 text-[#B45309]" strokeWidth={2} aria-hidden="true" />
+                      Lock Manual Rate
+                    </strong>
+                    <span className="block text-slate-600">
+                      Prevent automated cron jobs from overwriting the manual GHS/USD rate set above.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+          </AdminSectionCard>
 
           {canManage && (
             <div className="flex justify-end">
@@ -4417,6 +4915,147 @@ export function FinanceManager() {
         }
         confirmLabel="Confirm Reconciliation & Mark Paid"
       />
+
+      {/* =====================================================================
+          DIALOG 6: CORPORATE PURCHASE ORDER (PO) REVIEW & APPROVAL
+         ===================================================================== */}
+      <AdminDialog
+        open={Boolean(poReviewInvoice)}
+        onClose={() => {
+          if (!savingPoReview) setPoReviewInvoice(null);
+        }}
+        lightDismiss={!savingPoReview}
+        title={
+          poReviewInvoice
+            ? `Review Corporate PO — ${poReviewInvoice.invoice_number}`
+            : 'Review Corporate Purchase Order'
+        }
+        description="Verify the client Purchase Order document and payment terms, then approve to confirm delegate seats and dispatch the Net invoice PDF."
+        size="md"
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={savingPoReview}
+              onClick={() => setPoReviewInvoice(null)}
+              className="mr-auto min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Close
+            </button>
+            {canManage && poReviewInvoice && (
+              <>
+                <button
+                  type="button"
+                  disabled={savingPoReview}
+                  onClick={() => void handlePoDecision('reject_po')}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                >
+                  <XCircle className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Reject PO
+                </button>
+                <button
+                  type="button"
+                  disabled={savingPoReview}
+                  onClick={() => void handlePoDecision('approve_po')}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#024526] hover:bg-[#01331c] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  {savingPoReview ? (
+                    <Loader2 className="w-4 h-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  Approve PO &amp; Confirm Seats
+                </button>
+              </>
+            )}
+          </>
+        }
+      >
+        {poReviewInvoice && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200">
+              <div>
+                <p className="text-[11px] font-semibold uppercase text-slate-500">Organization &amp; Contact</p>
+                <p className="font-bold text-slate-900 text-sm mt-0.5">
+                  {poReviewInvoice.bill_to_organization || poReviewInvoice.bill_to_name}
+                </p>
+                <p className="text-slate-600">{poReviewInvoice.bill_to_name}</p>
+                <p className="text-slate-500">{poReviewInvoice.bill_to_email || '—'}</p>
+              </div>
+              <div className="tabular-nums">
+                <p className="text-[11px] font-semibold uppercase text-slate-500">Invoice &amp; Terms</p>
+                <p className="font-bold text-[#024526] text-sm mt-0.5">
+                  {formatCurrency(poReviewInvoice.total_amount, poReviewInvoice.currency)}
+                </p>
+                <p className="text-slate-700 mt-0.5">
+                  Terms:{' '}
+                  <strong>
+                    {PAYMENT_TERMS_LABELS[poReviewInvoice.payment_terms ?? 'immediate']}
+                  </strong>
+                  {poReviewInvoice.due_date ? ` · Due ${formatDate(poReviewInvoice.due_date)}` : ''}
+                </p>
+                <div className="mt-1">
+                  <AdminStatusPill
+                    label={
+                      PO_APPROVAL_META[poReviewInvoice.po_approval_status ?? 'not_required'].label
+                    }
+                    tone={
+                      PO_APPROVAL_META[poReviewInvoice.po_approval_status ?? 'not_required'].tone
+                    }
+                    dot
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-[#0C6460]/30 bg-[#EFFDFC]/55">
+              <div>
+                <p className="text-[11px] font-semibold uppercase text-[#0C6460]">Purchase Order Number</p>
+                <p className="font-mono text-sm font-bold text-slate-900 mt-0.5" translate="no">
+                  {poReviewInvoice.po_number || 'Not supplied'}
+                </p>
+              </div>
+              {poReviewInvoice.po_document_url && safeCmsHref(poReviewInvoice.po_document_url, null) ? (
+                <a
+                  href={safeCmsHref(poReviewInvoice.po_document_url, '#') ?? '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <FileText className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Open PO Document (PDF)
+                  <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </a>
+              ) : (
+                <AdminStatusPill label="No PDF Attached" tone="slate" />
+              )}
+            </div>
+
+            {poReviewInvoice.po_reviewed_at && (
+              <p className="text-[11px] text-slate-500">
+                Last reviewed on {formatDate(poReviewInvoice.po_reviewed_at, true)}.
+              </p>
+            )}
+
+            <div>
+              <label
+                htmlFor={`${fid}-po-notes`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Finance Review Notes (Required when rejecting; optional when approving)
+              </label>
+              <textarea
+                id={`${fid}-po-notes`}
+                rows={3}
+                value={poReviewNotes}
+                onChange={(e) => setPoReviewNotes(e.target.value)}
+                placeholder="Confirmed authorized procurement signature and Net-30 billing terms…"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+        )}
+      </AdminDialog>
 
       {/* OFFICIAL A4 INVOICE MODAL */}
       <InvoiceModal
