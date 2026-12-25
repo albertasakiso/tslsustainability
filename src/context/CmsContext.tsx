@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   isSupabaseConfigured,
   REALTIME_CMS_TABLES,
@@ -177,8 +185,38 @@ interface CmsContextValue {
 const CmsContext = createContext<CmsContextValue | null>(null);
 
 const SITE_SETTINGS_CACHE_KEY = 'tsl_site_settings_snapshot_v2';
+const HOME_HERO_CACHE_KEY = 'tsl_home_hero_snapshot_v1';
 const SITE_SETTINGS_SYNC_EVENT = 'tsl:site-settings-sync';
 const SETTINGS_BOOTSTRAP_TIMEOUT_MS = 2500;
+
+function readCachedHomeHero(): CmsSectionRow | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(HOME_HERO_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CmsSectionRow> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.page_slug !== 'home' ||
+      parsed.section_key !== 'hero'
+    ) {
+      return null;
+    }
+    return parsed as CmsSectionRow;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedHomeHero(hero: CmsSectionRow): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(HOME_HERO_CACHE_KEY, JSON.stringify(hero));
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
 
 function readCachedSiteSettings(): SiteSettingsRow | null {
   if (typeof window === 'undefined') return null;
@@ -213,6 +251,28 @@ export function writeCachedSiteSettings(next: Partial<SiteSettingsRow>): void {
 
 function requestLiveSiteSettings(): Promise<SiteSettingsRow | null> {
   if (!isSupabaseConfigured) return Promise.resolve(null);
+  const rawUrl = ((import.meta.env.VITE_SUPABASE_URL as string | undefined) ?? '')
+    .trim()
+    .replace(/\/$/, '');
+  const publishableKey = (
+    (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined) ?? ''
+  ).trim();
+
+  // CORS Simple Request (ZERO custom headers -> eliminates cross-origin OPTIONS preflight)
+  if (typeof fetch === 'function' && rawUrl && publishableKey) {
+    return fetch(
+      `${rawUrl}/rest/v1/site_settings?apikey=${encodeURIComponent(publishableKey)}&singleton_key=eq.default&select=*`,
+      { method: 'GET', mode: 'cors', credentials: 'omit' }
+    )
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const json = (await res.json()) as SiteSettingsRow[] | SiteSettingsRow | null;
+        const row = Array.isArray(json) ? json[0] ?? null : json;
+        return row && typeof row === 'object' ? row : null;
+      })
+      .catch(() => null);
+  }
+
   return Promise.resolve(
     supabase.from('site_settings').select('*').eq('singleton_key', 'default').maybeSingle()
   )
@@ -242,7 +302,10 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     () => readCachedSiteSettings() ?? FALLBACK_SITE_SETTINGS
   );
   const [settingsReady, setSettingsReady] = useState<boolean>(() => !isSupabaseConfigured);
-  const [sections, setSections] = useState<CmsSectionRow[]>([]);
+  const [sections, setSections] = useState<CmsSectionRow[]>(() => {
+    const cachedHero = readCachedHomeHero();
+    return cachedHero ? [cachedHero] : [];
+  });
   const [ads, setAds] = useState<AdCampaignRow[]>([]);
   const [services, setServices] = useState<ServiceRow[]>([]);
   const [programs, setPrograms] = useState<AcademyProgramRow[]>([]);
@@ -255,6 +318,8 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   const [teamMembers, setTeamMembers] = useState<TeamMemberRow[]>([]);
   const [newsletters, setNewsletters] = useState<NewsletterIssueRow[]>([]);
   const [fullCatalogLoaded, setFullCatalogLoaded] = useState<boolean>(false);
+  const inFlightRefreshRef = useRef<Promise<void> | null>(null);
+  const tier2TimerRef = useRef<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [sectionsFetched, setSectionsFetched] = useState<boolean>(false);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
@@ -293,6 +358,8 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     if (!error && data) {
       setSections(data);
       setSectionsFetched(true);
+      const liveHero = data.find((s) => s.page_slug === 'home' && s.section_key === 'hero');
+      if (liveHero) writeCachedHomeHero(liveHero);
     }
   }, []);
 
@@ -407,52 +474,109 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     if (data) setNewsletters(data);
   }, []);
 
+  const fetchTier2Catalog = useCallback(async () => {
+    await Promise.allSettled([
+      fetchPartnersSponsors(),
+      fetchArticles(),
+      fetchGallery(),
+      fetchTeamMembers(),
+      fetchCareers(),
+      fetchNewsletters(),
+      fetchAds(),
+    ]);
+    setFullCatalogLoaded(true);
+    setLastUpdatedAt(new Date().toISOString());
+  }, [
+    fetchPartnersSponsors,
+    fetchArticles,
+    fetchGallery,
+    fetchTeamMembers,
+    fetchCareers,
+    fetchNewsletters,
+    fetchAds,
+  ]);
+
   const refreshAll = useCallback(async () => {
     if (!isSupabaseConfigured) {
       setLoading(false);
       return;
     }
-    try {
-      await Promise.allSettled([
-        fetchSettings(),
-        fetchSections(),
-        fetchAds(),
-        fetchServices(),
-        fetchPrograms(),
-        fetchEvents(),
-        fetchArticles(),
-        fetchGallery(),
-        fetchCareers(),
-        fetchPartnersSponsors(),
-        fetchTeamMembers(),
-        fetchNewsletters(),
-      ]);
-      setFullCatalogLoaded(true);
-      setLastUpdatedAt(new Date().toISOString());
-    } catch {
-      // Retain existing/fallback CMS state on transient network failure
-    } finally {
-      setLoading(false);
+    if (inFlightRefreshRef.current) {
+      return inFlightRefreshRef.current;
     }
+
+    const run = (async () => {
+      try {
+        // Tier 1 (Immediate): critical settings, CMS copy, primary services, academy & events
+        await Promise.allSettled([
+          fetchSettings(),
+          fetchSections(),
+          fetchServices(),
+          fetchPrograms(),
+          fetchEvents(),
+        ]);
+        setLastUpdatedAt(new Date().toISOString());
+      } catch {
+        // Retain existing/fallback CMS state on transient network failure
+      } finally {
+        setLoading(false);
+      }
+
+      // Tier 2 (Below-the-fold & secondary routes): deferred slightly so main thread & LCP stay clear
+      await new Promise<void>((resolve) => {
+        const win =
+          typeof window !== 'undefined'
+            ? (window as Window & {
+                requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+              })
+            : null;
+        if (win && typeof win.requestIdleCallback === 'function') {
+          win.requestIdleCallback(
+            () => {
+              void fetchTier2Catalog().finally(resolve);
+            },
+            { timeout: 120 }
+          );
+        } else if (typeof window !== 'undefined') {
+          tier2TimerRef.current = window.setTimeout(() => {
+            tier2TimerRef.current = null;
+            void fetchTier2Catalog().finally(resolve);
+          }, 80);
+        } else {
+          void fetchTier2Catalog().finally(resolve);
+        }
+      });
+    })().finally(() => {
+      inFlightRefreshRef.current = null;
+    });
+
+    inFlightRefreshRef.current = run;
+    return run;
   }, [
     fetchSettings,
     fetchSections,
-    fetchAds,
     fetchServices,
     fetchPrograms,
     fetchEvents,
-    fetchArticles,
-    fetchGallery,
-    fetchCareers,
-    fetchPartnersSponsors,
-    fetchTeamMembers,
-    fetchNewsletters,
+    fetchTier2Catalog,
   ]);
 
   const ensurePublicCatalogLoaded = useCallback(async () => {
     if (fullCatalogLoaded || !isSupabaseConfigured) return;
+    if (inFlightRefreshRef.current) {
+      await inFlightRefreshRef.current;
+      return;
+    }
     await refreshAll();
   }, [fullCatalogLoaded, refreshAll]);
+
+  useEffect(() => {
+    return () => {
+      if (tier2TimerRef.current !== null) {
+        window.clearTimeout(tier2TimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isSupabaseConfigured) {

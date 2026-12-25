@@ -307,6 +307,8 @@ export function PartnerSpotlightDialog({
                 <img
                   src={partner.logo_url}
                   alt={`${partner.name} official logo`}
+                  width={360}
+                  height={200}
                   decoding="async"
                   onError={() => setFailedLogoUrl(partner.logo_url ?? null)}
                   style={zoomed ? { transform: 'scale(1.4)' } : undefined}
@@ -449,7 +451,6 @@ function PartnerCard({
       tabIndex={inertClone ? -1 : undefined}
       onClick={() => onSelect(partner)}
       data-cta={`partner_profile_${partner.slug}`}
-      aria-label={inertClone ? undefined : `View ${partner.name} profile and logo`}
       className={`group relative z-0 flex h-full w-full cursor-pointer flex-col justify-between rounded-2xl border border-slate-200 bg-white text-left motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-200 hover:z-20 hover:border-[#0C6460]/60 focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
         carousel
           ? 'p-4 hover:-translate-y-2 hover:scale-[1.05] hover:shadow-xl focus-visible:-translate-y-1.5 focus-visible:scale-[1.03] focus-visible:shadow-lg'
@@ -471,7 +472,10 @@ function PartnerCard({
             <img
               src={partner.logo_url}
               alt={inertClone ? '' : `${partner.name} logo`}
+              width={200}
+              height={96}
               loading="lazy"
+              fetchPriority={inertClone ? 'low' : undefined}
               decoding="async"
               onError={() => setFailedLogoUrl(partner.logo_url ?? null)}
               className="h-auto max-h-full w-auto max-w-full object-contain motion-safe:transition-transform motion-safe:duration-200 group-hover:scale-110"

@@ -212,3 +212,58 @@ export function buildOrganizationJsonLd(settings?: {
 
   return schema;
 }
+
+export function buildWebSiteJsonLd(settings?: {
+  org_name?: string;
+}): Record<string, unknown> {
+  const baseUrl = SITE_URL.replace(/\/$/, '');
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'WebSite',
+    name: settings?.org_name || 'TSL Sustainability & TSL Academy',
+    alternateName: 'TSL Sustainability',
+    url: `${baseUrl}/`,
+    inLanguage: 'en',
+    potentialAction: {
+      '@type': 'SearchAction',
+      target: {
+        '@type': 'EntryPoint',
+        urlTemplate: `${baseUrl}/services?q={search_term_string}`,
+      },
+      'query-input': 'required name=search_term_string',
+    },
+  };
+}
+
+export function buildBreadcrumbJsonLd(
+  items: { name: string; path: string }[]
+): Record<string, unknown> {
+  const baseUrl = SITE_URL.replace(/\/$/, '');
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: items.map((entry, idx) => ({
+      '@type': 'ListItem',
+      position: idx + 1,
+      name: entry.name,
+      item: `${baseUrl}${entry.path.startsWith('/') ? entry.path : `/${entry.path}`}`,
+    })),
+  };
+}
+
+export function buildWebPageJsonLd(opts: {
+  type?: 'WebPage' | 'CollectionPage' | 'ContactPage';
+  name: string;
+  description: string;
+  path: string;
+}): Record<string, unknown> {
+  const baseUrl = SITE_URL.replace(/\/$/, '');
+  return {
+    '@context': 'https://schema.org',
+    '@type': opts.type ?? 'WebPage',
+    name: opts.name,
+    description: opts.description,
+    url: `${baseUrl}${opts.path.startsWith('/') ? opts.path : `/${opts.path}`}`,
+    inLanguage: 'en',
+  };
+}

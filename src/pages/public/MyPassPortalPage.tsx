@@ -59,7 +59,7 @@ import {
   formatTimeRange,
   normalizePhoneHref,
 } from '../../lib/format';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 type PortalTab = 'pass' | 'survey' | 'dispute';
 
@@ -392,6 +392,19 @@ export function MyPassPortalPage() {
     description:
       'Retrieve your TSL Academy QR check-in pass, 6-digit PIN, official A4 invoice and receipt, complete post-event evaluations, or report a payment challenge and track refund cases.',
     path: '/my-pass',
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'WebPage',
+        name: 'My Delegate Pass, Receipts, Evaluation & Payment Support',
+        description:
+          'Delegate self-service portal for TSL Academy QR passes, invoices, course evaluations, and payment challenge tracking.',
+        path: '/my-pass',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'My Pass & Receipts', path: '/my-pass' },
+      ]),
+    ],
   });
 
   // Listen for browser online/offline transitions

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, type ComponentType } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { CmsProvider, useCms } from './context/CmsContext';
 import { SiteLayout } from './components/layout/SiteLayout';
@@ -7,85 +7,175 @@ import { ToastProvider } from './components/ui';
 // Keep HomePage eager for instant initial LCP
 import { HomePage } from './pages/public/HomePage';
 
+// Preloadable lazy component wrapper: when `.preload()` finishes before mount,
+// renders synchronously on first pass without tripping React's 300ms <Suspense> fallback throttle.
+function lazyPreloadable(factory: () => Promise<{ default: ComponentType }>) {
+  let Resolved: ComponentType | null = null;
+  let pending: Promise<{ default: ComponentType }> | null = null;
+
+  const load = () => {
+    if (!pending) {
+      pending = factory().then((mod) => {
+        Resolved = mod.default;
+        return mod;
+      });
+    }
+    return pending;
+  };
+
+  const Lazy = lazy(load);
+
+  const Wrapped = () => {
+    if (Resolved) {
+      const SyncComponent = Resolved;
+      return <SyncComponent />;
+    }
+    return <Lazy />;
+  };
+
+  Wrapped.preload = load;
+  return Wrapped;
+}
+
 // Lazy-loaded Public Pages (code-split to minimize root entry JS & TBT)
-const AboutPage = lazy(() =>
+const AboutPage = lazyPreloadable(() =>
   import('./pages/public/AboutPage').then((m) => ({ default: m.AboutPage }))
 );
-const ServicesPage = lazy(() =>
+const ServicesPage = lazyPreloadable(() =>
   import('./pages/public/ServicesPage').then((m) => ({ default: m.ServicesPage }))
 );
-const ServiceDetailPage = lazy(() =>
+const ServiceDetailPage = lazyPreloadable(() =>
   import('./pages/public/ServiceDetailPage').then((m) => ({ default: m.ServiceDetailPage }))
 );
-const EsgHubPage = lazy(() =>
+const EsgHubPage = lazyPreloadable(() =>
   import('./pages/public/EsgHubPage').then((m) => ({ default: m.EsgHubPage }))
 );
-const AcademyPage = lazy(() =>
+const AcademyPage = lazyPreloadable(() =>
   import('./pages/public/AcademyPage').then((m) => ({ default: m.AcademyPage }))
 );
-const ProgramDetailPage = lazy(() =>
+const ProgramDetailPage = lazyPreloadable(() =>
   import('./pages/public/ProgramDetailPage').then((m) => ({ default: m.ProgramDetailPage }))
 );
-const EventsPage = lazy(() =>
+const EventsPage = lazyPreloadable(() =>
   import('./pages/public/EventsPage').then((m) => ({ default: m.EventsPage }))
 );
-const EventDetailPage = lazy(() =>
+const EventDetailPage = lazyPreloadable(() =>
   import('./pages/public/EventDetailPage').then((m) => ({ default: m.EventDetailPage }))
 );
-const NewsPage = lazy(() =>
+const NewsPage = lazyPreloadable(() =>
   import('./pages/public/NewsPage').then((m) => ({ default: m.NewsPage }))
 );
-const ArticleDetailPage = lazy(() =>
+const ArticleDetailPage = lazyPreloadable(() =>
   import('./pages/public/ArticleDetailPage').then((m) => ({ default: m.ArticleDetailPage }))
 );
-const NewslettersPage = lazy(() =>
+const NewslettersPage = lazyPreloadable(() =>
   import('./pages/public/NewslettersPage').then((m) => ({ default: m.NewslettersPage }))
 );
-const GalleryPage = lazy(() =>
+const GalleryPage = lazyPreloadable(() =>
   import('./pages/public/GalleryPage').then((m) => ({ default: m.GalleryPage }))
 );
-const CareersPage = lazy(() =>
+const CareersPage = lazyPreloadable(() =>
   import('./pages/public/CareersPage').then((m) => ({ default: m.CareersPage }))
 );
-const ContactPage = lazy(() =>
+const ContactPage = lazyPreloadable(() =>
   import('./pages/public/ContactPage').then((m) => ({ default: m.ContactPage }))
 );
-const VerifyCertificatePage = lazy(() =>
+const VerifyCertificatePage = lazyPreloadable(() =>
   import('./pages/public/VerifyCertificatePage').then((m) => ({
     default: m.VerifyCertificatePage,
   }))
 );
-const MyPassPortalPage = lazy(() =>
+const MyPassPortalPage = lazyPreloadable(() =>
   import('./pages/public/MyPassPortalPage').then((m) => ({
     default: m.MyPassPortalPage,
   }))
 );
-const UnsubscribePage = lazy(() =>
+const UnsubscribePage = lazyPreloadable(() =>
   import('./pages/public/UnsubscribePage').then((m) => ({ default: m.UnsubscribePage }))
 );
-const VenueCheckInPage = lazy(() =>
+const VenueCheckInPage = lazyPreloadable(() =>
   import('./pages/public/VenueCheckInPage').then((m) => ({ default: m.VenueCheckInPage }))
 );
-const PrivacyPolicyPage = lazy(() =>
+const PrivacyPolicyPage = lazyPreloadable(() =>
   import('./pages/public/PrivacyPolicyPage').then((m) => ({ default: m.PrivacyPolicyPage }))
 );
-const CookiePolicyPage = lazy(() =>
+const CookiePolicyPage = lazyPreloadable(() =>
   import('./pages/public/CookiePolicyPage').then((m) => ({ default: m.CookiePolicyPage }))
 );
-const TermsPage = lazy(() =>
+const TermsPage = lazyPreloadable(() =>
   import('./pages/public/TermsPage').then((m) => ({ default: m.TermsPage }))
 );
-const AccessibilityStatementPage = lazy(() =>
+const AccessibilityStatementPage = lazyPreloadable(() =>
   import('./pages/public/AccessibilityStatementPage').then((m) => ({
     default: m.AccessibilityStatementPage,
   }))
 );
-const NotFoundPage = lazy(() =>
+const NotFoundPage = lazyPreloadable(() =>
   import('./pages/public/NotFoundPage').then((m) => ({ default: m.NotFoundPage }))
 );
 
 // Lazy-loaded Enterprise Admin Dashboard (isolated bundle, bypasses MaintenanceGate)
-const AdminRouter = lazy(() => import('./pages/admin/AdminRouter'));
+const AdminRouter = lazyPreloadable(() => import('./pages/admin/AdminRouter'));
+
+// Preload the active lazy route chunk at module boot in parallel with site_settings
+// so inner routes resolve synchronously on first render with zero Suspense fallback delay.
+function preloadRouteChunk(pathname: string): void {
+  const p = pathname.replace(/\/+$/, '').toLowerCase() || '/';
+  if (p === '/' || p === '/home') return;
+  if (p.startsWith('/admin')) {
+    void AdminRouter.preload();
+    return;
+  }
+  if (p === '/about') {
+    void AboutPage.preload();
+  } else if (p === '/services') {
+    void ServicesPage.preload();
+  } else if (p.startsWith('/services/')) {
+    void ServiceDetailPage.preload();
+  } else if (p === '/esg') {
+    void EsgHubPage.preload();
+  } else if (p === '/academy') {
+    void AcademyPage.preload();
+  } else if (p.startsWith('/academy/')) {
+    void ProgramDetailPage.preload();
+  } else if (p === '/events' || p === '/events/payment-callback' || p === '/register') {
+    void EventsPage.preload();
+  } else if (p.startsWith('/events/')) {
+    void EventDetailPage.preload();
+  } else if (p === '/insights' || p === '/news' || p === '/blog') {
+    void NewsPage.preload();
+  } else if (p.startsWith('/insights/') || p.startsWith('/news/')) {
+    void ArticleDetailPage.preload();
+  } else if (p === '/newsletters' || p.startsWith('/newsletters/')) {
+    void NewslettersPage.preload();
+  } else if (p === '/gallery' || p.startsWith('/gallery/')) {
+    void GalleryPage.preload();
+  } else if (p === '/careers' || p.startsWith('/careers/')) {
+    void CareersPage.preload();
+  } else if (p === '/contact' || p === '/request') {
+    void ContactPage.preload();
+  } else if (p === '/verify' || p.startsWith('/verify/')) {
+    void VerifyCertificatePage.preload();
+  } else if (p === '/my-pass' || p.startsWith('/my-pass/') || p === '/disputes') {
+    void MyPassPortalPage.preload();
+  } else if (p === '/unsubscribe') {
+    void UnsubscribePage.preload();
+  } else if (p === '/checkin' || p.startsWith('/checkin/')) {
+    void VenueCheckInPage.preload();
+  } else if (p === '/privacy') {
+    void PrivacyPolicyPage.preload();
+  } else if (p === '/cookies') {
+    void CookiePolicyPage.preload();
+  } else if (p === '/terms') {
+    void TermsPage.preload();
+  } else if (p === '/accessibility') {
+    void AccessibilityStatementPage.preload();
+  }
+}
+
+if (typeof window !== 'undefined') {
+  preloadRouteChunk(window.location.pathname);
+}
 
 function WebMcpBridge() {
   const navigate = useNavigate();

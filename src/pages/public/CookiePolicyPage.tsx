@@ -17,7 +17,7 @@ import {
   type ConsentRecord,
 } from '../../lib/consent';
 import { formatDate } from '../../lib/format';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 const STORAGE_INVENTORY = [
   {
@@ -88,6 +88,19 @@ export function CookiePolicyPage() {
     description:
       'Complete inventory of first-party cookies, local storage keys, session storage, Global Privacy Control handling, and optional consent categories used by TSL Sustainability and TSL Academy.',
     path: '/cookies',
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'WebPage',
+        name: 'Cookie and Browser Storage Policy',
+        description:
+          'First-party cookies, browser storage keys, and Act 843 consent preferences on tslsustainability.com.',
+        path: '/cookies',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Cookie Policy', path: '/cookies' },
+      ]),
+    ],
   });
 
   const hasOptionalActive =

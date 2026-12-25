@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Container, PageHero, Prose, Section } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 export function TermsPage() {
   const { settings } = useCms();
@@ -11,6 +11,19 @@ export function TermsPage() {
     description:
       'Terms governing access to tslsustainability.com, TSL Academy workshop registrations, delegate payments, certificate verification, and published technical guidance.',
     path: '/terms',
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'WebPage',
+        name: 'Terms of Use',
+        description:
+          'Terms governing access to tslsustainability.com and TSL Academy programme registrations.',
+        path: '/terms',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Terms of Use', path: '/terms' },
+      ]),
+    ],
   });
 
   const email = settings.primary_email || 'info@tslsustainability.com';

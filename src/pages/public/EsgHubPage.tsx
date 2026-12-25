@@ -29,7 +29,6 @@ import {
   Prose,
   Section,
   ServiceIcon,
-  Skeleton,
   type AccordionItem,
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
@@ -210,7 +209,7 @@ const GLOSSARY_ENTRIES: { id: string; term: string; category: string; definition
 ];
 
 export function EsgHubPage() {
-  const { getSection, isSectionVisible, programs, services, events, loading } = useCms();
+  const { getSection, isSectionVisible, programs, services, events } = useCms();
   const [activeSectionId, setActiveSectionId] = useState<string>(TOC_ITEMS[0].id);
 
   // Dynamically resolve the next open upcoming workshop (date-aware; replaces stale hardcoded slugs)
@@ -534,13 +533,6 @@ export function EsgHubPage() {
 
           {/* Main Authoritative Reference Column */}
           <div className="min-w-0 space-y-16 lg:col-span-9">
-            {loading && !overview && !roadmap ? (
-              <div className="space-y-6">
-                <Skeleton variant="line" count={5} />
-                <Skeleton variant="card" count={3} />
-              </div>
-            ) : null}
-
             {/* Section 1: Three ESG Pillars */}
             <section id="three-pillars" aria-labelledby="three-pillars-heading" className="scroll-mt-28">
               <p className="text-xs font-semibold tracking-[0.14em] text-[#0C6460] uppercase">

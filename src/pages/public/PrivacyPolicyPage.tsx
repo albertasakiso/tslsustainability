@@ -10,7 +10,7 @@ import {
 import { useCms } from '../../context/CmsContext';
 import { normalizePhoneHref } from '../../lib/format';
 import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 export function PrivacyPolicyPage() {
   const { settings, contactVisibility } = useCms();
@@ -20,6 +20,19 @@ export function PrivacyPolicyPage() {
     description:
       'Privacy and personal data processing policy of TSL Sustainability Ltd and TSL Academy under the Ghana Data Protection Act, 2012 (Act 843).',
     path: '/privacy',
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'WebPage',
+        name: 'Data Protection and Privacy Policy',
+        description:
+          'Personal data processing policy of TSL Sustainability Ltd under Ghana Act 843.',
+        path: '/privacy',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Privacy Policy', path: '/privacy' },
+      ]),
+    ],
   });
 
   const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';

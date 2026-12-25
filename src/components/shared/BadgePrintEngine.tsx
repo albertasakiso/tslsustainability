@@ -472,6 +472,9 @@ export function BadgePrintCard({
                 <img
                   src={effectiveQr}
                   alt={`QR check-in code for ${attendee.full_name}`}
+                  width={isVeryCompact ? 56 : 80}
+                  height={isVeryCompact ? 56 : 80}
+                  decoding="async"
                   className={`rounded border border-slate-200 bg-white p-0.5 ${
                     isVeryCompact ? 'h-14 w-14' : 'h-20 w-20'
                   }`}
@@ -532,6 +535,9 @@ export function BadgePrintCard({
                 <img
                   src={effectiveQr}
                   alt={`QR check-in code for ${attendee.full_name}`}
+                  width={dims.widthMm <= 65 ? 80 : 96}
+                  height={dims.widthMm <= 65 ? 80 : 96}
+                  decoding="async"
                   className={`rounded-md border border-slate-200 bg-white p-1 ${
                     dims.widthMm <= 65 ? 'h-20 w-20' : 'h-24 w-24'
                   }`}
@@ -565,6 +571,10 @@ export function BadgePrintCard({
                 key={sp.name}
                 src={sp.logo_url}
                 alt={sp.name}
+                width={54}
+                height={16}
+                loading="lazy"
+                decoding="async"
                 className="h-4 max-w-[54px] object-contain"
               />
             ) : (

@@ -37,7 +37,7 @@ import { useCms } from '../../context/CmsContext';
 import { isExternalCmsHref, resolveCmsCta, safeCmsHref } from '../../lib/cmsSafety';
 import { asRecordArray, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
-import { buildOrganizationJsonLd, usePageSeo } from '../../lib/seo';
+import { buildOrganizationJsonLd, buildWebSiteJsonLd, usePageSeo } from '../../lib/seo';
 import { trackFunnelEvent } from '../../lib/telemetry';
 
 const AdCampaignEngine = lazy(() =>
@@ -46,15 +46,23 @@ const AdCampaignEngine = lazy(() =>
   }))
 );
 
+const FALLBACK_HERO_EYEBROW = 'TSL Sustainability & TSL Academy — ISSB Training Partner';
+const FALLBACK_HERO_TITLE = "Tomorrow's Prosperity, Today's Responsibility";
+const FALLBACK_HERO_SUBTITLE =
+  'At TSL Sustainability, we understand the complex challenges businesses face in embedding sustainability into their core operations. That is why we go beyond consultancy—we create innovative learning platforms, lead impactful projects, and forge partnerships that accelerate meaningful change.';
+const FALLBACK_HERO_BODY =
+  "Headquartered in Accra, Ghana and serving organizations across Africa, we pair ISSB Training Partner executive education with board-level ESG advisory, IFRS S1 & S2 disclosure readiness ahead of Ghana's ICAG adoption timeline, Scope 1 & 2 GHG accounting, and ISSA 5000 limited assurance preparation.";
+const FALLBACK_HERO_PRIMARY_CTA = {
+  label: 'Register for Q1 2027 IFRS Clinic',
+  url: '/events/ifrs-scope-1-2-virtual-clinic-jan-2027',
+};
+
 const FALLBACK_HERO_FACTS = [
   { label: 'Accreditation', value: 'ISSB Training Partner' },
   { label: 'Mandatory SPIE Effective Date', value: '1 January 2027 (ICAG Roadmap)' },
   { label: 'Delivery Modes', value: 'In-Person, Virtual & Hybrid' },
   { label: 'Headquarters', value: 'Accra, Ghana' },
 ];
-
-const FALLBACK_HERO_BODY =
-  'TSL Sustainability partners with boards, finance leaders, regulators, and corporate reporting teams to prepare decision-useful sustainability disclosures ahead of Ghana’s mandatory IFRS S1 and S2 adoption timeline.';
 
 interface ImpactPlatformCardData {
   title: string;
@@ -232,14 +240,11 @@ export function HomePage() {
     .slice(0, 3);
 
   const nextHeroEvent = upcomingEvents[0];
-  const rawHeroPrimaryCta = resolveCmsCta(hero, 'primary', {
-    label: nextHeroEvent ? 'Register for Upcoming Workshop' : 'Explore TSL Academy Events',
-    url: nextHeroEvent ? `/events/${nextHeroEvent.slug}` : '/events',
-  });
+  const rawHeroPrimaryCta = resolveCmsCta(hero, 'primary', FALLBACK_HERO_PRIMARY_CTA);
   const heroPrimaryCta = (() => {
     if (!rawHeroPrimaryCta) return null;
     const slugMatch = rawHeroPrimaryCta.url.match(/^\/events\/([a-z0-9-]+)/i);
-    if (slugMatch) {
+    if (slugMatch && events.length > 0) {
       const targetSlug = slugMatch[1].toLowerCase();
       const linked = events.find((e) => e.slug.toLowerCase() === targetSlug);
       const isLapsed =
@@ -315,7 +320,7 @@ export function HomePage() {
       'TSL Sustainability and TSL Academy (ISSB Training Partner) provide ESG strategy, IFRS S1 and S2 disclosure readiness, Scope 1 and 2 GHG accounting, limited assurance advisory, and executive training in Accra, Ghana.',
     path: '/',
     image: hero?.media_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group2.webp`,
-    jsonLd: buildOrganizationJsonLd(settings),
+    jsonLd: [buildOrganizationJsonLd(settings), buildWebSiteJsonLd(settings)],
   });
 
   async function handleNewsletterSubmit(e: React.FormEvent) {
@@ -420,7 +425,7 @@ export function HomePage() {
                   aria-hidden="true"
                 />
                 <span className="min-w-0 break-words [overflow-wrap:anywhere]">
-                  {hero?.eyebrow || 'TSL Sustainability & TSL Academy — ISSB Training Partner'}
+                  {hero?.eyebrow || FALLBACK_HERO_EYEBROW}
                 </span>
               </p>
 
@@ -429,12 +434,11 @@ export function HomePage() {
                 tabIndex={-1}
                 className="mt-5 text-3xl font-bold tracking-tight text-white break-words [overflow-wrap:anywhere] sm:text-5xl lg:text-[3.25rem]"
               >
-                {hero?.title || 'Tomorrow’s Prosperity, Today’s Responsibility'}
+                {hero?.title || FALLBACK_HERO_TITLE}
               </h1>
 
               <p className="mt-5 max-w-2xl text-base leading-relaxed text-emerald-50/95 break-words [overflow-wrap:anywhere] sm:text-lg">
-                {hero?.subtitle ||
-                  'ESG strategy, IFRS S1 & S2 sustainability reporting, Scope 1 & 2 greenhouse gas accounting, limited assurance readiness, and ISSB Training Partner executive education across Ghana and Africa.'}
+                {hero?.subtitle || FALLBACK_HERO_SUBTITLE}
               </p>
 
               {(hero ? hero.body : FALLBACK_HERO_BODY) ? (

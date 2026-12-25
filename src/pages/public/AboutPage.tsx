@@ -912,7 +912,6 @@ export function AboutPage() {
                   <button
                     type="button"
                     onClick={() => setMediaSpotlightIndex(idx)}
-                    aria-label={`View ${partner.name} profile and logo`}
                     className="group flex h-full w-full cursor-pointer items-center gap-4 rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-[var(--shadow-xs)] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-200 hover:-translate-y-0.5 hover:border-[#0C6460]/55 hover:shadow-[var(--shadow-md)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460]"
                   >
                     <div className="flex h-14 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200/90 bg-white p-1.5 shadow-2xs">
@@ -920,6 +919,8 @@ export function AboutPage() {
                         <img
                           src={partner.logo_url}
                           alt={`${partner.name} logo`}
+                          width={120}
+                          height={72}
                           loading="lazy"
                           decoding="async"
                           onError={() =>

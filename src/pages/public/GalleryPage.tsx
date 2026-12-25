@@ -32,7 +32,7 @@ import { useCms, type GalleryMediaRow } from '../../context/CmsContext';
 import { prefersReducedMotion } from '../../lib/a11y';
 import { formatDate, formatNumber } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 const ALBUM_PAGE_SIZE_OPTIONS = [6, 12, 24] as const;
 const DEFAULT_ALBUM_PAGE_SIZE = 6;
@@ -539,6 +539,26 @@ export function GalleryPage() {
     description: heroLede,
     path: activeAlbum ? `/gallery?album=${encodeURIComponent(activeAlbum.slug)}` : '/gallery',
     image: activeAlbum?.cover_image_url || `${TSL_STORAGE_PUBLIC_BASE}/events/group2.webp`,
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'CollectionPage',
+        name: activeAlbum ? `${activeAlbum.title} — Photo Gallery` : 'Event & Summit Photo Gallery',
+        description: heroLede,
+        path: activeAlbum ? `/gallery/${activeAlbum.slug}` : '/gallery',
+      }),
+      buildBreadcrumbJsonLd(
+        activeAlbum
+          ? [
+              { name: 'Home', path: '/' },
+              { name: 'Gallery', path: '/gallery' },
+              { name: activeAlbum.title, path: `/gallery/${activeAlbum.slug}` },
+            ]
+          : [
+              { name: 'Home', path: '/' },
+              { name: 'Gallery', path: '/gallery' },
+            ]
+      ),
+    ],
   });
 
   const activePhotoAlbumTitle =

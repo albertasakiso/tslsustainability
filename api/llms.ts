@@ -186,7 +186,7 @@ export default async function handler(
     lines.push('## Leadership & Staff Directory');
     lines.push('');
     if (staffDirectory.length === 0) {
-      lines.push(`- View leadership and team profiles at ${siteUrl}/about`);
+      lines.push(`- [About TSL Sustainability & Partners](${siteUrl}/about): Leadership and team profiles`);
     } else {
       for (const member of staffDirectory) {
         const dept = member.department ? ` (${member.department})` : '';
@@ -197,7 +197,7 @@ export default async function handler(
         }
       }
     }
-    lines.push(`- Full institutional background & partners: ${siteUrl}/about`);
+    lines.push(`- [About TSL Sustainability & Partners](${siteUrl}/about): Institutional background, leadership profiles, and partner network`);
     lines.push('');
 
     // Services
@@ -205,7 +205,7 @@ export default async function handler(
     lines.push('## ESG & Sustainability Advisory Services');
     lines.push('');
     if (services.length === 0) {
-      lines.push(`- Explore all advisory practices at ${siteUrl}/services`);
+      lines.push(`- [ESG & Sustainability Advisory Services](${siteUrl}/services): Explore all advisory practices`);
     } else {
       for (const svc of services) {
         const url = `${siteUrl}/services/${svc.slug}`;
@@ -228,7 +228,7 @@ export default async function handler(
     lines.push('## TSL Academy — Executive Training & IFRS S1/S2 Programmes');
     lines.push('');
     if (programs.length === 0) {
-      lines.push(`- View all executive training programmes at ${siteUrl}/academy`);
+      lines.push(`- [TSL Academy Programmes](${siteUrl}/academy): Executive training and IFRS S1/S2 programmes`);
     } else {
       for (const prog of programs) {
         const url = `${siteUrl}/academy/${prog.slug}`;
@@ -261,7 +261,7 @@ export default async function handler(
     lines.push('## Upcoming Workshops, Cohorts & Events');
     lines.push('');
     if (events.length === 0) {
-      lines.push(`- Check upcoming dates and registrations at ${siteUrl}/events`);
+      lines.push(`- [Upcoming Workshops & Events](${siteUrl}/events): Check upcoming dates and registrations`);
     } else {
       for (const ev of events) {
         const url = `${siteUrl}/events/${ev.slug}`;
@@ -369,7 +369,7 @@ export default async function handler(
     lines.push('## Careers at TSL Sustainability');
     lines.push('');
     if (careers.length === 0) {
-      lines.push(`- Current opportunities and speculative applications: ${siteUrl}/careers`);
+      lines.push(`- [Careers at TSL Sustainability](${siteUrl}/careers): Current opportunities and speculative applications`);
     } else {
       for (const role of careers) {
         const url = `${siteUrl}/careers/${role.slug}`;
@@ -385,8 +385,9 @@ export default async function handler(
 
     lines.push('## Verification & Contact');
     lines.push('');
-    lines.push(`- Verify any TSL Academy certificate online: ${siteUrl}/verify`);
-    lines.push(`- Request ESG advisory, IFRS S1/S2 readiness, or in-house training: ${siteUrl}/contact`);
+    lines.push(`- [Certificate Verification Portal](${siteUrl}/verify): Check any TSL Academy certificate online by verification code`);
+    lines.push(`- [Delegate Pass, Invoices & Receipts](${siteUrl}/my-pass): Access event passes, download GRA-compliant invoices, and check payment status`);
+    lines.push(`- [Contact & Advisory Proposals](${siteUrl}/contact): Request ESG advisory, IFRS S1/S2 readiness, or in-house training`);
 
     sendMarkdown(res, 200, lines.join('\n') + '\n');
   } catch (err) {

@@ -58,7 +58,7 @@ import {
   formatTimeRange,
 } from '../../lib/format';
 import { TSL_STORAGE_PUBLIC_BASE } from '../../lib/mediaDefaults';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 type EventStatusFilter = 'upcoming' | 'completed' | 'all';
 type EventDeliveryFilter = 'all' | 'in_person' | 'virtual' | 'hybrid';
@@ -716,6 +716,19 @@ export function EventsPage() {
       'Register online for TSL Sustainability and TSL Academy executive workshops, IFRS S1 and S2 intensive cohorts, roundtables, and Africa Global ESG Summits with QR passes and calendar sync.',
     path: '/events',
     image: `${TSL_STORAGE_PUBLIC_BASE}/events/panel.webp`,
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'CollectionPage',
+        name: 'Workshops, Roundtables & ESG Summits',
+        description:
+          'Upcoming and archived TSL Sustainability and TSL Academy executive workshops, IFRS S1 and S2 cohorts, and Africa Global ESG Summits.',
+        path: '/events',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Events', path: '/events' },
+      ]),
+    ],
   });
 
   function updateParams(next: {

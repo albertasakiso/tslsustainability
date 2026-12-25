@@ -411,6 +411,9 @@ export function CertificateRenderer({
               <img
                 src={logoSrc}
                 alt={`${orgName} official emblem`}
+                width={58}
+                height={58}
+                decoding="async"
                 className="h-[clamp(28px,6.2cqi,58px)] w-[clamp(28px,6.2cqi,58px)] shrink-0 rounded-full border border-slate-200 bg-white object-contain p-0.5"
               />
               <div className="text-left">
@@ -438,6 +441,9 @@ export function CertificateRenderer({
                 <img
                   src={template.partner_logo_url}
                   alt="Partner institution logo"
+                  width={110}
+                  height={46}
+                  decoding="async"
                   className="h-[clamp(24px,5cqi,46px)] max-w-[110px] rounded bg-white/95 object-contain px-1.5 py-0.5"
                 />
               ) : null}
@@ -547,6 +553,9 @@ export function CertificateRenderer({
                         <img
                           src={sig.signature_url}
                           alt={`Digital signature of ${sig.name}`}
+                          width={140}
+                          height={48}
+                          decoding="async"
                           className="max-h-full max-w-[140px] object-contain mix-blend-multiply"
                         />
                       ) : null}
@@ -605,6 +614,9 @@ export function CertificateRenderer({
                     <img
                       src={qrUrl}
                       alt={`Verify certificate ${data.certificate_code}`}
+                      width={78}
+                      height={78}
+                      decoding="async"
                       className="h-[clamp(42px,8cqi,78px)] w-[clamp(42px,8cqi,78px)] rounded border border-slate-200 bg-white p-0.5"
                     />
                   ) : (

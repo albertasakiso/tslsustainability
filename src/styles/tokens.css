@@ -154,3 +154,17 @@
   --badge-width-cr80: 85.6mm;
   --badge-height-cr80: 54mm;
 }
+
+/* Visually stable fallback font metrics (Modern Web Guidance: 0 CLS font swap) */
+html,
+body {
+  font-size-adjust: from-font;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-size-adjust: from-font;
+}

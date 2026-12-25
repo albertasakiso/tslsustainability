@@ -35,7 +35,7 @@ import {
   formatCertificateInput,
 } from '../../components/sections/engage/engageUtils';
 import { useCms } from '../../context/CmsContext';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 
 const SAMPLE_VERIFICATION_CODE = 'TSL-CERT-2026-IFRS-0001';
@@ -114,6 +114,19 @@ export function VerifyCertificatePage() {
       'Authenticate an official TSL Academy IFRS S1/S2 workshop or ESG executive training certificate using its unique verification code or printed QR seal.',
     path: initialCode ? `/verify/${encodeURIComponent(initialCode)}` : '/verify',
     noIndex: Boolean(initialCode || searchedCode),
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'WebPage',
+        name: 'Public Certificate Registry & Credential Check',
+        description:
+          'Check the authenticity of official TSL Academy executive training certificates by code or QR seal.',
+        path: '/verify',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Verify Certificate', path: '/verify' },
+      ]),
+    ],
   });
 
   const runVerification = useCallback(async (rawCode: string) => {

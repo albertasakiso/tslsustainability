@@ -23,7 +23,7 @@ import {
 import { useCms } from '../../context/CmsContext';
 import { prefersReducedMotion } from '../../lib/a11y';
 import { formatDate, formatNumber } from '../../lib/format';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 type NewsSortKey = 'newest' | 'oldest' | 'title_asc';
 
@@ -159,6 +159,19 @@ export function NewsPage() {
       'Read TSL Sustainability technical memos on Ghana ICAG IFRS S1 and S2 compliance, Scope 1 and 2 GHG accounting, ISSA 5000 limited assurance, and Africa Global ESG Summit highlights.',
     path: '/insights',
     image: featuredArticle?.cover_image_url || undefined,
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'CollectionPage',
+        name: 'Insights, News & Technical Memos',
+        description:
+          'Technical memos, regulatory analyses, and convening reports published by TSL Sustainability and TSL Academy.',
+        path: '/insights',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Insights', path: '/insights' },
+      ]),
+    ],
   });
 
   function updateParams(next: {

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -10,22 +10,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const CSP_BASE_DIRECTIVES = [
   "default-src 'self'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com data:",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
   "img-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co https://i.ytimg.com data: blob:",
   "frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.openstreetmap.org",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   "object-src 'none'",
+  "worker-src 'self'",
+  "manifest-src 'self'",
 ];
 
 // Production-equivalent CSP for `vite preview` (omits upgrade-insecure-requests for http://localhost)
 const PREVIEW_CSP = [
   "default-src 'self'",
   "script-src 'self' https://challenges.cloudflare.com",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com data:",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
   "img-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co https://i.ytimg.com data: blob:",
   "connect-src 'self' https://wkrgdrzqiwspcmsaodcm.supabase.co wss://wkrgdrzqiwspcmsaodcm.supabase.co https://challenges.cloudflare.com https://api.paystack.co",
   "frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.openstreetmap.org",
@@ -33,6 +35,8 @@ const PREVIEW_CSP = [
   "base-uri 'self'",
   "form-action 'self'",
   "object-src 'none'",
+  "worker-src 'self'",
+  "manifest-src 'self'",
 ].join('; ');
 
 // Dev-mode CSP allows Vite HMR websocket & React Fast Refresh inline preamble on localhost only
@@ -48,6 +52,7 @@ const SHARED_SECURITY_HEADERS: Record<string, string> = {
   'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
   'X-Frame-Options': 'DENY',
   'X-Content-Type-Options': 'nosniff',
+  'X-Permitted-Cross-Domain-Policies': 'none',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
@@ -81,6 +86,10 @@ function applyLocalSecurityAndCacheHeaders(
 
   if (pathname.startsWith('/assets/') || pathname.startsWith('/fonts/')) {
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  } else if (pathname === '/sw.js') {
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  } else if (pathname === '/manifest.webmanifest' || pathname === '/favicon.svg') {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
   }
 }
 
@@ -316,13 +325,82 @@ function localApiDevPlugin(): Plugin {
       });
     },
     configurePreviewServer(server) {
-      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next) => {
-        const rawUrl = req.url || '/';
-        const parsedUrl = new URL(rawUrl, 'http://localhost');
-        applyLocalSecurityAndCacheHeaders(parsedUrl.pathname, res, 'preview');
+      loadLocalEnvIntoProcess(__dirname);
 
-        // Serve valid robots.txt during `vite preview` (production routes /robots.txt -> /api/robots)
-        if (parsedUrl.pathname === '/robots.txt') {
+      type ApiHandlerFn = (req: unknown, res: unknown) => Promise<void> | void;
+      const previewHandlerCache = new Map<string, Promise<ApiHandlerFn | null>>();
+      const previewCacheDir = path.join(__dirname, 'node_modules', '.cache', 'tsl-preview-api');
+
+      const PREVIEW_API_ROUTES: Record<
+        string,
+        { file: string; extraQuery?: Record<string, string> }
+      > = {
+        '/robots.txt': { file: 'api/robots.ts' },
+        '/llms.txt': { file: 'api/llms.ts', extraQuery: { mode: 'summary' } },
+        '/llms-full.txt': { file: 'api/llms.ts', extraQuery: { mode: 'full' } },
+        '/sitemap.xml': { file: 'api/sitemap.ts' },
+        '/calendar.ics': { file: 'api/calendar.ts' },
+        '/.well-known/mcp.json': { file: 'api/mcp.ts', extraQuery: { manifest: 'mcp' } },
+        '/.well-known/agent.json': { file: 'api/mcp.ts', extraQuery: { manifest: 'agent' } },
+        '/.well-known/ucp.json': { file: 'api/ucp.ts', extraQuery: { mode: 'discovery' } },
+        '/api/ucp/catalog': { file: 'api/ucp.ts', extraQuery: { mode: 'catalog' } },
+        '/api/health': { file: 'api/health.ts' },
+        '/api/newsletters': { file: 'api/newsletters.ts' },
+        '/api/finance': { file: 'api/finance.ts' },
+        '/api/my-pass': { file: 'api/my-pass.ts' },
+        '/api/captcha': { file: 'api/captcha.ts' },
+      };
+
+      const hasServerDbEnv = (): boolean =>
+        Boolean(
+          (process.env.SUPABASE_URL ||
+            process.env.VITE_SUPABASE_URL ||
+            process.env.NEXT_PUBLIC_SUPABASE_URL) &&
+            process.env.SUPABASE_SECRET_KEY
+        );
+
+      const loadPreviewHandler = (relativeFile: string): Promise<ApiHandlerFn | null> => {
+        const cached = previewHandlerCache.get(relativeFile);
+        if (cached) return cached;
+        const promise = (async (): Promise<ApiHandlerFn | null> => {
+          try {
+            const { build } = await import('esbuild');
+            fs.mkdirSync(previewCacheDir, { recursive: true });
+            const baseName = path.basename(relativeFile, '.ts');
+            const outFile = path.join(previewCacheDir, `${baseName}.mjs`);
+            await build({
+              entryPoints: [path.join(__dirname, relativeFile)],
+              outfile: outFile,
+              bundle: true,
+              platform: 'node',
+              format: 'esm',
+              target: 'node20',
+              packages: 'external',
+              sourcemap: false,
+              logLevel: 'silent',
+            });
+            const mod = (await import(`${pathToFileURL(outFile).href}?t=${Date.now()}`)) as {
+              default?: ApiHandlerFn;
+            };
+            return typeof mod.default === 'function' ? mod.default : null;
+          } catch {
+            return null;
+          }
+        })();
+        previewHandlerCache.set(relativeFile, promise);
+        return promise;
+      };
+
+      const sendPreviewFallback = (pathname: string, res: ServerResponse): boolean => {
+        const siteUrl = (
+          process.env.SITE_URL ||
+          process.env.VITE_SITE_URL ||
+          'https://tslsustainability.com'
+        )
+          .trim()
+          .replace(/\/+$/, '');
+
+        if (pathname === '/robots.txt') {
           res.statusCode = 200;
           res.setHeader('Content-Type', 'text/plain; charset=utf-8');
           res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
@@ -342,16 +420,95 @@ function localApiDevPlugin(): Plugin {
               'Disallow: /api/captcha',
               'Disallow: /api/unsubscribe',
               'Disallow: /api/consent',
+              'Disallow: /api/invoices',
+              'Disallow: /api/backup-restore',
+              'Disallow: /api/telemetry',
+              'Disallow: /api/monitoring',
+              'Disallow: /api/cron-jobs',
+              'Disallow: /api/finance',
+              'Disallow: /api/my-pass',
+              'Disallow: /api/venue-checkin',
               '',
-              'Sitemap: https://tslsustainability.com/sitemap.xml',
+              `Sitemap: ${siteUrl}/sitemap.xml`,
               '',
             ].join('\n')
           );
-          return;
+          return true;
         }
 
-        // Serve a valid SVG math challenge during `vite preview` so /contact, /unsubscribe & /accessibility incur zero 404 console errors
-        if (parsedUrl.pathname === '/api/captcha' && (req.method === 'GET' || req.method === 'HEAD')) {
+        if (pathname === '/llms.txt' || pathname === '/llms-full.txt') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+          res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+          res.end(
+            [
+              '# TSL Sustainability & TSL Academy',
+              '',
+              "> Tomorrow's Prosperity, Today's Responsibility — ESG Advisory, IFRS S1 & S2 Sustainability Reporting, Climate Risk, GHG Accounting & TSL Academy Executive Training in Ghana and Africa.",
+              '',
+              '## Core Pages',
+              '',
+              `- [Advisory Services](${siteUrl}/services): ESG strategy, IFRS S1 & S2 reporting, climate risk, and sustainability assurance readiness`,
+              `- [TSL Academy](${siteUrl}/academy): Executive training programmes and professional sustainability workshops`,
+              `- [Events & Cohorts](${siteUrl}/events): Scheduled training workshops and conferences`,
+              `- [Newsletters](${siteUrl}/newsletters): Published TSL Sustainability briefings and regulatory alerts`,
+              `- [Certificate Verification](${siteUrl}/verify): Verify TSL Academy certificates online`,
+              `- [Contact](${siteUrl}/contact): Request ESG advisory or corporate training proposals`,
+              '',
+            ].join('\n')
+          );
+          return true;
+        }
+
+        if (pathname === '/sitemap.xml') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+          res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+          const paths = ['/', '/about', '/services', '/academy', '/events', '/insights', '/newsletters', '/gallery', '/careers', '/verify', '/contact'];
+          res.end(
+            `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths
+              .map((p) => `  <url><loc>${siteUrl}${p === '/' ? '' : p}</loc></url>`)
+              .join('\n')}\n</urlset>\n`
+          );
+          return true;
+        }
+
+        if (pathname === '/.well-known/mcp.json' || pathname === '/.well-known/agent.json' || pathname === '/.well-known/ucp.json' || pathname === '/api/ucp/catalog') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+          res.end(
+            JSON.stringify({
+              name: 'TSL Sustainability & TSL Academy',
+              url: siteUrl,
+              endpoints: {
+                mcp: `${siteUrl}/api/mcp`,
+                ucp: `${siteUrl}/api/ucp/catalog`,
+                llms: `${siteUrl}/llms.txt`,
+              },
+            })
+          );
+          return true;
+        }
+
+        if (pathname === '/api/health') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            JSON.stringify({
+              ok: true,
+              status: 'ok',
+              db_latency_ms: 0,
+              maintenance_mode: false,
+              outbound_email_enabled: false,
+              timestamp: new Date().toISOString(),
+            })
+          );
+          return true;
+        }
+
+        if (pathname === '/api/captcha') {
           const svg =
             '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="64" viewBox="0 0 220 64" role="img" aria-label="Security arithmetic challenge">' +
             '<rect width="220" height="64" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" />' +
@@ -372,6 +529,125 @@ function localApiDevPlugin(): Plugin {
               min_fill_ms: 2500,
             })
           );
+          return true;
+        }
+
+        if (pathname === '/api/newsletters') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(JSON.stringify({ ok: true, issues: [], total: 0 }));
+          return true;
+        }
+
+        if (pathname === '/api/finance') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(JSON.stringify({ ok: true, refund_policy: null, tax_config: null }));
+          return true;
+        }
+
+        return false;
+      };
+
+      server.middlewares.use(async (req: IncomingMessage, res: ServerResponse, next) => {
+        const rawUrl = req.url || '/';
+        const parsedUrl = new URL(rawUrl, 'http://localhost');
+        applyLocalSecurityAndCacheHeaders(parsedUrl.pathname, res, 'preview');
+
+        // Silently absorb browser telemetry beacons in preview mode (zero 404 console errors during audits)
+        if (parsedUrl.pathname === '/api/telemetry') {
+          res.statusCode = 204;
+          res.setHeader('Cache-Control', 'no-store');
+          res.end();
+          return;
+        }
+
+        const route = PREVIEW_API_ROUTES[parsedUrl.pathname];
+        if (!route) {
+          next();
+          return;
+        }
+
+        if (hasServerDbEnv()) {
+          try {
+            const handler = await loadPreviewHandler(route.file);
+            if (handler) {
+              const query: Record<string, string | string[]> = { ...(route.extraQuery ?? {}) };
+              for (const [key, value] of parsedUrl.searchParams.entries()) {
+                const existing = query[key];
+                if (existing === undefined) query[key] = value;
+                else if (Array.isArray(existing)) existing.push(value);
+                else query[key] = [existing, value];
+              }
+
+              let body: unknown = undefined;
+              let rawBody = '';
+              let rawBodyTooLarge = false;
+              const method = (req.method || 'GET').toUpperCase();
+              if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+                const readRes = await readRawBody(req, 1_048_576);
+                rawBody = readRes.text;
+                rawBodyTooLarge = readRes.tooLarge;
+                const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+                if (!rawBodyTooLarge && rawBody && contentType.includes('application/json')) {
+                  try {
+                    body = JSON.parse(rawBody);
+                  } catch {
+                    body = rawBody;
+                  }
+                } else {
+                  body = rawBody;
+                }
+              }
+
+              const vercelReq = Object.assign(req, {
+                query,
+                body,
+                rawBody,
+                rawBodyTooLarge,
+                cookies: {},
+              });
+              const vercelRes = Object.assign(res, {
+                status(code: number) {
+                  res.statusCode = code;
+                  return vercelRes;
+                },
+                json(payload: unknown) {
+                  if (!res.getHeader('Content-Type')) {
+                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                  }
+                  res.end(JSON.stringify(payload));
+                  return vercelRes;
+                },
+                send(payload: unknown) {
+                  if (payload === undefined || payload === null) {
+                    res.end();
+                  } else if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+                    res.end(payload);
+                  } else {
+                    if (!res.getHeader('Content-Type')) {
+                      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                    }
+                    res.end(JSON.stringify(payload));
+                  }
+                  return vercelRes;
+                },
+              });
+
+              await handler(vercelReq, vercelRes);
+              if (!res.writableEnded) {
+                res.end();
+              }
+              return;
+            }
+          } catch {
+            // Fall through to lightweight static preview fallback
+          }
+        }
+
+        if (sendPreviewFallback(parsedUrl.pathname, res)) {
           return;
         }
 
@@ -431,12 +707,20 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (!id.includes('node_modules')) return undefined;
-            if (id.includes('@supabase/')) return 'vendor-supabase';
-            if (id.includes('react-router')) return 'vendor-router';
-            if (id.includes('html5-qrcode')) return 'vendor-qr-scan';
-            if (id.includes('qrcode')) return 'vendor-qr-gen';
-            if (id.includes('lucide-react')) return 'vendor-icons';
+            const normalizedId = id.replace(/\\/g, '/');
+            if (!normalizedId.includes('/node_modules/')) return undefined;
+            if (
+              normalizedId.includes('/node_modules/react/') ||
+              normalizedId.includes('/node_modules/react-dom/') ||
+              normalizedId.includes('/node_modules/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
+            if (normalizedId.includes('/node_modules/@supabase/')) return 'vendor-supabase';
+            if (normalizedId.includes('/node_modules/react-router')) return 'vendor-router';
+            if (normalizedId.includes('/node_modules/html5-qrcode')) return 'vendor-qr-scan';
+            if (normalizedId.includes('/node_modules/qrcode')) return 'vendor-qr-gen';
+            if (normalizedId.includes('/node_modules/lucide-react')) return 'vendor-icons';
             return undefined;
           },
         },

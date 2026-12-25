@@ -38,7 +38,7 @@ import { useCms } from '../../context/CmsContext';
 import { safeCmsHref } from '../../lib/cmsSafety';
 import type { InquiryType } from '../../lib/database.types';
 import { normalizeGhanaPostGps } from '../../lib/ghanaPostGps';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 import { trackFunnelEvent } from '../../lib/telemetry';
 
 type ContactTab = 'general' | 'academy' | 'rfp';
@@ -262,6 +262,19 @@ export function ContactPage() {
     description:
       'Contact TSL Sustainability & TSL Academy in Accra, Ghana for ESG advisory RFPs, IFRS S1 & S2 readiness proposals, corporate training cohorts, and general enquiries.',
     path: '/contact',
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'ContactPage',
+        name: 'Contact TSL Sustainability & Request Proposal (RFP)',
+        description:
+          'Accra advisory desk contact information, GhanaPostGPS location, and RFP submission portal.',
+        path: '/contact',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Contact', path: '/contact' },
+      ]),
+    ],
   });
 
   const fieldIdMap: Record<ContactFieldKey, string> = useMemo(

@@ -1038,6 +1038,8 @@ export function SearchModal() {
                           <img
                             src={item.cover_image_url}
                             alt=""
+                            width={56}
+                            height={40}
                             loading="lazy"
                             decoding="async"
                             className="h-auto max-h-full w-auto max-w-full object-contain"

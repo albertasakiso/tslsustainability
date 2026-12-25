@@ -2,8 +2,10 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { buildIcsCalendar, type CalendarEventInput } from './_lib/ics';
 import {
   applyCors,
+  checkRateLimit,
   formatMoney,
   getAdminSupabase,
+  getClientIp,
   getQueryParam,
   getSiteUrl,
   sendCalendar,
@@ -115,6 +117,14 @@ export default async function handler(
 
     // 1. Single-event .ics download by registration code
     if (regCode) {
+      const ip = getClientIp(req);
+      const rl = checkRateLimit(`calendar_reg:${ip}`, 30, 15 * 60 * 1000);
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        sendJson(res, 429, { error: 'Too many calendar lookup requests. Please retry shortly.' });
+        return;
+      }
+
       const { data: reg, error: regErr } = await supabase
         .from('event_registrations')
         .select('registration_code, invoice_number, event_id')

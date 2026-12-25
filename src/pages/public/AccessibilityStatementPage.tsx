@@ -13,7 +13,7 @@ import {
 } from '../../components/ui';
 import { useCms } from '../../context/CmsContext';
 import { normalizePhoneHref } from '../../lib/format';
-import { usePageSeo } from '../../lib/seo';
+import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 
 export function AccessibilityStatementPage() {
   const { settings, contactVisibility } = useCms();
@@ -42,6 +42,19 @@ export function AccessibilityStatementPage() {
     description:
       'TSL Sustainability commitment to WCAG 2.2 Level AA accessibility, built-in display settings, keyboard and screen-reader support, and barrier reporting.',
     path: '/accessibility',
+    jsonLd: [
+      buildWebPageJsonLd({
+        type: 'WebPage',
+        name: 'Accessibility Statement (WCAG 2.2 AA)',
+        description:
+          'WCAG 2.2 Level AA accessibility commitment, display settings, and barrier reporting for tslsustainability.com.',
+        path: '/accessibility',
+      }),
+      buildBreadcrumbJsonLd([
+        { name: 'Home', path: '/' },
+        { name: 'Accessibility Statement', path: '/accessibility' },
+      ]),
+    ],
   });
 
   const visibleEmail = contactVisibility.show_email ? settings.primary_email?.trim() || '' : '';

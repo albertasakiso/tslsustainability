@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
-import { getAdminSupabase, verifyAdminRequest } from './_lib/supabase';
+import {
+  applyCors,
+  assertBodyWithinLimit,
+  getAdminSupabase,
+  verifyAdminRequest,
+} from './_lib/supabase';
 import type { Database } from '../src/lib/database.types';
 
 type AttendeeRole = Database['public']['Tables']['registration_attendees']['Row']['attendee_role'];
@@ -150,10 +155,7 @@ async function getQueuePosition(
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Cache-Control', 'no-store');
-
-  if (req.method === 'OPTIONS') {
-    return res.status(204).end();
-  }
+  if (applyCors(req, res, { methods: 'GET, POST, OPTIONS' })) return;
 
   const supabase = getAdminSupabase();
 
@@ -218,6 +220,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   if (req.method !== 'POST') {
     return res.status(405).json({ ok: false, error: 'Method not allowed.' });
+  }
+
+  const sizeCheck = assertBodyWithinLimit(req);
+  if (!sizeCheck.ok) {
+    return res.status(413).json({ ok: false, error: sizeCheck.error });
   }
 
   const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<

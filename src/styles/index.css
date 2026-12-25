@@ -711,6 +711,17 @@ html[data-a11y-motion="reduce"] .tsl-partner-marquee-clone {
   }
 }
 
+.tsl-defer-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 760px;
+}
+
+@media (max-width: 639px) {
+  .tsl-defer-section {
+    contain-intrinsic-size: auto 1200px;
+  }
+}
+
 /* ==========================================================================
    Route Loading Bar Animation
    ========================================================================== */
@@ -816,6 +827,10 @@ html[data-a11y-motion="reduce"] .tsl-back-to-top {
   }
 
   /* Keep fee, CPD, and framework summary cards visible when printing course syllabi or service briefs */
+  .tsl-defer-section {
+    content-visibility: visible !important;
+  }
+
   aside.print-keep {
     display: block !important;
     position: static !important;

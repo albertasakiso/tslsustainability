@@ -30,6 +30,10 @@ const CORE_DISALLOW_PATHS = [
   '/api/backup-restore',
   '/api/telemetry',
   '/api/monitoring',
+  '/api/cron-jobs',
+  '/api/finance',
+  '/api/my-pass',
+  '/api/venue-checkin',
 ];
 
 function parseExtraDisallow(raw: unknown): string[] {
