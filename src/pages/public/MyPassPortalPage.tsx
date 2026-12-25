@@ -1311,7 +1311,7 @@ export function MyPassPortalPage() {
                       Evaluation Required Before Download
                     </p>
                     <p className="mt-1 text-sm font-semibold text-amber-950">
-                      Complete the 2-minute Post-Event Course Evaluation to unlock your official
+                      Complete the 2-minute Post-Event Course Evaluation to access your official
                       TSL Academy certificate.
                     </p>
                     <p className="mt-1 text-xs leading-relaxed text-amber-900">
@@ -1424,7 +1424,7 @@ export function MyPassPortalPage() {
         </h2>
         <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
           Share candid ratings on curriculum depth, facilitation, and logistics. Where required by
-          the cohort, submitting this evaluation immediately unlocks certificate access in Tab 1.
+          the cohort, submitting this evaluation immediately enables certificate downloads in Tab 1.
         </p>
       </div>
 

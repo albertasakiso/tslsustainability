@@ -665,7 +665,7 @@ export function AdCampaignsManager() {
       {previewAd && (
         <AdminSectionCard
           title={`Live Placement Preview — ${PLACEMENT_LABELS[previewAd.placement]}`}
-          description={`Inspecting "${previewAd.title}" · Target routes: ${(previewAd.target_pages ?? ['*']).join(', ')}`}
+          description={`Previewing "${previewAd.title}" · Target routes: ${(previewAd.target_pages ?? ['*']).join(', ')}`}
           icon={<Eye className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           actions={
             <div className="flex flex-wrap items-center gap-2">

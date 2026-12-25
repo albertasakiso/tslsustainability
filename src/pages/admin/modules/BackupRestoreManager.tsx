@@ -339,7 +339,7 @@ export function BackupRestoreManager() {
         <h1 className="text-lg font-bold text-slate-900">Super Administrator Clearance Required</h1>
         <p className="text-sm text-slate-600 leading-relaxed">
           Database snapshot export and integrity restore operations are strictly restricted to Super
-          Administrators and validated server-side via JWT role inspection.
+          Administrators and validated server-side by staff role.
         </p>
       </div>
     );
@@ -533,7 +533,7 @@ export function BackupRestoreManager() {
         <AdminSectionCard
           className="xl:col-span-7"
           title="Safe Restore with Dry-Run Validation"
-          description="Upload a previously exported .json snapshot to verify its SHA-256 signature and inspect row differences before restoring."
+          description="Upload a previously exported .json snapshot to verify its SHA-256 signature and review row differences before restoring."
           icon={<RotateCcw className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
         >
           <div className="space-y-4">
@@ -556,7 +556,7 @@ export function BackupRestoreManager() {
                     {uploadedFilename || 'Select a TSL Snapshot (.json)'}
                   </p>
                   <p className="text-xs text-slate-600">
-                    Dry-run validation inspects SHA-256 integrity without writing a single database row.
+                    Dry-run validation checks SHA-256 integrity without writing a single database row.
                   </p>
                 </div>
               </div>

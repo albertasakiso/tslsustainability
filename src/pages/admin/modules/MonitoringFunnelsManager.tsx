@@ -1061,7 +1061,7 @@ export function MonitoringFunnelsManager() {
                   />
                   <span>
                     <strong className="font-semibold text-slate-900">Read-only scan mode:</strong>{' '}
-                    You can inspect unreferenced storage objects, but permanently purging files from{' '}
+                    You can review unreferenced storage objects, but permanently purging files from{' '}
                     <code className="font-mono">tsl-media</code> requires Super Administrator clearance.
                   </span>
                 </div>
@@ -1369,7 +1369,7 @@ export function MonitoringFunnelsManager() {
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-[#0C6460] hover:underline"
                     >
-                      Inspect /robots.txt
+                      Open /robots.txt
                       <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                     </a>
                   </div>

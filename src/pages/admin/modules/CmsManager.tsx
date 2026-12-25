@@ -3639,7 +3639,7 @@ export function CmsManager() {
           {/* 5. Search, AI Discovery & Crawler Governance */}
           <AdminSectionCard
             title="Search, AI Discovery & Crawler Governance"
-            description="Control dynamic /robots.txt directives and inspect live machine-readable feeds populated from your published Services, Academy programmes, Events, News, Galleries, Careers, and About Team Staff."
+            description="Control dynamic /robots.txt directives and review live feeds populated from your published Services, Academy programmes, Events, News, Galleries, Careers, and About Team Staff."
             icon={<Bot className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
             actions={
               <AdminStatusPill
@@ -3723,11 +3723,11 @@ export function CmsManager() {
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {[
-                    { href: '/robots.txt', label: 'Inspect /robots.txt' },
-                    { href: '/sitemap.xml', label: 'Inspect /sitemap.xml' },
-                    { href: '/llms.txt', label: 'Inspect /llms.txt' },
-                    { href: '/llms-full.txt', label: 'Inspect /llms-full.txt' },
-                    { href: '/.well-known/mcp.json', label: 'Inspect /.well-known/mcp.json' },
+                    { href: '/robots.txt', label: 'Open /robots.txt' },
+                    { href: '/sitemap.xml', label: 'Open /sitemap.xml' },
+                    { href: '/llms.txt', label: 'Open /llms.txt' },
+                    { href: '/llms-full.txt', label: 'Open /llms-full.txt' },
+                    { href: '/.well-known/mcp.json', label: 'Open /.well-known/mcp.json' },
                   ].map((item) => (
                     <a
                       key={item.href}

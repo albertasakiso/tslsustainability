@@ -40,7 +40,7 @@ const PHOTO_PAGE_SIZE_OPTIONS = [12, 24, 48] as const;
 const DEFAULT_PHOTO_PAGE_SIZE = 12;
 
 type AlbumSortKey = 'newest' | 'oldest' | 'title_asc' | 'most_photos';
-type PhotoSortKey = 'curated' | 'title_asc' | 'newest';
+type PhotoSortKey = 'featured' | 'title_asc' | 'newest';
 
 const ALBUM_SORT_OPTIONS: { value: AlbumSortKey; label: string }[] = [
   { value: 'newest', label: 'Newest Event' },
@@ -50,7 +50,7 @@ const ALBUM_SORT_OPTIONS: { value: AlbumSortKey; label: string }[] = [
 ];
 
 const PHOTO_SORT_OPTIONS: { value: PhotoSortKey; label: string }[] = [
-  { value: 'curated', label: 'Curated / Featured Order' },
+  { value: 'featured', label: 'Featured Order' },
   { value: 'title_asc', label: 'Title A–Z' },
   { value: 'newest', label: 'Newest Added' },
 ];
@@ -62,7 +62,7 @@ function parseAlbumSort(raw: string | null): AlbumSortKey {
 
 function parsePhotoSort(raw: string | null): PhotoSortKey {
   if (raw === 'title_asc' || raw === 'newest') return raw;
-  return 'curated';
+  return 'featured';
 }
 
 function parseAllowedPageSize(
@@ -282,7 +282,7 @@ export function GalleryPage() {
         if (aTime !== bTime) return bTime - aTime;
         return a.sort_order - b.sort_order;
       }
-      // curated: featured first, then sort_order
+      // featured: featured first, then sort_order
       if (a.is_featured !== b.is_featured) return a.is_featured ? -1 : 1;
       if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
       return (a.title || '').localeCompare(b.title || '');
@@ -455,7 +455,7 @@ export function GalleryPage() {
         onRemove: () => updateParams({ tag: null, page: null }),
       });
     }
-    if (photoSort !== 'curated') {
+    if (photoSort !== 'featured') {
       const label = PHOTO_SORT_OPTIONS.find((o) => o.value === photoSort)?.label ?? photoSort;
       chips.push({
         key: 'sort',
@@ -713,11 +713,11 @@ export function GalleryPage() {
                 sortLabel="Sort photographs"
                 sortOptions={PHOTO_SORT_OPTIONS}
                 onSortChange={(val) =>
-                  updateParams({ sort: val === 'curated' ? null : val, page: null })
+                  updateParams({ sort: val === 'featured' ? null : val, page: null })
                 }
                 activeChips={photoActiveChips}
                 onClearAll={
-                  query.trim() || selectedTag || photoSort !== 'curated'
+                  query.trim() || selectedTag || photoSort !== 'featured'
                     ? clearPhotoFilters
                     : undefined
                 }

@@ -440,7 +440,7 @@ export function ServicesManager() {
           <button
             type="button"
             onClick={() => setInspectRow(row)}
-            aria-label={`Inspect service ${row.title}`}
+            aria-label={`View service ${row.title}`}
             className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -635,7 +635,7 @@ export function ServicesManager() {
 
       <AdminSectionCard
         title="Advisory Practice Catalogue"
-        description="Inspect deliverables, update standards references, toggle featured visibility, or run bulk actions."
+        description="Review deliverables, update standards references, toggle featured visibility, or run bulk actions."
         icon={<Briefcase className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
       >
         <AdminDataTable

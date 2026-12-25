@@ -388,7 +388,7 @@ export function VerifyCertificatePage() {
             ) : null}
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3.5 text-xs text-slate-600">
-              <span>Want to inspect a live verification statement?</span>
+              <span>Want to view a sample certificate check?</span>
               <button
                 type="button"
                 onClick={() => submitCode(SAMPLE_VERIFICATION_CODE)}

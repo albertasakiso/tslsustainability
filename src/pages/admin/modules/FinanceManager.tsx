@@ -1458,7 +1458,7 @@ export function FinanceManager() {
         <div role="tabpanel" aria-labelledby={`${fid}-tab-invoices`} className="space-y-4">
           <AdminSectionCard
             title="Corporate Invoices & Partial Installments Ledger"
-            description="Inspect issued proforma and tax invoices, print official A4 documents, allocate partial payments, and issue credit notes."
+            description="Review issued proforma and tax invoices, print official A4 documents, allocate partial payments, and issue credit notes."
             padding="none"
             actions={
               <div className="flex flex-wrap items-center gap-2">
@@ -1783,7 +1783,7 @@ export function FinanceManager() {
                       <th scope="col" className="px-3 py-3">Challenge Type &amp; Ref</th>
                       <th scope="col" className="px-3 py-3 text-right">Claimed</th>
                       <th scope="col" className="px-3 py-3">Status</th>
-                      <th scope="col" className="px-4 py-3 text-right">Inspect</th>
+                      <th scope="col" className="px-4 py-3 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white tabular-nums">
@@ -1840,7 +1840,7 @@ export function FinanceManager() {
                               className="inline-flex items-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                             >
                               <Eye className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                              Inspect &amp; Resolve
+                              Review &amp; Resolve
                             </button>
                           </td>
                         </tr>
@@ -2747,7 +2747,7 @@ export function FinanceManager() {
                             className="inline-flex items-center gap-1 min-h-[44px] px-3 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
                           >
                             <Eye className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            Inspect
+                            View
                           </button>
                         </td>
                       </tr>

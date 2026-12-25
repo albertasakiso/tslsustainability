@@ -128,12 +128,12 @@ const FALLBACK_WHY_CHOOSE_REASONS = [
   {
     title: 'Local Insight, Global Standards',
     description:
-      'Indigenous African context and Ghana ICAG regulatory alignment seamlessly combined with international investor disclosure and ISSA 5000 assurance rigor.',
+      'Indigenous African context and Ghana ICAG regulatory alignment combined with international investor disclosure and ISSA 5000 assurance rigor.',
   },
   {
     title: 'Commitment to Impact',
     description:
-      'Going beyond consultancy to build institutional capacity, unlock climate and impact finance, and advance resilient, equitable prosperity across Africa.',
+      'Going beyond consultancy to build institutional capacity, mobilize climate and impact finance, and advance resilient, equitable prosperity across Africa.',
   },
 ];
 

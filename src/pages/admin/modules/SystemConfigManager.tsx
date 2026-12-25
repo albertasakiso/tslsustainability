@@ -1159,7 +1159,7 @@ export function SystemConfigManager() {
         <button
           type="button"
           onClick={() => setInspectAntiAbuseLog(l)}
-          aria-label={`Inspect security log ${l.event_type}`}
+          aria-label={`View security log ${l.event_type}`}
           className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
         >
           <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -1274,7 +1274,7 @@ export function SystemConfigManager() {
         <button
           type="button"
           onClick={() => setInspectAudit(l)}
-          aria-label={`Inspect audit entry ${l.action}`}
+          aria-label={`View audit entry ${l.action}`}
           className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
         >
           <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -3063,7 +3063,7 @@ export function SystemConfigManager() {
 
                     <details className="text-xs">
                       <summary className="cursor-pointer font-semibold text-emerald-950">
-                        Inspect raw automation response
+                        View raw automation response
                       </summary>
                       <pre className="mt-2 p-3 rounded-lg bg-slate-950 text-emerald-100 font-mono text-[11px] overflow-x-auto">
                         {JSON.stringify(cronResult.raw, null, 2)}
@@ -3094,7 +3094,7 @@ export function SystemConfigManager() {
                 <div>
                   <p className="text-sm font-semibold text-slate-900">Users &amp; RBAC Matrix</p>
                   <p className="text-xs text-slate-600 mt-1">
-                    Invite staff, assign roles, enforce password resets, and inspect the 8-role permission matrix.
+                    Invite staff, assign roles, enforce password resets, and review the 8-role permission matrix.
                   </p>
                 </div>
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0C6460]">

@@ -36,7 +36,7 @@ const SERVICE_PAGE_SIZES = [6, 9, 18];
 const DEFAULT_SERVICE_PAGE_SIZE = 6;
 
 const SERVICE_SORT_OPTIONS: ListSortOption[] = [
-  { value: 'featured', label: 'Curated Order' },
+  { value: 'featured', label: 'Featured Order' },
   { value: 'title_asc', label: 'Title A–Z' },
   { value: 'title_desc', label: 'Title Z–A' },
   { value: 'category', label: 'Practice Area' },

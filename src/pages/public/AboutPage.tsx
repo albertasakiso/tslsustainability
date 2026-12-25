@@ -175,12 +175,12 @@ const DEFAULT_COMMITMENT_PILLARS: CommitmentPillar[] = [
   {
     title: 'Transparency & Accountability',
     description:
-      'Elevating corporate disclosures to verifiable, investor-grade IFRS S1 & S2, GRI, and limited assurance standards.',
+      'Advancing corporate disclosures to audit-ready, investor-grade IFRS S1 & S2, GRI, and limited assurance standards.',
   },
   {
     title: 'Sustainable & Climate Finance Access',
     description:
-      'Structuring decision-useful ESG metrics and bankable initiatives that unlock green and impact capital.',
+      'Structuring decision-useful ESG metrics and bankable initiatives that attract green and impact capital.',
   },
   {
     title: 'Global & National Goal Alignment',

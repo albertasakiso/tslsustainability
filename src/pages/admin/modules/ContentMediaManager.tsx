@@ -2080,7 +2080,7 @@ export function ContentMediaManager() {
             onClick={() => setSelectedApplication(r)}
             className="inline-flex items-center justify-center min-h-[44px] px-3 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
-            Inspect
+            View
           </button>
           <a
             href={`mailto:${encodeURIComponent(r.email)}?subject=${encodeURIComponent(`TSL Sustainability Application: ${careerTitleMap.get(r.career_id) ?? ''}`)}`}
@@ -2822,7 +2822,7 @@ export function ContentMediaManager() {
 
           <AdminSectionCard
             title={`Candidate Applications (${formatNumber(applications.length)})`}
-            description="Review candidate submissions, inspect cover letters and links, and move applicants through hiring stages."
+            description="Review candidate submissions, cover letters, and portfolio links, and move applicants through hiring stages."
             icon={<UserCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           >
             <AdminDataTable
@@ -4043,7 +4043,7 @@ export function ContentMediaManager() {
       <AdminDialog
         open={Boolean(usageInspect)}
         onClose={() => setUsageInspect(null)}
-        title="Frontend Media Usage Inspector"
+        title="Frontend Media Usage"
         description={usageInspect ? `${usageInspect.title} · ${usageInspect.subtitle}` : undefined}
         size="md"
         footer={

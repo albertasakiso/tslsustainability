@@ -1611,7 +1611,7 @@ export function AttendanceKioskPage() {
                             >
                               <UserCheck className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                               {isCheckedInForCurrentSession(cand.id)
-                                ? 'Inspect Status'
+                                ? 'Check Status'
                                 : 'Check In Here'}
                             </button>
                           )}

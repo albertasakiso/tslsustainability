@@ -122,7 +122,7 @@ export const BADGE_PRESET_STANDARDS: Record<BadgePresetStandard, BadgePresetSpec
     orientation: 'portrait',
     recommendedPrintMode: 'a4_sheet_cropmarks',
     description: 'Define exact millimeter dimensions for specialty badge pouches or cardstock.',
-    useCase: 'Custom event hardware or bespoke stationery',
+    useCase: 'Custom event badges or card stock',
   },
 };
 

@@ -4132,7 +4132,7 @@ export function EventsOperationsManager() {
     },
     {
       key: 'actions',
-      label: 'Inspect',
+      label: 'View',
       align: 'right',
       className: 'px-3',
       render: (s) => (

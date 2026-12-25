@@ -540,7 +540,7 @@ export function AcademyManager() {
           <button
             type="button"
             onClick={() => setInspectRow(row)}
-            aria-label={`Inspect program ${row.title}`}
+            aria-label={`View program ${row.title}`}
             className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
           >
             <Eye className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />

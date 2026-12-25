@@ -205,7 +205,7 @@ export function HomeEventsSection({
           <EmptyState
             icon={<Calendar className="h-6 w-6" strokeWidth={1.75} aria-hidden="true" />}
             title="Upcoming Workshop Schedule"
-            description="New open-enrolment cohorts and executive roundtables are announced here as dates are confirmed. Contact our Accra desk for bespoke in-house cohorts."
+            description="New open-enrolment cohorts and executive roundtables are announced here as dates are confirmed. Contact our Accra desk for custom in-house cohorts."
             actionLabel="Browse Event Archive"
             actionTo="/events"
           />

@@ -210,7 +210,7 @@ function PartnerSpotlightDialog({
   const showLogo = Boolean(partner?.logo_url && failedLogoUrl !== partner.logo_url);
 
   const fallbackSummary = meta
-    ? `${partner?.name} collaborates with TSL Sustainability and TSL Academy under our ${meta.label.toLowerCase()} ecosystem advancing ESG governance, IFRS S1 & S2 sustainability reporting, and climate resilience across Ghana and Africa.`
+    ? `${partner?.name} collaborates with TSL Sustainability and TSL Academy as part of our ${meta.label.toLowerCase()} network supporting ESG governance, IFRS S1 & S2 sustainability reporting, and climate resilience across Ghana and Africa.`
     : '';
 
   return (
@@ -320,7 +320,7 @@ function PartnerSpotlightDialog({
                 <button
                   type="button"
                   onClick={() => onSelectIndex((activeIndex - 1 + total) % total)}
-                  aria-label="Inspect previous organization"
+                  aria-label="Previous organization"
                   className="inline-flex min-h-11 items-center gap-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
                 >
                   <ChevronLeft className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
@@ -329,7 +329,7 @@ function PartnerSpotlightDialog({
                 <button
                   type="button"
                   onClick={() => onSelectIndex((activeIndex + 1) % total)}
-                  aria-label="Inspect next organization"
+                  aria-label="Next organization"
                   className="inline-flex min-h-11 items-center gap-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
                 >
                   <span>Next</span>
@@ -387,13 +387,13 @@ function PartnerSpotlightDialog({
 
 function PartnerCard({
   partner,
-  onInspect,
+  onSelect,
   compact = false,
   carousel = false,
   headingLevel = 'h3',
 }: {
   partner: PartnerSponsorRow;
-  onInspect: (partner: PartnerSponsorRow) => void;
+  onSelect: (partner: PartnerSponsorRow) => void;
   compact?: boolean;
   carousel?: boolean;
   headingLevel?: 'h3' | 'h4';
@@ -411,9 +411,9 @@ function PartnerCard({
   return (
     <button
       type="button"
-      onClick={() => onInspect(partner)}
-      data-cta={`partner_inspect_${partner.slug}`}
-      aria-label={`Inspect ${partner.name} logo and profile`}
+      onClick={() => onSelect(partner)}
+      data-cta={`partner_profile_${partner.slug}`}
+      aria-label={`View ${partner.name} profile and logo`}
       className={`group flex h-full w-full cursor-pointer flex-col justify-between rounded-2xl border border-slate-200 bg-white text-left transition-[border-color,box-shadow] duration-200 hover:border-[#0C6460]/55 hover:shadow-[var(--shadow-sm)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
         carousel ? 'p-4' : compact ? 'p-4' : 'p-5'
       }`}
@@ -473,10 +473,7 @@ function PartnerCard({
       </div>
 
       <div className="mt-3.5 flex w-full items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs font-semibold text-[#0C6460] group-hover:text-[#024526]">
-        <span className="inline-flex items-center gap-1.5">
-          <ZoomIn className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-          <span>Inspect Logo</span>
-        </span>
+        <span>View Profile</span>
         <ArrowRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
       </div>
     </button>
@@ -787,11 +784,11 @@ export function PartnersSponsorsSection({
 
   const defaultEyebrow =
     mode === 'home_carousel'
-      ? 'Ecosystem & Institutional Trust'
+      ? 'Partnerships & Institutional Trust'
       : mode === 'home'
         ? hasClients
           ? 'Institutional Partners, Clients & Sponsors'
-          : 'Accredited Ecosystem & Institutional Partners'
+          : 'Institutional Partners & Sponsors'
         : mode === 'events'
           ? 'Convening Partners & Event Sponsors'
           : mode === 'event_detail'
@@ -852,8 +849,8 @@ export function PartnersSponsorsSection({
                   {title || defaultTitle}
                 </h2>
                 <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
-                  Filter by classification or select any logo to inspect the organization’s profile
-                  and official website.
+                  Filter by category or select any organization to view its profile and official
+                  website.
                 </p>
               </div>
 
@@ -949,7 +946,7 @@ export function PartnersSponsorsSection({
                   key={partner.id}
                   className="tsl-partner-carousel-slide w-[232px] sm:w-[252px]"
                 >
-                  <PartnerCard partner={partner} onInspect={openSpotlightFor} carousel />
+                  <PartnerCard partner={partner} onSelect={openSpotlightFor} carousel />
                 </div>
               ))}
             </div>
@@ -1001,7 +998,7 @@ export function PartnersSponsorsSection({
               <PartnerCard
                 key={partner.id}
                 partner={partner}
-                onInspect={openSpotlightFor}
+                onSelect={openSpotlightFor}
                 compact
               />
             ))}
@@ -1068,7 +1065,7 @@ export function PartnersSponsorsSection({
                 <PartnerCard
                   key={partner.id}
                   partner={partner}
-                  onInspect={openSpotlightFor}
+                  onSelect={openSpotlightFor}
                   compact
                 />
               ))}
@@ -1120,7 +1117,7 @@ export function PartnersSponsorsSection({
         />
 
         <p className="mt-3 text-xs text-slate-600">
-          Select any organization card to zoom its official logo and view relationship details.
+          Select any organization to view its full logo and partnership details.
         </p>
 
         <p className="visually-hidden" aria-live="polite">
@@ -1149,7 +1146,7 @@ export function PartnersSponsorsSection({
                   <PartnerCard
                     key={partner.id}
                     partner={partner}
-                    onInspect={openSpotlightFor}
+                    onSelect={openSpotlightFor}
                     headingLevel="h4"
                   />
                 ))}
