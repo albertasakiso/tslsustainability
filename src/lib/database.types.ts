@@ -189,6 +189,11 @@ export type CourseMaterialType =
   | 'checklist'
   | 'recording_link'
   | 'reference';
+export type CertificateFontPairing =
+  | 'institutional_serif'
+  | 'executive_sans'
+  | 'academic_classic';
+export type CertificateStampMode = 'svg_seal' | 'uploaded_stamp' | 'none';
 
 export interface Database {
   public: {
@@ -335,6 +340,8 @@ export interface Database {
           refund_policy_config?: Json;
           alert_webhook_config?: Json;
           offsite_backup_config?: Json;
+          settlement_accounts_config?: Json;
+          badge_branding_config?: Json;
           updated_at: string;
         };
         Insert: {
@@ -374,6 +381,8 @@ export interface Database {
           refund_policy_config?: Json;
           alert_webhook_config?: Json;
           offsite_backup_config?: Json;
+          settlement_accounts_config?: Json;
+          badge_branding_config?: Json;
           updated_at?: string;
         };
         Update: Partial<Database['public']['Tables']['site_settings']['Insert']>;
@@ -609,6 +618,16 @@ export interface Database {
           signatories: Json;
           show_qr_verification: boolean;
           layout_config: Json;
+          serial_prefix?: string;
+          accreditation_code?: string | null;
+          validity_years?: number | null;
+          font_pairing?: CertificateFontPairing;
+          stamp_mode?: CertificateStampMode;
+          stamp_image_url?: string | null;
+          watermark_enabled?: boolean;
+          watermark_image_url?: string | null;
+          watermark_opacity?: number;
+          partner_branding_config?: Json;
           is_default: boolean;
           created_at: string;
           updated_at: string;
@@ -642,6 +661,16 @@ export interface Database {
           signatories?: Json;
           show_qr_verification?: boolean;
           layout_config?: Json;
+          serial_prefix?: string;
+          accreditation_code?: string | null;
+          validity_years?: number | null;
+          font_pairing?: CertificateFontPairing;
+          stamp_mode?: CertificateStampMode;
+          stamp_image_url?: string | null;
+          watermark_enabled?: boolean;
+          watermark_image_url?: string | null;
+          watermark_opacity?: number;
+          partner_branding_config?: Json;
           is_default?: boolean;
           created_at?: string;
           updated_at?: string;
@@ -901,8 +930,10 @@ export interface Database {
           program_title: string;
           completion_date: string | null;
           issue_date: string;
+          valid_until?: string | null;
           status: 'valid' | 'revoked';
           rendered_metadata: Json;
+          template_snapshot?: Json | null;
           created_at: string;
         };
         Insert: {
@@ -918,8 +949,10 @@ export interface Database {
           program_title: string;
           completion_date?: string | null;
           issue_date?: string;
+          valid_until?: string | null;
           status?: 'valid' | 'revoked';
           rendered_metadata?: Json;
+          template_snapshot?: Json | null;
           created_at?: string;
         };
         Update: Partial<Database['public']['Tables']['issued_certificates']['Insert']>;
@@ -1728,6 +1761,9 @@ export interface Database {
           event_id: string | null;
           featured_on_home: boolean;
           show_on_event_badges?: boolean;
+          show_on_certificates?: boolean;
+          show_on_newsletters?: boolean;
+          show_on_event_detail?: boolean;
           is_published: boolean;
           display_order: number;
           created_at: string;
@@ -1745,6 +1781,9 @@ export interface Database {
           event_id?: string | null;
           featured_on_home?: boolean;
           show_on_event_badges?: boolean;
+          show_on_certificates?: boolean;
+          show_on_newsletters?: boolean;
+          show_on_event_detail?: boolean;
           is_published?: boolean;
           display_order?: number;
           created_at?: string;
@@ -2195,6 +2234,8 @@ export interface Database {
           body_html: string | null;
           pdf_url: string | null;
           pdf_filename: string | null;
+          sponsor_partner_id?: string | null;
+          sponsor_snapshot?: Json | null;
           target_audience: NewsletterTargetAudience;
           target_tags: string[];
           status: NewsletterIssueStatus;
@@ -2222,6 +2263,8 @@ export interface Database {
           body_html?: string | null;
           pdf_url?: string | null;
           pdf_filename?: string | null;
+          sponsor_partner_id?: string | null;
+          sponsor_snapshot?: Json | null;
           target_audience?: NewsletterTargetAudience;
           target_tags?: string[];
           status?: NewsletterIssueStatus;

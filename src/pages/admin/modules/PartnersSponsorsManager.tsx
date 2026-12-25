@@ -17,6 +17,8 @@ import {
   Building2,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Download,
   Edit3,
   ExternalLink,
@@ -30,11 +32,13 @@ import {
   Image as ImageIcon,
   Images,
   LayoutGrid,
+  Link2,
   Loader2,
   Moon,
   Plus,
   Save,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sun,
   Table2,
@@ -45,7 +49,12 @@ import {
 import { supabase } from '../../../lib/supabase';
 import type { PartnerSponsorCategory, TableRow } from '../../../lib/database.types';
 import { safeCmsHref } from '../../../lib/cmsSafety';
-import { formatFileSize, uploadImageAsWebp } from '../../../lib/mediaUpload';
+import { isTrustedTslStorageUrl } from '../../../lib/documentBranding';
+import {
+  formatFileSize,
+  uploadImageAsWebp,
+  type UploadedMediaItem,
+} from '../../../lib/mediaUpload';
 import { useAdmin } from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
@@ -53,7 +62,6 @@ import {
   type TableColumn,
 } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
-import { AdminImageUploader } from '../../../components/admin/AdminImageUploader';
 import {
   AdminEmptyState,
   AdminKpiCard,
@@ -77,6 +85,129 @@ type EventSummary = Pick<TableRow<'events'>, 'id' | 'title' | 'start_date'>;
 type LogoFilter = 'all' | 'missing' | 'has_logo';
 type ViewMode = 'grid' | 'table';
 type GridSortKey = 'order_asc' | 'order_desc' | 'name_asc' | 'name_desc' | 'tier_asc' | 'newest';
+type PlacementSurfaceFilter =
+  | 'all'
+  | 'home'
+  | 'badges'
+  | 'certificates'
+  | 'newsletters'
+  | 'event_detail';
+type PlacementSurfaceField =
+  | 'featured_on_home'
+  | 'show_on_event_badges'
+  | 'show_on_certificates'
+  | 'show_on_newsletters'
+  | 'show_on_event_detail';
+type PartnerToggleField = 'is_published' | PlacementSurfaceField;
+
+const EXTERNAL_LOGO_BLOCKED_MESSAGE =
+  'External logo URLs are blocked to protect certificates, badges, and emails from broken hotlinks. Upload the logo directly into TSL Storage above.';
+
+const PLACEMENT_SURFACES: ReadonlyArray<{
+  key: Exclude<PlacementSurfaceFilter, 'all'>;
+  field: PlacementSurfaceField;
+  label: string;
+  shortLabel: string;
+  tone: AdminTone;
+  description: string;
+}> = [
+  {
+    key: 'home',
+    field: 'featured_on_home',
+    label: 'Homepage Carousel',
+    shortLabel: 'Homepage',
+    tone: 'amber',
+    description: 'Show in top homepage ecosystem showcase',
+  },
+  {
+    key: 'badges',
+    field: 'show_on_event_badges',
+    label: 'Event Badges',
+    shortLabel: 'Badges',
+    tone: 'teal',
+    description: 'Include on printed delegate badge sponsor strips',
+  },
+  {
+    key: 'certificates',
+    field: 'show_on_certificates',
+    label: 'Certificates',
+    shortLabel: 'Certificates',
+    tone: 'forest',
+    description: 'Available for certificate co-branding and footer strips',
+  },
+  {
+    key: 'newsletters',
+    field: 'show_on_newsletters',
+    label: 'Newsletters',
+    shortLabel: 'Newsletters',
+    tone: 'sky',
+    description: 'Prioritized for sponsored newsletter spotlight banners',
+  },
+  {
+    key: 'event_detail',
+    field: 'show_on_event_detail',
+    label: 'Event Detail Page',
+    shortLabel: 'Event Detail',
+    tone: 'emerald',
+    description: 'Display on public event detail pages',
+  },
+];
+
+function isSurfaceActive(row: PartnerRow, field: PlacementSurfaceField): boolean {
+  if (field === 'show_on_event_detail') {
+    return row.show_on_event_detail ?? true;
+  }
+  return Boolean(row[field]);
+}
+
+function matchesPlacementSurface(row: PartnerRow, surface: PlacementSurfaceFilter): boolean {
+  switch (surface) {
+    case 'home':
+      return Boolean(row.featured_on_home);
+    case 'badges':
+      return Boolean(row.show_on_event_badges);
+    case 'certificates':
+      return Boolean(row.show_on_certificates);
+    case 'newsletters':
+      return Boolean(row.show_on_newsletters);
+    case 'event_detail':
+      return row.show_on_event_detail ?? true;
+    case 'all':
+    default:
+      return true;
+  }
+}
+
+/**
+ * Wraps an uploaded logo File with a versioned `<slug>-<timestamp>.<ext>` name
+ * so every upload creates a brand-new immutable object in `tsl-media/partners/`
+ * and never overwrites or deletes historical Storage keys referenced inside
+ * frozen `issued_certificates.template_snapshot` records.
+ */
+function createVersionedPartnerLogoFile(file: File, partnerSlugOrName: string): File {
+  const rawExtMatch = /\.([a-zA-Z0-9]+)$/.exec(file.name);
+  const ext = rawExtMatch
+    ? rawExtMatch[1].toLowerCase()
+    : file.type === 'image/svg+xml'
+      ? 'svg'
+      : 'png';
+  const safeSlug = slugify(partnerSlugOrName || 'partner') || 'partner';
+  const versionedName = `${safeSlug}-${Date.now()}.${ext}`;
+  return new File([file], versionedName, {
+    type: file.type,
+    lastModified: file.lastModified || Date.now(),
+  });
+}
+
+function getLogoSavingsLabel(meta: UploadedMediaItem): string {
+  const formatLabel = meta.contentType === 'image/svg+xml' ? 'SVG' : 'WebP';
+  if (meta.originalBytes <= 0) return `${formatFileSize(meta.webpBytes)} ${formatLabel}`;
+  const pct = Math.round(((meta.originalBytes - meta.webpBytes) / meta.originalBytes) * 100);
+  if (pct > 0) {
+    return `${formatFileSize(meta.originalBytes)} → ${formatFileSize(meta.webpBytes)} ${formatLabel} (−${pct}%)`;
+  }
+  return `${formatFileSize(meta.webpBytes)} ${formatLabel}`;
+}
 
 const MEDIA_CHANNEL_OPTIONS = [
   'TV',
@@ -125,6 +256,9 @@ interface PartnerFormState {
   event_id: string;
   featured_on_home: boolean;
   show_on_event_badges: boolean;
+  show_on_certificates: boolean;
+  show_on_newsletters: boolean;
+  show_on_event_detail: boolean;
   is_published: boolean;
   display_order: number;
 }
@@ -140,6 +274,9 @@ const EMPTY_FORM: PartnerFormState = {
   event_id: '',
   featured_on_home: true,
   show_on_event_badges: false,
+  show_on_certificates: false,
+  show_on_newsletters: false,
+  show_on_event_detail: true,
   is_published: true,
   display_order: 60,
 };
@@ -158,12 +295,17 @@ function getInitials(name: string): string {
     .toUpperCase();
 }
 
-function isMissingBadgeColumnError(err: unknown): boolean {
+function isMissingPlacementColumnError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const rec = err as { code?: string; message?: string };
   const msg = String(rec.message ?? '');
+  const mentionsPlacementCol =
+    msg.includes('show_on_event_badges') ||
+    msg.includes('show_on_certificates') ||
+    msg.includes('show_on_newsletters') ||
+    msg.includes('show_on_event_detail');
   return (
-    msg.includes('show_on_event_badges') &&
+    mentionsPlacementCol &&
     (rec.code === 'PGRST204' || rec.code === '42703' || msg.toLowerCase().includes('column'))
   );
 }
@@ -437,6 +579,7 @@ export function PartnersSponsorsManager() {
   const fid = useId();
   const quickFileInputRef = useRef<HTMLInputElement>(null);
   const quickUploadTargetRef = useRef<PartnerRow | null>(null);
+  const modalLogoFileInputRef = useRef<HTMLInputElement>(null);
   const batchFileInputRef = useRef<HTMLInputElement>(null);
   const csvFileInputRef = useRef<HTMLInputElement>(null);
   const batchItemsRef = useRef<BatchLogoItem[]>([]);
@@ -455,6 +598,7 @@ export function PartnersSponsorsManager() {
   const [gridMediaChannel, setGridMediaChannel] = useState('all');
   const [gridEvent, setGridEvent] = useState('all');
   const [gridStatus, setGridStatus] = useState('all');
+  const [gridSurface, setGridSurface] = useState<PlacementSurfaceFilter>('all');
   const [gridSort, setGridSort] = useState<GridSortKey>('order_asc');
   const [gridPage, setGridPage] = useState(1);
   const [gridPageSize, setGridPageSize] = useState(24);
@@ -465,6 +609,13 @@ export function PartnersSponsorsManager() {
   const [uploadingPartnerId, setUploadingPartnerId] = useState<string | null>(null);
   const [dragOverCardId, setDragOverCardId] = useState<string | null>(null);
   const [brokenLogoUrls, setBrokenLogoUrls] = useState<Set<string>>(() => new Set());
+
+  // Modal versioned logo uploader states
+  const [modalLogoDragging, setModalLogoDragging] = useState(false);
+  const [modalLogoUploading, setModalLogoUploading] = useState(false);
+  const [modalLogoUploadError, setModalLogoUploadError] = useState<string | null>(null);
+  const [modalLastLogoUpload, setModalLastLogoUpload] = useState<UploadedMediaItem | null>(null);
+  const [showModalLogoUrlInput, setShowModalLogoUrlInput] = useState(false);
 
   const markLogoBroken = useCallback((url: string) => {
     setBrokenLogoUrls((prev) => {
@@ -573,7 +724,21 @@ export function PartnersSponsorsManager() {
     const clients = partners.filter((p) => p.category === 'client').length;
     const eventLinked = partners.filter((p) => Boolean(p.event_id)).length;
     const onBadges = partners.filter((p) => Boolean(p.show_on_event_badges)).length;
-    return { published, featured, withLogo, missingLogo, clients, eventLinked, onBadges };
+    const onCertificates = partners.filter((p) => Boolean(p.show_on_certificates)).length;
+    const onNewsletters = partners.filter((p) => Boolean(p.show_on_newsletters)).length;
+    const onEventDetail = partners.filter((p) => p.show_on_event_detail ?? true).length;
+    return {
+      published,
+      featured,
+      withLogo,
+      missingLogo,
+      clients,
+      eventLinked,
+      onBadges,
+      onCertificates,
+      onNewsletters,
+      onEventDetail,
+    };
   }, [partners]);
 
   const partnersFilteredByLogo = useMemo(() => {
@@ -618,8 +783,7 @@ export function PartnersSponsorsManager() {
       if (gridEvent !== 'all' && gridEvent !== '__global__' && row.event_id !== gridEvent) return false;
       if (gridStatus === 'published' && !row.is_published) return false;
       if (gridStatus === 'hidden' && row.is_published) return false;
-      if (gridStatus === 'home' && !row.featured_on_home) return false;
-      if (gridStatus === 'badges' && !row.show_on_event_badges) return false;
+      if (!matchesPlacementSurface(row, gridSurface)) return false;
       return true;
     });
 
@@ -647,12 +811,22 @@ export function PartnersSponsorsManager() {
     gridMediaChannel,
     gridEvent,
     gridStatus,
+    gridSurface,
     gridSort,
   ]);
 
   useEffect(() => {
     setGridPage(1);
-  }, [logoFilter, gridSearch, gridCategory, gridMediaChannel, gridEvent, gridStatus, gridSort]);
+  }, [
+    logoFilter,
+    gridSearch,
+    gridCategory,
+    gridMediaChannel,
+    gridEvent,
+    gridStatus,
+    gridSurface,
+    gridSort,
+  ]);
 
   const paginatedGrid = useMemo(
     () => paginateItems(gridFilteredPartners, gridPage, gridPageSize),
@@ -671,10 +845,13 @@ export function PartnersSponsorsManager() {
     if (gridMediaChannel !== 'all') count += 1;
     if (gridEvent !== 'all') count += 1;
     if (gridStatus !== 'all') count += 1;
+    if (gridSurface !== 'all') count += 1;
     return count;
-  }, [gridSearch, gridCategory, gridMediaChannel, gridEvent, gridStatus]);
+  }, [gridSearch, gridCategory, gridMediaChannel, gridEvent, gridStatus, gridSurface]);
 
   const urlCheck = useMemo(() => validateWebsiteUrl(form.website_url), [form.website_url]);
+  const logoUrlTrimmed = form.logo_url.trim();
+  const hasUntrustedLogoUrl = Boolean(logoUrlTrimmed && !isTrustedTslStorageUrl(logoUrlTrimmed));
 
   const openCreateModal = () => {
     if (!canManage) {
@@ -687,6 +864,9 @@ export function PartnersSponsorsManager() {
       display_order: maxOrder + 10,
     });
     setPreviewImgError(false);
+    setModalLogoUploadError(null);
+    setModalLastLogoUpload(null);
+    setShowModalLogoUrlInput(false);
     setModalOpen(true);
   };
 
@@ -695,31 +875,69 @@ export function PartnersSponsorsManager() {
       notify('error', 'You do not have permission to edit partners, clients, or sponsors.');
       return;
     }
+    const existingLogo = row.logo_url ?? '';
     setForm({
       id: row.id,
       name: row.name,
       slug: row.slug,
       category: row.category,
       media_channel: row.media_channel ?? '',
-      logo_url: row.logo_url ?? '',
+      logo_url: existingLogo,
       website_url: row.website_url ?? '',
       description: row.description ?? '',
       event_id: row.event_id ?? '',
       featured_on_home: row.featured_on_home,
       show_on_event_badges: Boolean(row.show_on_event_badges),
+      show_on_certificates: Boolean(row.show_on_certificates),
+      show_on_newsletters: Boolean(row.show_on_newsletters),
+      show_on_event_detail: row.show_on_event_detail ?? true,
       is_published: row.is_published,
       display_order: row.display_order ?? 0,
     });
     setPreviewImgError(false);
+    setModalLogoUploadError(null);
+    setModalLastLogoUpload(null);
+    setShowModalLogoUrlInput(Boolean(existingLogo.trim() && !isTrustedTslStorageUrl(existingLogo)));
     setModalOpen(true);
   };
+
+  const processModalLogoUpload = useCallback(
+    async (file: File | undefined | null) => {
+      if (!file || !canManage || modalLogoUploading || saving) return;
+      setModalLogoUploadError(null);
+      setPreviewImgError(false);
+      setModalLogoUploading(true);
+      try {
+        const versionedFile = createVersionedPartnerLogoFile(
+          file,
+          form.slug.trim() || form.name.trim() || 'partner'
+        );
+        const uploaded = await uploadImageAsWebp(versionedFile, 'partners', {
+          maxWidth: 1200,
+          maxHeight: 1200,
+          quality: 0.88,
+        });
+        setModalLastLogoUpload(uploaded);
+        setForm((prev) => ({ ...prev, logo_url: uploaded.url }));
+      } catch (err) {
+        setModalLogoUploadError(err instanceof Error ? err.message : 'Unable to upload logo.');
+      } finally {
+        setModalLogoUploading(false);
+        if (modalLogoFileInputRef.current) {
+          modalLogoFileInputRef.current.value = '';
+        }
+      }
+    },
+    [canManage, form.name, form.slug, modalLogoUploading, saving]
+  );
 
   const processQuickLogoUpload = useCallback(
     async (row: PartnerRow, file: File | undefined | null) => {
       if (!file || !canManage || uploadingPartnerId) return;
       setUploadingPartnerId(row.id);
       try {
-        const uploaded = await uploadImageAsWebp(file, 'partners', {
+        const versionedFile = createVersionedPartnerLogoFile(file, row.slug || row.name);
+        const uploaded = await uploadImageAsWebp(versionedFile, 'partners', {
           maxWidth: 1200,
           maxHeight: 1200,
           quality: 0.88,
@@ -734,12 +952,12 @@ export function PartnersSponsorsManager() {
           action: 'partner_sponsor.logo_upload',
           entityType: 'partners_sponsors',
           entityId: row.id,
-          summary: `Uploaded logo for "${row.name}" (${uploaded.contentType === 'image/svg+xml' ? 'SVG' : 'WebP'}, ${formatFileSize(uploaded.webpBytes)})`,
+          summary: `Uploaded versioned logo for "${row.name}" (${uploaded.contentType === 'image/svg+xml' ? 'SVG' : 'WebP'}, ${formatFileSize(uploaded.webpBytes)})`,
         });
         const formatLabel = uploaded.contentType === 'image/svg+xml' ? 'SVG' : 'WebP';
         notify(
           'success',
-          `Logo uploaded for "${row.name}" (${formatFileSize(uploaded.webpBytes)} ${formatLabel}) — now live on the website.`
+          `Versioned logo uploaded for "${row.name}" (${formatFileSize(uploaded.webpBytes)} ${formatLabel}) — historical certificate snapshots preserved.`
         );
         await loadAll();
       } catch (err) {
@@ -831,6 +1049,10 @@ export function PartnersSponsorsManager() {
       notify('error', 'Organization name is required.');
       return;
     }
+    if (form.logo_url.trim() && !isTrustedTslStorageUrl(form.logo_url)) {
+      notify('error', EXTERNAL_LOGO_BLOCKED_MESSAGE);
+      return;
+    }
     if (!urlCheck.valid) {
       notify('error', urlCheck.reason || 'Please enter a valid website URL.');
       return;
@@ -858,6 +1080,9 @@ export function PartnersSponsorsManager() {
       const fullPayload = {
         ...basePayload,
         show_on_event_badges: form.show_on_event_badges,
+        show_on_certificates: form.show_on_certificates,
+        show_on_newsletters: form.show_on_newsletters,
+        show_on_event_detail: form.show_on_event_detail,
       };
 
       if (form.id) {
@@ -866,9 +1091,9 @@ export function PartnersSponsorsManager() {
           .update(fullPayload)
           .eq('id', form.id);
 
-        let badgeColumnFallback = false;
-        if (error && isMissingBadgeColumnError(error)) {
-          badgeColumnFallback = true;
+        let placementColumnFallback = false;
+        if (error && isMissingPlacementColumnError(error)) {
+          placementColumnFallback = true;
           const retry = await supabase
             .from('partners_sponsors')
             .update(basePayload)
@@ -884,9 +1109,9 @@ export function PartnersSponsorsManager() {
           summary: `Updated partner/client/sponsor "${basePayload.name}" (${basePayload.category})`,
         });
         notify(
-          badgeColumnFallback ? 'info' : 'success',
-          badgeColumnFallback
-            ? `Saved "${basePayload.name}", but apply Migration 013 to persist the Event Badges toggle.`
+          placementColumnFallback ? 'info' : 'success',
+          placementColumnFallback
+            ? `Saved "${basePayload.name}", but apply Migration 020 to persist all placement surface flags.`
             : `Saved "${basePayload.name}".`
         );
       } else {
@@ -896,9 +1121,9 @@ export function PartnersSponsorsManager() {
           .select('id')
           .single();
 
-        let badgeColumnFallback = false;
-        if (error && isMissingBadgeColumnError(error)) {
-          badgeColumnFallback = true;
+        let placementColumnFallback = false;
+        if (error && isMissingPlacementColumnError(error)) {
+          placementColumnFallback = true;
           const retry = await supabase
             .from('partners_sponsors')
             .insert(basePayload)
@@ -916,9 +1141,9 @@ export function PartnersSponsorsManager() {
           summary: `Added partner/client/sponsor "${basePayload.name}" (${basePayload.category})`,
         });
         notify(
-          badgeColumnFallback ? 'info' : 'success',
-          badgeColumnFallback
-            ? `Added "${basePayload.name}", but apply Migration 013 to persist the Event Badges toggle.`
+          placementColumnFallback ? 'info' : 'success',
+          placementColumnFallback
+            ? `Added "${basePayload.name}", but apply Migration 020 to persist all placement surface flags.`
             : `Added "${basePayload.name}" to Partners, Clients & Sponsors.`
         );
       }
@@ -932,22 +1157,29 @@ export function PartnersSponsorsManager() {
     }
   };
 
-  const handleToggleField = async (
-    row: PartnerRow,
-    field: 'is_published' | 'featured_on_home' | 'show_on_event_badges'
-  ) => {
+  const handleToggleField = async (row: PartnerRow, field: PartnerToggleField) => {
     if (!canManage) {
       notify('error', 'You do not have permission to update partners, clients, or sponsors.');
       return;
     }
-    const currentValue = Boolean(row[field]);
+    const currentValue =
+      field === 'is_published'
+        ? Boolean(row.is_published)
+        : isSurfaceActive(row, field);
     const nextValue = !currentValue;
+
     const patch =
       field === 'is_published'
         ? { is_published: nextValue }
         : field === 'featured_on_home'
           ? { featured_on_home: nextValue }
-          : { show_on_event_badges: nextValue };
+          : field === 'show_on_event_badges'
+            ? { show_on_event_badges: nextValue }
+            : field === 'show_on_certificates'
+              ? { show_on_certificates: nextValue }
+              : field === 'show_on_newsletters'
+                ? { show_on_newsletters: nextValue }
+                : { show_on_event_detail: nextValue };
 
     const { error } = await supabase
       .from('partners_sponsors')
@@ -956,12 +1188,13 @@ export function PartnersSponsorsManager() {
     if (error) {
       notify(
         'error',
-        isMissingBadgeColumnError(error)
-          ? 'Apply Migration 013 (013_partner_client_tier.sql) to enable the Show on Event Badges flag.'
+        isMissingPlacementColumnError(error)
+          ? 'Apply Migration 020 (020_institutional_document_branding.sql) to enable all 5 placement surface flags.'
           : error.message
       );
       return;
     }
+
     const summaryLabel =
       field === 'is_published'
         ? nextValue
@@ -969,11 +1202,23 @@ export function PartnersSponsorsManager() {
           : 'Hidden'
         : field === 'featured_on_home'
           ? nextValue
-            ? 'Featured on Home'
-            : 'Removed from Home'
-          : nextValue
-            ? 'Enabled on Event Badges'
-            : 'Removed from Event Badges';
+            ? 'Enabled on Homepage Carousel'
+            : 'Removed from Homepage Carousel'
+          : field === 'show_on_event_badges'
+            ? nextValue
+              ? 'Enabled on Event Badges'
+              : 'Removed from Event Badges'
+            : field === 'show_on_certificates'
+              ? nextValue
+                ? 'Enabled on Certificates'
+                : 'Removed from Certificates'
+              : field === 'show_on_newsletters'
+                ? nextValue
+                  ? 'Enabled on Newsletters'
+                  : 'Removed from Newsletters'
+                : nextValue
+                  ? 'Enabled on Event Detail Page'
+                  : 'Removed from Event Detail Page';
 
     await logAudit(actor, {
       action: `partner_sponsor.${field}`,
@@ -1241,7 +1486,11 @@ export function PartnersSponsorsManager() {
         );
 
         try {
-          const uploaded = await uploadImageAsWebp(item.file, 'partners', {
+          const versionedFile = createVersionedPartnerLogoFile(
+            item.file,
+            partner?.slug || partner?.name || 'partner'
+          );
+          const uploaded = await uploadImageAsWebp(versionedFile, 'partners', {
             maxWidth: 1200,
             maxHeight: 1200,
             quality: 0.88,
@@ -1645,12 +1894,16 @@ export function PartnersSponsorsManager() {
     },
     {
       key: 'is_published',
-      label: 'Visibility & Placement',
+      label: 'Visibility & 5 Surfaces',
       sortable: true,
-      exportValue: (row) =>
-        `${row.is_published ? 'Published' : 'Hidden'} | ${row.featured_on_home ? 'Home Featured' : 'Directory Only'} | ${row.show_on_event_badges ? 'Event Badges' : 'No Badges'}`,
+      exportValue: (row) => {
+        const activeSurfaces = PLACEMENT_SURFACES.filter((s) =>
+          isSurfaceActive(row, s.field)
+        ).map((s) => s.label);
+        return `${row.is_published ? 'Published' : 'Hidden'} | ${activeSurfaces.length > 0 ? activeSurfaces.join(', ') : 'No Active Surfaces'}`;
+      },
       render: (row) => (
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1 max-w-[320px]">
           <button
             type="button"
             disabled={!canManage}
@@ -1665,40 +1918,31 @@ export function PartnersSponsorsManager() {
               dot={row.is_published}
             />
           </button>
-          <button
-            type="button"
-            disabled={!canManage}
-            aria-pressed={Boolean(row.featured_on_home)}
-            onClick={() => void handleToggleField(row, 'featured_on_home')}
-            aria-label={
-              row.featured_on_home
-                ? `Remove ${row.name} from Home showcase`
-                : `Feature ${row.name} on Home showcase`
-            }
-            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
-          >
-            <AdminStatusPill
-              label={row.featured_on_home ? 'Home' : 'Subpage'}
-              tone={row.featured_on_home ? 'amber' : 'slate'}
-            />
-          </button>
-          <button
-            type="button"
-            disabled={!canManage}
-            aria-pressed={Boolean(row.show_on_event_badges)}
-            onClick={() => void handleToggleField(row, 'show_on_event_badges')}
-            aria-label={
-              row.show_on_event_badges
-                ? `Disable ${row.name} on event badges`
-                : `Show ${row.name} on event badges`
-            }
-            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
-          >
-            <AdminStatusPill
-              label={row.show_on_event_badges ? 'Badges' : 'No Badge'}
-              tone={row.show_on_event_badges ? 'teal' : 'slate'}
-            />
-          </button>
+          {PLACEMENT_SURFACES.map((surface) => {
+            const active = isSurfaceActive(row, surface.field);
+            return (
+              <button
+                key={surface.key}
+                type="button"
+                disabled={!canManage}
+                aria-pressed={active}
+                onClick={() => void handleToggleField(row, surface.field)}
+                title={`${surface.label}: ${active ? 'Active — click to disable' : 'Off — click to enable'}`}
+                aria-label={
+                  active
+                    ? `Remove ${row.name} from ${surface.label}`
+                    : `Show ${row.name} on ${surface.label}`
+                }
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
+              >
+                <AdminStatusPill
+                  label={surface.shortLabel}
+                  tone={active ? surface.tone : 'slate'}
+                  dot={active}
+                />
+              </button>
+            );
+          })}
         </div>
       ),
     },
@@ -1871,9 +2115,9 @@ export function PartnersSponsorsManager() {
           loading={loading}
         />
         <AdminKpiCard
-          label="Events & Badge Strips"
-          value={formatNumber(kpis.eventLinked)}
-          hint={`${formatNumber(kpis.onBadges)} enabled on event badges`}
+          label="Placement Surfaces"
+          value={formatNumber(kpis.onCertificates + kpis.onBadges + kpis.onNewsletters)}
+          hint={`${formatNumber(kpis.onBadges)} badges · ${formatNumber(kpis.onCertificates)} certs · ${formatNumber(kpis.onNewsletters)} newsletters`}
           icon={<BadgeCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
           tone="sky"
           loading={loading}
@@ -2063,9 +2307,9 @@ export function PartnersSponsorsManager() {
                 </select>
               </div>
 
-              <div className="min-w-[155px]">
+              <div className="min-w-[145px]">
                 <label htmlFor={`${fid}-gstatus`} className="block text-xs font-semibold text-slate-600 mb-1">
-                  Placement
+                  Status
                 </label>
                 <select
                   id={`${fid}-gstatus`}
@@ -2076,8 +2320,25 @@ export function PartnersSponsorsManager() {
                   <option value="all">All Statuses</option>
                   <option value="published">Published</option>
                   <option value="hidden">Hidden</option>
-                  <option value="home">Featured on Home</option>
-                  <option value="badges">Shown on Event Badges</option>
+                </select>
+              </div>
+
+              <div className="min-w-[175px]">
+                <label htmlFor={`${fid}-gsurface`} className="block text-xs font-semibold text-slate-600 mb-1">
+                  Placement Surface
+                </label>
+                <select
+                  id={`${fid}-gsurface`}
+                  value={gridSurface}
+                  onChange={(e) => setGridSurface(e.target.value as PlacementSurfaceFilter)}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Surfaces</option>
+                  <option value="home">Homepage Carousel</option>
+                  <option value="badges">Event Badges</option>
+                  <option value="certificates">Certificates</option>
+                  <option value="newsletters">Newsletters</option>
+                  <option value="event_detail">Event Detail</option>
                 </select>
               </div>
 
@@ -2110,6 +2371,7 @@ export function PartnersSponsorsManager() {
                       setGridMediaChannel('all');
                       setGridEvent('all');
                       setGridStatus('all');
+                      setGridSurface('all');
                     }}
                     className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
                   >
@@ -2393,56 +2655,52 @@ export function PartnersSponsorsManager() {
                         ) : null}
                       </div>
 
-                      {/* Quick 1-Click Visibility & Placement Toggles */}
-                      <div className="flex flex-wrap items-center gap-1 pt-1">
-                        <button
-                          type="button"
-                          disabled={!canManage}
-                          aria-pressed={Boolean(row.is_published)}
-                          onClick={() => void handleToggleField(row, 'is_published')}
-                          aria-label={row.is_published ? `Hide ${row.name}` : `Publish ${row.name}`}
-                          className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
-                        >
-                          <AdminStatusPill
-                            label={row.is_published ? 'Published' : 'Hidden'}
-                            tone={row.is_published ? 'emerald' : 'slate'}
-                            dot={row.is_published}
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canManage}
-                          aria-pressed={Boolean(row.featured_on_home)}
-                          onClick={() => void handleToggleField(row, 'featured_on_home')}
-                          aria-label={
-                            row.featured_on_home
-                              ? `Remove ${row.name} from Home showcase`
-                              : `Feature ${row.name} on Home showcase`
-                          }
-                          className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
-                        >
-                          <AdminStatusPill
-                            label={row.featured_on_home ? 'Home' : 'Subpage'}
-                            tone={row.featured_on_home ? 'amber' : 'slate'}
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canManage}
-                          aria-pressed={Boolean(row.show_on_event_badges)}
-                          onClick={() => void handleToggleField(row, 'show_on_event_badges')}
-                          aria-label={
-                            row.show_on_event_badges
-                              ? `Disable ${row.name} on event badges`
-                              : `Show ${row.name} on event badges`
-                          }
-                          className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
-                        >
-                          <AdminStatusPill
-                            label={row.show_on_event_badges ? 'Badges' : 'No Badge'}
-                            tone={row.show_on_event_badges ? 'teal' : 'slate'}
-                          />
-                        </button>
+                      {/* Quick 1-Click Visibility & 5-Surface Placement Toggles */}
+                      <div className="space-y-1 pt-1">
+                        <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                          Visibility &amp; Placement Surfaces
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={!canManage}
+                            aria-pressed={Boolean(row.is_published)}
+                            onClick={() => void handleToggleField(row, 'is_published')}
+                            aria-label={row.is_published ? `Hide ${row.name}` : `Publish ${row.name}`}
+                            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
+                          >
+                            <AdminStatusPill
+                              label={row.is_published ? 'Published' : 'Hidden'}
+                              tone={row.is_published ? 'emerald' : 'slate'}
+                              dot={row.is_published}
+                            />
+                          </button>
+                          {PLACEMENT_SURFACES.map((surface) => {
+                            const active = isSurfaceActive(row, surface.field);
+                            return (
+                              <button
+                                key={surface.key}
+                                type="button"
+                                disabled={!canManage}
+                                aria-pressed={active}
+                                onClick={() => void handleToggleField(row, surface.field)}
+                                title={`${surface.label}: ${active ? 'Active — click to disable' : 'Off — click to enable'}`}
+                                aria-label={
+                                  active
+                                    ? `Remove ${row.name} from ${surface.label}`
+                                    : `Show ${row.name} on ${surface.label}`
+                                }
+                                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded-lg disabled:cursor-default"
+                              >
+                                <AdminStatusPill
+                                  label={surface.shortLabel}
+                                  tone={active ? surface.tone : 'slate'}
+                                  dot={active}
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
 
@@ -2556,21 +2814,26 @@ export function PartnersSponsorsManager() {
             },
             {
               key: 'published',
-              label: 'Placement',
+              label: 'Status',
               options: [
                 { value: 'published', label: 'Published' },
                 { value: 'hidden', label: 'Hidden' },
-                { value: 'home', label: 'Featured on Home' },
-                { value: 'badges', label: 'Shown on Event Badges' },
               ],
               predicate: (row, val) =>
-                val === 'published'
-                  ? row.is_published
-                  : val === 'hidden'
-                    ? !row.is_published
-                    : val === 'home'
-                      ? row.featured_on_home
-                      : Boolean(row.show_on_event_badges),
+                val === 'published' ? row.is_published : !row.is_published,
+            },
+            {
+              key: 'surface',
+              label: 'Placement Surface',
+              options: [
+                { value: 'home', label: 'Homepage Carousel' },
+                { value: 'badges', label: 'Event Badges' },
+                { value: 'certificates', label: 'Certificates' },
+                { value: 'newsletters', label: 'Newsletters' },
+                { value: 'event_detail', label: 'Event Detail' },
+              ],
+              predicate: (row, val) =>
+                matchesPlacementSurface(row, val as PlacementSurfaceFilter),
             },
           ]}
           enableSelection={canManage}
@@ -2598,7 +2861,7 @@ export function PartnersSponsorsManager() {
             <button
               type="submit"
               form="partner-sponsor-form"
-              disabled={saving || !urlCheck.valid}
+              disabled={saving || modalLogoUploading || !urlCheck.valid || hasUntrustedLogoUrl}
               className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
             >
               <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -2626,25 +2889,249 @@ export function PartnersSponsorsManager() {
                   .
                 </p>
               </div>
-              {form.logo_url.trim() ? (
-                <AdminStatusPill label="Logo Ready" tone="emerald" dot />
+              {hasUntrustedLogoUrl ? (
+                <AdminStatusPill label="External URL Blocked" tone="rose" />
+              ) : form.logo_url.trim() ? (
+                <AdminStatusPill label="Storage Logo Ready" tone="emerald" dot />
               ) : (
                 <AdminStatusPill label="No Logo Uploaded Yet" tone="amber" />
               )}
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-              <div className="lg:col-span-7">
-                <AdminImageUploader
-                  label="Upload Logo (Auto WebP · Preserves SVG & Transparency)"
-                  value={form.logo_url}
-                  onChange={(url) => setForm((p) => ({ ...p, logo_url: url }))}
-                  folder="partners"
-                  aspectHint="logo"
-                  maxWidth={1200}
-                  hint="Recommended: horizontal or square transparent PNG/SVG (at least 320px wide). Rendered uncropped (object-contain) on the public website."
-                  disabled={saving}
+              <div className="lg:col-span-7 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={`${fid}-modal-logo-file`}
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Upload Versioned Logo (Auto WebP · Preserves SVG &amp; Transparency)
+                  </label>
+                  {modalLastLogoUpload && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-full bg-emerald-50 text-[#024526] border border-emerald-200 tabular-nums">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+                      {getLogoSavingsLabel(modalLastLogoUpload)}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  ref={modalLogoFileInputRef}
+                  id={`${fid}-modal-logo-file`}
+                  type="file"
+                  accept={ACCEPTED_LOGO_TYPES}
+                  disabled={saving || modalLogoUploading}
+                  onChange={(e) => {
+                    void processModalLogoUpload(e.target.files?.[0]);
+                  }}
+                  className="sr-only"
                 />
+
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (!saving && !modalLogoUploading) setModalLogoDragging(true);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    setModalLogoDragging(false);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setModalLogoDragging(false);
+                    if (!saving && !modalLogoUploading) {
+                      void processModalLogoUpload(e.dataTransfer.files?.[0]);
+                    }
+                  }}
+                  className={`rounded-xl border-2 border-dashed transition-colors ${
+                    hasUntrustedLogoUrl
+                      ? 'border-red-300 bg-red-50/40'
+                      : modalLogoDragging
+                        ? 'border-[#0C6460] bg-[#EFFDFC]'
+                        : 'border-slate-300 bg-white/80 hover:border-slate-400'
+                  } ${saving ? 'opacity-60 pointer-events-none' : ''}`}
+                >
+                  {showPreviewLogo && !hasUntrustedLogoUrl ? (
+                    <div className="p-3 space-y-3">
+                      <div className="relative w-full h-28 rounded-lg overflow-hidden border border-slate-200 bg-slate-100/90 flex items-center justify-center p-2">
+                        <img
+                          src={form.logo_url}
+                          alt="Uploaded partner logo preview"
+                          onError={() => setPreviewImgError(true)}
+                          className="max-h-full max-w-full object-contain"
+                        />
+                        {modalLogoUploading && (
+                          <div className="absolute inset-0 bg-slate-900/55 flex flex-col items-center justify-center gap-2 text-white text-xs font-semibold">
+                            <Loader2
+                              className="w-5 h-5 motion-safe:animate-spin"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <span>Uploading versioned WebP logo…</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={saving || modalLogoUploading}
+                            onClick={() => modalLogoFileInputRef.current?.click()}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                          >
+                            <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            {modalLogoUploading ? 'Uploading…' : 'Replace Logo'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving || modalLogoUploading}
+                            onClick={() => {
+                              setModalLastLogoUpload(null);
+                              setModalLogoUploadError(null);
+                              setPreviewImgError(false);
+                              setForm((p) => ({ ...p, logo_url: '' }));
+                            }}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            Clear
+                          </button>
+                        </div>
+                        {modalLastLogoUpload && modalLastLogoUpload.width > 0 && (
+                          <span className="text-[11px] text-slate-600 tabular-nums">
+                            {modalLastLogoUpload.width} × {modalLastLogoUpload.height}px
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="px-4 py-5 flex flex-col items-center justify-center text-center gap-2.5">
+                      <div className="w-10 h-10 rounded-full bg-white border border-slate-200 flex items-center justify-center text-[#0C6460] shadow-xs">
+                        {modalLogoUploading ? (
+                          <Loader2
+                            className="w-5 h-5 motion-safe:animate-spin"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ImageIcon className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                      </div>
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-semibold text-slate-800">
+                          {modalLogoUploading
+                            ? 'Converting to WebP & uploading to TSL Storage…'
+                            : 'Drop an organization logo here or browse to upload as WebP'}
+                        </p>
+                        <p className="text-[11px] text-slate-600">
+                          JPEG, PNG, WebP, AVIF, or SVG · Stored under an immutable timestamped key
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          disabled={saving || modalLogoUploading}
+                          onClick={() => modalLogoFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                        >
+                          <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          {modalLogoUploading ? 'Uploading…' : 'Upload to TSL Storage'}
+                        </button>
+                        {form.logo_url.trim() && (
+                          <button
+                            type="button"
+                            disabled={saving || modalLogoUploading}
+                            onClick={() => {
+                              setModalLastLogoUpload(null);
+                              setModalLogoUploadError(null);
+                              setPreviewImgError(false);
+                              setForm((p) => ({ ...p, logo_url: '' }));
+                            }}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            Clear URL
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Recommended: horizontal or square transparent PNG/SVG (at least 320px wide).
+                  Replacing a logo writes a brand-new immutable file to TSL Storage so historical
+                  certificate snapshots remain intact.
+                </p>
+
+                {modalLogoUploadError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 px-3 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900"
+                  >
+                    <AlertCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{modalLogoUploadError}</span>
+                  </div>
+                )}
+
+                <div>
+                  <button
+                    type="button"
+                    aria-expanded={showModalLogoUrlInput}
+                    aria-controls={`${fid}-modal-logo-url-panel`}
+                    onClick={() => setShowModalLogoUrlInput((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-2 text-xs font-semibold text-slate-700 hover:text-[#0C6460] rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Link2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>Or paste existing TSL Storage URL</span>
+                    {showModalLogoUrlInput ? (
+                      <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {showModalLogoUrlInput && (
+                    <div id={`${fid}-modal-logo-url-panel`} className="mt-1.5">
+                      <label htmlFor={`${fid}-modal-logo-url`} className="sr-only">
+                        TSL Storage logo URL
+                      </label>
+                      <input
+                        id={`${fid}-modal-logo-url`}
+                        type="url"
+                        disabled={saving}
+                        spellCheck={false}
+                        value={form.logo_url}
+                        onChange={(e) => {
+                          setPreviewImgError(false);
+                          setModalLastLogoUpload(null);
+                          setForm((p) => ({ ...p, logo_url: e.target.value }));
+                        }}
+                        placeholder="https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/partners/..."
+                        className={`w-full min-h-[44px] px-3 py-2 text-xs font-mono bg-white border rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 ${
+                          hasUntrustedLogoUrl
+                            ? 'border-red-400 focus-visible:ring-red-600'
+                            : 'border-slate-300 focus-visible:ring-[#0C6460]'
+                        }`}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {hasUntrustedLogoUrl && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-red-50 border border-red-300 text-xs text-red-900 font-medium"
+                  >
+                    <ShieldAlert
+                      className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span>{EXTERNAL_LOGO_BLOCKED_MESSAGE}</span>
+                  </div>
+                )}
               </div>
 
               {/* Live Light & Dark Background Logo Preview Cards */}
@@ -2663,7 +3150,7 @@ export function PartnersSponsorsManager() {
                     <AdminStatusPill label={formTierMeta.shortLabel} tone={formTierMeta.tone} />
                   </div>
                   <div className="h-20 rounded-lg border border-slate-200/80 bg-white flex items-center justify-center p-2.5">
-                    {showPreviewLogo ? (
+                    {showPreviewLogo && !hasUntrustedLogoUrl ? (
                       <img
                         src={form.logo_url}
                         alt="Light surface logo preview"
@@ -2697,7 +3184,7 @@ export function PartnersSponsorsManager() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <div className="h-16 rounded-lg border border-white/15 bg-white/5 flex flex-col items-center justify-center p-2">
-                      {showPreviewLogo ? (
+                      {showPreviewLogo && !hasUntrustedLogoUrl ? (
                         <img
                           src={form.logo_url}
                           alt="Dark surface direct logo preview"
@@ -2713,7 +3200,7 @@ export function PartnersSponsorsManager() {
                     </div>
 
                     <div className="h-16 rounded-lg border border-white/20 bg-white flex flex-col items-center justify-center p-2">
-                      {showPreviewLogo ? (
+                      {showPreviewLogo && !hasUntrustedLogoUrl ? (
                         <img
                           src={form.logo_url}
                           alt="Event badge white pill logo preview"
@@ -2730,7 +3217,7 @@ export function PartnersSponsorsManager() {
                   </div>
                 </div>
 
-                {previewImgError && form.logo_url.trim() && (
+                {previewImgError && form.logo_url.trim() && !hasUntrustedLogoUrl && (
                   <p role="alert" className="flex items-start gap-1.5 text-[11px] text-red-700">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
                     <span>Preview could not load from the current logo URL. Upload a new file to fix.</span>
@@ -2916,9 +3403,21 @@ export function PartnersSponsorsManager() {
             />
           </div>
 
-          {/* 3. PUBLISHING & PLACEMENT TOGGLES */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-            <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
+          {/* 3. PUBLISHING & UNIFIED 5-SURFACE PLACEMENT MATRIX */}
+          <section
+            aria-label="Publishing status and 5-surface placement matrix"
+            className="space-y-3 pt-1"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                Publishing &amp; 5-Surface Placement Matrix
+              </h3>
+              <span className="text-[11px] text-slate-600">
+                Control exactly where this organization appears across web, print, and email surfaces
+              </span>
+            </div>
+
+            <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 hover:border-[#0C6460]/50 cursor-pointer">
               <input
                 type="checkbox"
                 checked={form.is_published}
@@ -2927,36 +3426,87 @@ export function PartnersSponsorsManager() {
               />
               <span className="text-xs leading-snug">
                 <strong className="block text-slate-900">Published Live</strong>
-                <span className="text-slate-600">Visible on public pages</span>
+                <span className="text-slate-600">
+                  Master visibility switch — uncheck to hide from all public pages and pickers
+                </span>
               </span>
             </label>
 
-            <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={form.featured_on_home}
-                onChange={(e) => setForm((p) => ({ ...p, featured_on_home: e.target.checked }))}
-                className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
-              />
-              <span className="text-xs leading-snug">
-                <strong className="block text-slate-900">Feature on Homepage</strong>
-                <span className="text-slate-600">Show in top ecosystem band</span>
-              </span>
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.featured_on_home}
+                  onChange={(e) => setForm((p) => ({ ...p, featured_on_home: e.target.checked }))}
+                  className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                />
+                <span className="text-xs leading-snug">
+                  <strong className="block text-slate-900">Homepage Carousel</strong>
+                  <span className="text-slate-600">Show in top ecosystem band</span>
+                </span>
+              </label>
 
-            <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={form.show_on_event_badges}
-                onChange={(e) => setForm((p) => ({ ...p, show_on_event_badges: e.target.checked }))}
-                className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
-              />
-              <span className="text-xs leading-snug">
-                <strong className="block text-slate-900">Show on Event Badges</strong>
-                <span className="text-slate-600">Include on badge sponsor strip</span>
-              </span>
-            </label>
-          </div>
+              <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.show_on_event_badges}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, show_on_event_badges: e.target.checked }))
+                  }
+                  className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                />
+                <span className="text-xs leading-snug">
+                  <strong className="block text-slate-900">Event Badges</strong>
+                  <span className="text-slate-600">Include on badge sponsor strip</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.show_on_certificates}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, show_on_certificates: e.target.checked }))
+                  }
+                  className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                />
+                <span className="text-xs leading-snug">
+                  <strong className="block text-slate-900">Certificates</strong>
+                  <span className="text-slate-600">Co-branding &amp; footer endorsement strip</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.show_on_newsletters}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, show_on_newsletters: e.target.checked }))
+                  }
+                  className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                />
+                <span className="text-xs leading-snug">
+                  <strong className="block text-slate-900">Newsletters</strong>
+                  <span className="text-slate-600">Prioritized for sponsored spotlight</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 min-h-[44px] p-3 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0C6460]/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.show_on_event_detail}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, show_on_event_detail: e.target.checked }))
+                  }
+                  className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+                />
+                <span className="text-xs leading-snug">
+                  <strong className="block text-slate-900">Event Detail Page</strong>
+                  <span className="text-slate-600">Display on public event detail pages</span>
+                </span>
+              </label>
+            </div>
+          </section>
         </form>
       </AdminDialog>
 
@@ -3058,6 +3608,8 @@ export function PartnersSponsorsManager() {
               Supports WebP, PNG, JPG, SVG, AVIF, and GIF. Filenames (for example{' '}
               <code className="font-mono text-slate-800">icag-logo.png</code>) auto-match against
               existing partner slugs and names, prioritizing partners that currently lack a logo.
+              Every upload creates a new versioned file in TSL Storage so replacing a logo preserves
+              historical certificate snapshots.
             </p>
             <div className="mt-4">
               <button

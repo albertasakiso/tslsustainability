@@ -1,5 +1,18 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
+/// <reference types="vite/client" />
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from 'pdf-lib';
 import QRCode from 'qrcode';
+import {
+  isTrustedTslStorageUrl,
+  normalizeCertificateFontPairing,
+  normalizeCertificateStampMode,
+  normalizePartnerBrandingConfig,
+  normalizeSettlementAccountsConfig,
+  normalizeWatermarkOpacity,
+  resolveSettlementAccountForCurrency,
+  sanitizeTrustedStorageUrl,
+  type CertificatePartnerLogoItem,
+  type SettlementAccountsConfig,
+} from '../../src/lib/documentBranding';
 import type { GhanaTaxBreakdown } from '../../src/lib/financePolicy';
 import type {
   InvoiceCreditNoteRecord,
@@ -26,6 +39,7 @@ const COLOR_AMBER_BG = rgb(255 / 255, 251 / 255, 235 / 255);
 const COLOR_AMBER_TXT = rgb(146 / 255, 64 / 255, 14 / 255);
 const COLOR_RED_BG = rgb(254 / 255, 242 / 255, 242 / 255);
 const COLOR_RED_TXT = rgb(153 / 255, 27 / 255, 27 / 255);
+const COLOR_TEAL_BG = rgb(239 / 255, 253 / 255, 252 / 255);
 
 /**
  * Converts arbitrary UTF-8 strings into WinAnsi-safe ASCII/Latin-1 text so
@@ -126,28 +140,75 @@ function drawCentered(
   page.drawText(clean, { x: centerX - width / 2, y, size, font, color });
 }
 
+/**
+ * Fetches and embeds a PNG or JPEG image strictly from TSL's trusted Supabase Storage
+ * (`isTrustedTslStorageUrl()`). Never fetches arbitrary external URLs; gracefully returns
+ * `null` for WebP or non-PNG/JPEG bytes so callers render crisp vector/text emblems instead.
+ */
+async function tryEmbedTrustedImage(
+  pdfDoc: PDFDocument,
+  rawUrl: string | null | undefined
+): Promise<PDFImage | null> {
+  const trusted = sanitizeTrustedStorageUrl(rawUrl);
+  if (!trusted || !trusted.startsWith('https://')) return null;
+  if (!isTrustedTslStorageUrl(trusted)) return null;
+
+  try {
+    const resp = await fetch(trusted, { signal: AbortSignal.timeout(4000) });
+    if (!resp.ok) return null;
+    const len = Number(resp.headers.get('content-length') || 0);
+    if (len > 4 * 1024 * 1024) return null;
+
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (bytes.byteLength < 12 || bytes.byteLength > 4 * 1024 * 1024) return null;
+
+    // PNG magic: 89 50 4E 47
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return await pdfDoc.embedPng(bytes);
+    }
+    // JPEG magic: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return await pdfDoc.embedJpg(bytes);
+    }
+    // WebP or other format: return null cleanly so crisp institutional badge renders
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface OfficialInvoicePdfInput {
   invoice: InvoiceRecord;
   event?: InvoiceEventSummary | null;
   site: InvoiceSiteSummary;
+  settlementAccountsConfig?: SettlementAccountsConfig | unknown;
   payments?: InvoicePaymentRecord[];
   creditNotes?: InvoiceCreditNoteRecord[];
   siteUrl?: string;
 }
 
 /**
- * Generates an archival A4 Portrait Official Invoice / Tax Receipt PDF via `pdf-lib`.
+ * Generates an archival A4 Portrait Official Invoice / Tax Receipt PDF via `pdf-lib`
+ * with multi-currency settlement account resolution, configurable status stamps, and
+ * per-invoice-type custom footer terms.
  */
 export async function generateOfficialInvoicePdf(
   input: OfficialInvoicePdfInput
 ): Promise<Uint8Array> {
   const { invoice, event, site, payments = [], creditNotes = [] } = input;
   const siteUrl = input.siteUrl || getSiteUrl();
+  const settlementCfg = normalizeSettlementAccountsConfig(
+    input.settlementAccountsConfig ?? site.settlement_accounts_config
+  );
+  const resolvedAcct = resolveSettlementAccountForCurrency(settlementCfg, invoice.currency);
+  const stampsCfg = settlementCfg.stamps;
 
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(`Official Invoice ${safePdfText(invoice.invoice_number)}`);
   pdfDoc.setAuthor(safePdfText(site.org_name));
-  pdfDoc.setSubject(`Invoice ${safePdfText(invoice.invoice_number)} - ${safePdfText(invoice.bill_to_name)}`);
+  pdfDoc.setSubject(
+    `Invoice ${safePdfText(invoice.invoice_number)} - ${safePdfText(invoice.bill_to_name)}`
+  );
   pdfDoc.setCreator('TSL Sustainability Platform PDF Engine');
 
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -225,34 +286,57 @@ export async function generateOfficialInvoicePdf(
     });
   }
 
-  const docTitle = invoice.status === 'paid' ? 'OFFICIAL TAX RECEIPT' : 'OFFICIAL INVOICE';
+  const isApprovedPo = invoice.po_approval_status === 'approved';
+  const docTitle =
+    invoice.status === 'paid'
+      ? 'OFFICIAL TAX INVOICE'
+      : isApprovedPo
+        ? 'CORPORATE PO INVOICE'
+        : 'OFFICIAL INVOICE';
   drawRightAligned(page, docTitle, rightX, pageHeight - 34, fontBold, 9.5, COLOR_MINT_TEXT);
   drawRightAligned(page, invoice.invoice_number, rightX, pageHeight - 54, fontBold, 15, COLOR_WHITE);
 
-  const statusMeta: Record<InvoiceRecord['status'], { label: string; bg: ReturnType<typeof rgb>; txt: ReturnType<typeof rgb> }> = {
-    paid: { label: 'PAID', bg: COLOR_EMERALD_BG, txt: COLOR_EMERALD_TXT },
-    issued: { label: 'ISSUED - PAYMENT DUE', bg: COLOR_AMBER_BG, txt: COLOR_AMBER_TXT },
+  const statusMeta: Record<
+    InvoiceRecord['status'],
+    { label: string; bg: ReturnType<typeof rgb>; txt: ReturnType<typeof rgb> }
+  > = {
+    paid: {
+      label: safePdfText(stampsCfg.paid_label || 'PAID').toUpperCase(),
+      bg: COLOR_EMERALD_BG,
+      txt: COLOR_EMERALD_TXT,
+    },
+    issued: {
+      label: isApprovedPo
+        ? safePdfText(stampsCfg.approved_po_label || 'APPROVED CORPORATE PO').toUpperCase()
+        : safePdfText(stampsCfg.proforma_label || 'PROFORMA INVOICE').toUpperCase(),
+      bg: isApprovedPo ? COLOR_TEAL_BG : COLOR_AMBER_BG,
+      txt: isApprovedPo ? COLOR_TEAL : COLOR_AMBER_TXT,
+    },
     partially_paid: { label: 'PARTIALLY PAID', bg: COLOR_AMBER_BG, txt: COLOR_AMBER_TXT },
     overdue: { label: 'OVERDUE', bg: COLOR_RED_BG, txt: COLOR_RED_TXT },
     void: { label: 'VOID / REFUNDED', bg: COLOR_SURFACE, txt: COLOR_SLATE },
     draft: { label: 'DRAFT', bg: COLOR_SURFACE, txt: COLOR_SLATE },
   };
   const badge = statusMeta[invoice.status] || statusMeta.issued;
-  const badgeW = fontBold.widthOfTextAtSize(badge.label, 7.5) + 14;
-  page.drawRectangle({
-    x: rightX - badgeW,
-    y: pageHeight - 77,
-    width: badgeW,
-    height: 15,
-    color: badge.bg,
-  });
-  page.drawText(badge.label, {
-    x: rightX - badgeW + 7,
-    y: pageHeight - 72.5,
-    size: 7.5,
-    font: fontBold,
-    color: badge.txt,
-  });
+  if (stampsCfg.show_status_stamp) {
+    const badgeW = fontBold.widthOfTextAtSize(badge.label, 7.5) + 14;
+    page.drawRectangle({
+      x: rightX - badgeW,
+      y: pageHeight - 77,
+      width: badgeW,
+      height: 15,
+      color: badge.bg,
+      borderColor: badge.txt,
+      borderWidth: 0.75,
+    });
+    page.drawText(badge.label, {
+      x: rightX - badgeW + 7,
+      y: pageHeight - 72.5,
+      size: 7.5,
+      font: fontBold,
+      color: badge.txt,
+    });
+  }
 
   y = pageHeight - headerHeight - 22;
 
@@ -260,7 +344,13 @@ export async function generateOfficialInvoicePdf(
   const leftStartY = y;
   page.drawText('BILLED TO', { x: margin, y, size: 8, font: fontBold, color: COLOR_TEAL });
   y -= 14;
-  page.drawText(safePdfText(invoice.bill_to_name), { x: margin, y, size: 11.5, font: fontBold, color: COLOR_INK });
+  page.drawText(safePdfText(invoice.bill_to_name), {
+    x: margin,
+    y,
+    size: 11.5,
+    font: fontBold,
+    color: COLOR_INK,
+  });
   y -= 13;
   const billToLines = [
     invoice.bill_to_organization,
@@ -297,7 +387,12 @@ export async function generateOfficialInvoicePdf(
       ? [['Payment Ref:', invoice.payment_reference] as [string, string]]
       : []),
     ...(invoice.payment_terms && invoice.payment_terms !== 'immediate'
-      ? [['Payment Terms:', termsLabelMap[invoice.payment_terms] || invoice.payment_terms] as [string, string]]
+      ? [
+          [
+            'Payment Terms:',
+            termsLabelMap[invoice.payment_terms] || invoice.payment_terms,
+          ] as [string, string],
+        ]
       : []),
     ...(invoice.po_number ? [['Purchase Order:', invoice.po_number] as [string, string]] : []),
     ...(invoice.po_approval_status && invoice.po_approval_status !== 'not_required'
@@ -491,6 +586,35 @@ export async function generateOfficialInvoicePdf(
 
   ensureSpace(summaryRows.length * 16 + 20);
   const summaryLabelX = margin + contentWidth * 0.46;
+
+  // Optional crisp Status Stamp box positioned on the left opposite the totals block
+  if (stampsCfg.show_status_stamp && (invoice.status === 'paid' || isApprovedPo || invoice.status === 'issued')) {
+    const stampText = badge.label;
+    const stampW = Math.min(200, Math.max(120, fontBold.widthOfTextAtSize(stampText, 11) + 26));
+    const stampY = y - 34;
+    page.drawRectangle({
+      x: margin,
+      y: stampY,
+      width: stampW,
+      height: 34,
+      color: badge.bg,
+      borderColor: badge.txt,
+      borderWidth: 1.8,
+    });
+    drawCentered(page, stampText, margin + stampW / 2, stampY + 13, fontBold, 11, badge.txt);
+    drawCentered(
+      page,
+      invoice.status === 'paid'
+        ? formatDateShort(invoice.paid_at || invoice.issued_at)
+        : invoice.invoice_number,
+      margin + stampW / 2,
+      stampY + 4,
+      fontRegular,
+      7,
+      badge.txt
+    );
+  }
+
   for (const row of summaryRows) {
     if (row.accent) {
       page.drawLine({
@@ -588,15 +712,26 @@ export async function generateOfficialInvoicePdf(
     }
   }
 
-  // 8. Bank Settlement Details (when balance remains due)
+  // 8. Multi-Currency Bank & Mobile Money Settlement Details
   const bank = invoice.bank_details || {};
+  const bankName = resolvedAcct.bank_name || bank.bank_name || '';
+  const accountName = resolvedAcct.account_name || bank.account_name || '';
+  const accountNumber = resolvedAcct.account_number || bank.account_number || '';
+  const branch = resolvedAcct.branch || bank.branch || '';
+  const swiftCode = resolvedAcct.swift_code || bank.swift_code || '';
+  const momoParts = [
+    resolvedAcct.momo_network ? resolvedAcct.momo_network : '',
+    resolvedAcct.momo_number || bank.momo_number || '',
+    resolvedAcct.momo_merchant_id ? `Merchant ID: ${resolvedAcct.momo_merchant_id}` : '',
+  ].filter(Boolean);
+
   const bankLines = [
-    bank.bank_name ? `Bank: ${bank.bank_name}` : '',
-    bank.account_name ? `Account Name: ${bank.account_name}` : '',
-    bank.account_number ? `Account No.: ${bank.account_number}` : '',
-    bank.branch ? `Branch: ${bank.branch}` : '',
-    bank.swift_code ? `SWIFT / BIC: ${bank.swift_code}` : '',
-    bank.momo_number ? `Mobile Money: ${bank.momo_number}` : '',
+    bankName ? `Bank: ${bankName}` : '',
+    branch ? `Branch: ${branch}` : '',
+    accountName ? `Account Name: ${accountName}` : '',
+    accountNumber ? `Account No.: ${accountNumber}` : '',
+    swiftCode ? `SWIFT / BIC: ${swiftCode}` : '',
+    momoParts.length > 0 ? `Mobile Money: ${momoParts.join(' - ')}` : '',
     `Payment Reference: ${invoice.invoice_number}`,
   ].filter(Boolean);
 
@@ -613,7 +748,8 @@ export async function generateOfficialInvoicePdf(
       borderColor: COLOR_BORDER,
       borderWidth: 0.75,
     });
-    page.drawText('BANK TRANSFER & SETTLEMENT DETAILS', {
+    const acctHeader = `${resolvedAcct.label || 'SETTLEMENT ACCOUNT'} (${resolvedAcct.currency || invoice.currency})`.toUpperCase();
+    page.drawText(safePdfText(acctHeader).slice(0, 80), {
       x: margin + 10,
       y: y - 14,
       size: 8,
@@ -634,12 +770,20 @@ export async function generateOfficialInvoicePdf(
     y -= boxH + 10;
   }
 
-  // 9. Refund & Payment Dispute Policy Footer
+  // 9. Per-Invoice-Type Custom Terms + Refund & Dispute Policy Footer
+  const customFooterTerms =
+    invoice.status === 'paid'
+      ? stampsCfg.footer_terms_tax
+      : isApprovedPo || invoice.po_number
+        ? stampsCfg.footer_terms_po
+        : stampsCfg.footer_terms_proforma;
+  const termsLines = wrapText(customFooterTerms, fontRegular, 7.8, contentWidth - 16).slice(0, 3);
   const policyText =
     site.refund_policy?.policy_summary ||
     'Refunds and billing disputes follow the published TSL Sustainability Refund & Payment Dispute Policy.';
-  const policyLines = wrapText(policyText, fontRegular, 7.8, contentWidth - 16).slice(0, 4);
-  ensureSpace(policyLines.length * 10 + 46);
+  const policyLines = wrapText(policyText, fontRegular, 7.8, contentWidth - 16).slice(0, 3);
+
+  ensureSpace((termsLines.length + policyLines.length) * 10 + 56);
 
   page.drawLine({
     start: { x: margin, y },
@@ -648,6 +792,23 @@ export async function generateOfficialInvoicePdf(
     color: COLOR_BORDER,
   });
   y -= 13;
+
+  if (termsLines.length > 0) {
+    page.drawText('INVOICE SETTLEMENT TERMS', {
+      x: margin,
+      y,
+      size: 7.8,
+      font: fontBold,
+      color: COLOR_TEAL,
+    });
+    y -= 10;
+    for (const tl of termsLines) {
+      page.drawText(tl, { x: margin, y, size: 7.8, font: fontRegular, color: COLOR_SLATE });
+      y -= 10;
+    }
+    y -= 4;
+  }
+
   page.drawText('REFUND & PAYMENT DISPUTE POLICY', {
     x: margin,
     y,
@@ -655,7 +816,7 @@ export async function generateOfficialInvoicePdf(
     font: fontBold,
     color: COLOR_SLATE,
   });
-  y -= 11;
+  y -= 10;
   for (const pl of policyLines) {
     page.drawText(pl, { x: margin, y, size: 7.8, font: fontRegular, color: COLOR_MUTED });
     y -= 10;
@@ -676,6 +837,27 @@ export async function generateOfficialInvoicePdf(
   return pdfDoc.save();
 }
 
+export interface OfficialCertificateTemplateLike {
+  orientation?: 'landscape' | 'portrait' | null;
+  title_text?: string | null;
+  subtitle_text?: string | null;
+  body_template?: string | null;
+  footer_note?: string | null;
+  cpd_hours_label?: string | null;
+  seal_text?: string | null;
+  signatories?: unknown;
+  serial_prefix?: string | null;
+  accreditation_code?: string | null;
+  validity_years?: number | null;
+  font_pairing?: string | null;
+  stamp_mode?: string | null;
+  stamp_image_url?: string | null;
+  watermark_enabled?: boolean | null;
+  watermark_image_url?: string | null;
+  watermark_opacity?: number | null;
+  partner_branding_config?: unknown;
+}
+
 export interface OfficialCertificatePdfInput {
   certificate: {
     certificate_code: string;
@@ -684,18 +866,11 @@ export interface OfficialCertificatePdfInput {
     program_title: string;
     completion_date?: string | null;
     issue_date?: string | null;
+    valid_until?: string | null;
+    template_snapshot?: unknown;
     rendered_metadata?: unknown;
   };
-  template?: {
-    orientation?: 'landscape' | 'portrait' | null;
-    title_text?: string | null;
-    subtitle_text?: string | null;
-    body_template?: string | null;
-    footer_note?: string | null;
-    cpd_hours_label?: string | null;
-    seal_text?: string | null;
-    signatories?: unknown;
-  } | null;
+  template?: OfficialCertificateTemplateLike | null;
   site?: {
     org_name?: string | null;
     address?: string | null;
@@ -703,17 +878,124 @@ export interface OfficialCertificatePdfInput {
   siteUrl?: string;
 }
 
+function resolveFrozenTemplate(
+  snapshotRaw: unknown,
+  liveTemplate?: OfficialCertificateTemplateLike | null
+): OfficialCertificateTemplateLike {
+  const snap =
+    snapshotRaw && typeof snapshotRaw === 'object' && !Array.isArray(snapshotRaw)
+      ? (snapshotRaw as OfficialCertificateTemplateLike)
+      : null;
+  if (!snap) return liveTemplate ?? {};
+  // Frozen snapshot strictly takes precedence over live template edits
+  return {
+    ...(liveTemplate ?? {}),
+    ...snap,
+  };
+}
+
+function drawPartnerCrestBox(params: {
+  page: PDFPage;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  item: CertificatePartnerLogoItem;
+  embeddedImage: PDFImage | null;
+  fontBold: PDFFont;
+  fontRegular: PDFFont;
+  monochrome?: boolean;
+  darkSurface?: boolean;
+}): void {
+  const { page, x, y, width, height, item, embeddedImage, fontBold, fontRegular, monochrome, darkSurface } =
+    params;
+
+  const bg = darkSurface ? COLOR_WHITE : COLOR_SURFACE;
+  const borderCol = monochrome ? COLOR_BORDER : darkSurface ? COLOR_GOLD : COLOR_BORDER;
+  const textCol = monochrome ? COLOR_SLATE : COLOR_FOREST;
+
+  page.drawRectangle({
+    x,
+    y,
+    width,
+    height,
+    color: bg,
+    borderColor: borderCol,
+    borderWidth: 0.75,
+  });
+
+  if (embeddedImage) {
+    const dims = embeddedImage.scaleToFit(width - 10, height - 8);
+    page.drawImage(embeddedImage, {
+      x: x + (width - dims.width) / 2,
+      y: y + (height - dims.height) / 2,
+      width: dims.width,
+      height: dims.height,
+    });
+    return;
+  }
+
+  // Crisp institutional typographic crest pill fallback when logo is WebP
+  const nameClean = safePdfText(item.name);
+  const roleClean = item.role_label ? safePdfText(item.role_label) : '';
+  const maxLines = roleClean ? 1 : 2;
+  const lines = wrapText(nameClean, fontBold, 7.2, width - 10).slice(0, maxLines);
+
+  if (roleClean) {
+    drawCentered(
+      page,
+      lines[0] || nameClean.slice(0, 22),
+      x + width / 2,
+      y + height / 2 + 1,
+      fontBold,
+      7.2,
+      textCol
+    );
+    drawCentered(
+      page,
+      roleClean.slice(0, 24),
+      x + width / 2,
+      y + height / 2 - 8,
+      fontRegular,
+      6.2,
+      COLOR_MUTED
+    );
+  } else if (lines.length === 2) {
+    drawCentered(page, lines[0], x + width / 2, y + height / 2 + 1.5, fontBold, 7, textCol);
+    drawCentered(page, lines[1], x + width / 2, y + height / 2 - 7.5, fontBold, 7, textCol);
+  } else {
+    drawCentered(
+      page,
+      lines[0] || nameClean.slice(0, 24),
+      x + width / 2,
+      y + height / 2 - 2.5,
+      fontBold,
+      7.2,
+      textCol
+    );
+  }
+}
+
 /**
- * Generates an executive archival A4 Certificate PDF via `pdf-lib` with an embedded
- * live QR PNG (`qrcode.toBuffer`) pointing to the public verification registry.
+ * Generates an executive archival single-page A4 Certificate PDF via `pdf-lib` with full
+ * institutional parity: frozen `template_snapshot` precedence, Header Co-Issuers (max 2),
+ * Client Co-Brand banner (max 1), Footer Sponsor Strip (max 6), Accreditation Code,
+ * Valid Until date, Font Pairing, Stamp/Seal Mode, Subtle Watermark, and embedded QR PNG.
  */
 export async function generateOfficialCertificatePdf(
   input: OfficialCertificatePdfInput
 ): Promise<Uint8Array> {
-  const { certificate, template, site } = input;
+  const { certificate, site } = input;
+  const template = resolveFrozenTemplate(certificate.template_snapshot, input.template);
+  const partnerCfg = normalizePartnerBrandingConfig(template.partner_branding_config);
+  const fontPairing = normalizeCertificateFontPairing(template.font_pairing);
+  const stampMode = normalizeCertificateStampMode(template.stamp_mode);
+  const watermarkEnabled = Boolean(template.watermark_enabled);
+  const watermarkOpacity = normalizeWatermarkOpacity(template.watermark_opacity);
+
   const siteUrl = input.siteUrl || getSiteUrl();
   const verifyUrl = `${siteUrl}/verify/${encodeURIComponent(certificate.certificate_code)}`;
-  const isPortrait = template?.orientation === 'portrait';
+  const isPortrait = template.orientation === 'portrait';
   const pageWidth = isPortrait ? 595.28 : 841.89;
   const pageHeight = isPortrait ? 841.89 : 595.28;
   const centerX = pageWidth / 2;
@@ -721,17 +1003,31 @@ export async function generateOfficialCertificatePdf(
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(`TSL Certificate ${safePdfText(certificate.certificate_code)}`);
   pdfDoc.setAuthor(safePdfText(site?.org_name || 'TSL Sustainability & TSL Academy'));
-  pdfDoc.setSubject(`${safePdfText(certificate.program_title)} - ${safePdfText(certificate.recipient_name)}`);
+  pdfDoc.setSubject(
+    `${safePdfText(certificate.program_title)} - ${safePdfText(certificate.recipient_name)}`
+  );
   pdfDoc.setCreator('TSL Academy Credential Registry');
 
-  const fontSerifBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
-  const fontSerifItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
-  const fontSans = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontSansBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  // Font pairing resolution
+  const fontHelvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontHelveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontHelveticaOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+  const fontTimes = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+  const fontTimesBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
+  const fontTimesItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
+
+  const fontHeading =
+    fontPairing === 'executive_sans' ? fontHelveticaBold : fontTimesBold;
+  const fontSubtitleItalic =
+    fontPairing === 'executive_sans' ? fontHelveticaOblique : fontTimesItalic;
+  const fontBody =
+    fontPairing === 'academic_classic' ? fontTimes : fontHelvetica;
+  const fontBodyBold =
+    fontPairing === 'academic_classic' ? fontTimesBold : fontHelveticaBold;
 
   const page = pdfDoc.addPage([pageWidth, pageHeight]);
 
-  // Subtle parchment background & double executive border frame
+  // 1. Parchment Background & Subtle Centered Watermark
   page.drawRectangle({
     x: 0,
     y: 0,
@@ -740,6 +1036,50 @@ export async function generateOfficialCertificatePdf(
     color: rgb(252 / 255, 253 / 255, 251 / 255),
   });
 
+  if (watermarkEnabled) {
+    const wmImg = await tryEmbedTrustedImage(pdfDoc, template.watermark_image_url);
+    if (wmImg) {
+      const wmDims = wmImg.scaleToFit(isPortrait ? 240 : 280, isPortrait ? 240 : 280);
+      page.drawImage(wmImg, {
+        x: centerX - wmDims.width / 2,
+        y: pageHeight / 2 - wmDims.height / 2,
+        width: wmDims.width,
+        height: wmDims.height,
+        opacity: watermarkOpacity,
+      });
+    } else {
+      // Subtle vector institutional crest watermark at configured opacity (0.02..0.12)
+      const wmRadius = isPortrait ? 110 : 120;
+      page.drawCircle({
+        x: centerX,
+        y: pageHeight / 2,
+        size: wmRadius,
+        borderColor: COLOR_FOREST,
+        borderWidth: 2,
+        borderOpacity: watermarkOpacity,
+      });
+      page.drawCircle({
+        x: centerX,
+        y: pageHeight / 2,
+        size: wmRadius - 14,
+        borderColor: COLOR_GOLD,
+        borderWidth: 1.2,
+        borderOpacity: watermarkOpacity,
+      });
+      const wmText = 'TSL ACADEMY';
+      const wmWidth = fontHeading.widthOfTextAtSize(wmText, 24);
+      page.drawText(wmText, {
+        x: centerX - wmWidth / 2,
+        y: pageHeight / 2 - 8,
+        size: 24,
+        font: fontHeading,
+        color: COLOR_FOREST,
+        opacity: watermarkOpacity,
+      });
+    }
+  }
+
+  // Double executive border frame
   const outerPad = 24;
   page.drawRectangle({
     x: outerPad,
@@ -758,9 +1098,25 @@ export async function generateOfficialCertificatePdf(
     borderWidth: 1.25,
   });
 
-  // Top header ribbon
-  const ribbonW = Math.min(460, pageWidth - 140);
-  const topY = pageHeight - 78;
+  // Pre-fetch trusted PNG/JPG images concurrently (strictly Storage-hosted only!)
+  const [headerImgs, clientImg, footerImgs, stampImg] = await Promise.all([
+    Promise.all(partnerCfg.header_co_issuers.map((p) => tryEmbedTrustedImage(pdfDoc, p.logo_url))),
+    partnerCfg.client_co_brand
+      ? tryEmbedTrustedImage(pdfDoc, partnerCfg.client_co_brand.logo_url)
+      : Promise.resolve(null),
+    Promise.all(partnerCfg.footer_sponsors.map((p) => tryEmbedTrustedImage(pdfDoc, p.logo_url))),
+    stampMode === 'uploaded_stamp'
+      ? tryEmbedTrustedImage(pdfDoc, template.stamp_image_url)
+      : Promise.resolve(null),
+  ]);
+
+  // 2. Top Institutional Header + Header Co-Issuers (max 2)
+  const hasHeaderCoIssuers = partnerCfg.header_co_issuers.length > 0;
+  const topY = pageHeight - 74;
+  const ribbonW = hasHeaderCoIssuers
+    ? Math.min(340, pageWidth - 360)
+    : Math.min(460, pageWidth - 140);
+
   page.drawRectangle({
     x: centerX - ribbonW / 2,
     y: topY,
@@ -773,69 +1129,159 @@ export async function generateOfficialCertificatePdf(
     (site?.org_name || 'TSL SUSTAINABILITY & TSL ACADEMY').toUpperCase(),
     centerX,
     topY + 9,
-    fontSansBold,
-    10.5,
+    fontHelveticaBold,
+    hasHeaderCoIssuers ? 9.2 : 10.5,
     COLOR_WHITE
   );
 
-  // Title & Subtitle
-  const titleText = template?.title_text || 'Certificate of Executive Completion';
-  const subtitleText =
-    template?.subtitle_text || 'ISSB & SUSTAINABILITY CAPACITY BUILDING CREDENTIAL';
-  drawCentered(page, titleText, centerX, topY - 40, fontSerifBold, isPortrait ? 26 : 30, COLOR_FOREST);
-  drawCentered(page, subtitleText.toUpperCase(), centerX, topY - 60, fontSansBold, 9, COLOR_TEAL);
+  if (hasHeaderCoIssuers) {
+    const coW = isPortrait ? 92 : 118;
+    const coH = 30;
+    const coY = topY - 2;
+    const first = partnerCfg.header_co_issuers[0];
+    drawPartnerCrestBox({
+      page,
+      x: outerPad + 22,
+      y: coY,
+      width: coW,
+      height: coH,
+      item: first,
+      embeddedImage: headerImgs[0],
+      fontBold: fontHelveticaBold,
+      fontRegular: fontHelvetica,
+      darkSurface: true,
+    });
+    if (partnerCfg.header_co_issuers.length > 1) {
+      const second = partnerCfg.header_co_issuers[1];
+      drawPartnerCrestBox({
+        page,
+        x: pageWidth - outerPad - 22 - coW,
+        y: coY,
+        width: coW,
+        height: coH,
+        item: second,
+        embeddedImage: headerImgs[1],
+        fontBold: fontHelveticaBold,
+        fontRegular: fontHelvetica,
+        darkSurface: true,
+      });
+    }
+  }
 
-  // Decorative gold divider
+  // 3. Title, Subtitle & Gold Divider
+  const hasFooterSponsors = partnerCfg.footer_sponsors.length > 0;
+  const hasClientBanner = Boolean(partnerCfg.client_co_brand);
+  const compactFactor = (hasFooterSponsors ? 1 : 0) + (hasClientBanner ? 1 : 0);
+
+  const titleText = template.title_text || 'Certificate of Executive Completion';
+  const subtitleText =
+    template.subtitle_text || 'ISSB & SUSTAINABILITY CAPACITY BUILDING CREDENTIAL';
+  const titleY = topY - (compactFactor >= 2 ? 32 : 38);
+  drawCentered(
+    page,
+    titleText,
+    centerX,
+    titleY,
+    fontHeading,
+    isPortrait ? 24 : compactFactor >= 2 ? 26 : 29,
+    COLOR_FOREST
+  );
+  drawCentered(
+    page,
+    subtitleText.toUpperCase(),
+    centerX,
+    titleY - 18,
+    fontHelveticaBold,
+    8.5,
+    COLOR_TEAL
+  );
+
+  const dividerY = titleY - 29;
   page.drawLine({
-    start: { x: centerX - 110, y: topY - 72 },
-    end: { x: centerX + 110, y: topY - 72 },
+    start: { x: centerX - 110, y: dividerY },
+    end: { x: centerX + 110, y: dividerY },
     thickness: 1.5,
     color: COLOR_GOLD,
   });
 
-  // Recipient section
-  drawCentered(page, 'THIS IS TO CERTIFY THAT', centerX, topY - 102, fontSans, 9.5, COLOR_MUTED);
+  // 4. Optional Client Co-Brand Banner (max 1)
+  let cursorY = dividerY - 18;
+  if (partnerCfg.client_co_brand) {
+    const client = partnerCfg.client_co_brand;
+    const prefix = client.role_label || 'Executive Programme Delivered For';
+    const bannerText = `${prefix}: ${client.name}`;
+    const bannerW = Math.min(pageWidth - 150, Math.max(250, fontBodyBold.widthOfTextAtSize(safePdfText(bannerText), 8.8) + (clientImg ? 56 : 32)));
+    const bannerH = 22;
+    const bx = centerX - bannerW / 2;
+    const by = cursorY - 10;
+
+    page.drawRectangle({
+      x: bx,
+      y: by,
+      width: bannerW,
+      height: bannerH,
+      color: COLOR_TEAL_BG,
+      borderColor: COLOR_TEAL,
+      borderWidth: 0.75,
+    });
+    if (clientImg) {
+      const dims = clientImg.scaleToFit(24, 16);
+      page.drawImage(clientImg, {
+        x: bx + 8,
+        y: by + (bannerH - dims.height) / 2,
+        width: dims.width,
+        height: dims.height,
+      });
+      page.drawText(safePdfText(bannerText).slice(0, 74), {
+        x: bx + 14 + dims.width,
+        y: by + 7.5,
+        size: 8.6,
+        font: fontBodyBold,
+        color: COLOR_FOREST,
+      });
+    } else {
+      drawCentered(page, bannerText.slice(0, 80), centerX, by + 7.5, fontBodyBold, 8.6, COLOR_FOREST);
+    }
+    cursorY = by - 16;
+  }
+
+  // 5. Recipient & Programme Block
+  drawCentered(page, 'THIS IS TO CERTIFY THAT', centerX, cursorY, fontBody, 9, COLOR_MUTED);
+  cursorY -= compactFactor >= 2 ? 30 : 34;
   drawCentered(
     page,
     certificate.recipient_name,
     centerX,
-    topY - 138,
-    fontSerifBold,
-    isPortrait ? 26 : 32,
+    cursorY,
+    fontHeading,
+    isPortrait ? 24 : 30,
     COLOR_INK
   );
   if (certificate.organization) {
-    drawCentered(
-      page,
-      certificate.organization,
-      centerX,
-      topY - 160,
-      fontSerifItalic,
-      13,
-      COLOR_SLATE
-    );
+    cursorY -= 19;
+    drawCentered(page, certificate.organization, centerX, cursorY, fontSubtitleItalic, 12.5, COLOR_SLATE);
   }
 
-  // Programme attainment text
-  const attainmentY = certificate.organization ? topY - 190 : topY - 172;
+  cursorY -= compactFactor >= 2 ? 20 : 24;
   drawCentered(
     page,
     'has successfully completed the executive training programme',
     centerX,
-    attainmentY,
-    fontSans,
-    11,
+    cursorY,
+    fontBody,
+    10.5,
     COLOR_SLATE
   );
 
-  const progLines = wrapText(certificate.program_title, fontSerifBold, isPortrait ? 18 : 21, pageWidth - 150);
-  let progY = attainmentY - 30;
-  for (const pl of progLines.slice(0, 3)) {
-    drawCentered(page, pl, centerX, progY, fontSerifBold, isPortrait ? 18 : 21, COLOR_TEAL);
-    progY -= 25;
+  const progSize = isPortrait ? 17 : 20;
+  const progLines = wrapText(certificate.program_title, fontHeading, progSize, pageWidth - 150);
+  cursorY -= 25;
+  for (const pl of progLines.slice(0, 2)) {
+    drawCentered(page, pl, centerX, cursorY, fontHeading, progSize, COLOR_TEAL);
+    cursorY -= 23;
   }
 
-  // Completion date & CPD label
+  // 6. Dates, CPD Credits, Accreditation Code & Valid Until
   const metaObj =
     certificate.rendered_metadata &&
     typeof certificate.rendered_metadata === 'object' &&
@@ -844,16 +1290,36 @@ export async function generateOfficialCertificatePdf(
       : {};
   const cpdLabel =
     (typeof metaObj.cpd_hours === 'string' && metaObj.cpd_hours.trim()) ||
-    template?.cpd_hours_label ||
+    template.cpd_hours_label ||
     '';
-  const dateLabel = `Completed: ${formatDateShort(certificate.completion_date || certificate.issue_date)}   |   Issued: ${formatDateShort(certificate.issue_date)}`;
-  drawCentered(page, dateLabel, centerX, progY - 10, fontSans, 10, COLOR_SLATE);
-  if (cpdLabel) {
-    drawCentered(page, `CPD Credit: ${cpdLabel}`, centerX, progY - 26, fontSansBold, 10, COLOR_FOREST);
+  const accreditationCode = (template.accreditation_code || '').trim();
+  const validUntil = (certificate.valid_until || '').trim();
+
+  const dateParts = [
+    `Completed: ${formatDateShort(certificate.completion_date || certificate.issue_date)}`,
+    `Issued: ${formatDateShort(certificate.issue_date)}`,
+    validUntil ? `Valid Until: ${formatDateShort(validUntil)}` : '',
+  ].filter(Boolean);
+  drawCentered(page, dateParts.join('   |   '), centerX, cursorY - 4, fontBody, 9.5, COLOR_SLATE);
+
+  const badgeParts = [
+    cpdLabel ? `CPD Credit: ${cpdLabel}` : '',
+    accreditationCode ? `Accreditation: ${accreditationCode}` : '',
+  ].filter(Boolean);
+  if (badgeParts.length > 0) {
+    drawCentered(
+      page,
+      badgeParts.join('   |   '),
+      centerX,
+      cursorY - 19,
+      fontBodyBold,
+      9.2,
+      COLOR_FOREST
+    );
   }
 
-  // Signatories block
-  const rawSigs = Array.isArray(template?.signatories) ? template.signatories : [];
+  // 7. Signatories + Corporate Stamp/Seal + Live QR PNG
+  const rawSigs = Array.isArray(template.signatories) ? template.signatories : [];
   const parsedSigs: { name: string; title: string }[] = rawSigs
     .map((item) => {
       if (!item || typeof item !== 'object') return null;
@@ -873,24 +1339,91 @@ export async function generateOfficialCertificatePdf(
           { name: 'Executive Education Board', title: 'TSL Academy, Accra, Ghana' },
         ];
 
-  const sigLineY = 128;
-  const sigAreaRight = pageWidth - 170;
-  const sigLeftX = 76;
-  const sigWidth = Math.min(200, (sigAreaRight - sigLeftX - 30) / Math.max(1, signatories.length));
+  const sigLineY = hasFooterSponsors ? 156 : 126;
+  const qrSize = hasFooterSponsors ? 68 : 76;
+  const qrX = pageWidth - outerPad - 22 - qrSize;
+  const qrY = sigLineY - 38;
+
+  const hasSeal = stampMode !== 'none';
+  const sealReserve = hasSeal ? 86 : 12;
+  const sigAreaRight = qrX - sealReserve - 16;
+  const sigLeftX = outerPad + 36;
+  const sigWidth = Math.min(
+    190,
+    Math.max(120, (sigAreaRight - sigLeftX - 24) / Math.max(1, signatories.length))
+  );
 
   signatories.forEach((sig, idx) => {
-    const sx = sigLeftX + idx * (sigWidth + 32);
+    const sx = sigLeftX + idx * (sigWidth + 24);
     page.drawLine({
       start: { x: sx, y: sigLineY },
       end: { x: sx + sigWidth, y: sigLineY },
       thickness: 0.9,
       color: COLOR_SLATE,
     });
-    drawCentered(page, sig.name, sx + sigWidth / 2, sigLineY - 15, fontSansBold, 9.5, COLOR_INK);
+    drawCentered(page, sig.name, sx + sigWidth / 2, sigLineY - 14, fontHelveticaBold, 9, COLOR_INK);
     if (sig.title) {
-      drawCentered(page, sig.title, sx + sigWidth / 2, sigLineY - 28, fontSans, 8, COLOR_MUTED);
+      drawCentered(
+        page,
+        sig.title,
+        sx + sigWidth / 2,
+        sigLineY - 26,
+        fontHelvetica,
+        7.6,
+        COLOR_MUTED
+      );
     }
   });
+
+  // Corporate Stamp / Seal
+  if (hasSeal) {
+    const sealCenterX = qrX - 48;
+    const sealCenterY = sigLineY - 6;
+    if (stampMode === 'uploaded_stamp' && stampImg) {
+      const dims = stampImg.scaleToFit(64, 64);
+      page.drawImage(stampImg, {
+        x: sealCenterX - dims.width / 2,
+        y: sealCenterY - dims.height / 2,
+        width: dims.width,
+        height: dims.height,
+      });
+    } else {
+      // Crisp vector institutional crest seal
+      page.drawCircle({
+        x: sealCenterX,
+        y: sealCenterY,
+        size: 30,
+        color: COLOR_EMERALD_BG,
+        borderColor: COLOR_GOLD,
+        borderWidth: 2,
+      });
+      page.drawCircle({
+        x: sealCenterX,
+        y: sealCenterY,
+        size: 24,
+        borderColor: COLOR_FOREST,
+        borderWidth: 0.9,
+      });
+      const sealWords = wrapText(template.seal_text || 'TSL ACADEMY', fontHelveticaBold, 6.2, 42).slice(
+        0,
+        2
+      );
+      if (sealWords.length === 2) {
+        drawCentered(page, sealWords[0], sealCenterX, sealCenterY + 2, fontHelveticaBold, 6.2, COLOR_FOREST);
+        drawCentered(page, sealWords[1], sealCenterX, sealCenterY - 6, fontHelveticaBold, 6.2, COLOR_FOREST);
+      } else {
+        drawCentered(
+          page,
+          sealWords[0] || 'OFFICIAL',
+          sealCenterX,
+          sealCenterY - 2,
+          fontHelveticaBold,
+          6.4,
+          COLOR_FOREST
+        );
+      }
+    }
+  }
 
   // Live QR PNG embedding
   try {
@@ -901,9 +1434,6 @@ export async function generateOfficialCertificatePdf(
       color: { dark: '#024526', light: '#FFFFFF' },
     });
     const qrImage = await pdfDoc.embedPng(qrBuf);
-    const qrSize = 78;
-    const qrX = pageWidth - outerPad - 22 - qrSize;
-    const qrY = 76;
     page.drawRectangle({
       x: qrX - 4,
       y: qrY - 4,
@@ -914,18 +1444,70 @@ export async function generateOfficialCertificatePdf(
       borderWidth: 0.75,
     });
     page.drawImage(qrImage, { x: qrX, y: qrY, width: qrSize, height: qrSize });
-    drawCentered(page, 'SCAN TO CHECK', qrX + qrSize / 2, qrY - 14, fontSansBold, 6.8, COLOR_TEAL);
+    drawCentered(
+      page,
+      'SCAN REGISTRY',
+      qrX + qrSize / 2,
+      qrY - 12,
+      fontHelveticaBold,
+      6.4,
+      COLOR_TEAL
+    );
   } catch {
     // Non-fatal fallback if QR rendering fails
   }
 
-  // Serial number & verification URL footer
+  // 8. Footer Endorsement / Sponsor Strip (max 6)
+  if (hasFooterSponsors) {
+    const sponsors = partnerCfg.footer_sponsors;
+    const stripY = outerPad + 36;
+    const stripMaxW = pageWidth - (outerPad + 28) * 2;
+    const gap = 8;
+    const sizeHeightMap = { compact: 22, standard: 26, prominent: 30 };
+    const boxH =
+      sponsors.length >= 5
+        ? Math.min(24, sizeHeightMap[partnerCfg.logo_size])
+        : sizeHeightMap[partnerCfg.logo_size];
+    const boxW = Math.min(
+      118,
+      Math.floor((stripMaxW - gap * Math.max(0, sponsors.length - 1)) / sponsors.length)
+    );
+    const totalRowW = sponsors.length * boxW + Math.max(0, sponsors.length - 1) * gap;
+    const startX = centerX - totalRowW / 2;
+
+    drawCentered(
+      page,
+      (partnerCfg.footer_label || 'In Partnership With').toUpperCase(),
+      centerX,
+      stripY + boxH + 6,
+      fontHelveticaBold,
+      7,
+      COLOR_MUTED
+    );
+
+    sponsors.forEach((sp, idx) => {
+      drawPartnerCrestBox({
+        page,
+        x: startX + idx * (boxW + gap),
+        y: stripY,
+        width: boxW,
+        height: boxH,
+        item: sp,
+        embeddedImage: footerImgs[idx],
+        fontBold: fontHelveticaBold,
+        fontRegular: fontHelvetica,
+        monochrome: partnerCfg.monochrome_sponsors,
+      });
+    });
+  }
+
+  // 9. Serial Number & Online Registry Footer
   const footerText = `Certificate Serial: ${certificate.certificate_code}   |   Online Registry: ${verifyUrl}`;
   page.drawText(safePdfText(footerText), {
     x: outerPad + 20,
-    y: outerPad + 18,
-    size: 8,
-    font: fontSans,
+    y: outerPad + 16,
+    size: 7.8,
+    font: fontHelvetica,
     color: COLOR_MUTED,
   });
 

@@ -10,6 +10,9 @@ import type {
   PaymentChallengeType,
 } from '../src/lib/database.types';
 import {
+  normalizeSettlementAccountsConfig,
+} from '../src/lib/documentBranding';
+import {
   CREDIT_NOTE_POLICY_TIERS,
   DEFAULT_FX_USD_RATE,
   PAYMENT_CHALLENGE_STATUSES,
@@ -183,6 +186,13 @@ const rejectPoSchema = z.object({
   review_notes: z.string().trim().min(3, 'Provide a clear reason for rejecting the PO.').max(2000),
 });
 
+const saveSettlementAccountsSchema = z.object({
+  action: z.literal('save_settlement_accounts'),
+  settlement_accounts_config: z.record(z.string(), z.unknown()).optional(),
+  accounts: z.array(z.record(z.string(), z.unknown())).optional(),
+  stamps: z.record(z.string(), z.unknown()).optional(),
+});
+
 const financeRequestSchema = z.discriminatedUnion('action', [
   publicPolicySchema,
   lookupChallengeStatusSchema,
@@ -197,6 +207,7 @@ const financeRequestSchema = z.discriminatedUnion('action', [
   submitPoSchema,
   approvePoSchema,
   rejectPoSchema,
+  saveSettlementAccountsSchema,
 ]);
 
 const TERMINAL_CHALLENGE_STATUSES = new Set<PaymentChallengeStatus>([
@@ -211,7 +222,7 @@ async function handlePublicPolicy(res: VercelResponse): Promise<void> {
   const { data, error } = await supabase
     .from('site_settings')
     .select(
-      'org_tin, tax_config, refund_policy_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label, company_profile_pdf_url'
+      'org_tin, tax_config, refund_policy_config, settlement_accounts_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label, company_profile_pdf_url'
     )
     .eq('singleton_key', 'default')
     .maybeSingle();
@@ -231,6 +242,9 @@ async function handlePublicPolicy(res: VercelResponse): Promise<void> {
       ok: true,
       refund_policy: parseRefundPolicyConfig(data?.refund_policy_config),
       tax_config: parseTaxConfig(data?.tax_config),
+      settlement_accounts_config: normalizeSettlementAccountsConfig(
+        data?.settlement_accounts_config
+      ),
       org_tin: data?.org_tin?.trim() || null,
       fx_usd_rate: fxUsdRate,
       fx_auto_sync_enabled: Boolean(data?.fx_auto_sync_enabled),
@@ -387,7 +401,7 @@ async function handleDashboard(
     supabase
       .from('site_settings')
       .select(
-        'org_tin, tax_config, refund_policy_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label'
+        'org_tin, tax_config, refund_policy_config, settlement_accounts_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label'
       )
       .eq('singleton_key', 'default')
       .maybeSingle(),
@@ -483,6 +497,9 @@ async function handleDashboard(
     tax_config: parseTaxConfig(settingsRes.data?.tax_config),
     org_tin: settingsRes.data?.org_tin?.trim() || null,
     refund_policy_config: parseRefundPolicyConfig(settingsRes.data?.refund_policy_config),
+    settlement_accounts_config: normalizeSettlementAccountsConfig(
+      settingsRes.data?.settlement_accounts_config
+    ),
     fx_usd_rate: fxUsdRate,
     fx_auto_sync_enabled: Boolean(settingsRes.data?.fx_auto_sync_enabled),
     fx_locked_manual: Boolean(settingsRes.data?.fx_locked_manual),
@@ -1813,6 +1830,62 @@ async function handleRejectPo(
   });
 }
 
+async function handleSaveSettlementAccounts(
+  req: VercelRequest,
+  payload: z.infer<typeof saveSettlementAccountsSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, ['finance.manage', 'settings.manage']);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const rawConfig = payload.settlement_accounts_config ?? {
+    ...(payload.accounts ? { accounts: payload.accounts } : {}),
+    ...(payload.stamps ? { stamps: payload.stamps } : {}),
+  };
+  const normalized = normalizeSettlementAccountsConfig(rawConfig);
+
+  const supabase = getAdminSupabase();
+  const { data: updated, error } = await supabase
+    .from('site_settings')
+    .update({
+      settlement_accounts_config: normalized as unknown as Json,
+    })
+    .eq('singleton_key', 'default')
+    .select('settlement_accounts_config')
+    .single();
+
+  if (error || !updated) {
+    sendJson(res, 500, {
+      ok: false,
+      error: error?.message || 'Unable to save settlement accounts configuration.',
+    });
+    return;
+  }
+
+  const saved = normalizeSettlementAccountsConfig(updated.settlement_accounts_config);
+
+  await logAuditEvent({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'finance.settlement_accounts_updated',
+    entityType: 'site_settings',
+    entityId: 'default',
+    summary: `Updated multi-currency settlement accounts (${saved.accounts.length} account(s), status stamps=${saved.stamps.show_status_stamp})`,
+    metadata: {
+      account_currencies: saved.accounts.map((a) => a.currency),
+      show_status_stamp: saved.stamps.show_status_stamp,
+    },
+  });
+
+  sendJson(res, 200, {
+    ok: true,
+    settlement_accounts_config: saved,
+  });
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -1896,6 +1969,9 @@ export default async function handler(
         return;
       case 'reject_po':
         await handleRejectPo(req, parsed.data, res);
+        return;
+      case 'save_settlement_accounts':
+        await handleSaveSettlementAccounts(req, parsed.data, res);
         return;
     }
   } catch (err) {

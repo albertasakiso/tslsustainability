@@ -1,5 +1,17 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
+import { BookOpen, Presentation, Sparkles, Utensils } from 'lucide-react';
+import { useOptionalCms } from '../../context/CmsContext';
+import {
+  DEFAULT_BADGE_BRANDING_CONFIG,
+  isTrustedTslStorageUrl,
+  MAX_BADGE_SPONSORS,
+  normalizeBadgeBrandingConfig,
+  resolveBadgeRoleTheme,
+  sanitizeTrustedStorageUrl,
+  type BadgeBrandingConfig,
+  type CertificatePartnerLogoItem,
+} from '../../lib/documentBranding';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 
 export type BadgePresetStandard =
@@ -171,6 +183,9 @@ export interface BadgeAttendeeData {
   organization?: string | null;
   job_title?: string | null;
   role?: string | null;
+  badge_role?: string | null;
+  dietary_requirements?: string | null;
+  attendance_mode?: string | null;
   ticket_qr_code: string;
   checkin_pin?: string | null;
   email?: string | null;
@@ -246,26 +261,42 @@ export function computeA4GridLayout(
   return { pageOrientation: 'portrait', ...portrait, gapMm, marginMm };
 }
 
+function getAccessibleOnColor(hex: string): string {
+  const clean = hex.replace('#', '').trim();
+  if (clean.length !== 6) return '#FFFFFF';
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const toLinear = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const luminance = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+  return luminance > 0.36 ? '#0F172A' : '#FFFFFF';
+}
+
 function resolveRoleStyle(
   roleRaw: string | null | undefined,
-  template: BadgeTemplateConfig
-): BadgeRoleStyle {
-  const key = (roleRaw || 'delegate').trim().toLowerCase() as BadgeRoleKey;
-  const base =
-    DEFAULT_ROLE_COLORS[key] ?? {
-      bg: template.accent_color || '#0C6460',
-      text: '#FFFFFF',
-      label: (roleRaw || 'DELEGATE').trim().toUpperCase().slice(0, 18),
-    };
+  template: BadgeTemplateConfig,
+  brandingConfig: BadgeBrandingConfig
+): BadgeRoleStyle & { accent: string; themeKey: string } {
+  const { key: themeKey, theme } = resolveBadgeRoleTheme(brandingConfig, roleRaw);
+  const legacyKey = (roleRaw || 'delegate').trim().toLowerCase() as BadgeRoleKey;
+
+  const base: BadgeRoleStyle & { accent: string; themeKey: string } = {
+    bg: theme.header_bg,
+    text: theme.text,
+    label: theme.label.toUpperCase(),
+    accent: theme.accent,
+    themeKey,
+  };
 
   const customMap = template.role_colors;
-  if (customMap && typeof customMap === 'object' && key in customMap) {
-    const custom = customMap[key];
+  if (customMap && typeof customMap === 'object' && legacyKey in customMap) {
+    const custom = customMap[legacyKey];
     if (typeof custom === 'string' && custom.trim()) {
       return { ...base, bg: custom.trim() };
     }
     if (custom && typeof custom === 'object') {
       return {
+        ...base,
         bg: custom.bg || base.bg,
         text: custom.text || base.text,
         label: custom.label || base.label,
@@ -284,6 +315,10 @@ export interface BadgePrintCardProps {
   orgName?: string;
   orgLogoUrl?: string | null;
   sponsors?: BadgeSponsorLogo[];
+  /** Storage-backed event sponsor logos (strictly filtered via `isTrustedTslStorageUrl`, max 5). */
+  eventSponsorLogos?: (CertificatePartnerLogoItem | BadgeSponsorLogo)[];
+  /** Configurable institutional role colour themes & meal/session access icons. */
+  badgeBrandingConfig?: BadgeBrandingConfig | unknown;
   qrDataUrl?: string;
   /** When true, sizes the card in exact physical millimeters (used on print sheets). */
   physicalSize?: boolean;
@@ -300,23 +335,62 @@ export function BadgePrintCard({
   orgName = 'TSL Academy',
   orgLogoUrl,
   sponsors = [],
+  eventSponsorLogos,
+  badgeBrandingConfig,
   qrDataUrl,
   physicalSize = false,
   previewWidthPx = 320,
 }: BadgePrintCardProps) {
+  const cms = useOptionalCms();
   const [internalQr, setInternalQr] = useState<string>('');
   const dims = resolveBadgeDimensions(template);
-  const roleStyle = resolveRoleStyle(attendee.role, template);
 
-  const primaryColor = template.primary_color || '#024526';
-  const accentColor = template.accent_color || '#0C6460';
+  const normalizedBranding = useMemo(
+    () =>
+      normalizeBadgeBrandingConfig(
+        badgeBrandingConfig ??
+          cms?.settings.badge_branding_config ??
+          DEFAULT_BADGE_BRANDING_CONFIG
+      ),
+    [badgeBrandingConfig, cms?.settings.badge_branding_config]
+  );
+
+  const roleStyle = resolveRoleStyle(
+    attendee.badge_role ?? attendee.role,
+    template,
+    normalizedBranding
+  );
+
+  const trustedSponsors = useMemo(() => {
+    const rawPool =
+      eventSponsorLogos && eventSponsorLogos.length > 0 ? eventSponsorLogos : sponsors;
+    const out: { name: string; logo_url: string }[] = [];
+    const seen = new Set<string>();
+    for (const sp of rawPool) {
+      if (out.length >= MAX_BADGE_SPONSORS) break;
+      if (!sp?.name || !isTrustedTslStorageUrl(sp.logo_url)) continue;
+      const key = sp.name.trim().toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ name: sp.name.trim(), logo_url: (sp.logo_url as string).trim() });
+    }
+    return out;
+  }, [eventSponsorLogos, sponsors]);
+
+  const primaryColor = roleStyle.bg || template.primary_color || '#024526';
+  const accentColor = roleStyle.accent || template.accent_color || '#0C6460';
+  const accentTextColor = getAccessibleOnColor(accentColor);
+  const headerTextColor = roleStyle.text || '#FFFFFF';
   const bgColor = template.background_color || '#FFFFFF';
   const showQr = template.show_qr !== false;
   const showOrg = template.show_organization !== false;
   const showRoleBand = template.show_role_band ?? template.show_role_ribbon ?? true;
   const showPin = template.show_checkin_pin !== false && Boolean(attendee.checkin_pin);
   const showSlot = template.show_lanyard_slot !== false;
-  const showSponsors = Boolean(template.show_sponsors_strip && sponsors.length > 0);
+  const showMealSessionIcons = Boolean(normalizedBranding.show_meal_session_icons);
+  const sponsorsStripEnabled =
+    template.show_sponsors_strip ?? normalizedBranding.default_sponsor_strip_enabled;
+  const showSponsors = Boolean(sponsorsStripEnabled && trustedSponsors.length > 0);
   const isCompactLandscape = dims.orientation === 'landscape';
   const isVeryCompact = dims.heightMm <= 60 || dims.widthMm <= 65;
 
@@ -340,7 +414,10 @@ export function BadgePrintCard({
   }, [qrDataUrl, showQr, attendee.ticket_qr_code]);
 
   const effectiveQr = qrDataUrl || internalQr;
-  const resolvedLogo = template.logo_url || orgLogoUrl || TSL_DEFAULT_LOGO_URL;
+  const resolvedLogo =
+    sanitizeTrustedStorageUrl(template.logo_url) ||
+    sanitizeTrustedStorageUrl(orgLogoUrl) ||
+    TSL_DEFAULT_LOGO_URL;
 
   const cardStyle: React.CSSProperties = physicalSize
     ? {
@@ -365,8 +442,8 @@ export function BadgePrintCard({
     >
       {/* Top Header Band */}
       <div
-        style={{ backgroundColor: primaryColor }}
-        className={`relative shrink-0 text-white ${
+        style={{ backgroundColor: primaryColor, color: headerTextColor }}
+        className={`relative shrink-0 ${
           isVeryCompact ? 'px-3 pt-1.5 pb-2' : 'px-4 pt-2.5 pb-3'
         }`}
       >
@@ -400,7 +477,7 @@ export function BadgePrintCard({
                 {orgName}
               </p>
               <p
-                className={`truncate text-emerald-200 ${
+                className={`truncate opacity-85 ${
                   isVeryCompact ? 'text-[8px]' : 'text-[9.5px]'
                 }`}
               >
@@ -411,7 +488,7 @@ export function BadgePrintCard({
 
           {showRoleBand && isCompactLandscape ? (
             <span
-              style={{ backgroundColor: roleStyle.bg, color: roleStyle.text }}
+              style={{ backgroundColor: accentColor, color: accentTextColor }}
               className="shrink-0 rounded px-2 py-0.5 text-[9px] font-extrabold tracking-[0.14em] uppercase"
             >
               {roleStyle.label}
@@ -420,7 +497,7 @@ export function BadgePrintCard({
         </div>
 
         <p
-          className={`mt-1.5 line-clamp-2 font-semibold text-amber-200 ${
+          className={`mt-1.5 line-clamp-2 font-semibold opacity-95 ${
             isVeryCompact ? 'text-[9px] leading-tight' : 'text-[11px] leading-snug'
           }`}
         >
@@ -444,7 +521,7 @@ export function BadgePrintCard({
             </p>
             {attendee.job_title ? (
               <p
-                style={{ color: accentColor }}
+                style={{ color: primaryColor }}
                 className={`mt-0.5 line-clamp-2 font-semibold ${
                   isVeryCompact ? 'text-[9.5px]' : 'text-xs'
                 }`}
@@ -510,7 +587,7 @@ export function BadgePrintCard({
             </p>
             {attendee.job_title ? (
               <p
-                style={{ color: accentColor }}
+                style={{ color: primaryColor }}
                 className={`mt-1 line-clamp-2 font-semibold ${
                   dims.widthMm <= 65 ? 'text-[10px]' : 'text-xs'
                 }`}
@@ -562,27 +639,82 @@ export function BadgePrintCard({
         </div>
       )}
 
-      {/* Optional Event Sponsors Strip */}
-      {showSponsors ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-slate-200 bg-slate-50 px-3 py-1.5">
-          {sponsors.slice(0, 4).map((sp) =>
-            sp.logo_url ? (
-              <img
-                key={sp.name}
-                src={sp.logo_url}
-                alt={sp.name}
-                width={54}
-                height={16}
-                loading="lazy"
-                decoding="async"
-                className="h-4 max-w-[54px] object-contain"
+      {/* Optional Meal & Session Access Icons Strip */}
+      {showMealSessionIcons ? (
+        <div
+          aria-label="Meal and session access entitlements"
+          className={`flex shrink-0 flex-wrap items-center justify-center border-t border-slate-200/80 bg-white text-slate-700 ${
+            isVeryCompact ? 'gap-1.5 px-2 py-0.5 text-[7px]' : 'gap-2.5 px-3 py-1.5 text-[8.5px]'
+          }`}
+        >
+          <span className="inline-flex items-center gap-1 font-semibold">
+            <Presentation
+              className={isVeryCompact ? 'h-2.5 w-2.5' : 'h-3 w-3'}
+              style={{ color: primaryColor }}
+              strokeWidth={2}
+              aria-hidden="true"
+            />
+            <span>Plenary</span>
+          </span>
+          <span className="inline-flex items-center gap-1 font-semibold">
+            <BookOpen
+              className={isVeryCompact ? 'h-2.5 w-2.5' : 'h-3 w-3'}
+              style={{ color: primaryColor }}
+              strokeWidth={2}
+              aria-hidden="true"
+            />
+            <span>Sessions</span>
+          </span>
+          <span className="inline-flex items-center gap-1 font-semibold">
+            <Utensils
+              className={isVeryCompact ? 'h-2.5 w-2.5' : 'h-3 w-3'}
+              style={{ color: primaryColor }}
+              strokeWidth={2}
+              aria-hidden="true"
+            />
+            <span>
+              {attendee.dietary_requirements?.trim()
+                ? `Meals (${attendee.dietary_requirements.trim().slice(0, 14)})`
+                : 'Meals'}
+            </span>
+          </span>
+          {roleStyle.themeKey === 'vip_keynote' ? (
+            <span className="inline-flex items-center gap-1 font-bold text-amber-800">
+              <Sparkles
+                className={isVeryCompact ? 'h-2.5 w-2.5' : 'h-3 w-3'}
+                strokeWidth={2}
+                aria-hidden="true"
               />
-            ) : (
-              <span key={sp.name} className="text-[8.5px] font-bold text-slate-600 uppercase">
-                {sp.name}
-              </span>
-            )
-          )}
+              <span>VIP Lounge</span>
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Optional Event Sponsors Strip (Trusted Storage Only, Max 5) */}
+      {showSponsors ? (
+        <div
+          aria-label="Event sponsors"
+          className={`flex shrink-0 flex-nowrap items-center justify-center overflow-hidden border-t border-slate-200 bg-slate-50 ${
+            isVeryCompact ? 'gap-1.5 px-2 py-1' : 'gap-2 px-3 py-1.5'
+          }`}
+        >
+          {trustedSponsors.map((sp) => (
+            <img
+              key={sp.name}
+              src={sp.logo_url}
+              alt={sp.name}
+              width={48}
+              height={16}
+              loading="lazy"
+              decoding="async"
+              className={
+                isVeryCompact
+                  ? 'h-3 max-w-[38px] shrink-0 object-contain'
+                  : 'h-4 max-w-[48px] shrink-0 object-contain'
+              }
+            />
+          ))}
         </div>
       ) : null}
 
@@ -711,6 +843,8 @@ export interface BadgePrintSheetProps {
   orgName?: string;
   orgLogoUrl?: string | null;
   sponsors?: BadgeSponsorLogo[];
+  eventSponsorLogos?: (CertificatePartnerLogoItem | BadgeSponsorLogo)[];
+  badgeBrandingConfig?: BadgeBrandingConfig | unknown;
   printMode?: BadgePrintMode;
   showCropMarks?: boolean;
   /** Optional externally generated map of `ticket_qr_code -> dataUrl`. */
@@ -729,6 +863,8 @@ export function BadgePrintSheet({
   orgName = 'TSL Academy',
   orgLogoUrl,
   sponsors = [],
+  eventSponsorLogos,
+  badgeBrandingConfig,
   printMode,
   showCropMarks = true,
   qrMap,
@@ -834,6 +970,8 @@ export function BadgePrintSheet({
                 orgName={orgName}
                 orgLogoUrl={orgLogoUrl}
                 sponsors={sponsors}
+                eventSponsorLogos={eventSponsorLogos}
+                badgeBrandingConfig={badgeBrandingConfig}
                 qrDataUrl={effectiveQrMap[att.ticket_qr_code]}
                 physicalSize
               />

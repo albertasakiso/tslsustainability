@@ -11,6 +11,8 @@ import {
 import QRCode from 'qrcode';
 import { NativeQrScanner } from '../../../components/shared/NativeQrScanner';
 import {
+  ArrowDown,
+  ArrowUp,
   Ban,
   BarChart3,
   Calendar,
@@ -30,7 +32,9 @@ import {
   Filter,
   IdCard,
   Link2,
+  Loader2,
   Mail,
+  Palette,
   Percent,
   Phone,
   Plus,
@@ -67,19 +71,27 @@ import type {
   RegistrationStatus,
   TableRow,
 } from '../../../lib/database.types';
+import {
+  BADGE_ROLE_THEME_KEYS,
+  DEFAULT_BADGE_BRANDING_CONFIG,
+  MAX_BADGE_SPONSORS,
+  isTrustedTslStorageUrl,
+  normalizeBadgeBrandingConfig,
+  type BadgeBrandingConfig,
+  type BadgeRoleTheme,
+  type BadgeRoleThemeKey,
+  type CertificatePartnerLogoItem,
+} from '../../../lib/documentBranding';
 import { InvoiceModal, type InvoiceRecord } from '../../../components/shared/InvoiceModal';
 import {
   BADGE_PRESET_STANDARDS,
   BadgePrintCard,
   BadgePrintSheet,
   computeA4GridLayout,
-  DEFAULT_ROLE_COLORS,
   resolveBadgeDimensions,
   triggerBadgePrint,
   type BadgePresetStandard,
   type BadgePrintMode,
-  type BadgeRoleKey,
-  type BadgeSponsorLogo,
   type BadgeTemplateConfig,
 } from '../../../components/shared/BadgePrintEngine';
 import {
@@ -344,15 +356,7 @@ const INVOICE_STATUS_TONES: Record<InvoiceStatus, AdminTone> = {
   void: 'rose',
 };
 
-const BADGE_ROLE_KEYS: readonly BadgeRoleKey[] = [
-  'delegate',
-  'speaker',
-  'vip',
-  'sponsor',
-  'faculty',
-  'staff',
-  'media',
-] as const;
+const HEX_COLOR_PATTERN = /^#[0-9A-Fa-f]{6}$/;
 
 const BADGE_EVENT_TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'all', label: 'All Event Types' },
@@ -582,12 +586,14 @@ function normalizeApiInvoice(
 export function EventsOperationsManager() {
   const { actor, hasPermission, notify } = useAdmin();
   const isModuleActive = useAdminModuleActive();
-  const { settings, partnersSponsors } = useCms();
+  const { settings, partnersSponsors, refreshAll } = useCms();
   const canManageEvents = hasPermission('events.manage');
   const canManageRegistrations =
     hasPermission('events.manage') || hasPermission('finance.manage');
   const canCheckIn = hasPermission('events.checkin');
   const canManageBadges = canManageEvents && canCheckIn;
+  const canSaveBadgeBranding =
+    hasPermission('settings.manage') || hasPermission('cms.edit');
   const [searchParams, setSearchParams] = useAdminSearchParams();
   const rawTab = searchParams.get('tab');
   const activeTab: EventsTab =
@@ -724,7 +730,16 @@ export function EventsOperationsManager() {
   const [badgeForm, setBadgeForm] = useState<BadgeFormState>(EMPTY_BADGE_FORM);
   const [deleteBadgeTarget, setDeleteBadgeTarget] = useState<BadgeTemplateRow | null>(null);
   const [previewQrUrl, setPreviewQrUrl] = useState<string>('');
-  const [badgePreviewRole, setBadgePreviewRole] = useState<BadgeRoleKey>('delegate');
+  const [badgePreviewRole, setBadgePreviewRole] = useState<BadgeRoleThemeKey>('delegate');
+  const [badgeBrandingConfig, setBadgeBrandingConfig] = useState<BadgeBrandingConfig>(() =>
+    normalizeBadgeBrandingConfig(
+      settings.badge_branding_config ?? DEFAULT_BADGE_BRANDING_CONFIG
+    )
+  );
+  const [savingBadgeBranding, setSavingBadgeBranding] = useState(false);
+  const [selectedSponsorIds, setSelectedSponsorIds] = useState<string[]>([]);
+  const [sponsorStripCustomized, setSponsorStripCustomized] = useState(false);
+  const [sponsorToAddId, setSponsorToAddId] = useState('');
   const [printOutputMode, setPrintOutputMode] = useState<BadgePrintMode>('a4_sheet_cropmarks');
   const [showCropMarks, setShowCropMarks] = useState(true);
   const [printAttendees, setPrintAttendees] = useState<AttendeeRow[]>([]);
@@ -749,6 +764,7 @@ export function EventsOperationsManager() {
           promoRes,
           surveyRes,
           partnerRes,
+          brandingRes,
         ] = await Promise.all([
           supabase.from('events').select('*').order('start_date', { ascending: false }),
           supabase.from('event_registrations').select('*').order('created_at', { ascending: false }),
@@ -771,6 +787,11 @@ export function EventsOperationsManager() {
             .from('partners_sponsors')
             .select('id, name, category')
             .order('name', { ascending: true }),
+          supabase
+            .from('site_settings')
+            .select('badge_branding_config')
+            .eq('singleton_key', 'default')
+            .maybeSingle(),
         ]);
 
         const firstErr =
@@ -819,6 +840,11 @@ export function EventsOperationsManager() {
         if (!promoRes.error) setPromoCodes(promoRes.data ?? []);
         if (!surveyRes.error) setSurveys(surveyRes.data ?? []);
         if (!partnerRes.error) setPartnerOptions(partnerRes.data ?? []);
+        if (!brandingRes.error && brandingRes.data) {
+          setBadgeBrandingConfig(
+            normalizeBadgeBrandingConfig(brandingRes.data.badge_branding_config)
+          );
+        }
 
         setActiveBadgeTemplateId((prev) => {
           if (prev && badgeData.some((b) => b.id === prev)) return prev;
@@ -2952,29 +2978,201 @@ export function EventsOperationsManager() {
     [activeBadgeDims]
   );
 
-  const activeSponsors = useMemo<BadgeSponsorLogo[]>(() => {
-    const targetEventId =
-      printAttendees[0]?.event_id || selectedEventId || activeReg?.event_id || null;
-    const filtered = partnersSponsors
-      .filter(
-        (p) =>
-          p.is_published &&
-          Boolean(p.logo_url) &&
-          ((Boolean(targetEventId) && p.event_id === targetEventId) ||
-            (p.show_on_event_badges === true &&
-              (!p.event_id || !targetEventId || p.event_id === targetEventId)))
-      )
+  const badgeSponsorTargetEventId =
+    printAttendees[0]?.event_id || selectedEventId || activeReg?.event_id || null;
+
+  useEffect(() => {
+    setSponsorStripCustomized(false);
+    setSponsorToAddId('');
+  }, [selectedEventId]);
+
+  const trustedBadgePartnerPool = useMemo(() => {
+    return partnersSponsors
+      .filter((p) => p.is_published && isTrustedTslStorageUrl(p.logo_url))
+      .slice()
       .sort((a, b) => {
-        const aEventMatch = Boolean(targetEventId && a.event_id === targetEventId) ? 0 : 1;
-        const bEventMatch = Boolean(targetEventId && b.event_id === targetEventId) ? 0 : 1;
+        const aEventMatch = Boolean(
+          badgeSponsorTargetEventId && a.event_id === badgeSponsorTargetEventId
+        )
+          ? 0
+          : 1;
+        const bEventMatch = Boolean(
+          badgeSponsorTargetEventId && b.event_id === badgeSponsorTargetEventId
+        )
+          ? 0
+          : 1;
         if (aEventMatch !== bEventMatch) return aEventMatch - bEventMatch;
         const aBadgeFlag = a.show_on_event_badges === true ? 0 : 1;
         const bBadgeFlag = b.show_on_event_badges === true ? 0 : 1;
         if (aBadgeFlag !== bBadgeFlag) return aBadgeFlag - bBadgeFlag;
-        return (a.display_order ?? 0) - (b.display_order ?? 0);
+        const orderDiff = (a.display_order ?? 0) - (b.display_order ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        return a.name.localeCompare(b.name);
       });
-    return filtered.slice(0, 6).map((p) => ({ name: p.name, logo_url: p.logo_url }));
-  }, [partnersSponsors, printAttendees, selectedEventId, activeReg]);
+  }, [partnersSponsors, badgeSponsorTargetEventId]);
+
+  const defaultBadgeSponsorIds = useMemo(() => {
+    return trustedBadgePartnerPool
+      .filter(
+        (p) =>
+          (Boolean(badgeSponsorTargetEventId) && p.event_id === badgeSponsorTargetEventId) ||
+          (p.show_on_event_badges === true &&
+            (!p.event_id ||
+              !badgeSponsorTargetEventId ||
+              p.event_id === badgeSponsorTargetEventId))
+      )
+      .slice(0, MAX_BADGE_SPONSORS)
+      .map((p) => p.id);
+  }, [trustedBadgePartnerPool, badgeSponsorTargetEventId]);
+
+  const effectiveSponsorIds = sponsorStripCustomized
+    ? selectedSponsorIds
+    : defaultBadgeSponsorIds;
+
+  const selectedEventSponsorLogos = useMemo<CertificatePartnerLogoItem[]>(() => {
+    const byId = new Map(trustedBadgePartnerPool.map((p) => [p.id, p]));
+    const out: CertificatePartnerLogoItem[] = [];
+    for (const id of effectiveSponsorIds) {
+      if (out.length >= MAX_BADGE_SPONSORS) break;
+      const partner = byId.get(id);
+      if (!partner || !isTrustedTslStorageUrl(partner.logo_url)) continue;
+      out.push({
+        partner_id: partner.id,
+        slug: partner.slug ?? null,
+        name: partner.name,
+        role_label: partner.category ? formatStatusLabel(partner.category) : null,
+        logo_url: (partner.logo_url as string).trim(),
+        category: partner.category ?? null,
+      });
+    }
+    return out;
+  }, [effectiveSponsorIds, trustedBadgePartnerPool]);
+
+  const availableBadgeSponsorsToAdd = useMemo(() => {
+    const chosen = new Set(effectiveSponsorIds);
+    return trustedBadgePartnerPool.filter((p) => !chosen.has(p.id));
+  }, [trustedBadgePartnerPool, effectiveSponsorIds]);
+
+  const effectiveBadgeConfig = useMemo<BadgeTemplateConfig | null>(() => {
+    if (!activeBadgeConfig) return null;
+    return {
+      ...activeBadgeConfig,
+      show_sponsors_strip:
+        badgeBrandingConfig.default_sponsor_strip_enabled &&
+        selectedEventSponsorLogos.length > 0,
+    };
+  }, [
+    activeBadgeConfig,
+    badgeBrandingConfig.default_sponsor_strip_enabled,
+    selectedEventSponsorLogos.length,
+  ]);
+
+  const renderedBadgeSponsors = badgeBrandingConfig.default_sponsor_strip_enabled
+    ? selectedEventSponsorLogos
+    : [];
+
+  const updateBadgeRoleTheme = <K extends keyof BadgeRoleTheme>(
+    roleKey: BadgeRoleThemeKey,
+    field: K,
+    value: BadgeRoleTheme[K]
+  ) => {
+    setBadgeBrandingConfig((prev) => ({
+      ...prev,
+      roles: {
+        ...prev.roles,
+        [roleKey]: {
+          ...prev.roles[roleKey],
+          [field]: value,
+        },
+      },
+    }));
+  };
+
+  const handleResetBadgeBrandingDefaults = () => {
+    setBadgeBrandingConfig(normalizeBadgeBrandingConfig(DEFAULT_BADGE_BRANDING_CONFIG));
+    notify(
+      'info',
+      'Restored default badge role color themes and options. Select Save Badge Branding to publish.'
+    );
+  };
+
+  const handleSaveBadgeBranding = async () => {
+    if (!canSaveBadgeBranding) {
+      notify(
+        'error',
+        'Saving global badge role themes requires settings.manage or cms.edit permissions.'
+      );
+      return;
+    }
+    const normalized = normalizeBadgeBrandingConfig(badgeBrandingConfig);
+    setSavingBadgeBranding(true);
+    try {
+      const { data, error } = await supabase
+        .from('site_settings')
+        .update({ badge_branding_config: normalized as unknown as Json })
+        .eq('singleton_key', 'default')
+        .select('id')
+        .maybeSingle();
+
+      if (error || !data) {
+        notify(
+          'error',
+          error?.message ||
+            'Unable to save badge branding configuration. Confirm settings.manage or cms.edit access.'
+        );
+        return;
+      }
+
+      setBadgeBrandingConfig(normalized);
+      await logAudit(actor, {
+        action: 'badges.branding_updated',
+        entityType: 'site_settings',
+        entityId: data.id,
+        summary: `Updated institutional badge role color themes (meal/session icons: ${normalized.show_meal_session_icons ? 'on' : 'off'}, default sponsor strip: ${normalized.default_sponsor_strip_enabled ? 'on' : 'off'})`,
+        metadata: {
+          show_meal_session_icons: normalized.show_meal_session_icons,
+          default_sponsor_strip_enabled: normalized.default_sponsor_strip_enabled,
+          roles: normalized.roles,
+        },
+      });
+      notify('success', 'Saved badge role color themes and venue print options.');
+      void refreshAll();
+    } finally {
+      setSavingBadgeBranding(false);
+    }
+  };
+
+  const handleAddBadgeSponsor = () => {
+    if (!sponsorToAddId) return;
+    if (effectiveSponsorIds.length >= MAX_BADGE_SPONSORS) {
+      notify('error', `Maximum of ${MAX_BADGE_SPONSORS} sponsor logos allowed per event badge.`);
+      return;
+    }
+    if (effectiveSponsorIds.includes(sponsorToAddId)) return;
+    setSelectedSponsorIds([...effectiveSponsorIds, sponsorToAddId]);
+    setSponsorStripCustomized(true);
+    setSponsorToAddId('');
+  };
+
+  const handleMoveBadgeSponsor = (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= effectiveSponsorIds.length) return;
+    const next = [...effectiveSponsorIds];
+    [next[index], next[targetIdx]] = [next[targetIdx], next[index]];
+    setSelectedSponsorIds(next);
+    setSponsorStripCustomized(true);
+  };
+
+  const handleRemoveBadgeSponsor = (partnerId: string) => {
+    setSelectedSponsorIds(effectiveSponsorIds.filter((id) => id !== partnerId));
+    setSponsorStripCustomized(true);
+  };
+
+  const handleResetBadgeSponsors = () => {
+    setSponsorStripCustomized(false);
+    setSelectedSponsorIds(defaultBadgeSponsorIds);
+    setSponsorToAddId('');
+  };
 
   const openBadgePrintSheet = async (targetAttendees: AttendeeRow[]) => {
     if (!canCheckIn) {
@@ -5365,29 +5563,34 @@ export function EventsOperationsManager() {
                   </div>
                   <div
                     role="group"
-                    aria-label="Preview role color band"
+                    aria-label="Preview role color theme"
                     className="w-full flex flex-wrap items-center gap-1.5"
                   >
-                    {BADGE_ROLE_KEYS.map((roleKey) => {
+                    {BADGE_ROLE_THEME_KEYS.map((roleKey) => {
                       const active = badgePreviewRole === roleKey;
-                      const styleMeta = DEFAULT_ROLE_COLORS[roleKey];
+                      const roleTheme = badgeBrandingConfig.roles[roleKey];
                       return (
                         <button
                           key={roleKey}
                           type="button"
                           onClick={() => setBadgePreviewRole(roleKey)}
-                          className={`min-h-[44px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                          className={`inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                             active
                               ? 'bg-[#0C6460] text-white border-[#0C6460]'
                               : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
                           }`}
                         >
-                          {styleMeta.label}
+                          <span
+                            aria-hidden="true"
+                            className="w-2.5 h-2.5 rounded-full border border-white/60 shrink-0"
+                            style={{ backgroundColor: roleTheme.header_bg }}
+                          />
+                          {roleTheme.label}
                         </button>
                       );
                     })}
                   </div>
-                  {activeBadgeConfig ? (
+                  {effectiveBadgeConfig ? (
                     <BadgePrintCard
                       attendee={{
                         full_name: 'Dr. Kwame Mensah',
@@ -5397,7 +5600,7 @@ export function EventsOperationsManager() {
                         ticket_qr_code: 'TSL-TKT-SAMPLE-2026',
                         checkin_pin: '482910',
                       }}
-                      template={activeBadgeConfig}
+                      template={effectiveBadgeConfig}
                       eventTitle={
                         previewEventObj?.title || 'IFRS S1 & S2 Executive Workshop'
                       }
@@ -5409,7 +5612,8 @@ export function EventsOperationsManager() {
                       eventLocation={previewEventObj?.location_name || 'Accra, Ghana'}
                       orgName={settings.org_name || 'TSL Sustainability'}
                       orgLogoUrl={settings.logo_url}
-                      sponsors={activeSponsors}
+                      badgeBrandingConfig={badgeBrandingConfig}
+                      eventSponsorLogos={renderedBadgeSponsors}
                       qrDataUrl={previewQrUrl}
                       previewWidthPx={activeBadgeDims?.orientation === 'landscape' ? 320 : 264}
                     />
@@ -5424,6 +5628,369 @@ export function EventsOperationsManager() {
                       <strong>{formatStatusLabel(activeBadgeDims.preset.recommendedPrintMode)}</strong>
                     </p>
                   )}
+                </div>
+              </div>
+
+              {/* Institutional Role Color Themes, Meal/Session Icons & Event Sponsor Strip */}
+              <div className="mt-6 pt-6 border-t border-slate-200 grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                {/* Role Color Themes Editor */}
+                <div className="xl:col-span-7 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 inline-flex items-center gap-2">
+                        <Palette className="w-4 h-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                        Institutional Role Color Themes &amp; Access Icons
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Customize header, accent, and text colors across all 6 delegate credential roles, plus venue meal/session access indicators.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={savingBadgeBranding}
+                        onClick={handleResetBadgeBrandingDefaults}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        Reset to Default Themes
+                      </button>
+                      {canSaveBadgeBranding && (
+                        <button
+                          type="button"
+                          disabled={savingBadgeBranding}
+                          onClick={() => void handleSaveBadgeBranding()}
+                          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01331c] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                        >
+                          {savingBadgeBranding ? (
+                            <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                          {savingBadgeBranding ? 'Saving…' : 'Save Badge Branding'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {!canSaveBadgeBranding && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                      Preview adjustments apply to this print session. Saving global role themes to site settings requires <code className="font-mono">settings.manage</code> or <code className="font-mono">cms.edit</code> permission.
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {BADGE_ROLE_THEME_KEYS.map((roleKey) => {
+                      const theme = badgeBrandingConfig.roles[roleKey];
+                      const def = DEFAULT_BADGE_BRANDING_CONFIG.roles[roleKey];
+                      const safeHeaderBg = HEX_COLOR_PATTERN.test(theme.header_bg)
+                        ? theme.header_bg
+                        : def.header_bg;
+                      const safeAccent = HEX_COLOR_PATTERN.test(theme.accent)
+                        ? theme.accent
+                        : def.accent;
+                      const safeText = HEX_COLOR_PATTERN.test(theme.text)
+                        ? theme.text
+                        : def.text;
+                      return (
+                        <div
+                          key={roleKey}
+                          className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setBadgePreviewRole(roleKey)}
+                              style={{
+                                backgroundColor: safeHeaderBg,
+                                color: safeText,
+                                borderBottomColor: safeAccent,
+                              }}
+                              className="flex-1 min-h-[44px] px-2.5 py-1.5 rounded text-left text-[11px] font-extrabold tracking-wider uppercase border-b-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              title={`Preview ${theme.label} badge`}
+                            >
+                              <span className="block truncate">
+                                {theme.label || def.label}
+                              </span>
+                            </button>
+                            <span
+                              aria-hidden="true"
+                              className="w-3 h-11 rounded shrink-0 border border-slate-200"
+                              style={{ backgroundColor: safeAccent }}
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor={`${fid}-role-label-${roleKey}`}
+                              className="block text-[11px] font-semibold text-slate-600 mb-1"
+                            >
+                              Role Band Label
+                            </label>
+                            <input
+                              id={`${fid}-role-label-${roleKey}`}
+                              type="text"
+                              maxLength={48}
+                              value={theme.label}
+                              onChange={(e) =>
+                                updateBadgeRoleTheme(roleKey, 'label', e.target.value)
+                              }
+                              className="w-full min-h-[44px] px-2.5 py-1.5 text-xs font-medium border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2">
+                            {(
+                              [
+                                { field: 'header_bg', label: 'Header', safe: safeHeaderBg },
+                                { field: 'accent', label: 'Accent', safe: safeAccent },
+                                { field: 'text', label: 'Text', safe: safeText },
+                              ] as const
+                            ).map((col) => (
+                              <div key={col.field} className="flex items-center gap-2">
+                                <label
+                                  htmlFor={`${fid}-role-${roleKey}-${col.field}`}
+                                  className="w-14 shrink-0 text-[11px] font-semibold uppercase tracking-wide text-slate-600"
+                                >
+                                  {col.label}
+                                </label>
+                                <input
+                                  type="color"
+                                  aria-label={`${theme.label} ${col.label} color picker`}
+                                  value={col.safe}
+                                  onChange={(e) =>
+                                    updateBadgeRoleTheme(
+                                      roleKey,
+                                      col.field,
+                                      e.target.value.toUpperCase()
+                                    )
+                                  }
+                                  className="w-11 h-11 p-1 border border-slate-300 rounded-lg cursor-pointer shrink-0"
+                                />
+                                <input
+                                  id={`${fid}-role-${roleKey}-${col.field}`}
+                                  type="text"
+                                  spellCheck={false}
+                                  maxLength={7}
+                                  value={theme[col.field]}
+                                  onChange={(e) =>
+                                    updateBadgeRoleTheme(
+                                      roleKey,
+                                      col.field,
+                                      e.target.value.toUpperCase()
+                                    )
+                                  }
+                                  className="flex-1 min-w-0 min-h-[44px] px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+                    <label className="flex items-center gap-2.5 min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={badgeBrandingConfig.show_meal_session_icons}
+                        onChange={(e) =>
+                          setBadgeBrandingConfig((prev) => ({
+                            ...prev,
+                            show_meal_session_icons: e.target.checked,
+                          }))
+                        }
+                        className="w-4 h-4 accent-[#0C6460] shrink-0"
+                      />
+                      Show Meal &amp; Session Access Icons
+                    </label>
+                    <label className="flex items-center gap-2.5 min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={badgeBrandingConfig.default_sponsor_strip_enabled}
+                        onChange={(e) =>
+                          setBadgeBrandingConfig((prev) => ({
+                            ...prev,
+                            default_sponsor_strip_enabled: e.target.checked,
+                          }))
+                        }
+                        className="w-4 h-4 accent-[#0C6460] shrink-0"
+                      />
+                      Enable Default Sponsor Strip on Badges
+                    </label>
+                  </div>
+                </div>
+
+                {/* Event Badge Sponsor Strip Multi-Picker (Max 5, Storage-Only) */}
+                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Event Badge Sponsor Strip
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Select up to {MAX_BADGE_SPONSORS} TSL Storage-hosted partner logos for the badge footer strip.
+                      </p>
+                    </div>
+                    <AdminStatusPill
+                      label={`${selectedEventSponsorLogos.length} / ${MAX_BADGE_SPONSORS} max`}
+                      tone={
+                        selectedEventSponsorLogos.length >= MAX_BADGE_SPONSORS
+                          ? 'amber'
+                          : 'teal'
+                      }
+                    />
+                  </div>
+
+                  {!badgeBrandingConfig.default_sponsor_strip_enabled && (
+                    <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                      Sponsor strip rendering is currently turned off in Badge Branding toggles. Enable it to print selected logos on badges.
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="flex-1 min-w-[180px]">
+                      <label
+                        htmlFor={`${fid}-badge-sponsor-add`}
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Add Storage-Backed Sponsor Logo
+                      </label>
+                      <select
+                        id={`${fid}-badge-sponsor-add`}
+                        disabled={
+                          selectedEventSponsorLogos.length >= MAX_BADGE_SPONSORS ||
+                          availableBadgeSponsorsToAdd.length === 0
+                        }
+                        value={sponsorToAddId}
+                        onChange={(e) => setSponsorToAddId(e.target.value)}
+                        className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <option value="">
+                          {selectedEventSponsorLogos.length >= MAX_BADGE_SPONSORS
+                            ? `Maximum reached (${MAX_BADGE_SPONSORS} / ${MAX_BADGE_SPONSORS})`
+                            : availableBadgeSponsorsToAdd.length === 0
+                              ? 'No additional Storage-backed partners available'
+                              : 'Select partner logo to add…'}
+                        </option>
+                        {availableBadgeSponsorsToAdd.some((p) => p.show_on_event_badges === true) && (
+                          <optgroup label="Badge-Approved Partners">
+                            {availableBadgeSponsorsToAdd
+                              .filter((p) => p.show_on_event_badges === true)
+                              .map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} ({formatStatusLabel(p.category)})
+                                </option>
+                              ))}
+                          </optgroup>
+                        )}
+                        {availableBadgeSponsorsToAdd.some((p) => p.show_on_event_badges !== true) && (
+                          <optgroup label="Other Storage-Backed Partners">
+                            {availableBadgeSponsorsToAdd
+                              .filter((p) => p.show_on_event_badges !== true)
+                              .map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} ({formatStatusLabel(p.category)})
+                                </option>
+                              ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        !sponsorToAddId ||
+                        selectedEventSponsorLogos.length >= MAX_BADGE_SPONSORS
+                      }
+                      onClick={handleAddBadgeSponsor}
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                    >
+                      <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                      Add
+                    </button>
+                  </div>
+
+                  {selectedEventSponsorLogos.length === 0 ? (
+                    <p className="text-xs text-slate-600 rounded-lg border border-dashed border-slate-300 bg-white p-3.5 text-center">
+                      No sponsor logos selected for this event badge strip.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2" aria-label="Selected event badge sponsors">
+                      {selectedEventSponsorLogos.map((sp, idx) => (
+                        <li
+                          key={sp.partner_id || sp.name}
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 bg-white"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <img
+                              src={sp.logo_url}
+                              alt={sp.name}
+                              width={56}
+                              height={24}
+                              loading="lazy"
+                              decoding="async"
+                              className="h-6 w-14 object-contain bg-slate-50 rounded border border-slate-200 p-0.5 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-slate-900 truncate">
+                                {sp.name}
+                              </p>
+                              {sp.role_label && (
+                                <p className="text-[11px] text-slate-500 truncate">
+                                  {sp.role_label}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => handleMoveBadgeSponsor(idx, -1)}
+                              aria-label={`Move ${sp.name} earlier in sponsor strip`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <ArrowUp className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === selectedEventSponsorLogos.length - 1}
+                              onClick={() => handleMoveBadgeSponsor(idx, 1)}
+                              aria-label={`Move ${sp.name} later in sponsor strip`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <ArrowDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => sp.partner_id && handleRemoveBadgeSponsor(sp.partner_id)}
+                              aria-label={`Remove ${sp.name} from badge sponsor strip`}
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                            >
+                              <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 pt-1">
+                    <span>
+                      Only TSL Storage logos are eligible to prevent broken print images.
+                    </span>
+                    {sponsorStripCustomized && (
+                      <button
+                        type="button"
+                        onClick={handleResetBadgeSponsors}
+                        className="min-h-[44px] px-2.5 font-semibold text-[#0C6460] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] rounded"
+                      >
+                        Reset to Event Defaults
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
               </AdminSectionCard>
@@ -5826,7 +6393,7 @@ export function EventsOperationsManager() {
       </div>
 
       {/* PRINT-ONLY PHYSICAL BADGE SHEET (BadgePrintEngine: Single Thermal/PVC or Multi-Up A4 Crop Marks) */}
-      {printAttendees.length > 0 && activeBadgeConfig && (
+      {printAttendees.length > 0 && effectiveBadgeConfig && (
         <BadgePrintSheet
           sheetId={BADGE_PRINT_SHEET_ID}
           attendees={printAttendees.map((att) => ({
@@ -5834,12 +6401,13 @@ export function EventsOperationsManager() {
             full_name: att.full_name,
             organization: att.organization,
             job_title: att.job_title,
-            role: 'delegate',
+            role: att.attendee_role || 'delegate',
+            dietary_requirements: att.dietary_requirements,
             ticket_qr_code: att.ticket_qr_code,
             checkin_pin: att.checkin_pin,
             email: att.email,
           }))}
-          template={activeBadgeConfig}
+          template={effectiveBadgeConfig}
           eventTitle={printEventObj?.title || 'TSL Sustainability Academy'}
           eventDates={
             printEventObj?.start_date ? formatDate(printEventObj.start_date) : undefined
@@ -5847,7 +6415,8 @@ export function EventsOperationsManager() {
           eventLocation={printEventObj?.location_name}
           orgName={settings.org_name || 'TSL Sustainability'}
           orgLogoUrl={settings.logo_url}
-          sponsors={activeSponsors}
+          badgeBrandingConfig={badgeBrandingConfig}
+          eventSponsorLogos={renderedBadgeSponsors}
           printMode={printOutputMode}
           showCropMarks={showCropMarks}
           qrMap={printQrMap}
@@ -7925,12 +8494,13 @@ export function EventsOperationsManager() {
                     full_name: att.full_name,
                     organization: att.organization,
                     job_title: att.job_title,
-                    role: 'delegate',
+                    role: att.attendee_role || 'delegate',
+                    dietary_requirements: att.dietary_requirements,
                     ticket_qr_code: att.ticket_qr_code,
                     checkin_pin: att.checkin_pin,
                     email: att.email,
                   }}
-                  template={activeBadgeConfig}
+                  template={effectiveBadgeConfig ?? activeBadgeConfig}
                   eventTitle={eventTitleMap.get(att.event_id) || 'TSL Sustainability Academy'}
                   eventDates={
                     eventMap.get(att.event_id)?.start_date
@@ -7940,7 +8510,8 @@ export function EventsOperationsManager() {
                   eventLocation={eventMap.get(att.event_id)?.location_name}
                   orgName={settings.org_name || 'TSL Sustainability'}
                   orgLogoUrl={settings.logo_url}
-                  sponsors={activeSponsors}
+                  badgeBrandingConfig={badgeBrandingConfig}
+                  eventSponsorLogos={renderedBadgeSponsors}
                   qrDataUrl={printQrMap[att.ticket_qr_code] || ''}
                   previewWidthPx={activeBadgeDims.orientation === 'landscape' ? 300 : 250}
                 />

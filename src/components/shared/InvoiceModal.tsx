@@ -25,6 +25,12 @@ import {
   type CreditNoteStatus,
   type GhanaTaxBreakdown,
 } from '../../lib/financePolicy';
+import {
+  normalizeSettlementAccountsConfig,
+  resolveSettlementAccountForCurrency,
+  type InvoiceStampsConfig,
+  type SettlementAccountsConfig,
+} from '../../lib/documentBranding';
 import { formatCurrency, formatDate } from '../../lib/format';
 import {
   DEFAULT_CONTACT_DISPLAY_CONFIG,
@@ -140,6 +146,7 @@ export interface InvoiceDocumentProps {
   orgLogoUrl?: string | null;
   orgTin?: string | null;
   refundPolicySummary?: string | null;
+  settlementAccountsConfig?: SettlementAccountsConfig | unknown;
   contactVisibility?: ContactDisplayConfig;
   sheetId?: string;
 }
@@ -160,6 +167,7 @@ export interface InvoiceModalProps {
   orgLogoUrl?: string | null;
   orgTin?: string | null;
   refundPolicySummary?: string | null;
+  settlementAccountsConfig?: SettlementAccountsConfig | unknown;
   contactVisibility?: ContactDisplayConfig;
   /** Optional admin callback to dispatch the official invoice email to the billing contact. */
   onEmailInvoice?: () => void | Promise<void>;
@@ -169,18 +177,23 @@ export interface InvoiceModalProps {
   alumniToken?: string | null;
 }
 
-function getStatusPresentation(statusRaw: string): {
+function getStatusPresentation(
+  statusRaw: string,
+  stamps: InvoiceStampsConfig,
+  poApprovalStatus?: string | null
+): {
   docTitle: string;
   sealLabel: string;
   sealClasses: string;
   bannerTone: string;
 } {
   const s = (statusRaw || 'issued').trim().toLowerCase();
+  const isApprovedPo = (poApprovalStatus || '').trim().toLowerCase() === 'approved';
   switch (s) {
     case 'paid':
       return {
         docTitle: 'Official Receipt & Invoice',
-        sealLabel: 'PAID IN FULL',
+        sealLabel: stamps.paid_label || 'PAID',
         sealClasses: 'border-emerald-700 bg-emerald-50 text-emerald-900',
         bannerTone: 'bg-emerald-50 text-emerald-900 border-emerald-200',
       };
@@ -194,7 +207,7 @@ function getStatusPresentation(statusRaw: string): {
     case 'partially_paid':
       return {
         docTitle: 'Tax / Interim Invoice',
-        sealLabel: 'PARTIALLY PAID',
+        sealLabel: isApprovedPo ? stamps.approved_po_label || 'APPROVED CORPORATE PO' : 'PARTIALLY PAID',
         sealClasses: 'border-amber-700 bg-amber-50 text-amber-900',
         bannerTone: 'bg-amber-50 text-amber-900 border-amber-200',
       };
@@ -220,9 +233,17 @@ function getStatusPresentation(statusRaw: string): {
         bannerTone: 'bg-slate-100 text-slate-700 border-slate-300',
       };
     default:
+      if (isApprovedPo) {
+        return {
+          docTitle: 'Corporate PO Invoice',
+          sealLabel: stamps.approved_po_label || 'APPROVED CORPORATE PO',
+          sealClasses: 'border-[#0C6460] bg-[#EFFDFC] text-[#024526]',
+          bannerTone: 'bg-[#EFFDFC] text-[#024526] border-[#0C6460]/30',
+        };
+      }
       return {
         docTitle: 'Proforma Invoice',
-        sealLabel: 'PROFORMA — PAYMENT DUE',
+        sealLabel: stamps.proforma_label || 'PROFORMA INVOICE',
         sealClasses: 'border-[#B45309] bg-amber-50 text-[#92400E]',
         bannerTone: 'bg-amber-50 text-amber-950 border-amber-200',
       };
@@ -362,6 +383,7 @@ export function InvoiceDocument({
   orgLogoUrl,
   orgTin,
   refundPolicySummary,
+  settlementAccountsConfig,
   contactVisibility: contactVisibilityProp,
   sheetId,
 }: InvoiceDocumentProps) {
@@ -468,8 +490,25 @@ export function InvoiceDocument({
     )
   );
 
-  const statusMeta = getStatusPresentation(invoice.status);
+  const settlementConfig = useMemo(
+    () =>
+      normalizeSettlementAccountsConfig(
+        settlementAccountsConfig ?? cms?.settings.settlement_accounts_config
+      ),
+    [settlementAccountsConfig, cms?.settings.settlement_accounts_config]
+  );
+
   const currency = invoice.currency || 'GHS';
+  const matchedSettlementAccount = useMemo(
+    () => resolveSettlementAccountForCurrency(settlementConfig, currency),
+    [settlementConfig, currency]
+  );
+
+  const statusMeta = getStatusPresentation(
+    invoice.status,
+    settlementConfig.stamps,
+    invoice.po_approval_status
+  );
   const normalizedItems = useMemo<InvoiceLineItem[]>(() => {
     if (Array.isArray(invoice.line_items) && invoice.line_items.length > 0) {
       return invoice.line_items.map((item) => {
@@ -513,9 +552,57 @@ export function InvoiceDocument({
   );
 
   const bank = invoice.bank_details ?? {};
+  const resolvedBankName = String(bank.bank_name || matchedSettlementAccount.bank_name || '').trim();
+  const resolvedAccountName = String(
+    bank.account_name || matchedSettlementAccount.account_name || ''
+  ).trim();
+  const resolvedAccountNumber = String(
+    bank.account_number || matchedSettlementAccount.account_number || ''
+  ).trim();
+  const resolvedBranch = String(bank.branch || matchedSettlementAccount.branch || '').trim();
+  const resolvedSwift = String(bank.swift_code || matchedSettlementAccount.swift_code || '').trim();
+  const resolvedMomoLine = useMemo(() => {
+    if (bank.mobile_money && String(bank.mobile_money).trim()) {
+      return String(bank.mobile_money).trim();
+    }
+    const parts = [
+      matchedSettlementAccount.momo_network,
+      matchedSettlementAccount.momo_number,
+    ].filter((s) => Boolean(s && s.trim()));
+    return parts.join(' · ');
+  }, [bank.mobile_money, matchedSettlementAccount.momo_network, matchedSettlementAccount.momo_number]);
+  const resolvedMomoMerchantId = matchedSettlementAccount.momo_merchant_id?.trim() || '';
   const hasBankFields = Boolean(
-    bank.bank_name || bank.account_name || bank.account_number || bank.branch || bank.mobile_money
+    resolvedBankName ||
+      resolvedAccountName ||
+      resolvedAccountNumber ||
+      resolvedBranch ||
+      resolvedSwift ||
+      resolvedMomoLine ||
+      resolvedMomoMerchantId
   );
+
+  const activeInvoiceTermsText = useMemo(() => {
+    const s = (invoice.status || 'issued').trim().toLowerCase();
+    const isPoInvoice =
+      (invoice.po_approval_status || '').trim().toLowerCase() === 'approved' ||
+      Boolean(invoice.po_number?.trim()) ||
+      Boolean(invoice.payment_terms && invoice.payment_terms !== 'immediate');
+    if (isPoInvoice && s !== 'paid') {
+      return settlementConfig.stamps.footer_terms_po;
+    }
+    if (s === 'paid' || s === 'partially_paid' || Boolean(parsedTaxBreakdown)) {
+      return settlementConfig.stamps.footer_terms_tax;
+    }
+    return settlementConfig.stamps.footer_terms_proforma;
+  }, [
+    invoice.status,
+    invoice.po_approval_status,
+    invoice.po_number,
+    invoice.payment_terms,
+    parsedTaxBreakdown,
+    settlementConfig.stamps,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -625,16 +712,18 @@ export function InvoiceDocument({
             >
               {invoice.invoice_number}
             </p>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-md border-2 px-3 py-1 text-[11px] font-extrabold tracking-[0.12em] uppercase ${statusMeta.sealClasses}`}
-            >
-              {invoice.status?.toLowerCase() === 'paid' ? (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
-              ) : (
-                <Receipt className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
-              )}
-              {statusMeta.sealLabel}
-            </span>
+            {settlementConfig.stamps.show_status_stamp ? (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-md border-2 px-3 py-1 text-[11px] font-extrabold tracking-[0.12em] uppercase ${statusMeta.sealClasses}`}
+              >
+                {invoice.status?.toLowerCase() === 'paid' ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <Receipt className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+                )}
+                {statusMeta.sealLabel}
+              </span>
+            ) : null}
           </div>
         </header>
 
@@ -810,50 +899,63 @@ export function InvoiceDocument({
         <div className="mt-5 flex flex-col justify-between gap-6 sm:flex-row sm:items-start">
           {/* Payment Settlement & Bank Instructions */}
           <div className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs">
-            <p className="flex items-center gap-1.5 font-bold tracking-wider text-[#024526] uppercase">
-              <Landmark className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-              Corporate Settlement &amp; Remittance Instructions
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 font-bold tracking-wider text-[#024526] uppercase">
+                <Landmark className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                <span>{matchedSettlementAccount.label || `${currency} Settlement & Remittance`}</span>
+              </p>
+              <span className="rounded border border-[#0C6460]/25 bg-white px-2 py-0.5 font-mono text-[10px] font-bold text-[#024526] uppercase">
+                {matchedSettlementAccount.currency || currency}
+              </span>
+            </div>
             {hasBankFields ? (
               <dl className="mt-2.5 grid gap-x-4 gap-y-1.5 sm:grid-cols-2">
-                {bank.bank_name ? (
+                {resolvedBankName ? (
                   <div>
                     <dt className="text-[11px] text-slate-500">Bank Name</dt>
-                    <dd className="font-semibold text-slate-900">{String(bank.bank_name)}</dd>
+                    <dd className="font-semibold text-slate-900">{resolvedBankName}</dd>
                   </div>
                 ) : null}
-                {bank.account_name ? (
+                {resolvedAccountName ? (
                   <div>
                     <dt className="text-[11px] text-slate-500">Account Name</dt>
-                    <dd className="font-semibold text-slate-900">{String(bank.account_name)}</dd>
+                    <dd className="font-semibold text-slate-900">{resolvedAccountName}</dd>
                   </div>
                 ) : null}
-                {bank.account_number ? (
+                {resolvedAccountNumber ? (
                   <div>
                     <dt className="text-[11px] text-slate-500">Account Number</dt>
                     <dd className="font-mono font-bold text-slate-900 tabular-nums">
-                      {String(bank.account_number)}
+                      {resolvedAccountNumber}
                     </dd>
                   </div>
                 ) : null}
-                {bank.branch ? (
+                {resolvedBranch ? (
                   <div>
                     <dt className="text-[11px] text-slate-500">Branch</dt>
-                    <dd className="font-semibold text-slate-900">{String(bank.branch)}</dd>
+                    <dd className="font-semibold text-slate-900">{resolvedBranch}</dd>
                   </div>
                 ) : null}
-                {bank.swift_code ? (
+                {resolvedSwift ? (
                   <div>
                     <dt className="text-[11px] text-slate-500">SWIFT / BIC</dt>
-                    <dd className="font-mono font-semibold text-slate-900">
-                      {String(bank.swift_code)}
+                    <dd className="font-mono font-semibold text-slate-900">{resolvedSwift}</dd>
+                  </div>
+                ) : null}
+                {resolvedMomoLine ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Mobile Money</dt>
+                    <dd className="font-semibold text-slate-900 tabular-nums">
+                      {resolvedMomoLine}
                     </dd>
                   </div>
                 ) : null}
-                {bank.mobile_money ? (
+                {resolvedMomoMerchantId ? (
                   <div>
-                    <dt className="text-[11px] text-slate-500">Mobile Money Merchant</dt>
-                    <dd className="font-semibold text-slate-900">{String(bank.mobile_money)}</dd>
+                    <dt className="text-[11px] text-slate-500">MoMo Merchant ID</dt>
+                    <dd className="font-mono font-bold text-slate-900 tabular-nums">
+                      {resolvedMomoMerchantId}
+                    </dd>
                   </div>
                 ) : null}
               </dl>
@@ -1090,6 +1192,9 @@ export function InvoiceDocument({
               <ShieldCheck className="h-4 w-4 shrink-0 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
               Computer-generated institutional document from {orgName}. Valid without wet signature.
             </p>
+            {activeInvoiceTermsText ? (
+              <p className="font-medium text-slate-700">{activeInvoiceTermsText}</p>
+            ) : null}
             <p>
               All delegate nominations and fee settlements are governed by TSL Academy training
               enrollment terms.
@@ -1144,6 +1249,7 @@ export function InvoiceModal({
   orgLogoUrl,
   orgTin,
   refundPolicySummary,
+  settlementAccountsConfig,
   contactVisibility,
   onEmailInvoice,
   emailing = false,
@@ -1322,6 +1428,7 @@ export function InvoiceModal({
               orgLogoUrl={orgLogoUrl}
               orgTin={orgTin}
               refundPolicySummary={refundPolicySummary}
+              settlementAccountsConfig={settlementAccountsConfig}
               contactVisibility={contactVisibility}
               sheetId={sheetId}
             />

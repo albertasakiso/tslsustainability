@@ -694,20 +694,24 @@ export function PartnersSponsorsSection({
       const candidates = pool.length > 0 ? pool : publishedAll.filter((p) => !p.event_id);
       return sortLogoFirst(candidates).slice(0, MAX_HOME_FEATURED_PARTNERS);
     }
-    if (mode === 'event_detail' && eventId) {
-      const eventSpecific = publishedAll.filter((p) => p.event_id === eventId);
-      const globalInstitutional = publishedAll.filter(
-        (p) => !p.event_id && p.category !== 'client'
-      );
-      const seen = new Set<string>();
-      const merged: PartnerSponsorRow[] = [];
-      for (const item of [...eventSpecific, ...globalInstitutional]) {
-        const key = item.name.trim().toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        merged.push(item);
+    if (mode === 'event_detail') {
+      const eligible = publishedAll.filter((p) => p.show_on_event_detail !== false);
+      if (eventId) {
+        const eventSpecific = eligible.filter((p) => p.event_id === eventId);
+        const globalInstitutional = eligible.filter(
+          (p) => !p.event_id && p.category !== 'client'
+        );
+        const seen = new Set<string>();
+        const merged: PartnerSponsorRow[] = [];
+        for (const item of [...eventSpecific, ...globalInstitutional]) {
+          const key = item.name.trim().toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(item);
+        }
+        return sortLogoFirst(merged);
       }
-      return sortLogoFirst(merged);
+      return sortLogoFirst(eligible);
     }
     return sortLogoFirst(publishedAll);
   }, [publishedAll, mode, eventId]);

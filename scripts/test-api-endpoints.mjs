@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createClient } from '@supabase/supabase-js';
 import { build } from 'esbuild';
+import { PDFDocument } from 'pdf-lib';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1801,7 +1802,7 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
-            rExp.body?.snapshot?.schema_version === '019' &&
+            rExp.body?.snapshot?.schema_version === '020' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
             rExp.body?.snapshot?.tables?.length === 38,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
@@ -2159,6 +2160,92 @@ async function main() {
         return 'FX manual-lock guard + settings round-trip + PO Storage URL guard (400) + approve_po 401 gate passed';
       });
 
+      await runCheck('POST /api/finance (save_settlement_accounts round-trip + public_policy & dashboard exposure)', async () => {
+        const rDash = await invokeHandler(handlers.finance, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { action: 'dashboard' },
+        });
+        assert(
+          rDash.statusCode === 200 &&
+            rDash.body?.settlement_accounts_config &&
+            Array.isArray(rDash.body.settlement_accounts_config.accounts) &&
+            rDash.body.settlement_accounts_config.accounts.length >= 1 &&
+            rDash.body.settlement_accounts_config.stamps,
+          `Dashboard missing settlement_accounts_config: ${JSON.stringify(rDash.body?.settlement_accounts_config)}`
+        );
+        const origCfg = rDash.body.settlement_accounts_config;
+
+        try {
+          const updatedCfg = {
+            accounts: [
+              ...origCfg.accounts,
+              {
+                id: 'qa-eur-account',
+                currency: 'EUR',
+                label: 'TSL EUR Advisory Account (QA)',
+                is_default: true,
+                bank_name: 'Stanbic Bank Ghana Ltd',
+                branch: 'Airport City Branch, Accra',
+                account_name: 'TSL Sustainability Limited',
+                account_number: '9040009998887',
+                swift_code: 'SBICGHAC',
+                momo_network: null,
+                momo_number: null,
+                momo_merchant_id: null,
+              },
+            ],
+            stamps: {
+              ...origCfg.stamps,
+              show_status_stamp: true,
+              paid_label: 'PAID',
+            },
+          };
+
+          const rSave = await invokeHandler(handlers.finance, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'save_settlement_accounts',
+              settlement_accounts_config: updatedCfg,
+            },
+          });
+          assert(
+            rSave.statusCode === 200 &&
+              rSave.body?.ok === true &&
+              rSave.body?.settlement_accounts_config?.accounts?.some((a) => a.id === 'qa-eur-account'),
+            `save_settlement_accounts failed: ${rSave.statusCode} ${JSON.stringify(rSave.body)}`
+          );
+
+          const rPub = await invokeHandler(handlers.finance, {
+            method: 'GET',
+            query: { action: 'public_policy' },
+          });
+          assert(
+            rPub.statusCode === 200 &&
+              rPub.body?.settlement_accounts_config?.accounts?.some((a) => a.id === 'qa-eur-account'),
+            `public_policy did not reflect updated settlement_accounts_config: ${JSON.stringify(rPub.body?.settlement_accounts_config)}`
+          );
+
+          const rUnauth = await invokeHandler(handlers.finance, {
+            method: 'POST',
+            body: { action: 'save_settlement_accounts', settlement_accounts_config: updatedCfg },
+          });
+          assert(rUnauth.statusCode === 401, `Expected 401 for unauth save_settlement_accounts, got ${rUnauth.statusCode}`);
+        } finally {
+          await invokeHandler(handlers.finance, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'save_settlement_accounts',
+              settlement_accounts_config: origCfg,
+            },
+          });
+        }
+
+        return `save_settlement_accounts round-trip (${origCfg.accounts.length} default accounts) + public_policy + 401 gate passed`;
+      });
+
       // 8n. Company Newsletters Admin CRUD, Preview & Cron Maintenance (/api/newsletters & /api/cron-jobs)
       await runCheck('POST /api/newsletters (admin list, preview_html, create -> update -> duplicate -> delete)', async () => {
         const rList = await invokeHandler(handlers.newsletters, {
@@ -2259,7 +2346,7 @@ async function main() {
           assert(rDel2.statusCode === 200 && rDel2.body?.ok === true, 'Delete created failed');
           createdId = null;
 
-          return `${rList.body.issues.length} editions listed, preview HTML + CRUD + duplicate + delete passed`;
+        return `${rList.body.issues.length} editions listed, preview HTML + CRUD + duplicate + delete passed`;
         } finally {
           const adminClient = createClient(supabaseUrl, secretKey, {
             auth: { persistSession: false, autoRefreshToken: false },
@@ -2271,6 +2358,80 @@ async function main() {
             try { await adminClient.from('newsletter_issues').delete().eq('id', createdId); } catch {}
           }
         }
+      });
+
+      await runCheck('POST /api/newsletters (sponsor hotlink 400 guardrail + trusted Storage sponsor banner in preview_html)', async () => {
+        const externalHotlink = 'https://evil.example/hotlink-sponsor-logo.png';
+        const trustedLogo = `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-logo.webp`;
+
+        // 1. External sponsor logo hotlink MUST be blocked with HTTP 400 on preview_html and create
+        const rPreviewBad = await invokeHandler(handlers.newsletters, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'preview_html',
+            title: 'Hotlink Rejection Preview',
+            content_markdown: 'Body text.',
+            sponsor_snapshot: {
+              name: 'External Hotlink Corp',
+              logo_url: externalHotlink,
+            },
+          },
+        });
+        assert(
+          rPreviewBad.statusCode === 400 && rPreviewBad.body?.ok === false,
+          `Expected 400 on external sponsor logo in preview_html, got ${rPreviewBad.statusCode}: ${JSON.stringify(rPreviewBad.body)}`
+        );
+
+        const rCreateBad = await invokeHandler(handlers.newsletters, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'create',
+            title: `QA Hotlink Block ${Date.now()}`,
+            content_markdown: 'Body text.',
+            sponsor_snapshot: {
+              name: 'External Hotlink Corp',
+              logo_url: externalHotlink,
+            },
+          },
+        });
+        assert(
+          rCreateBad.statusCode === 400 && rCreateBad.body?.ok === false,
+          `Expected 400 on external sponsor logo in create, got ${rCreateBad.statusCode}: ${JSON.stringify(rCreateBad.body)}`
+        );
+
+        // 2. Trusted TSL Storage sponsor logo renders executive "This Edition Is Sponsored By" banner in HTML & text
+        const rPreviewGood = await invokeHandler(handlers.newsletters, {
+          method: 'POST',
+          headers: authHeaders,
+          body: {
+            action: 'preview_html',
+            issue_number: 'TSL-NL-SPON-01',
+            title: 'Sponsored ESG Briefing',
+            edition_type: 'monthly_briefing',
+            content_markdown: '## IFRS S2 Update\n\nClimate disclosure milestones for Ghana.',
+            sponsor_snapshot: {
+              name: 'Accra Green Capital PLC',
+              category: 'Gold Sponsor',
+              logo_url: trustedLogo,
+              website_url: 'https://tslsustainability.com/partners',
+              tagline: 'Advancing sustainable finance across West Africa.',
+              cta_label: 'This Edition Is Sponsored By',
+            },
+          },
+        });
+        assert(
+          rPreviewGood.statusCode === 200 &&
+            rPreviewGood.body?.ok === true &&
+            String(rPreviewGood.body?.html || '').includes('This Edition Is Sponsored By') &&
+            String(rPreviewGood.body?.html || '').includes('Accra Green Capital PLC') &&
+            String(rPreviewGood.body?.html || '').includes(trustedLogo) &&
+            String(rPreviewGood.body?.text || '').includes('THIS EDITION IS SPONSORED BY: Accra Green Capital PLC'),
+          `Trusted Storage sponsor preview failed: ${rPreviewGood.statusCode} ${JSON.stringify(rPreviewGood.body?.error || 'missing sponsor markup')}`
+        );
+
+        return 'external hotlink blocked (400 on preview & create) + Storage sponsor banner rendered in HTML & text';
       });
 
       await runCheck('POST /api/cron-jobs (401 unauth + 200 super_admin with maintenance & newsletters)', async () => {
@@ -2702,6 +2863,110 @@ async function main() {
       });
       assert(rMiss.statusCode === 404, `Expected 404 for unknown certificate code, got ${rMiss.statusCode}`);
       return `${certRow.certificate_code} -> ${rPdf.body.byteLength}B PDF (with embedded QR), unknown -> 404`;
+    });
+
+    await runCheck('GET /api/my-pass?action=download_certificate_pdf (frozen multi-partner template_snapshot + valid_until -> single-page archival PDF)', async () => {
+      const adminClient = createClient(supabaseUrl, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: certRow, error: cErr } = await adminClient
+        .from('issued_certificates')
+        .select('id, certificate_code, template_snapshot, valid_until')
+        .eq('status', 'valid')
+        .limit(1)
+        .maybeSingle();
+      assert(!cErr && certRow?.id && certRow?.certificate_code, 'No valid issued_certificates row found');
+
+      const origSnapshot = certRow.template_snapshot;
+      const origValidUntil = certRow.valid_until;
+      const trustedWebpLogo = `${supabaseUrl}/storage/v1/object/public/tsl-media/brand/tsl-logo.webp`;
+
+      const qaSnapshot = {
+        orientation: 'landscape',
+        title_text: 'Certificate of Executive Completion',
+        subtitle_text: 'ISSB & SUSTAINABILITY GOVERNANCE CREDENTIAL',
+        accreditation_code: 'ICAG-CPD-2026-088',
+        font_pairing: 'executive_sans',
+        stamp_mode: 'svg_seal',
+        seal_text: 'TSL ACADEMY',
+        watermark_enabled: true,
+        watermark_opacity: 0.06,
+        cpd_hours_label: '16 CPD Hours',
+        signatories: [
+          { name: 'Dr. Ing. Shelter Lotsu', title: 'Chief Executive Officer, TSL Sustainability' },
+          { name: 'Executive Education Board', title: 'TSL Academy, Accra' },
+        ],
+        partner_branding_config: {
+          header_co_issuers: [
+            {
+              partner_id: null,
+              name: 'Institute of Chartered Accountants Ghana',
+              logo_url: trustedWebpLogo,
+              role_label: 'Co-Issuer',
+            },
+            {
+              partner_id: null,
+              name: 'Accra Sustainability Council',
+              logo_url: trustedWebpLogo,
+              role_label: 'Academic Partner',
+            },
+          ],
+          client_co_brand: {
+            partner_id: null,
+            name: 'Ghana Commercial Bank PLC',
+            logo_url: trustedWebpLogo,
+            role_label: 'Executive Cohort Delivered For',
+          },
+          footer_sponsors: [
+            { partner_id: null, name: 'Green Finance Ghana', logo_url: trustedWebpLogo, role_label: 'Gold Sponsor' },
+            { partner_id: null, name: 'West Africa ESG Hub', logo_url: trustedWebpLogo, role_label: 'Partner' },
+            { partner_id: null, name: 'Climate Disclosure Network', logo_url: trustedWebpLogo, role_label: 'Endorser' },
+          ],
+          footer_label: 'In Partnership With',
+          monochrome_sponsors: false,
+          logo_size: 'standard',
+        },
+      };
+
+      try {
+        const { error: uErr } = await adminClient
+          .from('issued_certificates')
+          .update({
+            template_snapshot: qaSnapshot,
+            valid_until: '2029-12-31',
+          })
+          .eq('id', certRow.id);
+        assert(!uErr, `Failed to seed QA template_snapshot: ${uErr?.message}`);
+
+        const rPdf = await invokeHandler(handlers['my-pass'], {
+          method: 'GET',
+          headers: { 'x-forwarded-for': qaIp },
+          query: { action: 'download_certificate_pdf', code: certRow.certificate_code },
+        });
+        assert(
+          rPdf.statusCode === 200 &&
+            String(rPdf.headers['content-type'] || '').includes('application/pdf') &&
+            Buffer.isBuffer(rPdf.body) &&
+            rPdf.body.subarray(0, 5).toString('utf8') === '%PDF-' &&
+            rPdf.body.byteLength > 2000,
+          `Multi-partner snapshot Certificate PDF failed: status=${rPdf.statusCode}, len=${rPdf.body?.byteLength}`
+        );
+
+        const parsedPdf = await PDFDocument.load(rPdf.body);
+        assert(
+          parsedPdf.getPageCount() === 1,
+          `Expected strictly single-page archival Certificate PDF, got ${parsedPdf.getPageCount()} pages`
+        );
+        return `${certRow.certificate_code} -> ${rPdf.body.byteLength}B single-page PDF (2 co-issuers + client banner + 3 sponsors + watermark + valid_until)`;
+      } finally {
+        await adminClient
+          .from('issued_certificates')
+          .update({
+            template_snapshot: origSnapshot,
+            valid_until: origValidUntil,
+          })
+          .eq('id', certRow.id);
+      }
     });
 
     await runCheck('POST /api/my-pass (Alumni OTP CAPTCHA gate + anti-enumeration 200 + verify/transcript 401 guards)', async () => {

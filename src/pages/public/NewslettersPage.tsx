@@ -2,12 +2,14 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
+  Award,
   BookOpen,
   Calendar,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   FileDown,
   FileText,
   Mail,
@@ -43,6 +45,7 @@ import { prefersReducedMotion } from '../../lib/a11y';
 import { safeCmsHref } from '../../lib/cmsSafety';
 import type { NewsletterEditionType } from '../../lib/database.types';
 import { getClosedByProps, useModalDialog } from '../../lib/dialog';
+import { normalizeNewsletterSponsorSnapshot } from '../../lib/documentBranding';
 import { formatDate, formatNumber } from '../../lib/format';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { usePageSeo } from '../../lib/seo';
@@ -59,6 +62,8 @@ export interface PublicNewsletterIssue {
   content_markdown: string;
   pdf_url: string | null;
   pdf_filename: string | null;
+  sponsor_partner_id?: string | null;
+  sponsor_snapshot?: unknown;
   status: string;
   sent_at: string | null;
   created_at: string;
@@ -128,6 +133,7 @@ function NewsletterReaderDialog({
 
   const editionMeta = issue ? getEditionMeta(issue.edition_type) : null;
   const safePdfUrl = issue ? safeCmsHref(issue.pdf_url, null) : null;
+  const sponsor = issue ? normalizeNewsletterSponsorSnapshot(issue.sponsor_snapshot) : null;
   const readingMinutes = issue
     ? estimateReadingTimeMinutes(issue.content_markdown || issue.summary)
     : 1;
@@ -253,6 +259,58 @@ function NewsletterReaderDialog({
                 <p className="mt-4 rounded-xl border border-[#0C6460]/20 bg-[#EFFDFC]/65 p-4 text-sm leading-relaxed text-slate-800">
                   {issue.summary}
                 </p>
+              ) : null}
+
+              {sponsor ? (
+                <aside
+                  aria-label="Edition sponsor attribution"
+                  className="mt-5 flex flex-col justify-between gap-4 rounded-2xl border border-amber-300/60 bg-amber-50/50 p-4 sm:flex-row sm:items-center sm:px-5"
+                >
+                  <div className="flex min-w-0 items-center gap-4">
+                    {sponsor.logo_url ? (
+                      <div className="flex h-14 w-28 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white p-2 shadow-2xs">
+                        <img
+                          src={sponsor.logo_url}
+                          alt={`${sponsor.name} sponsor logo`}
+                          width={96}
+                          height={40}
+                          decoding="async"
+                          className="max-h-10 max-w-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        aria-hidden="true"
+                        className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-amber-300 bg-white text-amber-800"
+                      >
+                        <Award className="h-5 w-5" strokeWidth={1.75} />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold tracking-[0.14em] text-amber-900 uppercase">
+                        {sponsor.cta_label || 'This Edition Is Sponsored By'}
+                      </p>
+                      <p className="mt-0.5 text-base font-bold text-slate-900">{sponsor.name}</p>
+                      {sponsor.tagline ? (
+                        <p className="mt-0.5 text-xs leading-relaxed text-slate-700">
+                          {sponsor.tagline}
+                        </p>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {sponsor.website_url ? (
+                    <a
+                      href={sponsor.website_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="no-print inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-400/70 bg-white px-4 py-2 text-xs font-semibold text-amber-950 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
+                    >
+                      <span>Visit Sponsor</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    </a>
+                  ) : null}
+                </aside>
               ) : null}
             </header>
 
@@ -390,7 +448,7 @@ export function NewslettersPage() {
         const { data, error } = await supabase
           .from('newsletter_issues')
           .select(
-            'id, issue_number, slug, title, subtitle, edition_type, cover_image_url, summary, content_markdown, pdf_url, pdf_filename, status, sent_at, created_at'
+            'id, issue_number, slug, title, subtitle, edition_type, cover_image_url, summary, content_markdown, pdf_url, pdf_filename, sponsor_partner_id, sponsor_snapshot, status, sent_at, created_at'
           )
           .eq('published_publicly', true)
           .in('status', ['sent', 'archived'])
@@ -799,6 +857,7 @@ export function NewslettersPage() {
                 {paginatedIssues.map((issue) => {
                   const meta = getEditionMeta(issue.edition_type);
                   const safePdf = safeCmsHref(issue.pdf_url, null);
+                  const sponsor = normalizeNewsletterSponsorSnapshot(issue.sponsor_snapshot);
                   const minutes = estimateReadingTimeMinutes(
                     issue.content_markdown || issue.summary
                   );
@@ -890,6 +949,28 @@ export function NewslettersPage() {
                         <p className="mt-2.5 line-clamp-3 flex-1 text-sm leading-relaxed text-slate-600">
                           {issue.summary}
                         </p>
+                      ) : null}
+
+                      {sponsor ? (
+                        <div className="mt-3.5 flex items-center gap-2.5 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2">
+                          {sponsor.logo_url ? (
+                            <img
+                              src={sponsor.logo_url}
+                              alt={`${sponsor.name} logo`}
+                              width={44}
+                              height={20}
+                              loading="lazy"
+                              decoding="async"
+                              className="h-5 max-w-[44px] shrink-0 rounded bg-white object-contain p-0.5"
+                            />
+                          ) : (
+                            <Award className="h-4 w-4 shrink-0 text-amber-800" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                          <p className="min-w-0 truncate text-[11px] font-medium text-amber-950">
+                            <span className="text-amber-800">Sponsored by</span>{' '}
+                            <strong className="font-bold">{sponsor.name}</strong>
+                          </p>
+                        </div>
                       ) : null}
                     </Card>
                   );

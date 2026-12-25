@@ -2265,6 +2265,159 @@ async function run() {
       );
     }
 
+    // 22. Verify Migration 020: Institutional Certificate Co-Branding, 5-Surface Partner Matrix,
+    //     Multi-Currency Settlement Accounts, Badge Role Themes, Newsletter Sponsor Spotlight & Historical Media Protection
+    const m20SchemaRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'partners_sponsors'
+           AND column_name IN ('show_on_certificates','show_on_newsletters','show_on_event_detail')) AS partner_cols,
+        (SELECT count(*)::int FROM public.partners_sponsors
+         WHERE slug IN ('ifrs-sustainability-alliance-issb','institute-of-chartered-accountants-ghana-icag')
+           AND show_on_certificates = true) AS cert_seeded_partners,
+        (SELECT count(*)::int FROM public.partners_sponsors
+         WHERE category IN ('platinum_sponsor','gold_sponsor','institutional_sponsor')
+           AND show_on_newsletters = true) AS nl_seeded_sponsors,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'certificate_templates'
+           AND column_name IN (
+             'serial_prefix','accreditation_code','validity_years','font_pairing',
+             'stamp_mode','stamp_image_url','watermark_enabled','watermark_image_url',
+             'watermark_opacity','partner_branding_config'
+           )) AS cert_tpl_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'issued_certificates'
+           AND column_name IN ('valid_until','template_snapshot')) AS issued_cert_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'site_settings'
+           AND column_name IN ('settlement_accounts_config','badge_branding_config')) AS site_branding_cols,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'newsletter_issues'
+           AND column_name IN ('sponsor_partner_id','sponsor_snapshot')) AS nl_sponsor_cols,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'newsletter_issues'
+           AND indexname = 'idx_newsletter_issues_sponsor_partner_id') AS nl_sponsor_idx,
+        (SELECT jsonb_array_length(settlement_accounts_config->'accounts')
+         FROM public.site_settings WHERE singleton_key = 'default' LIMIT 1) AS default_accounts_count,
+        (SELECT count(*)::int FROM jsonb_object_keys(
+           (SELECT badge_branding_config->'roles' FROM public.site_settings WHERE singleton_key = 'default' LIMIT 1)
+         )) AS default_badge_roles_count
+    `);
+    const m20s = m20SchemaRes.rows[0];
+    check(
+      'Migration 020 (22a): partner 5-surface cols/seeds, certificate_templates (10 cols), issued_certificates (valid_until + template_snapshot), site_settings branding JSONs & newsletter sponsor FK+index',
+      m20s.partner_cols === 3 &&
+        m20s.cert_seeded_partners === 2 &&
+        m20s.nl_seeded_sponsors >= 3 &&
+        m20s.cert_tpl_cols === 10 &&
+        m20s.issued_cert_cols === 2 &&
+        m20s.site_branding_cols === 2 &&
+        m20s.nl_sponsor_cols === 2 &&
+        m20s.nl_sponsor_idx === 1 &&
+        Number(m20s.default_accounts_count) >= 2 &&
+        m20s.default_badge_roles_count === 6,
+      JSON.stringify(m20s)
+    );
+
+    // 22b. CHECK constraints + Historical Immutability protection in check_media_references() & verify_certificate()
+    let m20ChecksOk = false;
+    let m20SnapshotProtected = false;
+    let m20VerifySnapshotOk = false;
+    await client.query('BEGIN');
+    try {
+      const blkBadFont = await expectError(
+        client,
+        `INSERT INTO public.certificate_templates (name, font_pairing) VALUES ('_QA Bad Font 020', 'comic_sans')`,
+        [],
+        'sp_m20_bad_font'
+      );
+      const blkBadStamp = await expectError(
+        client,
+        `INSERT INTO public.certificate_templates (name, stamp_mode) VALUES ('_QA Bad Stamp 020', 'invalid_stamp')`,
+        [],
+        'sp_m20_bad_stamp'
+      );
+      const blkBadOpacity = await expectError(
+        client,
+        `INSERT INTO public.certificate_templates (name, watermark_opacity) VALUES ('_QA Bad Opacity 020', 0.50)`,
+        [],
+        'sp_m20_bad_opacity'
+      );
+      const blkBadValidity = await expectError(
+        client,
+        `INSERT INTO public.certificate_templates (name, validity_years) VALUES ('_QA Bad Validity 020', 25)`,
+        [],
+        'sp_m20_bad_validity'
+      );
+      m20ChecksOk =
+        blkBadFont.blocked &&
+        blkBadStamp.blocked &&
+        blkBadOpacity.blocked &&
+        blkBadValidity.blocked;
+
+      const histLogoUrl = 'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/partners/qa-historical-cert-020.webp';
+      const histSponsorUrl = 'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/partners/qa-newsletter-sponsor-020.webp';
+      const histStampUrl = 'https://wkrgdrzqiwspcmsaodcm.supabase.co/storage/v1/object/public/tsl-media/brand/qa-stamp-020.webp';
+
+      await client.query(
+        `INSERT INTO public.certificate_templates (name, stamp_mode, stamp_image_url, watermark_enabled, watermark_opacity)
+         VALUES ('_QA Stamp Tpl 020', 'uploaded_stamp', $1, true, 0.06)`,
+        [histStampUrl]
+      );
+      await client.query(
+        `INSERT INTO public.issued_certificates (
+           certificate_code, recipient_name, program_title, completion_date, issue_date, valid_until, status, template_snapshot
+         )
+         VALUES (
+           'TSL-VERIFY-020-HIST', 'Kofi Annan QA', 'IFRS S1 & S2 Assurance', current_date, current_date,
+           (current_date + interval '3 years')::date, 'valid',
+           jsonb_build_object(
+             'name', 'Frozen 2026 Institutional Template',
+             'font_pairing', 'institutional_serif',
+             'partner_branding_config', jsonb_build_object(
+               'header_co_issuers', jsonb_build_array(jsonb_build_object('name', 'QA Co-Issuer', 'logo_url', $1::text))
+             )
+           )
+         )`,
+        [histLogoUrl]
+      );
+      await client.query(
+        `INSERT INTO public.newsletter_issues (
+           issue_number, slug, title, sponsor_snapshot
+         )
+         VALUES (
+           'TSL-NL-QA-020', 'qa-sponsor-snapshot-020', 'QA Sponsor Newsletter 020',
+           jsonb_build_object('name', 'QA Sponsor', 'logo_url', $1::text)
+         )`,
+        [histSponsorUrl]
+      );
+
+      const m20Refs = await client.query(
+        'SELECT entity_type, field_name FROM public.check_media_references($1::text[])',
+        [[histLogoUrl, histSponsorUrl, histStampUrl]]
+      );
+      m20SnapshotProtected =
+        m20Refs.rows.some((r) => r.entity_type === 'issued_certificate' && r.field_name === 'template_snapshot') &&
+        m20Refs.rows.some((r) => r.entity_type === 'newsletter_issue' && r.field_name === 'sponsor_snapshot (JSON)') &&
+        m20Refs.rows.some((r) => r.entity_type === 'certificate_template' && r.field_name === 'stamp_image_url');
+
+      const vcHist = await client.query("SELECT * FROM public.verify_certificate('TSL-VERIFY-020-HIST')");
+      const rm = vcHist.rows[0]?.rendered_metadata;
+      m20VerifySnapshotOk =
+        vcHist.rows.length === 1 &&
+        vcHist.rows[0].is_valid === true &&
+        rm?.template?.name === 'Frozen 2026 Institutional Template' &&
+        Boolean(rm?.valid_until);
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 020 (22b): certificate_templates CHECK guards, check_media_references() protects issued_certificates.template_snapshot + newsletter sponsor_snapshot + stamp_image_url & verify_certificate() honors frozen snapshot',
+      m20ChecksOk && m20SnapshotProtected && m20VerifySnapshotOk,
+      `checks=${m20ChecksOk}, snapshot_protected=${m20SnapshotProtected}, verify_snapshot=${m20VerifySnapshotOk}`
+    );
+
     console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
     if (failed > 0) {
       process.exitCode = 1;

@@ -10,8 +10,12 @@ import {
 } from 'react';
 import { jsPDF } from 'jspdf';
 import {
+  AlertCircle,
   Archive,
+  ArrowDown,
+  ArrowUp,
   Award,
+  Building2,
   Check,
   CheckCircle2,
   Copy,
@@ -19,22 +23,52 @@ import {
   Download,
   Edit3,
   FileBadge2,
+  Handshake,
   Image as ImageIcon,
+  Loader2,
+  Lock,
   Mail,
   PenTool,
   Plus,
   Printer,
   RotateCcw,
   Save,
+  Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
+  Stamp,
   Star,
   Trash2,
+  Type,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
-import type { Json, TableRow } from '../../../lib/database.types';
+import type {
+  CertificateFontPairing,
+  CertificateStampMode,
+  Json,
+  TableRow,
+} from '../../../lib/database.types';
+import {
+  DEFAULT_PARTNER_BRANDING_CONFIG,
+  MAX_CERT_FOOTER_SPONSORS,
+  MAX_CERT_HEADER_CO_ISSUERS,
+  computeCertificateValidUntil,
+  isTrustedTslStorageUrl,
+  normalizeCertificateFontPairing,
+  normalizeCertificateStampMode,
+  normalizePartnerBrandingConfig,
+  normalizeWatermarkOpacity,
+  sanitizeTrustedStorageUrl,
+  type CertificateLogoSize,
+  type CertificatePartnerBrandingConfig,
+  type CertificatePartnerLogoItem,
+} from '../../../lib/documentBranding';
+import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
+import { formatFileSize, uploadImageAsWebp } from '../../../lib/mediaUpload';
 import { useCms } from '../../../context/CmsContext';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import {
@@ -78,6 +112,7 @@ import { downloadZipArchive, type ZipEntry } from '../../../lib/zipArchive';
 
 type CertTemplateRow = TableRow<'certificate_templates'>;
 type IssuedCertRow = TableRow<'issued_certificates'>;
+type PartnerRow = TableRow<'partners_sponsors'>;
 type EventRow = Pick<
   TableRow<'events'>,
   'id' | 'title' | 'end_date' | 'program_id' | 'certificate_template_id'
@@ -85,6 +120,79 @@ type EventRow = Pick<
 type AttendeeRow = TableRow<'registration_attendees'>;
 
 type CertTab = 'designer' | 'issued';
+
+const FOOTER_LABEL_PRESETS = [
+  'In Partnership With',
+  'Accredited By',
+  'Supported By',
+  'Official Sponsors',
+] as const;
+
+const FONT_PAIRING_OPTIONS: ReadonlyArray<{
+  value: CertificateFontPairing;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'institutional_serif',
+    label: 'Institutional Serif',
+    description: 'Formal serif headings paired with crisp sans-serif body metadata.',
+  },
+  {
+    value: 'executive_sans',
+    label: 'Executive Sans',
+    description: 'Modern Swiss geometric typography for corporate executive cohorts.',
+  },
+  {
+    value: 'academic_classic',
+    label: 'Academic Classic',
+    description: 'Traditional fellowship serif styling across headings and recipient name.',
+  },
+];
+
+const STAMP_MODE_OPTIONS: ReadonlyArray<{
+  value: CertificateStampMode;
+  label: string;
+}> = [
+  { value: 'svg_seal', label: 'Built-in Crest' },
+  { value: 'uploaded_stamp', label: 'Upload Stamp PNG' },
+  { value: 'none', label: 'No Seal' },
+];
+
+const LOGO_SIZE_OPTIONS: ReadonlyArray<{
+  value: CertificateLogoSize;
+  label: string;
+}> = [
+  { value: 'compact', label: 'Compact' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'prominent', label: 'Prominent' },
+];
+
+function sanitizeSerialPrefix(raw: string): string {
+  const cleaned = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 24);
+  return cleaned || 'TSL-CERT';
+}
+
+function partnerRowToLogoItem(
+  partner: PartnerRow,
+  roleLabel: string | null = null
+): CertificatePartnerLogoItem | null {
+  const trustedUrl = sanitizeTrustedStorageUrl(partner.logo_url);
+  if (!trustedUrl) return null;
+  return {
+    partner_id: partner.id,
+    slug: partner.slug,
+    name: partner.name,
+    role_label: roleLabel,
+    logo_url: trustedUrl,
+    category: partner.category,
+  };
+}
 
 const EVENT_TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'workshop', label: 'Executive Workshop' },
@@ -137,6 +245,16 @@ interface TemplateFormState {
   enable_digital_signatures: boolean;
   signatories: SignatoryDraft[];
   is_default: boolean;
+  serial_prefix: string;
+  accreditation_code: string;
+  validity_years: string;
+  font_pairing: CertificateFontPairing;
+  stamp_mode: CertificateStampMode;
+  stamp_image_url: string;
+  watermark_enabled: boolean;
+  watermark_image_url: string;
+  watermark_opacity: number;
+  partner_branding_config: CertificatePartnerBrandingConfig;
 }
 
 const DEFAULT_BODY =
@@ -187,6 +305,20 @@ const EMPTY_TEMPLATE: TemplateFormState = {
   enable_digital_signatures: true,
   signatories: DEFAULT_SIGNATORIES.map((s) => ({ ...s })),
   is_default: false,
+  serial_prefix: 'TSL-CERT',
+  accreditation_code: '',
+  validity_years: '',
+  font_pairing: 'institutional_serif',
+  stamp_mode: 'svg_seal',
+  stamp_image_url: '',
+  watermark_enabled: false,
+  watermark_image_url: '',
+  watermark_opacity: 0.05,
+  partner_branding_config: {
+    ...DEFAULT_PARTNER_BRANDING_CONFIG,
+    header_co_issuers: [],
+    footer_sponsors: [],
+  },
 };
 
 const DYNAMIC_TOKENS = [
@@ -306,6 +438,11 @@ function toRendererTemplateConfig(form: TemplateFormState): CertificateTemplateC
       signature_url: s.signature_url.trim() || null,
     }));
 
+  const normalizedBranding = normalizePartnerBrandingConfig(form.partner_branding_config);
+  const parsedValidity = form.validity_years.trim()
+    ? Math.min(20, Math.max(1, Math.floor(Number(form.validity_years))))
+    : null;
+
   return {
     id: form.id,
     name: form.name,
@@ -317,22 +454,34 @@ function toRendererTemplateConfig(form: TemplateFormState): CertificateTemplateC
     secondary_color: form.secondary_color,
     accent_color: form.accent_color,
     border_style: form.border_style,
-    background_image_url: form.background_image_url || null,
-    logo_url: form.logo_url || null,
-    partner_logo_url: form.partner_logo_url || null,
+    background_image_url: sanitizeTrustedStorageUrl(form.background_image_url),
+    logo_url: sanitizeTrustedStorageUrl(form.logo_url),
+    partner_logo_url:
+      normalizedBranding.header_co_issuers[0]?.logo_url ??
+      sanitizeTrustedStorageUrl(form.partner_logo_url),
     title_text: form.title_text,
     subtitle_text: form.subtitle_text,
     body_template: form.body_template,
     footer_note: form.footer_note || null,
     cpd_hours_label: form.cpd_hours_label || null,
     seal_text: form.seal_text || null,
-    show_seal: form.show_seal,
+    show_seal: form.stamp_mode !== 'none' && form.show_seal,
     show_qr: form.show_qr,
     show_qr_verification: form.show_qr,
     show_border: form.show_border,
     enable_digital_signatures: form.enable_digital_signatures,
     signatories: normalizedSigs,
-  };
+    serial_prefix: sanitizeSerialPrefix(form.serial_prefix),
+    accreditation_code: form.accreditation_code.trim() || null,
+    validity_years: Number.isFinite(parsedValidity ?? NaN) ? parsedValidity : null,
+    font_pairing: form.font_pairing,
+    stamp_mode: form.stamp_mode,
+    stamp_image_url: sanitizeTrustedStorageUrl(form.stamp_image_url),
+    watermark_enabled: form.watermark_enabled,
+    watermark_image_url: sanitizeTrustedStorageUrl(form.watermark_image_url),
+    watermark_opacity: normalizeWatermarkOpacity(form.watermark_opacity),
+    partner_branding_config: normalizedBranding,
+  } as CertificateTemplateConfig;
 }
 
 function rowToRendererConfig(row: CertTemplateRow): CertificateTemplateConfig {
@@ -343,6 +492,8 @@ function rowToRendererConfig(row: CertTemplateRow): CertificateTemplateConfig {
     signing_mode: s.signing_mode,
     signature_url: s.signature_url || null,
   }));
+  const normalizedBranding = normalizePartnerBrandingConfig(row.partner_branding_config);
+  const stampMode = normalizeCertificateStampMode(row.stamp_mode);
 
   return {
     id: row.id,
@@ -355,22 +506,100 @@ function rowToRendererConfig(row: CertTemplateRow): CertificateTemplateConfig {
     secondary_color: row.secondary_color,
     accent_color: row.accent_color,
     border_style: row.border_style,
-    background_image_url: row.background_image_url,
-    logo_url: row.logo_url,
-    partner_logo_url: row.partner_logo_url,
+    background_image_url: sanitizeTrustedStorageUrl(row.background_image_url),
+    logo_url: sanitizeTrustedStorageUrl(row.logo_url),
+    partner_logo_url:
+      normalizedBranding.header_co_issuers[0]?.logo_url ??
+      sanitizeTrustedStorageUrl(row.partner_logo_url),
     title_text: row.title_text,
     subtitle_text: row.subtitle_text,
     body_template: row.body_template,
     footer_note: row.footer_note,
     cpd_hours_label: row.cpd_hours_label,
     seal_text: row.seal_text,
-    show_seal: row.show_seal,
+    show_seal: stampMode !== 'none' && row.show_seal,
     show_qr: row.show_qr && row.show_qr_verification,
     show_qr_verification: row.show_qr_verification,
     show_border: row.show_border,
     enable_digital_signatures: row.enable_digital_signatures,
     signatories: sigs,
-  };
+    serial_prefix: sanitizeSerialPrefix(row.serial_prefix || 'TSL-CERT'),
+    accreditation_code: row.accreditation_code ?? null,
+    validity_years: row.validity_years ?? null,
+    font_pairing: normalizeCertificateFontPairing(row.font_pairing),
+    stamp_mode: stampMode,
+    stamp_image_url: sanitizeTrustedStorageUrl(row.stamp_image_url),
+    watermark_enabled: Boolean(row.watermark_enabled),
+    watermark_image_url: sanitizeTrustedStorageUrl(row.watermark_image_url),
+    watermark_opacity: normalizeWatermarkOpacity(row.watermark_opacity),
+    partner_branding_config: normalizedBranding,
+  } as CertificateTemplateConfig;
+}
+
+function snapshotToRendererConfig(
+  rawSnapshot: Json | null | undefined
+): CertificateTemplateConfig | null {
+  if (!rawSnapshot || typeof rawSnapshot !== 'object' || Array.isArray(rawSnapshot)) {
+    return null;
+  }
+  const snap = rawSnapshot as Record<string, unknown>;
+  if (!snap.title_text && !snap.layout_style && !snap.name) return null;
+  const normalizedBranding = normalizePartnerBrandingConfig(snap.partner_branding_config);
+  const stampMode = normalizeCertificateStampMode(snap.stamp_mode);
+  const showSeal = typeof snap.show_seal === 'boolean' ? snap.show_seal : stampMode !== 'none';
+  return {
+    id: typeof snap.id === 'string' ? snap.id : undefined,
+    name: typeof snap.name === 'string' ? snap.name : undefined,
+    event_type: typeof snap.event_type === 'string' ? snap.event_type : null,
+    program_type: typeof snap.program_type === 'string' ? snap.program_type : null,
+    layout_style: typeof snap.layout_style === 'string' ? snap.layout_style : 'classic_institutional',
+    orientation: snap.orientation === 'portrait' ? 'portrait' : 'landscape',
+    primary_color: typeof snap.primary_color === 'string' ? snap.primary_color : '#024526',
+    secondary_color: typeof snap.secondary_color === 'string' ? snap.secondary_color : '#0C6460',
+    accent_color: typeof snap.accent_color === 'string' ? snap.accent_color : '#B45309',
+    border_style: typeof snap.border_style === 'string' ? snap.border_style : 'executive_double_gold',
+    background_image_url: sanitizeTrustedStorageUrl(
+      typeof snap.background_image_url === 'string' ? snap.background_image_url : null
+    ),
+    logo_url: sanitizeTrustedStorageUrl(
+      typeof snap.logo_url === 'string' ? snap.logo_url : null
+    ),
+    partner_logo_url:
+      normalizedBranding.header_co_issuers[0]?.logo_url ??
+      sanitizeTrustedStorageUrl(
+        typeof snap.partner_logo_url === 'string' ? snap.partner_logo_url : null
+      ),
+    title_text: typeof snap.title_text === 'string' ? snap.title_text : 'Certificate of Completion',
+    subtitle_text: typeof snap.subtitle_text === 'string' ? snap.subtitle_text : null,
+    body_template: typeof snap.body_template === 'string' ? snap.body_template : DEFAULT_BODY,
+    footer_note: typeof snap.footer_note === 'string' ? snap.footer_note : null,
+    cpd_hours_label: typeof snap.cpd_hours_label === 'string' ? snap.cpd_hours_label : null,
+    seal_text: typeof snap.seal_text === 'string' ? snap.seal_text : null,
+    show_seal: stampMode !== 'none' && showSeal,
+    show_qr: snap.show_qr !== false,
+    show_qr_verification: snap.show_qr_verification !== false,
+    show_border: snap.show_border !== false,
+    enable_digital_signatures: snap.enable_digital_signatures !== false,
+    signatories: Array.isArray(snap.signatories) ? snap.signatories : [],
+    serial_prefix:
+      typeof snap.serial_prefix === 'string'
+        ? sanitizeSerialPrefix(snap.serial_prefix)
+        : 'TSL-CERT',
+    accreditation_code:
+      typeof snap.accreditation_code === 'string' ? snap.accreditation_code : null,
+    validity_years: typeof snap.validity_years === 'number' ? snap.validity_years : null,
+    font_pairing: normalizeCertificateFontPairing(snap.font_pairing),
+    stamp_mode: stampMode,
+    stamp_image_url: sanitizeTrustedStorageUrl(
+      typeof snap.stamp_image_url === 'string' ? snap.stamp_image_url : null
+    ),
+    watermark_enabled: Boolean(snap.watermark_enabled),
+    watermark_image_url: sanitizeTrustedStorageUrl(
+      typeof snap.watermark_image_url === 'string' ? snap.watermark_image_url : null
+    ),
+    watermark_opacity: normalizeWatermarkOpacity(snap.watermark_opacity),
+    partner_branding_config: normalizedBranding,
+  } as CertificateTemplateConfig;
 }
 
 export function CertificatesManager() {
@@ -387,7 +616,19 @@ export function CertificatesManager() {
   const [issued, setIssued] = useState<IssuedCertRow[]>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
   const [attendees, setAttendees] = useState<AttendeeRow[]>([]);
+  const [partners, setPartners] = useState<PartnerRow[]>([]);
   const [eventTypeFilter, setEventTypeFilter] = useState<string>('all_filter');
+
+  // Co-Branding Studio Picker states
+  const [headerPartnerSearch, setHeaderPartnerSearch] = useState('');
+  const [headerPickId, setHeaderPickId] = useState('');
+  const [clientPrefixLabel, setClientPrefixLabel] = useState('Executive Programme Delivered For');
+  const [clientPickId, setClientPickId] = useState('');
+  const [oneOffClientName, setOneOffClientName] = useState('');
+  const [uploadingOneOffClient, setUploadingOneOffClient] = useState(false);
+  const oneOffClientFileRef = useRef<HTMLInputElement>(null);
+  const [footerPartnerSearch, setFooterPartnerSearch] = useState('');
+  const [footerPickId, setFooterPickId] = useState('');
 
   // Designer state
   const [form, setForm] = useState<TemplateFormState>(EMPTY_TEMPLATE);
@@ -440,6 +681,8 @@ export function CertificatesManager() {
       tpl.layout_style && tpl.layout_style in CERTIFICATE_LAYOUT_PRESETS
         ? (tpl.layout_style as CertificateLayoutStyle)
         : 'classic_institutional';
+    const normalizedBranding = normalizePartnerBrandingConfig(tpl.partner_branding_config);
+    const resolvedStampMode = normalizeCertificateStampMode(tpl.stamp_mode);
     return {
       id: tpl.id,
       name: tpl.name,
@@ -462,18 +705,36 @@ export function CertificatesManager() {
       footer_note: tpl.footer_note ?? '',
       cpd_hours_label: tpl.cpd_hours_label ?? '',
       seal_text: tpl.seal_text ?? 'TSL ACADEMY · ISSB TRAINING PARTNER',
-      show_seal: tpl.show_seal !== false,
+      show_seal: resolvedStampMode !== 'none' && tpl.show_seal !== false,
       show_qr: tpl.show_qr !== false && tpl.show_qr_verification !== false,
       show_border: tpl.show_border !== false,
       enable_digital_signatures: tpl.enable_digital_signatures !== false,
       signatories: parseSignatoriesDraft(tpl.signatories),
       is_default: tpl.is_default,
+      serial_prefix: sanitizeSerialPrefix(tpl.serial_prefix || 'TSL-CERT'),
+      accreditation_code: tpl.accreditation_code ?? '',
+      validity_years:
+        tpl.validity_years !== null && tpl.validity_years !== undefined
+          ? String(tpl.validity_years)
+          : '',
+      font_pairing: normalizeCertificateFontPairing(tpl.font_pairing),
+      stamp_mode: resolvedStampMode,
+      stamp_image_url: tpl.stamp_image_url ?? '',
+      watermark_enabled: Boolean(tpl.watermark_enabled),
+      watermark_image_url: tpl.watermark_image_url ?? '',
+      watermark_opacity: normalizeWatermarkOpacity(tpl.watermark_opacity),
+      partner_branding_config: normalizedBranding,
     };
   }, []);
 
   const loadTemplateIntoForm = useCallback(
     (tpl: CertTemplateRow) => {
-      setForm(mapRowToForm(tpl));
+      const mapped = mapRowToForm(tpl);
+      setForm(mapped);
+      setClientPrefixLabel(
+        mapped.partner_branding_config.client_co_brand?.role_label ||
+          'Executive Programme Delivered For'
+      );
     },
     [mapRowToForm]
   );
@@ -481,7 +742,7 @@ export function CertificatesManager() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [tplRes, issRes, evRes, attRes] = await Promise.all([
+      const [tplRes, issRes, evRes, attRes, partRes] = await Promise.all([
         supabase
           .from('certificate_templates')
           .select('*')
@@ -494,9 +755,16 @@ export function CertificatesManager() {
           .select('id, title, end_date, program_id, certificate_template_id')
           .order('start_date', { ascending: false }),
         supabase.from('registration_attendees').select('*'),
+        supabase
+          .from('partners_sponsors')
+          .select('*')
+          .eq('is_published', true)
+          .order('display_order', { ascending: true })
+          .order('name', { ascending: true }),
       ]);
 
-      const firstErr = tplRes.error || issRes.error || evRes.error || attRes.error;
+      const firstErr =
+        tplRes.error || issRes.error || evRes.error || attRes.error || partRes.error;
       if (firstErr) {
         notify('error', firstErr.message);
       }
@@ -506,6 +774,7 @@ export function CertificatesManager() {
       if (!issRes.error) setIssued(issRes.data ?? []);
       if (!evRes.error) setEvents(evRes.data ?? []);
       if (!attRes.error) setAttendees(attRes.data ?? []);
+      if (!partRes.error) setPartners(partRes.data ?? []);
 
       setForm((prev) => {
         if (prev.id || tplData.length === 0) return prev;
@@ -554,35 +823,269 @@ export function CertificatesManager() {
     return { validCount, revokedCount, pendingCheckedIn, defaultTpl };
   }, [issued, attendees, templates]);
 
-  const buildTemplatePayload = (state: TemplateFormState, overrides?: { name?: string; is_default?: boolean }) => ({
-    name: (overrides?.name ?? state.name).trim(),
-    event_type: state.event_type || 'workshop',
-    program_type: state.program_type.trim() || state.event_type || 'academy_workshop',
-    layout_style: state.layout_style,
-    description: state.description.trim() || null,
-    orientation: state.orientation,
-    primary_color: state.primary_color,
-    secondary_color: state.secondary_color,
-    accent_color: state.accent_color,
-    border_style: state.border_style,
-    background_pattern: state.background_pattern,
-    background_image_url: state.background_image_url.trim() || null,
-    logo_url: state.logo_url.trim() || null,
-    partner_logo_url: state.partner_logo_url.trim() || null,
-    title_text: state.title_text.trim() || null,
-    subtitle_text: state.subtitle_text.trim() || null,
-    body_template: state.body_template.trim() || DEFAULT_BODY,
-    footer_note: state.footer_note.trim() || null,
-    cpd_hours_label: state.cpd_hours_label.trim() || null,
-    seal_text: state.seal_text.trim() || null,
-    show_seal: state.show_seal,
-    show_qr: state.show_qr,
-    show_qr_verification: state.show_qr,
-    show_border: state.show_border,
-    enable_digital_signatures: state.enable_digital_signatures,
-    signatories: serializeSignatories(state.signatories),
-    is_default: overrides?.is_default ?? state.is_default,
-  });
+  // Storage-backed partners filtered strictly by isTrustedTslStorageUrl()
+  const storagePartners = useMemo(
+    () => partners.filter((p) => isTrustedTslStorageUrl(p.logo_url)),
+    [partners]
+  );
+
+  const filteredHeaderPartnerOptions = useMemo(() => {
+    const q = headerPartnerSearch.trim().toLowerCase();
+    const list = q
+      ? storagePartners.filter((p) =>
+          `${p.name} ${p.slug} ${p.category}`.toLowerCase().includes(q)
+        )
+      : storagePartners;
+    return {
+      prioritized: list.filter((p) => p.show_on_certificates),
+      others: list.filter((p) => !p.show_on_certificates),
+    };
+  }, [storagePartners, headerPartnerSearch]);
+
+  const filteredFooterPartnerOptions = useMemo(() => {
+    const q = footerPartnerSearch.trim().toLowerCase();
+    const list = q
+      ? storagePartners.filter((p) =>
+          `${p.name} ${p.slug} ${p.category}`.toLowerCase().includes(q)
+        )
+      : storagePartners;
+    return {
+      prioritized: list.filter((p) => p.show_on_certificates),
+      others: list.filter((p) => !p.show_on_certificates),
+    };
+  }, [storagePartners, footerPartnerSearch]);
+
+  const clientPartnerOptions = useMemo(
+    () => ({
+      clients: storagePartners.filter((p) => p.category === 'client'),
+      others: storagePartners.filter((p) => p.category !== 'client'),
+    }),
+    [storagePartners]
+  );
+
+  const updatePartnerBranding = (
+    updater: (prev: CertificatePartnerBrandingConfig) => CertificatePartnerBrandingConfig
+  ) => {
+    setForm((p) => ({
+      ...p,
+      partner_branding_config: normalizePartnerBrandingConfig(
+        updater(p.partner_branding_config)
+      ),
+    }));
+  };
+
+  const handleAddHeaderCoIssuer = () => {
+    if (!headerPickId) return;
+    if (form.partner_branding_config.header_co_issuers.length >= MAX_CERT_HEADER_CO_ISSUERS) {
+      notify('error', `Maximum of ${MAX_CERT_HEADER_CO_ISSUERS} Header Co-Issuers reached.`);
+      return;
+    }
+    const partner = storagePartners.find((p) => p.id === headerPickId);
+    if (!partner) return;
+    const item = partnerRowToLogoItem(partner, 'Co-Issuer');
+    if (!item) {
+      notify('error', 'Only partners with logos stored in TSL Storage can be added to certificates.');
+      return;
+    }
+    updatePartnerBranding((cfg) => ({
+      ...cfg,
+      header_co_issuers: [...cfg.header_co_issuers, item],
+    }));
+    setHeaderPickId('');
+  };
+
+  const handleMoveHeaderCoIssuer = (idx: number, delta: -1 | 1) => {
+    updatePartnerBranding((cfg) => {
+      const next = [...cfg.header_co_issuers];
+      const targetIdx = idx + delta;
+      if (targetIdx < 0 || targetIdx >= next.length) return cfg;
+      [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
+      return { ...cfg, header_co_issuers: next };
+    });
+  };
+
+  const handleRemoveHeaderCoIssuer = (idx: number) => {
+    updatePartnerBranding((cfg) => ({
+      ...cfg,
+      header_co_issuers: cfg.header_co_issuers.filter((_, i) => i !== idx),
+    }));
+  };
+
+  const handleSelectClientCoBrand = (partnerId: string) => {
+    setClientPickId(partnerId);
+    if (!partnerId) return;
+    const partner = storagePartners.find((p) => p.id === partnerId);
+    if (!partner) return;
+    const item = partnerRowToLogoItem(
+      partner,
+      clientPrefixLabel.trim() || 'Executive Programme Delivered For'
+    );
+    if (!item) {
+      notify('error', 'Selected client does not have a Storage-backed logo.');
+      return;
+    }
+    updatePartnerBranding((cfg) => ({
+      ...cfg,
+      client_co_brand: item,
+    }));
+  };
+
+  const handleUploadOneOffClientLogo = async (file: File | undefined | null) => {
+    if (!file || !canManageCerts || uploadingOneOffClient) return;
+    setUploadingOneOffClient(true);
+    try {
+      const uploaded = await uploadImageAsWebp(file, 'certificates/clients', {
+        maxWidth: 1000,
+        maxHeight: 1000,
+        quality: 0.88,
+      });
+      const labelName =
+        oneOffClientName.trim() ||
+        file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ').trim() ||
+        'Corporate Client';
+      updatePartnerBranding((cfg) => ({
+        ...cfg,
+        client_co_brand: {
+          partner_id: null,
+          slug: null,
+          name: labelName,
+          role_label: clientPrefixLabel.trim() || 'Executive Programme Delivered For',
+          logo_url: uploaded.url,
+          category: 'client',
+        },
+      }));
+      setClientPickId('');
+      notify(
+        'success',
+        `Uploaded client logo (${formatFileSize(uploaded.webpBytes)}) to tsl-media/certificates/clients/.`
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to upload client logo.');
+    } finally {
+      setUploadingOneOffClient(false);
+      if (oneOffClientFileRef.current) oneOffClientFileRef.current.value = '';
+    }
+  };
+
+  const handleAddFooterSponsor = () => {
+    if (!footerPickId) return;
+    if (form.partner_branding_config.footer_sponsors.length >= MAX_CERT_FOOTER_SPONSORS) {
+      notify('error', `Maximum of ${MAX_CERT_FOOTER_SPONSORS} Footer Sponsors reached.`);
+      return;
+    }
+    const partner = storagePartners.find((p) => p.id === footerPickId);
+    if (!partner) return;
+    const item = partnerRowToLogoItem(partner, null);
+    if (!item) {
+      notify('error', 'Only partners with logos stored in TSL Storage can be added.');
+      return;
+    }
+    updatePartnerBranding((cfg) => ({
+      ...cfg,
+      footer_sponsors: [...cfg.footer_sponsors, item],
+    }));
+    setFooterPickId('');
+  };
+
+  const handleMoveFooterSponsor = (idx: number, delta: -1 | 1) => {
+    updatePartnerBranding((cfg) => {
+      const next = [...cfg.footer_sponsors];
+      const targetIdx = idx + delta;
+      if (targetIdx < 0 || targetIdx >= next.length) return cfg;
+      [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
+      return { ...cfg, footer_sponsors: next };
+    });
+  };
+
+  const handleRemoveFooterSponsor = (idx: number) => {
+    updatePartnerBranding((cfg) => ({
+      ...cfg,
+      footer_sponsors: cfg.footer_sponsors.filter((_, i) => i !== idx),
+    }));
+  };
+
+  /**
+   * Builds a complete self-contained frozen `template_snapshot` JSON written to
+   * `issued_certificates.template_snapshot` at issuance time so future template
+   * edits or partner logo replacements never modify historical issued credentials.
+   */
+  const buildFrozenTemplateSnapshot = (
+    tpl: CertTemplateRow | undefined,
+    eventId: string | null | undefined
+  ): Json | null => {
+    if (!tpl) return null;
+    const baseCfg = rowToRendererConfig(tpl);
+    let branding = normalizePartnerBrandingConfig(tpl.partner_branding_config);
+
+    if (branding.auto_inherit_event_partners && eventId) {
+      const eventLinked = storagePartners
+        .filter((p) => p.event_id === eventId)
+        .map((p) => partnerRowToLogoItem(p, null))
+        .filter((item): item is CertificatePartnerLogoItem => Boolean(item));
+      if (eventLinked.length > 0) {
+        branding = normalizePartnerBrandingConfig({
+          ...branding,
+          footer_sponsors: [...branding.footer_sponsors, ...eventLinked],
+        });
+      }
+    }
+
+    return {
+      ...baseCfg,
+      partner_branding_config: branding,
+      partner_logo_url: branding.header_co_issuers[0]?.logo_url ?? baseCfg.partner_logo_url ?? null,
+      captured_at: new Date().toISOString(),
+    } as unknown as Json;
+  };
+
+  const buildTemplatePayload = (state: TemplateFormState, overrides?: { name?: string; is_default?: boolean }) => {
+    const normalizedBranding = normalizePartnerBrandingConfig(state.partner_branding_config);
+    const validityNum = state.validity_years.trim()
+      ? Math.min(20, Math.max(1, Math.floor(Number(state.validity_years))))
+      : null;
+
+    return {
+      name: (overrides?.name ?? state.name).trim(),
+      event_type: state.event_type || 'workshop',
+      program_type: state.program_type.trim() || state.event_type || 'academy_workshop',
+      layout_style: state.layout_style,
+      description: state.description.trim() || null,
+      orientation: state.orientation,
+      primary_color: state.primary_color,
+      secondary_color: state.secondary_color,
+      accent_color: state.accent_color,
+      border_style: state.border_style,
+      background_pattern: state.background_pattern,
+      background_image_url: sanitizeTrustedStorageUrl(state.background_image_url),
+      logo_url: sanitizeTrustedStorageUrl(state.logo_url),
+      partner_logo_url:
+        normalizedBranding.header_co_issuers[0]?.logo_url ??
+        sanitizeTrustedStorageUrl(state.partner_logo_url),
+      title_text: state.title_text.trim() || null,
+      subtitle_text: state.subtitle_text.trim() || null,
+      body_template: state.body_template.trim() || DEFAULT_BODY,
+      footer_note: state.footer_note.trim() || null,
+      cpd_hours_label: state.cpd_hours_label.trim() || null,
+      seal_text: state.seal_text.trim() || null,
+      show_seal: state.stamp_mode !== 'none' && state.show_seal,
+      show_qr: state.show_qr,
+      show_qr_verification: state.show_qr,
+      show_border: state.show_border,
+      enable_digital_signatures: state.enable_digital_signatures,
+      signatories: serializeSignatories(state.signatories),
+      is_default: overrides?.is_default ?? state.is_default,
+      serial_prefix: sanitizeSerialPrefix(state.serial_prefix),
+      accreditation_code: state.accreditation_code.trim() || null,
+      validity_years: Number.isFinite(validityNum ?? NaN) ? validityNum : null,
+      font_pairing: state.font_pairing,
+      stamp_mode: state.stamp_mode,
+      stamp_image_url: sanitizeTrustedStorageUrl(state.stamp_image_url),
+      watermark_enabled: state.watermark_enabled,
+      watermark_image_url: sanitizeTrustedStorageUrl(state.watermark_image_url),
+      watermark_opacity: normalizeWatermarkOpacity(state.watermark_opacity),
+      partner_branding_config: normalizedBranding as unknown as Json,
+    };
+  };
 
   // --- Template Designer CRUD, Duplicate & Set Default ---
   const handleSaveTemplate = async (e: FormEvent) => {
@@ -594,6 +1097,22 @@ export function CertificatesManager() {
     if (!form.name.trim()) {
       notify('error', 'Template name is required.');
       return;
+    }
+    // Zero-Hotlink Guardrail check on all template image fields
+    const untrustedChecks: Array<[string, string]> = [
+      ['Primary Logo', form.logo_url],
+      ['Stamp Image', form.stamp_image_url],
+      ['Watermark Image', form.watermark_image_url],
+      ['Background Image', form.background_image_url],
+    ];
+    for (const [label, url] of untrustedChecks) {
+      if (url.trim() && !isTrustedTslStorageUrl(url)) {
+        notify(
+          'error',
+          `${label} uses an external URL. Upload images directly into TSL Storage to prevent broken certificate renders.`
+        );
+        return;
+      }
     }
     setSavingTemplate(true);
     const previousDefaultId = templates.find((t) => t.is_default && t.id !== form.id)?.id ?? null;
@@ -886,27 +1405,39 @@ export function CertificatesManager() {
     }
 
     setIssuing(true);
-    setIssueProgress('Issuing verifiable certificate record…');
+    setIssueProgress('Issuing credential with immutable branding snapshot…');
     try {
-      const code = generateCode('TSL-CERT', 6);
+      const selectedTpl =
+        templates.find((t) => t.id === indForm.template_id) ??
+        templates.find((t) => t.is_default) ??
+        templates[0];
+      const prefix = sanitizeSerialPrefix(selectedTpl?.serial_prefix || 'TSL-CERT');
+      const code = generateCode(prefix, 6);
       const linkedEvent = events.find((ev) => ev.id === indForm.event_id);
+      const issueDate = new Date().toISOString().slice(0, 10);
+      const validUntil = computeCertificateValidUntil(issueDate, selectedTpl?.validity_years);
+      const frozenSnapshot = buildFrozenTemplateSnapshot(selectedTpl, indForm.event_id || null);
+
       const { data, error } = await supabase
         .from('issued_certificates')
         .insert({
           certificate_code: code,
           event_id: indForm.event_id || null,
           program_id: linkedEvent?.program_id ?? null,
-          template_id: indForm.template_id || null,
+          template_id: selectedTpl?.id ?? (indForm.template_id || null),
           recipient_name: indForm.recipient_name.trim(),
           recipient_email: indForm.recipient_email.trim().toLowerCase() || null,
           organization: indForm.organization.trim() || null,
           program_title: indForm.program_title.trim(),
-          completion_date: indForm.completion_date || new Date().toISOString().slice(0, 10),
-          issue_date: new Date().toISOString().slice(0, 10),
+          completion_date: indForm.completion_date || issueDate,
+          issue_date: issueDate,
+          valid_until: validUntil,
+          template_snapshot: frozenSnapshot,
           status: 'valid',
           rendered_metadata: {
             issued_by: actor.email,
             verification_path: `/verify/${code}`,
+            snapshot_frozen: Boolean(frozenSnapshot),
           } as Json,
         })
         .select('*')
@@ -975,6 +1506,13 @@ export function CertificatesManager() {
       const completionDate = ev.end_date.slice(0, 10);
       const issueDate = new Date().toISOString().slice(0, 10);
       const templateId = bulkTemplateId || ev.certificate_template_id || null;
+      const selectedTpl =
+        templates.find((t) => t.id === templateId) ??
+        templates.find((t) => t.is_default) ??
+        templates[0];
+      const prefix = sanitizeSerialPrefix(selectedTpl?.serial_prefix || 'TSL-CERT');
+      const validUntil = computeCertificateValidUntil(issueDate, selectedTpl?.validity_years);
+      const frozenSnapshot = buildFrozenTemplateSnapshot(selectedTpl, ev.id);
 
       let count = 0;
       const issuedRows: IssuedCertRow[] = [];
@@ -984,7 +1522,7 @@ export function CertificatesManager() {
         setIssueProgress(
           `Creating credential ${i + 1} of ${eligibleBulkAttendees.length} (${att.full_name})…`
         );
-        const code = generateCode('TSL-CERT', 6);
+        const code = generateCode(prefix, 6);
         const { data: insertedCert, error: insErr } = await supabase
           .from('issued_certificates')
           .insert({
@@ -992,17 +1530,20 @@ export function CertificatesManager() {
             event_id: ev.id,
             program_id: ev.program_id ?? null,
             attendee_id: att.id,
-            template_id: templateId,
+            template_id: selectedTpl?.id ?? templateId,
             recipient_name: att.full_name,
             recipient_email: att.email,
             organization: att.organization,
             program_title: ev.title,
             completion_date: completionDate,
             issue_date: issueDate,
+            valid_until: validUntil,
+            template_snapshot: frozenSnapshot,
             status: 'valid',
             rendered_metadata: {
               issued_by: actor.email,
               bulk_batch: true,
+              snapshot_frozen: Boolean(frozenSnapshot),
             } as Json,
           })
           .select('*')
@@ -1093,11 +1634,15 @@ export function CertificatesManager() {
   const buildIssuedExportPayload = (
     cert: IssuedCertRow
   ): { tplConfig: CertificateTemplateConfig; certData: CertificateData } | null => {
-    const tpl =
+    // Strictly prioritize frozen immutable template_snapshot so historical certificates
+    // never drift when templates or partner logos are updated later.
+    const frozenCfg = snapshotToRendererConfig(cert.template_snapshot);
+    const liveTpl =
       templates.find((t) => t.id === cert.template_id) ??
       templates.find((t) => t.is_default) ??
       templates[0];
-    if (!tpl) {
+    const resolvedCfg = frozenCfg ?? (liveTpl ? rowToRendererConfig(liveTpl) : null);
+    if (!resolvedCfg) {
       notify('error', 'No certificate template available for export.');
       return null;
     }
@@ -1106,7 +1651,7 @@ export function CertificatesManager() {
         ? window.location.origin
         : 'https://tslsustainability.com';
     return {
-      tplConfig: rowToRendererConfig(tpl),
+      tplConfig: resolvedCfg,
       certData: {
         certificate_code: cert.certificate_code,
         recipient_name: cert.recipient_name,
@@ -1114,9 +1659,10 @@ export function CertificatesManager() {
         program_title: cert.program_title,
         completion_date: cert.completion_date,
         issue_date: cert.issue_date,
-        cpd_credits: tpl.cpd_hours_label,
+        valid_until: cert.valid_until ?? null,
+        cpd_credits: resolvedCfg.cpd_hours_label ?? liveTpl?.cpd_hours_label ?? null,
         verify_url: `${origin}/verify/${encodeURIComponent(cert.certificate_code)}`,
-      },
+      } as CertificateData,
     };
   };
 
@@ -1480,27 +2026,50 @@ export function CertificatesManager() {
     },
     {
       key: 'issue_date',
-      label: 'Issued',
+      label: 'Issued & Validity',
       sortable: true,
       className: 'px-3',
       render: (r) => (
-        <span className="text-xs text-slate-600 tabular-nums whitespace-nowrap">
-          {formatDate(r.issue_date)}
-        </span>
+        <div className="text-xs text-slate-600 tabular-nums whitespace-nowrap">
+          <p>{formatDate(r.issue_date)}</p>
+          {r.valid_until && (
+            <p className="text-[11px] text-[#0C6460] font-medium">
+              Valid thru {formatDate(r.valid_until)}
+            </p>
+          )}
+        </div>
       ),
     },
     {
       key: 'status',
-      label: 'Status',
+      label: 'Status & Integrity',
       sortable: true,
       className: 'px-3',
-      render: (r) => (
-        <AdminStatusPill
-          label={r.status === 'valid' ? 'Valid' : 'Revoked'}
-          tone={r.status === 'valid' ? 'emerald' : 'rose'}
-          dot
-        />
-      ),
+      render: (r) => {
+        const hasFrozenSnapshot = Boolean(
+          r.template_snapshot &&
+            typeof r.template_snapshot === 'object' &&
+            !Array.isArray(r.template_snapshot)
+        );
+        return (
+          <div className="flex flex-col items-start gap-1">
+            <AdminStatusPill
+              label={r.status === 'valid' ? 'Valid' : 'Revoked'}
+              tone={r.status === 'valid' ? 'emerald' : 'rose'}
+              dot
+            />
+            {hasFrozenSnapshot && (
+              <span
+                title="Partner logos, signatories, and layout are permanently locked in this certificate's immutable snapshot."
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#EFFDFC] text-[#024526] border border-[#0C6460]/30 whitespace-nowrap"
+              >
+                <Lock className="w-3 h-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+                Frozen Snapshot Protected
+              </span>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: 'actions',
@@ -1638,18 +2207,25 @@ export function CertificatesManager() {
   ];
 
   const previewTemplateConfig = useMemo(() => toRendererTemplateConfig(form), [form]);
+  const sampleValidUntil = useMemo(() => {
+    const yrs = form.validity_years.trim() ? Number(form.validity_years) : null;
+    return computeCertificateValidUntil(new Date().toISOString().slice(0, 10), yrs);
+  }, [form.validity_years]);
+
   const samplePreviewData = useMemo(
-    () => ({
-      certificate_code: 'TSL-CERT-2026-SAMPLE',
-      recipient_name: 'Abena Osei-Mensah',
-      organization: 'Ghana Sustainability & Assurance Forum',
-      program_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
-      event_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
-      completion_date: new Date().toISOString().slice(0, 10),
-      issue_date: new Date().toISOString().slice(0, 10),
-      cpd_credits: form.cpd_hours_label || '16 Executive CPD Hours',
-    }),
-    [form.cpd_hours_label]
+    () =>
+      ({
+        certificate_code: `${sanitizeSerialPrefix(form.serial_prefix)}-${new Date().getFullYear()}-SAMPLE`,
+        recipient_name: 'Abena Osei-Mensah',
+        organization: 'Ghana Sustainability & Assurance Forum',
+        program_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
+        event_title: 'IFRS S1 & S2 Sustainability Reporting for Preparers',
+        completion_date: new Date().toISOString().slice(0, 10),
+        issue_date: new Date().toISOString().slice(0, 10),
+        valid_until: sampleValidUntil,
+        cpd_credits: form.cpd_hours_label || '16 Executive CPD Hours',
+      }) as CertificateData,
+    [form.cpd_hours_label, form.serial_prefix, sampleValidUntil]
   );
 
   return (
@@ -1828,7 +2404,7 @@ export function CertificatesManager() {
                     type="button"
                     aria-pressed={eventTypeFilter === 'all_filter'}
                     onClick={() => setEventTypeFilter('all_filter')}
-                    className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-full border transition-colors ${
+                    className={`min-h-[44px] px-3.5 py-1.5 text-xs font-semibold rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                       eventTypeFilter === 'all_filter'
                         ? 'bg-slate-900 text-white border-slate-900'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -1845,7 +2421,7 @@ export function CertificatesManager() {
                         type="button"
                         aria-pressed={eventTypeFilter === et.value}
                         onClick={() => setEventTypeFilter(et.value)}
-                        className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-full border transition-colors ${
+                        className={`min-h-[44px] px-3.5 py-1.5 text-xs font-semibold rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
                           eventTypeFilter === et.value
                             ? 'bg-[#0C6460] text-white border-[#0C6460]'
                             : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -2404,38 +2980,841 @@ export function CertificatesManager() {
                       )}
                     </fieldset>
 
-                    {/* Branding Logos & Optional Watermark */}
+                    {/* =============================================================
+                        INSTITUTIONAL CONTROLS: SERIAL PREFIX, ACCREDITATION, VALIDITY,
+                        FONT PAIRING, CORPORATE STAMP & BACKGROUND WATERMARK
+                       ============================================================= */}
+                    <fieldset className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-4">
+                      <legend className="text-xs font-bold uppercase tracking-wide text-slate-800 px-1 inline-flex items-center gap-1.5">
+                        <Type className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                        Institutional Credentials, Typography, Stamp &amp; Watermark
+                      </legend>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor={`${fid}-sprefix`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            Custom Serial Prefix
+                          </label>
+                          <input
+                            id={`${fid}-sprefix`}
+                            type="text"
+                            spellCheck={false}
+                            maxLength={24}
+                            value={form.serial_prefix}
+                            onChange={(e) =>
+                              setForm((p) => ({
+                                ...p,
+                                serial_prefix: e.target.value.toUpperCase(),
+                              }))
+                            }
+                            placeholder="TSL-IFRS"
+                            className="w-full min-h-[44px] px-3 py-2 text-xs font-mono font-semibold bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                          <p className="text-[11px] text-slate-600 mt-1 font-mono" translate="no">
+                            Preview: {sanitizeSerialPrefix(form.serial_prefix)}-{new Date().getFullYear()}-A8K2P9
+                          </p>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`${fid}-accred`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            Accreditation Reference Code
+                          </label>
+                          <input
+                            id={`${fid}-accred`}
+                            type="text"
+                            spellCheck={false}
+                            value={form.accreditation_code}
+                            onChange={(e) =>
+                              setForm((p) => ({ ...p, accreditation_code: e.target.value }))
+                            }
+                            placeholder="ICAG-CPD-2026-014"
+                            className="w-full min-h-[44px] px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`${fid}-validyrs`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            Validity / Renewal Cycle (Years, Optional)
+                          </label>
+                          <input
+                            id={`${fid}-validyrs`}
+                            type="number"
+                            min={1}
+                            max={20}
+                            value={form.validity_years}
+                            onChange={(e) =>
+                              setForm((p) => ({ ...p, validity_years: e.target.value }))
+                            }
+                            placeholder="Perpetual (no expiry)"
+                            className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                          <p className="text-[11px] text-slate-600 mt-1">
+                            {sampleValidUntil
+                              ? `Sample Valid Until: ${formatDate(sampleValidUntil)}`
+                              : 'Leave blank for lifetime non-expiring credentials.'}
+                          </p>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`${fid}-fontpair`}
+                            className="block text-xs font-semibold text-slate-700 mb-1"
+                          >
+                            Font Pairing
+                          </label>
+                          <select
+                            id={`${fid}-fontpair`}
+                            value={form.font_pairing}
+                            onChange={(e) =>
+                              setForm((p) => ({
+                                ...p,
+                                font_pairing: e.target.value as CertificateFontPairing,
+                              }))
+                            }
+                            className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            {FONT_PAIRING_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                          <p className="text-[11px] text-slate-600 mt-1">
+                            {FONT_PAIRING_OPTIONS.find((o) => o.value === form.font_pairing)?.description}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Corporate Stamp / Seal Mode */}
+                      <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                        <p className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                          <Stamp className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                          Corporate Stamp / Seal Mode
+                        </p>
+                        <div
+                          role="group"
+                          aria-label="Corporate stamp mode"
+                          className="grid grid-cols-3 gap-1.5"
+                        >
+                          {STAMP_MODE_OPTIONS.map((opt) => {
+                            const active = form.stamp_mode === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    stamp_mode: opt.value,
+                                    show_seal: opt.value !== 'none',
+                                  }))
+                                }
+                                className={`min-h-[44px] px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                  active
+                                    ? 'bg-[#024526] text-white border-[#024526]'
+                                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {form.stamp_mode === 'uploaded_stamp' && (
+                          <AdminImageUploader
+                            label="Corporate Stamp PNG (tsl-media/certificates/stamps/)"
+                            value={form.stamp_image_url}
+                            onChange={(url) => setForm((p) => ({ ...p, stamp_image_url: url }))}
+                            folder="certificates/stamps"
+                            aspectHint="logo"
+                            maxWidth={600}
+                            allowUrlFallback={false}
+                            hint="Upload a transparent PNG stamp or seal. Stored permanently in TSL Storage."
+                            disabled={!canManageCerts || savingTemplate}
+                          />
+                        )}
+                      </div>
+
+                      {/* Subtle Background Watermark */}
+                      <div className="space-y-3 pt-2 border-t border-slate-200">
+                        <label className="inline-flex items-center gap-2.5 min-h-[44px] text-xs font-semibold text-slate-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={form.watermark_enabled}
+                            onChange={(e) =>
+                              setForm((p) => ({
+                                ...p,
+                                watermark_enabled: e.target.checked,
+                                watermark_image_url:
+                                  e.target.checked && !p.watermark_image_url
+                                    ? sanitizeTrustedStorageUrl(settings.logo_url) ||
+                                      TSL_DEFAULT_LOGO_URL
+                                    : p.watermark_image_url,
+                              }))
+                            }
+                            className="w-4 h-4 accent-[#0C6460]"
+                          />
+                          Enable Subtle Centered Background Watermark
+                        </label>
+
+                        {form.watermark_enabled && (
+                          <div className="space-y-3 pl-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-slate-600">
+                                Watermark Emblem Source
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    watermark_image_url:
+                                      sanitizeTrustedStorageUrl(settings.logo_url) ||
+                                      TSL_DEFAULT_LOGO_URL,
+                                  }))
+                                }
+                                className="min-h-[44px] px-3 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-[#d8f8f5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                Use TSL Official Crest
+                              </button>
+                            </div>
+                            <AdminImageUploader
+                              label="Watermark Graphic (tsl-media/certificates/watermarks/)"
+                              value={form.watermark_image_url}
+                              onChange={(url) =>
+                                setForm((p) => ({ ...p, watermark_image_url: url }))
+                              }
+                              folder="certificates/watermarks"
+                              aspectHint="logo"
+                              maxWidth={1200}
+                              allowUrlFallback={false}
+                              disabled={!canManageCerts || savingTemplate}
+                            />
+                            <div>
+                              <div className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1">
+                                <label htmlFor={`${fid}-wm-op`}>Watermark Opacity</label>
+                                <span className="font-mono tabular-nums text-[#0C6460]">
+                                  {Math.round(form.watermark_opacity * 100)}%
+                                </span>
+                              </div>
+                              <input
+                                id={`${fid}-wm-op`}
+                                type="range"
+                                min={2}
+                                max={12}
+                                step={1}
+                                value={Math.round(form.watermark_opacity * 100)}
+                                onChange={(e) =>
+                                  setForm((p) => ({
+                                    ...p,
+                                    watermark_opacity: normalizeWatermarkOpacity(
+                                      Number(e.target.value) / 100
+                                    ),
+                                  }))
+                                }
+                                className="w-full h-11 accent-[#0C6460]"
+                              />
+                              <p className="text-[11px] text-slate-500">
+                                Guarded between 2% and 12% so certificate text stays crisp and readable.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </fieldset>
+
+                    {/* =============================================================
+                        PARTNER & CO-BRANDING STUDIO (HEADER 0/2, CLIENT 0/1, FOOTER 0/6)
+                       ============================================================= */}
+                    <fieldset className="p-4 rounded-xl border border-[#0C6460]/35 bg-[#EFFDFC]/35 space-y-5">
+                      <legend className="text-xs font-bold uppercase tracking-wide text-[#024526] px-1 inline-flex items-center gap-1.5">
+                        <Handshake className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                        Partner &amp; Co-Branding Studio
+                      </legend>
+
+                      {/* Zero-Hotlink & Cap Guardrails Banner */}
+                      <div className="rounded-xl border border-[#0C6460]/30 bg-white p-3 text-[11px] text-slate-700 flex items-start gap-2.5">
+                        <ShieldCheck
+                          className="w-4 h-4 text-[#0C6460] shrink-0 mt-0.5"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <div className="space-y-0.5 leading-relaxed">
+                          <p className="font-bold text-[#024526]">
+                            A4 Governance Caps &amp; Zero-Hotlink Protection
+                          </p>
+                          <p>
+                            Hard caps: up to <strong>{MAX_CERT_HEADER_CO_ISSUERS} Header Co-Issuers</strong>,{' '}
+                            <strong>1 Corporate Client Co-Brand</strong>, and{' '}
+                            <strong>{MAX_CERT_FOOTER_SPONSORS} Footer Sponsors</strong>. Only logos hosted in
+                            TSL Storage (<code className="font-mono">tsl-media</code>) are permitted, and
+                            every issued credential freezes an immutable snapshot so historical certificates
+                            never break.
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* 1. Header Co-Issuers Picker (0 / 2 max) */}
+                      <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-slate-900">
+                              Header Co-Issuers (Beside TSL Crest)
+                            </p>
+                            <p className="text-[11px] text-slate-600">
+                              Accrediting bodies or institutional partners (e.g., ICAG, ISSB).
+                            </p>
+                          </div>
+                          <AdminStatusPill
+                            label={`${form.partner_branding_config.header_co_issuers.length} / ${MAX_CERT_HEADER_CO_ISSUERS} max`}
+                            tone={
+                              form.partner_branding_config.header_co_issuers.length >=
+                              MAX_CERT_HEADER_CO_ISSUERS
+                                ? 'amber'
+                                : 'teal'
+                            }
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2">
+                          <div className="relative">
+                            <Search
+                              className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="search"
+                              aria-label="Filter Storage-backed partners for header co-issuers"
+                              value={headerPartnerSearch}
+                              onChange={(e) => setHeaderPartnerSearch(e.target.value)}
+                              placeholder="Search 38 Storage-backed partners…"
+                              className="w-full min-h-[44px] pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                          <div className="flex gap-2">
+                            <select
+                              aria-label="Choose header co-issuer partner"
+                              value={headerPickId}
+                              disabled={
+                                form.partner_branding_config.header_co_issuers.length >=
+                                MAX_CERT_HEADER_CO_ISSUERS
+                              }
+                              onChange={(e) => setHeaderPickId(e.target.value)}
+                              className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <option value="">Select Storage-backed partner…</option>
+                              {filteredHeaderPartnerOptions.prioritized.length > 0 && (
+                                <optgroup label="Certificate-Approved Partners">
+                                  {filteredHeaderPartnerOptions.prioritized.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              {filteredHeaderPartnerOptions.others.length > 0 && (
+                                <optgroup label="All Storage-Backed Partners">
+                                  {filteredHeaderPartnerOptions.others.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={
+                                !headerPickId ||
+                                form.partner_branding_config.header_co_issuers.length >=
+                                  MAX_CERT_HEADER_CO_ISSUERS
+                              }
+                              onClick={handleAddHeaderCoIssuer}
+                              className="inline-flex items-center gap-1 min-h-[44px] px-3.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              Add
+                            </button>
+                          </div>
+                        </div>
+
+                        {form.partner_branding_config.header_co_issuers.length > 0 && (
+                          <ul role="list" className="space-y-2">
+                            {form.partner_branding_config.header_co_issuers.map((item, idx) => (
+                              <li
+                                key={`${item.partner_id ?? item.name}-${idx}`}
+                                className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <img
+                                    src={item.logo_url}
+                                    alt=""
+                                    className="w-10 h-8 rounded bg-white border border-slate-200 p-1 object-contain shrink-0"
+                                  />
+                                  <span className="text-xs font-semibold text-slate-900 truncate">
+                                    {item.name}
+                                  </span>
+                                </div>
+                                <div className="inline-flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={idx === 0}
+                                    onClick={() => handleMoveHeaderCoIssuer(idx, -1)}
+                                    aria-label={`Move ${item.name} up`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      idx ===
+                                      form.partner_branding_config.header_co_issuers.length - 1
+                                    }
+                                    onClick={() => handleMoveHeaderCoIssuer(idx, 1)}
+                                    aria-label={`Move ${item.name} down`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveHeaderCoIssuer(idx)}
+                                    aria-label={`Remove ${item.name}`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-red-200 bg-white text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                                  >
+                                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+
+                      {/* 2. Client Co-Brand Picker (0 / 1 max) */}
+                      <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
+                        <input
+                          ref={oneOffClientFileRef}
+                          type="file"
+                          accept="image/webp,image/jpeg,image/png,image/avif,image/svg+xml"
+                          disabled={uploadingOneOffClient}
+                          onChange={(e) => void handleUploadOneOffClientLogo(e.target.files?.[0])}
+                          aria-label="Upload one-off corporate client logo"
+                          className="sr-only"
+                        />
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-slate-900 inline-flex items-center gap-1.5">
+                              <Building2 className="w-3.5 h-3.5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              Corporate Client Co-Branding Banner
+                            </p>
+                            <p className="text-[11px] text-slate-600">
+                              Optional single client crest for custom in-house corporate cohorts.
+                            </p>
+                          </div>
+                          <AdminStatusPill
+                            label={`${form.partner_branding_config.client_co_brand ? 1 : 0} / 1 max`}
+                            tone={form.partner_branding_config.client_co_brand ? 'emerald' : 'slate'}
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`${fid}-cprefix`}
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Client Banner Prefix Label
+                          </label>
+                          <input
+                            id={`${fid}-cprefix`}
+                            type="text"
+                            value={clientPrefixLabel}
+                            onChange={(e) => {
+                              const nextLabel = e.target.value;
+                              setClientPrefixLabel(nextLabel);
+                              if (form.partner_branding_config.client_co_brand) {
+                                updatePartnerBranding((cfg) => ({
+                                  ...cfg,
+                                  client_co_brand: cfg.client_co_brand
+                                    ? {
+                                        ...cfg.client_co_brand,
+                                        role_label: nextLabel.trim() || 'Executive Programme Delivered For',
+                                      }
+                                    : null,
+                                }));
+                              }
+                            }}
+                            placeholder="Executive Programme Delivered For"
+                            className="w-full min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          />
+                        </div>
+
+                        {form.partner_branding_config.client_co_brand ? (
+                          <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <img
+                                src={form.partner_branding_config.client_co_brand.logo_url}
+                                alt=""
+                                className="w-12 h-9 rounded bg-white border border-slate-200 p-1 object-contain shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-[10px] font-semibold uppercase text-[#0C6460] truncate">
+                                  {form.partner_branding_config.client_co_brand.role_label ||
+                                    'Executive Programme Delivered For'}
+                                </p>
+                                <p className="text-xs font-bold text-slate-900 truncate">
+                                  {form.partner_branding_config.client_co_brand.name}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setClientPickId('');
+                                updatePartnerBranding((cfg) => ({
+                                  ...cfg,
+                                  client_co_brand: null,
+                                }));
+                              }}
+                              aria-label="Remove corporate client co-brand"
+                              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-red-200 bg-white text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                            >
+                              <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            <select
+                              aria-label="Select corporate client from directory"
+                              value={clientPickId}
+                              onChange={(e) => handleSelectClientCoBrand(e.target.value)}
+                              className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <option value="">Pick Corporate Client from directory…</option>
+                              {clientPartnerOptions.clients.length > 0 && (
+                                <optgroup label="Corporate & Institutional Clients">
+                                  {clientPartnerOptions.clients.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              {clientPartnerOptions.others.length > 0 && (
+                                <optgroup label="Other Storage-Backed Organizations">
+                                  {clientPartnerOptions.others.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                            </select>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <input
+                                type="text"
+                                aria-label="One-off client name"
+                                value={oneOffClientName}
+                                onChange={(e) => setOneOffClientName(e.target.value)}
+                                placeholder="Or one-off client name…"
+                                className="flex-1 min-w-[150px] min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              />
+                              <button
+                                type="button"
+                                disabled={uploadingOneOffClient}
+                                onClick={() => oneOffClientFileRef.current?.click()}
+                                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-[#d8f8f5] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                {uploadingOneOffClient ? (
+                                  <Loader2 className="w-4 h-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                                ) : (
+                                  <Upload className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                )}
+                                Upload Client Logo
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3. Footer Endorsement / Sponsor Strip Picker (0 / 6 max) */}
+                      <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-slate-900">
+                              Footer Endorsement / Sponsor Strip
+                            </p>
+                            <p className="text-[11px] text-slate-600">
+                              Auto-scaled institutional strip above the bottom frame border.
+                            </p>
+                          </div>
+                          <AdminStatusPill
+                            label={`${form.partner_branding_config.footer_sponsors.length} / ${MAX_CERT_FOOTER_SPONSORS} max`}
+                            tone={
+                              form.partner_branding_config.footer_sponsors.length >=
+                              MAX_CERT_FOOTER_SPONSORS
+                                ? 'amber'
+                                : 'teal'
+                            }
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3">
+                          <div>
+                            <label
+                              htmlFor={`${fid}-flabel`}
+                              className="block text-[11px] font-semibold text-slate-700 mb-1"
+                            >
+                              Strip Heading
+                            </label>
+                            <select
+                              id={`${fid}-flabel`}
+                              value={form.partner_branding_config.footer_label}
+                              onChange={(e) =>
+                                updatePartnerBranding((cfg) => ({
+                                  ...cfg,
+                                  footer_label: e.target.value,
+                                }))
+                              }
+                              className="w-full min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              {FOOTER_LABEL_PRESETS.map((lbl) => (
+                                <option key={lbl} value={lbl}>
+                                  {lbl}
+                                </option>
+                              ))}
+                              {!(FOOTER_LABEL_PRESETS as readonly string[]).includes(
+                                form.partner_branding_config.footer_label
+                              ) && (
+                                <option value={form.partner_branding_config.footer_label}>
+                                  {form.partner_branding_config.footer_label}
+                                </option>
+                              )}
+                            </select>
+                          </div>
+
+                          <div>
+                            <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                              Logo Size
+                            </span>
+                            <div
+                              role="group"
+                              aria-label="Footer sponsor logo size"
+                              className="grid grid-cols-3 gap-1.5"
+                            >
+                              {LOGO_SIZE_OPTIONS.map((sz) => {
+                                const active = form.partner_branding_config.logo_size === sz.value;
+                                return (
+                                  <button
+                                    key={sz.value}
+                                    type="button"
+                                    aria-pressed={active}
+                                    onClick={() =>
+                                      updatePartnerBranding((cfg) => ({
+                                        ...cfg,
+                                        logo_size: sz.value,
+                                      }))
+                                    }
+                                    className={`min-h-[44px] px-3 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] ${
+                                      active
+                                        ? 'bg-[#0C6460] text-white border-[#0C6460]'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {sz.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={form.partner_branding_config.monochrome_sponsors}
+                              onChange={(e) =>
+                                updatePartnerBranding((cfg) => ({
+                                  ...cfg,
+                                  monochrome_sponsors: e.target.checked,
+                                }))
+                              }
+                              className="w-4 h-4 accent-[#0C6460]"
+                            />
+                            Monochrome Sponsor Logos
+                          </label>
+                          <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={form.partner_branding_config.auto_inherit_event_partners}
+                              onChange={(e) =>
+                                updatePartnerBranding((cfg) => ({
+                                  ...cfg,
+                                  auto_inherit_event_partners: e.target.checked,
+                                }))
+                              }
+                              className="w-4 h-4 accent-[#0C6460]"
+                            />
+                            Auto-Inherit Event Partners
+                          </label>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2">
+                          <div className="relative">
+                            <Search
+                              className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="search"
+                              aria-label="Filter Storage-backed partners for footer strip"
+                              value={footerPartnerSearch}
+                              onChange={(e) => setFooterPartnerSearch(e.target.value)}
+                              placeholder="Search sponsors or supporting partners…"
+                              className="w-full min-h-[44px] pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            />
+                          </div>
+                          <div className="flex gap-2">
+                            <select
+                              aria-label="Choose footer sponsor partner"
+                              value={footerPickId}
+                              disabled={
+                                form.partner_branding_config.footer_sponsors.length >=
+                                MAX_CERT_FOOTER_SPONSORS
+                              }
+                              onChange={(e) => setFooterPickId(e.target.value)}
+                              className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <option value="">Select Storage-backed sponsor…</option>
+                              {filteredFooterPartnerOptions.prioritized.length > 0 && (
+                                <optgroup label="Certificate-Approved Partners">
+                                  {filteredFooterPartnerOptions.prioritized.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              {filteredFooterPartnerOptions.others.length > 0 && (
+                                <optgroup label="All Storage-Backed Partners">
+                                  {filteredFooterPartnerOptions.others.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={
+                                !footerPickId ||
+                                form.partner_branding_config.footer_sponsors.length >=
+                                  MAX_CERT_FOOTER_SPONSORS
+                              }
+                              onClick={handleAddFooterSponsor}
+                              className="inline-flex items-center gap-1 min-h-[44px] px-3.5 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] disabled:opacity-50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                              Add
+                            </button>
+                          </div>
+                        </div>
+
+                        {form.partner_branding_config.footer_sponsors.length > 0 && (
+                          <ul role="list" className="space-y-2">
+                            {form.partner_branding_config.footer_sponsors.map((item, idx) => (
+                              <li
+                                key={`${item.partner_id ?? item.name}-${idx}`}
+                                className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <img
+                                    src={item.logo_url}
+                                    alt=""
+                                    className="w-10 h-8 rounded bg-white border border-slate-200 p-1 object-contain shrink-0"
+                                  />
+                                  <span className="text-xs font-semibold text-slate-900 truncate">
+                                    {item.name}
+                                  </span>
+                                </div>
+                                <div className="inline-flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={idx === 0}
+                                    onClick={() => handleMoveFooterSponsor(idx, -1)}
+                                    aria-label={`Move ${item.name} up`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      idx ===
+                                      form.partner_branding_config.footer_sponsors.length - 1
+                                    }
+                                    onClick={() => handleMoveFooterSponsor(idx, 1)}
+                                    aria-label={`Move ${item.name} down`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveFooterSponsor(idx)}
+                                    aria-label={`Remove ${item.name}`}
+                                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-red-200 bg-white text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                                  >
+                                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </fieldset>
+
+                    {/* Primary Logo Uploader */}
                     <div className="space-y-4">
                       <AdminImageUploader
-                        label="Primary Organization Logo"
+                        label="Primary Organization Logo (tsl-media/certificates/)"
                         value={form.logo_url}
                         onChange={(url) => setForm((p) => ({ ...p, logo_url: url }))}
                         folder="certificates"
                         aspectHint="logo"
+                        allowUrlFallback={false}
                         hint="Defaults to official TSL Sustainability WebP logo if left blank."
                         disabled={!canManageCerts || savingTemplate}
                       />
-                      <AdminImageUploader
-                        label="Co-Accreditation / Partner Logo (Optional)"
-                        value={form.partner_logo_url}
-                        onChange={(url) => setForm((p) => ({ ...p, partner_logo_url: url }))}
-                        folder="certificates"
-                        aspectHint="logo"
-                        disabled={!canManageCerts || savingTemplate}
-                      />
+                      {form.logo_url.trim() && !isTrustedTslStorageUrl(form.logo_url) && (
+                        <p role="alert" className="flex items-start gap-1.5 text-xs text-red-700">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
+                          External logo URLs are blocked. Upload directly to TSL Storage above.
+                        </p>
+                      )}
                     </div>
 
                     {/* Visual Options */}
                     <div className="grid grid-cols-2 gap-2 pt-1">
-                      <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={form.show_seal}
-                          onChange={(e) => setForm((p) => ({ ...p, show_seal: e.target.checked }))}
-                          className="w-4 h-4 accent-[#0C6460]"
-                        />
-                        Show Embossed Seal
-                      </label>
                       <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-800 cursor-pointer">
                         <input
                           type="checkbox"

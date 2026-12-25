@@ -1,5 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  normalizeSettlementAccountsConfig,
+  resolveSettlementAccountForCurrency,
+  type SettlementAccountsConfig,
+} from '../../src/lib/documentBranding';
+import {
   calculateGhanaGraTax,
   DEFAULT_FX_USD_RATE,
   parseRefundPolicyConfig,
@@ -126,6 +131,7 @@ export interface InvoiceSiteSummary {
   org_tin: string | null;
   tax_config: TaxConfig;
   refund_policy: RefundPolicyConfig;
+  settlement_accounts_config: SettlementAccountsConfig;
   fx_usd_rate: number;
 }
 
@@ -250,7 +256,7 @@ export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
   const { data } = await supabase
     .from('site_settings')
     .select(
-      'org_name, logo_url, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config, org_tin, tax_config, refund_policy_config, fx_usd_rate'
+      'org_name, logo_url, primary_email, support_phone, secondary_phone, tertiary_phone, address, ghana_post_gps, contact_display_config, org_tin, tax_config, refund_policy_config, settlement_accounts_config, fx_usd_rate'
     )
     .eq('singleton_key', 'default')
     .maybeSingle();
@@ -293,6 +299,9 @@ export async function loadInvoiceSiteSummary(): Promise<InvoiceSiteSummary> {
     org_tin: data?.org_tin?.trim() || null,
     tax_config: parseTaxConfig(data?.tax_config),
     refund_policy: parseRefundPolicyConfig(data?.refund_policy_config),
+    settlement_accounts_config: normalizeSettlementAccountsConfig(
+      data?.settlement_accounts_config
+    ),
     fx_usd_rate: fxUsdRate,
   };
 }
@@ -793,22 +802,33 @@ export function renderPremiumInvoiceHtml(options: {
       </div>`
       : '';
 
-  const bank = invoice.bank_details || {};
-  const hasBank = Boolean(
-    bank.bank_name || bank.account_number || bank.account_name || bank.momo_number
+  const resolvedAcct = resolveSettlementAccountForCurrency(
+    site.settlement_accounts_config,
+    invoice.currency
   );
+  const bank = invoice.bank_details || {};
+  const bankName = resolvedAcct.bank_name || bank.bank_name || '';
+  const accountName = resolvedAcct.account_name || bank.account_name || '';
+  const accountNumber = resolvedAcct.account_number || bank.account_number || '';
+  const branch = resolvedAcct.branch || bank.branch || '';
+  const swiftCode = resolvedAcct.swift_code || bank.swift_code || '';
+  const momoDisplay = resolvedAcct.momo_number
+    ? `${resolvedAcct.momo_network ? `${resolvedAcct.momo_network}: ` : ''}${resolvedAcct.momo_number}${resolvedAcct.momo_merchant_id ? ` (Merchant ID: ${resolvedAcct.momo_merchant_id})` : ''}`
+    : bank.momo_number || '';
+
+  const hasBank = Boolean(bankName || accountNumber || accountName || momoDisplay);
   const bankBlock =
     invoice.status !== 'paid' && hasBank
       ? `
       <div style="margin-top:20px;padding:16px;background:#F3F6F4;border:1px solid #D1DDD6;border-radius:8px">
-        <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#0C6460;margin-bottom:8px">Bank Transfer &amp; Settlement Details</div>
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#0C6460;margin-bottom:8px">${escapeHtml(resolvedAcct.label || 'Bank Transfer & Settlement Details')} (${escapeHtml(resolvedAcct.currency || invoice.currency)})</div>
         <table style="width:100%;border-collapse:collapse;font-size:13px;color:#1E293B">
-          ${bank.bank_name ? `<tr><td style="padding:3px 0;color:#475569;width:36%">Bank Name</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.bank_name)}</td></tr>` : ''}
-          ${bank.account_name ? `<tr><td style="padding:3px 0;color:#475569">Account Name</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.account_name)}</td></tr>` : ''}
-          ${bank.account_number ? `<tr><td style="padding:3px 0;color:#475569">Account Number</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.account_number)}</td></tr>` : ''}
-          ${bank.branch ? `<tr><td style="padding:3px 0;color:#475569">Branch</td><td style="padding:3px 0">${escapeHtml(bank.branch)}</td></tr>` : ''}
-          ${bank.swift_code ? `<tr><td style="padding:3px 0;color:#475569">SWIFT / BIC</td><td style="padding:3px 0">${escapeHtml(bank.swift_code)}</td></tr>` : ''}
-          ${bank.momo_number ? `<tr><td style="padding:3px 0;color:#475569">Mobile Money</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bank.momo_number)}</td></tr>` : ''}
+          ${bankName ? `<tr><td style="padding:3px 0;color:#475569;width:36%">Bank Name</td><td style="padding:3px 0;font-weight:600">${escapeHtml(bankName)}</td></tr>` : ''}
+          ${accountName ? `<tr><td style="padding:3px 0;color:#475569">Account Name</td><td style="padding:3px 0;font-weight:600">${escapeHtml(accountName)}</td></tr>` : ''}
+          ${accountNumber ? `<tr><td style="padding:3px 0;color:#475569">Account Number</td><td style="padding:3px 0;font-weight:600">${escapeHtml(accountNumber)}</td></tr>` : ''}
+          ${branch ? `<tr><td style="padding:3px 0;color:#475569">Branch</td><td style="padding:3px 0">${escapeHtml(branch)}</td></tr>` : ''}
+          ${swiftCode ? `<tr><td style="padding:3px 0;color:#475569">SWIFT / BIC</td><td style="padding:3px 0">${escapeHtml(swiftCode)}</td></tr>` : ''}
+          ${momoDisplay ? `<tr><td style="padding:3px 0;color:#475569">Mobile Money</td><td style="padding:3px 0;font-weight:600">${escapeHtml(momoDisplay)}</td></tr>` : ''}
           <tr><td style="padding:3px 0;color:#475569">Payment Reference</td><td style="padding:3px 0;font-weight:700;color:#0C6460">${escapeHtml(invoice.invoice_number)}</td></tr>
         </table>
         ${bank.instructions ? `<p style="margin:8px 0 0;font-size:12px;color:#475569">${escapeHtml(bank.instructions)}</p>` : ''}

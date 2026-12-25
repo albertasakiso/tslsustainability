@@ -895,7 +895,7 @@ async function handleDownloadCertificatePdf(
   const { data: cert, error } = await supabase
     .from('issued_certificates')
     .select(
-      'id, certificate_code, template_id, recipient_name, organization, program_title, completion_date, issue_date, status, rendered_metadata'
+      'id, certificate_code, template_id, recipient_name, organization, program_title, completion_date, issue_date, valid_until, template_snapshot, status, rendered_metadata'
     )
     .ilike('certificate_code', escapeLikeExact(code))
     .maybeSingle();
@@ -908,23 +908,26 @@ async function handleDownloadCertificatePdf(
     return;
   }
 
+  const hasFrozenSnapshot =
+    Boolean(cert.template_snapshot) &&
+    typeof cert.template_snapshot === 'object' &&
+    !Array.isArray(cert.template_snapshot) &&
+    Object.keys(cert.template_snapshot as Record<string, unknown>).length > 0;
+
+  const tplSelect =
+    'orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories, serial_prefix, accreditation_code, validity_years, font_pairing, stamp_mode, stamp_image_url, watermark_enabled, watermark_image_url, watermark_opacity, partner_branding_config';
+
   const [tplRes, siteRes] = await Promise.all([
-    cert.template_id
-      ? supabase
-          .from('certificate_templates')
-          .select(
-            'orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories'
-          )
-          .eq('id', cert.template_id)
-          .maybeSingle()
-      : supabase
-          .from('certificate_templates')
-          .select(
-            'orientation, title_text, subtitle_text, body_template, footer_note, cpd_hours_label, seal_text, signatories'
-          )
-          .eq('is_default', true)
-          .limit(1)
-          .maybeSingle(),
+    hasFrozenSnapshot
+      ? Promise.resolve({ data: null })
+      : cert.template_id
+        ? supabase.from('certificate_templates').select(tplSelect).eq('id', cert.template_id).maybeSingle()
+        : supabase
+            .from('certificate_templates')
+            .select(tplSelect)
+            .eq('is_default', true)
+            .limit(1)
+            .maybeSingle(),
     supabase
       .from('site_settings')
       .select('org_name, address')
@@ -1228,7 +1231,7 @@ async function handleGetAlumniTranscript(
     supabase
       .from('issued_certificates')
       .select(
-        'id, certificate_code, event_id, program_id, recipient_name, organization, program_title, completion_date, issue_date, status, rendered_metadata'
+        'id, certificate_code, event_id, program_id, recipient_name, organization, program_title, completion_date, issue_date, valid_until, status, rendered_metadata'
       )
       .ilike('recipient_email', safePattern)
       .eq('status', 'valid')

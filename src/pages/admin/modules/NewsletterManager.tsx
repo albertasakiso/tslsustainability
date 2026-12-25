@@ -11,6 +11,7 @@ import {
 } from 'react';
 import {
   AlertCircle,
+  Award,
   Bold,
   BookOpen,
   CalendarClock,
@@ -39,6 +40,7 @@ import {
   RefreshCw,
   Save,
   Send,
+  ShieldAlert,
   Smartphone,
   Trash2,
   Upload,
@@ -48,11 +50,18 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type {
+  Json,
   NewsletterEditionType,
   NewsletterIssueStatus,
   NewsletterTargetAudience,
   TableRow,
 } from '../../../lib/database.types';
+import {
+  isTrustedTslStorageUrl,
+  normalizeNewsletterSponsorSnapshot,
+  sanitizeTrustedStorageUrl,
+  type NewsletterSponsorSnapshot,
+} from '../../../lib/documentBranding';
 import { formatFileSize, MAX_UPLOAD_BYTES, TSL_MEDIA_BUCKET } from '../../../lib/mediaUpload';
 import { safeCmsHref } from '../../../lib/cmsSafety';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
@@ -82,9 +91,11 @@ import {
 
 type NewsletterRow = TableRow<'newsletter_issues'>;
 type ContactRow = TableRow<'contacts'>;
+type PartnerRow = TableRow<'partners_sponsors'>;
 type StudioTab = 'editions' | 'subscribers';
 
 const TAB_KEYS: readonly StudioTab[] = ['editions', 'subscribers'] as const;
+const DEFAULT_SPONSOR_BANNER_LABEL = 'This Edition Is Sponsored By';
 
 const EDITION_TYPE_OPTIONS: ReadonlyArray<{
   value: NewsletterEditionType;
@@ -159,6 +170,8 @@ interface IssueFormState {
   content_markdown: string;
   pdf_url: string;
   pdf_filename: string;
+  sponsor_partner_id: string;
+  sponsor_snapshot: NewsletterSponsorSnapshot | null;
   target_audience: NewsletterTargetAudience;
   target_tags: string;
   status: NewsletterIssueStatus;
@@ -281,6 +294,44 @@ function renderMarkdownToSafeHtml(markdown: string): string {
   return htmlParts.join('\n');
 }
 
+function buildSponsorBannerHtml(rawSponsor: unknown): string {
+  const sponsor = normalizeNewsletterSponsorSnapshot(rawSponsor);
+  if (!sponsor) return '';
+  const bannerLabel = sponsor.cta_label?.trim() || DEFAULT_SPONSOR_BANNER_LABEL;
+  const trustedLogo =
+    sponsor.logo_url && isTrustedTslStorageUrl(sponsor.logo_url) ? sponsor.logo_url : null;
+  const logoCell = trustedLogo
+    ? `<td style="width:128px;vertical-align:middle;padding-right:16px;">
+         <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;text-align:center;">
+           <img src="${escapeHtml(trustedLogo)}" alt="${escapeHtml(sponsor.name)}" style="display:block;max-height:44px;max-width:110px;width:auto;height:auto;margin:0 auto;object-fit:contain;" />
+         </div>
+       </td>`
+    : '';
+  const categoryBadge = sponsor.category
+    ? `<span style="display:inline-block;margin-left:8px;padding:2px 8px;border-radius:999px;background:#e0f2fe;color:#0C6460;font-size:10px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;vertical-align:middle;">${escapeHtml(sponsor.category.replace(/_/g, ' '))}</span>`
+    : '';
+  const taglineHtml = sponsor.tagline
+    ? `<p style="margin:5px 0 0;font-size:13px;line-height:1.5;color:#475569;">${escapeHtml(sponsor.tagline)}</p>`
+    : '';
+  const linkHtml = sponsor.website_url
+    ? `<div style="margin-top:8px;"><a href="${escapeHtml(sponsor.website_url)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;font-size:12px;font-weight:700;color:#024526;text-decoration:underline;">Visit Sponsor &rarr;</a></div>`
+    : '';
+
+  return `<div style="margin:0 0 22px;padding:16px 18px;background:#f8faf9;border:1px solid #cbd5e1;border-top:3px solid #024526;border-radius:10px;">
+      <div style="font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#0C6460;margin-bottom:10px;">${escapeHtml(bannerLabel)}</div>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+        <tr>
+          ${logoCell}
+          <td style="vertical-align:middle;">
+            <div style="font-size:16px;font-weight:700;color:#0f172a;line-height:1.3;">${escapeHtml(sponsor.name)}${categoryBadge}</div>
+            ${taglineHtml}
+            ${linkHtml}
+          </td>
+        </tr>
+      </table>
+    </div>`;
+}
+
 function buildFallbackEmailHtml(issue: {
   issue_number: string;
   title: string;
@@ -291,12 +342,14 @@ function buildFallbackEmailHtml(issue: {
   content_markdown: string;
   pdf_url?: string | null;
   pdf_filename?: string | null;
+  sponsor_snapshot?: unknown;
   sent_at?: string | null;
 }): string {
   const editionLabel = EDITION_TYPE_META[issue.edition_type]?.label ?? 'Briefing';
   const coverUrl = issue.cover_image_url ? safeCmsHref(issue.cover_image_url, null) : null;
   const safePdfUrl = issue.pdf_url ? safeCmsHref(issue.pdf_url, null) : null;
   const renderedBody = renderMarkdownToSafeHtml(issue.content_markdown || '');
+  const sponsorBannerHtml = buildSponsorBannerHtml(issue.sponsor_snapshot);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -329,6 +382,7 @@ function buildFallbackEmailHtml(issue: {
     }
     <tr>
       <td style="padding:26px 28px;">
+        ${sponsorBannerHtml}
         ${
           issue.summary
             ? `<div style="margin:0 0 20px;padding:14px 16px;background:#EFFDFC;border:1px solid #99f6e4;border-radius:10px;font-size:14px;line-height:1.6;color:#0f172a;"><strong>Executive Summary:</strong> ${escapeHtml(issue.summary)}</div>`
@@ -424,6 +478,7 @@ export function NewsletterManager() {
   const [loading, setLoading] = useState(true);
   const [issues, setIssues] = useState<NewsletterRow[]>([]);
   const [contacts, setContacts] = useState<ContactRow[]>([]);
+  const [partners, setPartners] = useState<PartnerRow[]>([]);
 
   // Issue Composer dialog state
   const [composerOpen, setComposerOpen] = useState(false);
@@ -441,6 +496,8 @@ export function NewsletterManager() {
     content_markdown: DEFAULT_MARKDOWN,
     pdf_url: '',
     pdf_filename: '',
+    sponsor_partner_id: '',
+    sponsor_snapshot: null,
     target_audience: 'all_subscribers',
     target_tags: '',
     status: 'draft',
@@ -509,7 +566,7 @@ export function NewsletterManager() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [issuesRes, contactsRes] = await Promise.all([
+      const [issuesRes, contactsRes, partnersRes] = await Promise.all([
         supabase
           .from('newsletter_issues')
           .select('*')
@@ -518,6 +575,12 @@ export function NewsletterManager() {
           .from('contacts')
           .select('*')
           .order('created_at', { ascending: false }),
+        supabase
+          .from('partners_sponsors')
+          .select('*')
+          .eq('is_published', true)
+          .order('display_order', { ascending: true })
+          .order('name', { ascending: true }),
       ]);
 
       if (issuesRes.error) notify('error', issuesRes.error.message);
@@ -525,6 +588,8 @@ export function NewsletterManager() {
 
       if (contactsRes.error) notify('error', contactsRes.error.message);
       else setContacts(contactsRes.data ?? []);
+
+      if (!partnersRes.error) setPartners(partnersRes.data ?? []);
     } finally {
       setLoading(false);
     }
@@ -588,6 +653,63 @@ export function NewsletterManager() {
     [contacts, form.target_audience, form.target_tags]
   );
 
+  const storageBackedPartners = useMemo(
+    () => partners.filter((p) => isTrustedTslStorageUrl(p.logo_url)),
+    [partners]
+  );
+
+  const sponsorSelectorGroups = useMemo(() => {
+    const approved = storageBackedPartners.filter((p) => Boolean(p.show_on_newsletters));
+    const others = storageBackedPartners.filter((p) => !p.show_on_newsletters);
+    return { approved, others };
+  }, [storageBackedPartners]);
+
+  const sponsorPartnerMap = useMemo(
+    () => new Map(storageBackedPartners.map((p) => [p.id, p])),
+    [storageBackedPartners]
+  );
+
+  const sponsorLogoInvalid = Boolean(
+    form.sponsor_snapshot?.logo_url &&
+      !isTrustedTslStorageUrl(form.sponsor_snapshot.logo_url)
+  );
+
+  const handleSelectSponsorPartner = (partnerId: string) => {
+    if (!partnerId) {
+      setForm((prev) => ({
+        ...prev,
+        sponsor_partner_id: '',
+        sponsor_snapshot: null,
+      }));
+      return;
+    }
+    const partner = sponsorPartnerMap.get(partnerId);
+    if (!partner) return;
+    const trustedLogo = sanitizeTrustedStorageUrl(partner.logo_url);
+    if (!trustedLogo) {
+      notify(
+        'error',
+        'Selected partner does not have a TSL Storage logo. Upload their logo in Partners & Sponsors first.'
+      );
+      return;
+    }
+    setForm((prev) => ({
+      ...prev,
+      sponsor_partner_id: partner.id,
+      sponsor_snapshot: {
+        partner_id: partner.id,
+        slug: partner.slug,
+        name: partner.name,
+        category: partner.category,
+        logo_url: trustedLogo,
+        website_url: partner.website_url?.trim() || null,
+        tagline: (partner.description || '').trim().slice(0, 280) || null,
+        cta_label: prev.sponsor_snapshot?.cta_label?.trim() || DEFAULT_SPONSOR_BANNER_LABEL,
+        captured_at: new Date().toISOString(),
+      },
+    }));
+  };
+
   const openCreateComposer = () => {
     if (!canManage) {
       notify('error', 'You do not have permission to compose newsletter editions.');
@@ -605,6 +727,8 @@ export function NewsletterManager() {
       content_markdown: DEFAULT_MARKDOWN,
       pdf_url: '',
       pdf_filename: '',
+      sponsor_partner_id: '',
+      sponsor_snapshot: null,
       target_audience: 'all_subscribers',
       target_tags: '',
       status: 'draft',
@@ -620,6 +744,7 @@ export function NewsletterManager() {
       notify('error', 'You do not have permission to edit newsletter editions.');
       return;
     }
+    const normalizedSponsor = normalizeNewsletterSponsorSnapshot(row.sponsor_snapshot);
     setForm({
       id: row.id,
       issue_number: row.issue_number,
@@ -632,6 +757,8 @@ export function NewsletterManager() {
       content_markdown: row.content_markdown ?? '',
       pdf_url: row.pdf_url ?? '',
       pdf_filename: row.pdf_filename ?? '',
+      sponsor_partner_id: row.sponsor_partner_id ?? normalizedSponsor?.partner_id ?? '',
+      sponsor_snapshot: normalizedSponsor,
       target_audience: row.target_audience,
       target_tags: (row.target_tags ?? []).join(', '),
       status: row.status,
@@ -733,6 +860,16 @@ export function NewsletterManager() {
       notify('error', 'Issue number (for example TSL-NL-2026-01) is required.');
       return null;
     }
+    if (
+      form.sponsor_snapshot?.logo_url &&
+      !isTrustedTslStorageUrl(form.sponsor_snapshot.logo_url)
+    ) {
+      notify(
+        'error',
+        'Sponsor logo URL must be hosted in TSL Storage. Select a Storage-backed partner from the list.'
+      );
+      return null;
+    }
 
     setSaving(true);
     try {
@@ -753,6 +890,19 @@ export function NewsletterManager() {
         slugify(form.title) ||
         `edition-${Date.now()}`;
 
+      const normalizedSponsor = form.sponsor_snapshot
+        ? normalizeNewsletterSponsorSnapshot({
+            ...form.sponsor_snapshot,
+            partner_id: form.sponsor_partner_id.trim() || form.sponsor_snapshot.partner_id,
+            cta_label:
+              form.sponsor_snapshot.cta_label?.trim() || DEFAULT_SPONSOR_BANNER_LABEL,
+            captured_at: form.sponsor_snapshot.captured_at || new Date().toISOString(),
+          })
+        : null;
+      const resolvedSponsorPartnerId = normalizedSponsor
+        ? form.sponsor_partner_id.trim() || normalizedSponsor.partner_id || null
+        : null;
+
       const payload = {
         issue_number: form.issue_number.trim(),
         slug: computedSlug,
@@ -764,6 +914,8 @@ export function NewsletterManager() {
         content_markdown: form.content_markdown,
         pdf_url: form.pdf_url.trim() || null,
         pdf_filename: form.pdf_filename.trim() || null,
+        sponsor_partner_id: resolvedSponsorPartnerId,
+        sponsor_snapshot: normalizedSponsor,
         target_audience: form.target_audience,
         target_tags: parsedTags,
         status: derivedStatus,
@@ -779,14 +931,16 @@ export function NewsletterManager() {
       let savedRow: NewsletterRow | null = apiRes.ok && apiRes.data?.issue ? apiRes.data.issue : null;
 
       if (!savedRow) {
+        const supabaseSponsorPayload = {
+          ...payload,
+          sponsor_snapshot: normalizedSponsor as unknown as Json | null,
+          body_html: buildFallbackEmailHtml(payload),
+        };
         // Direct Supabase persistence fallback when API middleware is unavailable in local dev
         if (form.id) {
           const { data, error } = await supabase
             .from('newsletter_issues')
-            .update({
-              ...payload,
-              body_html: buildFallbackEmailHtml(payload),
-            })
+            .update(supabaseSponsorPayload)
             .eq('id', form.id)
             .select('*')
             .single();
@@ -796,8 +950,7 @@ export function NewsletterManager() {
           const { data, error } = await supabase
             .from('newsletter_issues')
             .insert({
-              ...payload,
-              body_html: buildFallbackEmailHtml(payload),
+              ...supabaseSponsorPayload,
               created_by: actor?.id ?? null,
             })
             .select('*')
@@ -838,11 +991,24 @@ export function NewsletterManager() {
     setPreviewOpen(true);
     setPreviewLoading(true);
 
+    const draftSponsor = isExistingRow
+      ? normalizeNewsletterSponsorSnapshot(issueOrDraft.sponsor_snapshot)
+      : issueOrDraft.sponsor_snapshot
+        ? normalizeNewsletterSponsorSnapshot(issueOrDraft.sponsor_snapshot)
+        : null;
+    const draftSponsorPartnerId = isExistingRow
+      ? issueOrDraft.sponsor_partner_id ?? draftSponsor?.partner_id ?? null
+      : issueOrDraft.sponsor_partner_id.trim() || draftSponsor?.partner_id || null;
+
     try {
       const apiRes = await callAdminApi<{ html?: string }>('/api/newsletters', {
         action: 'preview_html',
         ...(isExistingRow
-          ? { id: issueOrDraft.id }
+          ? {
+              id: issueOrDraft.id,
+              sponsor_partner_id: draftSponsorPartnerId,
+              sponsor_snapshot: draftSponsor,
+            }
           : {
               issue_number: issueOrDraft.issue_number,
               title: issueOrDraft.title || 'Untitled Newsletter Edition',
@@ -853,6 +1019,8 @@ export function NewsletterManager() {
               content_markdown: issueOrDraft.content_markdown,
               pdf_url: issueOrDraft.pdf_url || null,
               pdf_filename: issueOrDraft.pdf_filename || null,
+              sponsor_partner_id: draftSponsorPartnerId,
+              sponsor_snapshot: draftSponsor,
             }),
       });
 
@@ -878,6 +1046,11 @@ export function NewsletterManager() {
       return;
     }
     const target = issueOrDraft ?? form;
+    const normalizedSponsor = normalizeNewsletterSponsorSnapshot(target.sponsor_snapshot);
+    const resolvedSponsorPartnerId =
+      (typeof target.sponsor_partner_id === 'string' && target.sponsor_partner_id.trim()) ||
+      normalizedSponsor?.partner_id ||
+      null;
     setSendingTest(true);
     try {
       const payload: Record<string, unknown> = {
@@ -894,6 +1067,8 @@ export function NewsletterManager() {
         content_markdown: target.content_markdown,
         pdf_url: target.pdf_url || null,
         pdf_filename: target.pdf_filename || null,
+        sponsor_partner_id: resolvedSponsorPartnerId,
+        sponsor_snapshot: normalizedSponsor,
       };
       const res = await callAdminApi<{
         recipient?: string;
@@ -924,11 +1099,13 @@ export function NewsletterManager() {
     content_markdown: string;
     pdf_url?: string | null;
     pdf_filename?: string | null;
+    sponsor_snapshot?: unknown;
     sent_at?: string | null;
   }) => {
     const htmlBody = renderMarkdownToSafeHtml(issue.content_markdown || '');
     const editionLabel = EDITION_TYPE_META[issue.edition_type]?.label ?? 'Briefing';
     const coverUrl = issue.cover_image_url ? safeCmsHref(issue.cover_image_url, null) : null;
+    const sponsorBannerHtml = buildSponsorBannerHtml(issue.sponsor_snapshot);
     const printWin = window.open('', '_blank', 'width=900,height=1080');
     if (!printWin) {
       notify('error', 'Allow pop-ups to open the A4 print preview.');
@@ -967,6 +1144,7 @@ export function NewsletterManager() {
       <h1>${escapeHtml(issue.title || 'Newsletter Edition')}</h1>
       ${issue.subtitle ? `<p class="sub">${escapeHtml(issue.subtitle)}</p>` : ''}
     </header>
+    ${sponsorBannerHtml ? `<div style="margin-top:18px;">${sponsorBannerHtml}</div>` : ''}
     ${coverUrl ? `<img class="cover" src="${escapeHtml(coverUrl)}" alt="" />` : ''}
     ${issue.summary ? `<section class="summary"><strong>Executive Summary:</strong> ${escapeHtml(issue.summary)}</section>` : ''}
     <main>${htmlBody}</main>
@@ -1104,6 +1282,8 @@ export function NewsletterManager() {
           body_html: row.body_html,
           pdf_url: row.pdf_url,
           pdf_filename: row.pdf_filename,
+          sponsor_partner_id: row.sponsor_partner_id ?? null,
+          sponsor_snapshot: row.sponsor_snapshot ?? null,
           target_audience: row.target_audience,
           target_tags: row.target_tags,
           status: 'draft',
@@ -1317,42 +1497,54 @@ export function NewsletterManager() {
       label: 'Edition & Title',
       sortable: true,
       isRowHeader: true,
-      render: (row) => (
-        <div className="flex items-start gap-3 max-w-[320px] min-w-0">
-          {row.cover_image_url ? (
-            <img
-              src={row.cover_image_url}
-              alt=""
-              className="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0"
-            />
-          ) : (
-            <span className="inline-flex items-center justify-center w-12 h-12 rounded-lg bg-[#EFFDFC] border border-[#0C6460]/20 text-[#0C6460] shrink-0">
-              <Newspaper className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
-            </span>
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-mono text-[11px] font-bold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/20 px-1.5 py-0.5 rounded">
-                {row.issue_number}
+      render: (row) => {
+        const sponsor = normalizeNewsletterSponsorSnapshot(row.sponsor_snapshot);
+        return (
+          <div className="flex items-start gap-3 max-w-[340px] min-w-0">
+            {row.cover_image_url ? (
+              <img
+                src={row.cover_image_url}
+                alt=""
+                className="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0"
+              />
+            ) : (
+              <span className="inline-flex items-center justify-center w-12 h-12 rounded-lg bg-[#EFFDFC] border border-[#0C6460]/20 text-[#0C6460] shrink-0">
+                <Newspaper className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
               </span>
-              {row.pdf_url && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
-                  <FileText className="w-3 h-3 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
-                  PDF
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[11px] font-bold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/20 px-1.5 py-0.5 rounded">
+                  {row.issue_number}
                 </span>
+                {row.pdf_url && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
+                    <FileText className="w-3 h-3 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                    PDF
+                  </span>
+                )}
+                {sponsor && (
+                  <span
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-900 bg-amber-50 border border-amber-300/80 px-1.5 py-0.5 rounded max-w-[175px]"
+                    title={`Sponsored by ${sponsor.name}`}
+                  >
+                    <Award className="w-3 h-3 text-amber-700 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="truncate">Sponsor: {sponsor.name}</span>
+                  </span>
+                )}
+              </div>
+              <p className="font-semibold text-slate-900 truncate mt-0.5" title={row.title}>
+                {row.title}
+              </p>
+              {row.subtitle && (
+                <p className="text-xs text-slate-600 truncate" title={row.subtitle}>
+                  {row.subtitle}
+                </p>
               )}
             </div>
-            <p className="font-semibold text-slate-900 truncate mt-0.5" title={row.title}>
-              {row.title}
-            </p>
-            {row.subtitle && (
-              <p className="text-xs text-slate-600 truncate" title={row.subtitle}>
-                {row.subtitle}
-              </p>
-            )}
           </div>
-        </div>
-      ),
+        );
+      },
     },
     {
       key: 'edition_type',
@@ -1807,10 +1999,11 @@ export function NewsletterManager() {
             loading={loading}
             defaultSortKey="created_at"
             defaultSortDir="desc"
-            searchPlaceholder="Search issue number, title, subtitle, summary, tags…"
-            searchAccessor={(row) =>
-              `${row.issue_number} ${row.title} ${row.subtitle ?? ''} ${row.summary ?? ''} ${row.edition_type} ${(row.target_tags ?? []).join(' ')}`
-            }
+            searchPlaceholder="Search issue number, title, subtitle, summary, sponsor, tags…"
+            searchAccessor={(row) => {
+              const sponsor = normalizeNewsletterSponsorSnapshot(row.sponsor_snapshot);
+              return `${row.issue_number} ${row.title} ${row.subtitle ?? ''} ${row.summary ?? ''} ${row.edition_type} ${sponsor?.name ?? ''} ${(row.target_tags ?? []).join(' ')}`;
+            }}
             dateAccessor={(row) => row.sent_at || row.scheduled_for || row.created_at}
             dateFilterLabel="Edition Date"
             filters={[
@@ -1950,7 +2143,7 @@ export function NewsletterManager() {
             <button
               type="submit"
               form="newsletter-composer-form"
-              disabled={saving || uploadingPdf}
+              disabled={saving || uploadingPdf || sponsorLogoInvalid}
               className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
             >
               {saving ? (
@@ -2203,6 +2396,220 @@ export function NewsletterManager() {
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             />
           </div>
+
+          {/* Sponsored Edition Spotlight */}
+          <section
+            aria-label="Sponsored edition spotlight configuration"
+            className="rounded-xl border border-amber-300/70 bg-amber-50/40 p-4 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wide text-amber-950 flex items-center gap-1.5">
+                  <Award className="w-4 h-4 text-amber-700 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  Sponsored Edition Spotlight (Optional)
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Attach a Storage-backed partner or sponsor to feature an executive attribution
+                  banner in both the dispatched email and public /newsletters archive. Only
+                  published partners with logos hosted in TSL Storage are listed.
+                </p>
+              </div>
+              {form.sponsor_snapshot ? (
+                <AdminStatusPill label="Sponsor Attached" tone="amber" dot />
+              ) : (
+                <AdminStatusPill label="Unsponsored Edition" tone="slate" />
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label
+                  htmlFor={`${fid}-iss-sponsor`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Select Edition Sponsor (TSL Storage Logos Only)
+                </label>
+                <select
+                  id={`${fid}-iss-sponsor`}
+                  value={form.sponsor_partner_id}
+                  onChange={(e) => handleSelectSponsorPartner(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="">No Sponsor (Standard TSL Editorial Edition)</option>
+                  {form.sponsor_partner_id &&
+                    !sponsorPartnerMap.has(form.sponsor_partner_id) &&
+                    form.sponsor_snapshot && (
+                      <option value={form.sponsor_partner_id}>
+                        {form.sponsor_snapshot.name} (Frozen Snapshot)
+                      </option>
+                    )}
+                  {sponsorSelectorGroups.approved.length > 0 && (
+                    <optgroup label="Newsletter-Approved Sponsors">
+                      {sponsorSelectorGroups.approved.map((partner) => (
+                        <option key={partner.id} value={partner.id}>
+                          {partner.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {sponsorSelectorGroups.others.length > 0 && (
+                    <optgroup label="Other Storage-Backed Partners">
+                      {sponsorSelectorGroups.others.map((partner) => (
+                        <option key={partner.id} value={partner.id}>
+                          {partner.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                {storageBackedPartners.length === 0 && (
+                  <p className="text-[11px] text-amber-900 mt-1">
+                    No published partners currently have logos uploaded in TSL Storage. Upload
+                    logos in Partners, Clients &amp; Sponsors to enable edition sponsorships.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${fid}-iss-sponsor-label`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Sponsor Banner Label
+                </label>
+                <input
+                  id={`${fid}-iss-sponsor-label`}
+                  type="text"
+                  maxLength={64}
+                  disabled={!form.sponsor_snapshot}
+                  value={form.sponsor_snapshot?.cta_label ?? DEFAULT_SPONSOR_BANNER_LABEL}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      prev.sponsor_snapshot
+                        ? {
+                            ...prev,
+                            sponsor_snapshot: {
+                              ...prev.sponsor_snapshot,
+                              cta_label: e.target.value,
+                            },
+                          }
+                        : prev
+                    )
+                  }
+                  placeholder={DEFAULT_SPONSOR_BANNER_LABEL}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Defaults to &ldquo;{DEFAULT_SPONSOR_BANNER_LABEL}&rdquo; (max 64 characters).
+                </p>
+              </div>
+            </div>
+
+            {form.sponsor_snapshot && (
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor={`${fid}-iss-sponsor-tagline`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Sponsor Tagline / Attribution Note (Optional)
+                  </label>
+                  <input
+                    id={`${fid}-iss-sponsor-tagline`}
+                    type="text"
+                    maxLength={280}
+                    value={form.sponsor_snapshot.tagline ?? ''}
+                    onChange={(e) =>
+                      setForm((prev) =>
+                        prev.sponsor_snapshot
+                          ? {
+                              ...prev,
+                              sponsor_snapshot: {
+                                ...prev.sponsor_snapshot,
+                                tagline: e.target.value || null,
+                              },
+                            }
+                          : prev
+                      )
+                    }
+                    placeholder="Brief institutional description shown inside the sponsor spotlight card"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+
+                {sponsorLogoInvalid && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 text-xs font-medium text-red-900"
+                  >
+                    <ShieldAlert
+                      className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      The current sponsor logo URL is outside TSL Storage and is blocked. Choose a
+                      Storage-backed partner above or remove this sponsor before saving.
+                    </span>
+                  </div>
+                )}
+
+                {/* Live Sponsor Thumbnail Preview Card */}
+                <div className="rounded-xl border border-slate-200 border-t-[3px] border-t-[#024526] bg-white p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-4 min-w-0">
+                    {form.sponsor_snapshot.logo_url &&
+                    isTrustedTslStorageUrl(form.sponsor_snapshot.logo_url) ? (
+                      <div className="w-28 h-14 rounded-lg border border-slate-200 bg-white flex items-center justify-center p-2 shrink-0">
+                        <img
+                          src={form.sponsor_snapshot.logo_url}
+                          alt={`${form.sponsor_snapshot.name} sponsor preview`}
+                          className="max-h-10 max-w-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div className="w-14 h-14 rounded-lg border border-amber-200 bg-amber-50 flex items-center justify-center text-amber-800 shrink-0">
+                        <Award className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />
+                      </div>
+                    )}
+
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-[#0C6460]">
+                        {form.sponsor_snapshot.cta_label?.trim() || DEFAULT_SPONSOR_BANNER_LABEL}
+                      </p>
+                      <p className="text-sm font-bold text-slate-900 truncate">
+                        {form.sponsor_snapshot.name}
+                      </p>
+                      {form.sponsor_snapshot.tagline && (
+                        <p className="text-xs text-slate-600 line-clamp-2">
+                          {form.sponsor_snapshot.tagline}
+                        </p>
+                      )}
+                      {form.sponsor_snapshot.website_url && (
+                        <p className="text-[11px] font-medium text-[#024526] truncate">
+                          {form.sponsor_snapshot.website_url.replace(/^https?:\/\//i, '')}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm((prev) => ({
+                        ...prev,
+                        sponsor_partner_id: '',
+                        sponsor_snapshot: null,
+                      }))
+                    }
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                  >
+                    <Trash2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Remove Sponsor
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
 
           {/* Rich Markdown Content Editor */}
           <div className="space-y-2">

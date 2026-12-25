@@ -19,6 +19,10 @@ import {
   DEFAULT_REFUND_POLICY_CONFIG,
   DEFAULT_TAX_CONFIG,
 } from '../lib/financePolicy';
+import {
+  DEFAULT_BADGE_BRANDING_CONFIG,
+  DEFAULT_SETTLEMENT_ACCOUNTS_CONFIG,
+} from '../lib/documentBranding';
 import { safeCmsHref, safeCmsText } from '../lib/cmsSafety';
 import {
   DEFAULT_CONTACT_DISPLAY_CONFIG,
@@ -136,6 +140,10 @@ export const FALLBACK_SITE_SETTINGS: SiteSettingsRow = {
   company_profile_pdf_url: null,
   mfa_required_roles: [],
   refund_policy_config: { ...DEFAULT_REFUND_POLICY_CONFIG },
+  settlement_accounts_config:
+    DEFAULT_SETTLEMENT_ACCOUNTS_CONFIG as unknown as SiteSettingsRow['settlement_accounts_config'],
+  badge_branding_config:
+    DEFAULT_BADGE_BRANDING_CONFIG as unknown as SiteSettingsRow['badge_branding_config'],
   updated_at: new Date().toISOString(),
 };
 

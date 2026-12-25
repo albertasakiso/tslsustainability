@@ -310,6 +310,7 @@ async function handleGet(
     org_tin: site.org_tin,
     refund_policy: site.refund_policy,
     fx_usd_rate: site.fx_usd_rate,
+    settlement_accounts_config: site.settlement_accounts_config,
     event,
     site,
   });
@@ -371,6 +372,7 @@ async function handleCreateFromRegistration(
       org_tin: site.org_tin,
       refund_policy: site.refund_policy,
       fx_usd_rate: site.fx_usd_rate,
+      settlement_accounts_config: site.settlement_accounts_config,
       event: ensured.event,
       site,
     });
@@ -546,6 +548,7 @@ async function handlePublicGet(
       org_tin: site.org_tin,
       refund_policy: site.refund_policy,
       fx_usd_rate: site.fx_usd_rate,
+      settlement_accounts_config: site.settlement_accounts_config,
       event: ensured.event,
       site,
     });

@@ -3,9 +3,11 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   Award,
+  Calendar,
   Download,
   Eye,
   EyeOff,
+  Handshake,
   Image as ImageIcon,
   Printer,
   QrCode,
@@ -15,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  Badge,
   Button,
   PageHero,
   Section,
@@ -35,6 +38,13 @@ import {
   formatCertificateInput,
 } from '../../components/sections/engage/engageUtils';
 import { useCms } from '../../context/CmsContext';
+import {
+  normalizeCertificateFontPairing,
+  normalizeCertificateStampMode,
+  normalizePartnerBrandingConfig,
+  normalizeWatermarkOpacity,
+} from '../../lib/documentBranding';
+import { formatDate } from '../../lib/format';
 import { buildBreadcrumbJsonLd, buildWebPageJsonLd, usePageSeo } from '../../lib/seo';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 
@@ -65,15 +75,56 @@ export function VerifyCertificatePage() {
   const [certExportNotice, setCertExportNotice] = useState<string | null>(null);
   const certElementId = `tsl-verified-cert-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
+  const rawRenderedMeta = useMemo<Record<string, unknown> | null>(() => {
+    return record?.rendered_metadata && typeof record.rendered_metadata === 'object'
+      ? (record.rendered_metadata as Record<string, unknown>)
+      : null;
+  }, [record]);
+
+  const rawTemplateSnapshot = useMemo<Partial<CertificateTemplateConfig> | null>(() => {
+    return rawRenderedMeta?.template && typeof rawRenderedMeta.template === 'object'
+      ? (rawRenderedMeta.template as Partial<CertificateTemplateConfig>)
+      : null;
+  }, [rawRenderedMeta]);
+
+  const normalizedPartnerBranding = useMemo(
+    () => normalizePartnerBrandingConfig(rawTemplateSnapshot?.partner_branding_config),
+    [rawTemplateSnapshot]
+  );
+
+  const resolvedValidUntil = useMemo<string | null>(() => {
+    const fromMeta = rawRenderedMeta?.valid_until;
+    if (typeof fromMeta === 'string' && fromMeta.trim()) return fromMeta.trim();
+    return null;
+  }, [rawRenderedMeta]);
+
+  const isRenewalDue = useMemo(() => {
+    if (!resolvedValidUntil) return false;
+    const parsed = Date.parse(resolvedValidUntil);
+    if (!Number.isFinite(parsed)) return false;
+    const todayStart = new Date();
+    todayStart.setUTCHours(0, 0, 0, 0);
+    return parsed < todayStart.getTime();
+  }, [resolvedValidUntil]);
+
+  const resolvedAccreditationCode = useMemo<string | null>(() => {
+    if (
+      typeof rawTemplateSnapshot?.accreditation_code === 'string' &&
+      rawTemplateSnapshot.accreditation_code.trim()
+    ) {
+      return rawTemplateSnapshot.accreditation_code.trim();
+    }
+    if (
+      typeof rawRenderedMeta?.accreditation_code === 'string' &&
+      rawRenderedMeta.accreditation_code.trim()
+    ) {
+      return rawRenderedMeta.accreditation_code.trim();
+    }
+    return null;
+  }, [rawTemplateSnapshot, rawRenderedMeta]);
+
   const resolvedCertTemplate = useMemo<CertificateTemplateConfig>(() => {
-    const rawMeta =
-      record?.rendered_metadata && typeof record.rendered_metadata === 'object'
-        ? (record.rendered_metadata as Record<string, unknown>)
-        : null;
-    const snap =
-      rawMeta?.template && typeof rawMeta.template === 'object'
-        ? (rawMeta.template as Partial<CertificateTemplateConfig>)
-        : null;
+    const snap = rawTemplateSnapshot;
 
     return {
       layout_style: snap?.layout_style || 'classic_institutional',
@@ -91,7 +142,7 @@ export function VerifyCertificatePage() {
       footer_note: snap?.footer_note || null,
       cpd_hours_label:
         snap?.cpd_hours_label ||
-        (typeof rawMeta?.cpd_credits === 'string' ? rawMeta.cpd_credits : null),
+        (typeof rawRenderedMeta?.cpd_credits === 'string' ? rawRenderedMeta.cpd_credits : null),
       show_seal: snap?.show_seal ?? true,
       show_qr: snap?.show_qr ?? snap?.show_qr_verification ?? true,
       show_border: snap?.show_border ?? true,
@@ -99,8 +150,31 @@ export function VerifyCertificatePage() {
       signatories: snap?.signatories,
       background_image_url: snap?.background_image_url || null,
       seal_text: snap?.seal_text || 'ISSB TRAINING PARTNER',
+      serial_prefix: snap?.serial_prefix || null,
+      accreditation_code: resolvedAccreditationCode,
+      validity_years: snap?.validity_years ?? null,
+      font_pairing: snap?.font_pairing
+        ? normalizeCertificateFontPairing(snap.font_pairing)
+        : null,
+      stamp_mode: snap?.stamp_mode
+        ? normalizeCertificateStampMode(snap.stamp_mode)
+        : undefined,
+      stamp_image_url: snap?.stamp_image_url || null,
+      watermark_enabled: Boolean(snap?.watermark_enabled),
+      watermark_image_url: snap?.watermark_image_url || null,
+      watermark_opacity:
+        snap?.watermark_opacity !== undefined && snap?.watermark_opacity !== null
+          ? normalizeWatermarkOpacity(snap.watermark_opacity)
+          : undefined,
+      partner_branding_config: normalizedPartnerBranding,
     };
-  }, [record, settings.logo_url]);
+  }, [
+    rawTemplateSnapshot,
+    rawRenderedMeta,
+    settings.logo_url,
+    resolvedAccreditationCode,
+    normalizedPartnerBranding,
+  ]);
 
   const isRecordValid = Boolean(
     record && record.is_valid && (record.status || '').trim().toLowerCase() === 'valid'
@@ -233,6 +307,8 @@ export function VerifyCertificatePage() {
       event_title: record.event_title,
       completion_date: record.completion_date,
       issue_date: record.issue_date,
+      valid_until: resolvedValidUntil,
+      accreditation_code: resolvedAccreditationCode,
       cpd_credits:
         record.rendered_metadata &&
         typeof record.rendered_metadata === 'object' &&
@@ -241,7 +317,7 @@ export function VerifyCertificatePage() {
           : null,
       verify_url: `${origin}/verify/${encodeURIComponent(record.certificate_code)}`,
     };
-  }, [record]);
+  }, [record, resolvedValidUntil, resolvedAccreditationCode]);
 
   async function handleVerifiedCertExport(mode: 'print' | 'pdf' | 'png') {
     if (!verifiedCertData || certExportBusy) return;
@@ -469,6 +545,153 @@ export function VerifyCertificatePage() {
                 logoUrl={settings.logo_url}
                 verifiedAtIso={verifiedAtIso}
               />
+
+              {/* Frozen Snapshot Accreditation, Renewal Standing & Co-Issuing Partners */}
+              {resolvedAccreditationCode ||
+              resolvedValidUntil ||
+              normalizedPartnerBranding.header_co_issuers.length > 0 ||
+              normalizedPartnerBranding.client_co_brand ||
+              normalizedPartnerBranding.footer_sponsors.length > 0 ? (
+                <section
+                  aria-label="Accreditation standing and co-issuing partners"
+                  className="rounded-3xl border border-slate-200 bg-white p-5 shadow-[var(--shadow-xs)] sm:p-7"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+                    <div className="flex items-center gap-2.5">
+                      <Handshake className="h-5 w-5 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                      <div>
+                        <h2 className="text-base font-bold text-slate-900">
+                          Accreditation Standing &amp; Co-Issuing Partners
+                        </h2>
+                        <p className="text-xs text-slate-600">
+                          Preserved permanently from the original credential issuance record.
+                        </p>
+                      </div>
+                    </div>
+                    {resolvedValidUntil ? (
+                      <Badge
+                        label={isRenewalDue ? 'Renewal Due' : 'Active'}
+                        tone={isRenewalDue ? 'amber' : 'emerald'}
+                        size="md"
+                      />
+                    ) : null}
+                  </div>
+
+                  {resolvedAccreditationCode || resolvedValidUntil ? (
+                    <dl className="mt-4 grid gap-4 sm:grid-cols-2">
+                      {resolvedAccreditationCode ? (
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3">
+                          <dt className="text-[11px] font-bold tracking-wider text-slate-500 uppercase">
+                            Accreditation Reference Code
+                          </dt>
+                          <dd className="mt-1 font-mono text-sm font-bold text-[#024526]">
+                            {resolvedAccreditationCode}
+                          </dd>
+                        </div>
+                      ) : null}
+                      {resolvedValidUntil ? (
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3">
+                          <dt className="text-[11px] font-bold tracking-wider text-slate-500 uppercase">
+                            Validity / Renewal Date
+                          </dt>
+                          <dd className="mt-1 flex flex-wrap items-center gap-2 text-sm font-bold text-slate-900 tabular-nums">
+                            <Calendar className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                            <span>{formatDate(resolvedValidUntil)}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-bold uppercase ${
+                                isRenewalDue
+                                  ? 'bg-amber-100 text-amber-900'
+                                  : 'bg-emerald-100 text-emerald-900'
+                              }`}
+                            >
+                              {isRenewalDue ? 'Renewal Due' : 'Active'}
+                            </span>
+                          </dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                  ) : null}
+
+                  {normalizedPartnerBranding.header_co_issuers.length > 0 ? (
+                    <div className="mt-5">
+                      <p className="text-[11px] font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                        Co-Issuing Institutions
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                        {normalizedPartnerBranding.header_co_issuers.map((partner, idx) => (
+                          <div
+                            key={partner.partner_id || partner.slug || `${partner.name}-${idx}`}
+                            className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5"
+                          >
+                            <img
+                              src={partner.logo_url}
+                              alt={`${partner.name} logo`}
+                              width={72}
+                              height={32}
+                              decoding="async"
+                              className="h-8 max-w-[72px] rounded bg-white object-contain p-1"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900">{partner.name}</p>
+                              {partner.role_label ? (
+                                <p className="text-[11px] text-slate-600">{partner.role_label}</p>
+                              ) : null}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {normalizedPartnerBranding.client_co_brand ? (
+                    <div className="mt-5">
+                      <p className="text-[11px] font-bold tracking-[0.12em] text-[#0C6460] uppercase">
+                        {normalizedPartnerBranding.client_co_brand.role_label ||
+                          'Executive Programme Delivered For'}
+                      </p>
+                      <div className="mt-2 inline-flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-2.5">
+                        <img
+                          src={normalizedPartnerBranding.client_co_brand.logo_url}
+                          alt={`${normalizedPartnerBranding.client_co_brand.name} logo`}
+                          width={80}
+                          height={32}
+                          decoding="async"
+                          className="h-8 max-w-[80px] rounded bg-white object-contain p-1"
+                        />
+                        <span className="text-sm font-bold text-slate-900">
+                          {normalizedPartnerBranding.client_co_brand.name}
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {normalizedPartnerBranding.footer_sponsors.length > 0 ? (
+                    <div className="mt-5 border-t border-slate-200/80 pt-4">
+                      <p className="text-[11px] font-bold tracking-[0.12em] text-slate-500 uppercase">
+                        {normalizedPartnerBranding.footer_label}
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                        {normalizedPartnerBranding.footer_sponsors.map((sp, idx) => (
+                          <div
+                            key={sp.partner_id || sp.slug || `${sp.name}-${idx}`}
+                            className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+                          >
+                            <img
+                              src={sp.logo_url}
+                              alt={`${sp.name} logo`}
+                              width={64}
+                              height={24}
+                              decoding="async"
+                              className="h-6 max-w-[64px] object-contain"
+                            />
+                            <span className="text-xs font-semibold text-slate-700">{sp.name}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
 
               {isRecordValid ? (
                 <section

@@ -15,6 +15,7 @@ import {
   Calculator,
   CheckCircle2,
   Download,
+  Edit3,
   ExternalLink,
   Eye,
   FileCheck2,
@@ -35,6 +36,10 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
+  Stamp,
+  Star,
+  Trash2,
   Wallet,
   Webhook,
   XCircle,
@@ -73,6 +78,13 @@ import {
   type TaxConfig,
 } from '../../../lib/financePolicy';
 import { safeCmsHref } from '../../../lib/cmsSafety';
+import {
+  DEFAULT_SETTLEMENT_ACCOUNTS_CONFIG,
+  normalizeSettlementAccountsConfig,
+  type InvoiceStampsConfig,
+  type SettlementAccountItem,
+  type SettlementAccountsConfig,
+} from '../../../lib/documentBranding';
 import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
 import { useCms } from '../../../context/CmsContext';
 import { InvoiceModal, type InvoiceRecord } from '../../../components/shared/InvoiceModal';
@@ -97,6 +109,7 @@ import {
   formatNumber,
   fromLocalDateTimeInput,
   getAccessToken,
+  logAudit,
   toLocalDateTimeInput,
 } from '../../../components/admin/adminUtils';
 
@@ -199,7 +212,37 @@ interface FinanceDashboardResponse extends Record<string, unknown> {
   fx_locked_manual?: boolean | null;
   fx_last_synced_at?: string | null;
   fx_source_label?: string | null;
+  settlement_accounts_config?: unknown;
 }
+
+const SETTLEMENT_CURRENCY_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'GHS', label: 'GHS — Ghana Cedi' },
+  { value: 'USD', label: 'USD — US Dollar' },
+  { value: 'EUR', label: 'EUR — Euro' },
+  { value: 'GBP', label: 'GBP — British Pound' },
+];
+
+const CURRENCY_BADGE_TONES: Record<string, AdminTone> = {
+  GHS: 'forest',
+  USD: 'teal',
+  EUR: 'sky',
+  GBP: 'amber',
+};
+
+const EMPTY_SETTLEMENT_ACCOUNT: SettlementAccountItem = {
+  id: '',
+  currency: 'GHS',
+  label: '',
+  bank_name: '',
+  branch: '',
+  account_name: 'TSL Sustainability Ltd',
+  account_number: '',
+  swift_code: '',
+  momo_network: '',
+  momo_number: '',
+  momo_merchant_id: '',
+  is_default: false,
+};
 
 const PAYMENT_TERMS_LABELS: Record<PaymentTerms, string> = {
   immediate: 'Immediate',
@@ -451,8 +494,8 @@ function normalizeInvoiceToModalRecord(
 }
 
 export function FinanceManager() {
-  const { settings } = useCms();
-  const { hasPermission, isSuperAdmin, notify } = useAdmin();
+  const { settings, refreshAll } = useCms();
+  const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
   const [searchParams, setSearchParams] = useAdminSearchParams();
   const fid = useId();
   const tabRefs = useRef<Partial<Record<FinanceTab, HTMLButtonElement | null>>>({});
@@ -514,6 +557,22 @@ export function FinanceManager() {
     ...DEFAULT_REFUND_POLICY_CONFIG,
   });
   const [savingPolicy, setSavingPolicy] = useState(false);
+
+  // Multi-Currency Settlement Accounts & Invoice Stamps state
+  const [settlementConfig, setSettlementConfig] = useState<SettlementAccountsConfig>(() =>
+    normalizeSettlementAccountsConfig(
+      settings.settlement_accounts_config ?? DEFAULT_SETTLEMENT_ACCOUNTS_CONFIG
+    )
+  );
+  const [savingSettlement, setSavingSettlement] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [accountDraft, setAccountDraft] = useState<SettlementAccountItem>({
+    ...EMPTY_SETTLEMENT_ACCOUNT,
+  });
+  const [removeAccountTarget, setRemoveAccountTarget] = useState<SettlementAccountItem | null>(
+    null
+  );
 
   // Filters, Sort & Pagination: Tab 1 (Invoices)
   const [invSearch, setInvSearch] = useState('');
@@ -668,18 +727,33 @@ export function FinanceManager() {
         if (typeof d.fx_source_label === 'string' && d.fx_source_label.trim()) {
           setFxSourceLabel(d.fx_source_label);
         }
-        // Hydrate FX feed metadata from site_settings if dashboard response did not include it
-        if (d.fx_auto_sync_enabled === undefined) {
-          const { data: fxRow } = await supabase
+        if (d.settlement_accounts_config !== undefined && d.settlement_accounts_config !== null) {
+          setSettlementConfig(normalizeSettlementAccountsConfig(d.settlement_accounts_config));
+        }
+        // Hydrate FX feed & settlement accounts from site_settings if dashboard response omitted them
+        if (
+          d.fx_auto_sync_enabled === undefined ||
+          d.settlement_accounts_config === undefined
+        ) {
+          const { data: settingsExtra } = await supabase
             .from('site_settings')
-            .select('fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label')
+            .select(
+              'fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label, settlement_accounts_config'
+            )
             .limit(1)
             .maybeSingle();
-          if (fxRow) {
-            setFxAutoSyncEnabled(Boolean(fxRow.fx_auto_sync_enabled));
-            setFxLockedManual(Boolean(fxRow.fx_locked_manual));
-            setFxLastSyncedAt(fxRow.fx_last_synced_at ?? null);
-            if (fxRow.fx_source_label) setFxSourceLabel(fxRow.fx_source_label);
+          if (settingsExtra) {
+            if (d.fx_auto_sync_enabled === undefined) {
+              setFxAutoSyncEnabled(Boolean(settingsExtra.fx_auto_sync_enabled));
+              setFxLockedManual(Boolean(settingsExtra.fx_locked_manual));
+              setFxLastSyncedAt(settingsExtra.fx_last_synced_at ?? null);
+              if (settingsExtra.fx_source_label) setFxSourceLabel(settingsExtra.fx_source_label);
+            }
+            if (d.settlement_accounts_config === undefined) {
+              setSettlementConfig(
+                normalizeSettlementAccountsConfig(settingsExtra.settlement_accounts_config)
+              );
+            }
           }
         }
         return;
@@ -711,7 +785,7 @@ export function FinanceManager() {
         supabase
           .from('site_settings')
           .select(
-            'org_tin, tax_config, refund_policy_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label'
+            'org_tin, tax_config, refund_policy_config, fx_usd_rate, fx_auto_sync_enabled, fx_locked_manual, fx_last_synced_at, fx_source_label, settlement_accounts_config'
           )
           .limit(1)
           .maybeSingle(),
@@ -738,6 +812,9 @@ export function FinanceManager() {
         setFxLockedManual(Boolean(setRes.data.fx_locked_manual));
         setFxLastSyncedAt(setRes.data.fx_last_synced_at ?? null);
         if (setRes.data.fx_source_label) setFxSourceLabel(setRes.data.fx_source_label);
+        setSettlementConfig(
+          normalizeSettlementAccountsConfig(setRes.data.settlement_accounts_config)
+        );
       }
     } finally {
       setLoading(false);
@@ -1456,6 +1533,218 @@ export function FinanceManager() {
     } finally {
       setSyncingFx(false);
     }
+  };
+
+  // Multi-Currency Settlement Accounts & Invoice Stamps Persistence
+  const saveSettlementAccountsConfig = async (
+    nextConfig: SettlementAccountsConfig,
+    successMessage = 'Saved multi-currency settlement accounts and invoice stamp settings.'
+  ): Promise<boolean> => {
+    if (!canManage) return false;
+    const normalized = normalizeSettlementAccountsConfig(nextConfig);
+    setSavingSettlement(true);
+    try {
+      const res = await callAdminApi<{ settlement_accounts_config?: unknown }>('/api/finance', {
+        action: 'save_settlement_accounts',
+        settlement_accounts_config: normalized,
+      });
+
+      if (!res.ok) {
+        const { data: fallbackRow, error } = await supabase
+          .from('site_settings')
+          .update({ settlement_accounts_config: normalized as unknown as Json })
+          .eq('singleton_key', 'default')
+          .select('id')
+          .maybeSingle();
+
+        if (error || !fallbackRow) {
+          notify(
+            'error',
+            res.error ||
+              error?.message ||
+              'Unable to save settlement accounts and invoice stamp settings.'
+          );
+          return false;
+        }
+
+        await logAudit(actor, {
+          action: 'finance.settlement_accounts_updated',
+          entityType: 'site_settings',
+          entityId: fallbackRow.id,
+          summary: `Updated ${normalized.accounts.length} settlement account(s) and invoice stamp configuration`,
+          metadata: {
+            account_count: normalized.accounts.length,
+            currencies: Array.from(new Set(normalized.accounts.map((a) => a.currency))),
+            show_status_stamp: normalized.stamps.show_status_stamp,
+          },
+        });
+      }
+
+      const persisted = res.data?.settlement_accounts_config
+        ? normalizeSettlementAccountsConfig(res.data.settlement_accounts_config)
+        : normalized;
+      setSettlementConfig(persisted);
+      notify('success', successMessage);
+      void refreshAll();
+      await loadDashboard();
+      return true;
+    } finally {
+      setSavingSettlement(false);
+    }
+  };
+
+  const openAddSettlementAccount = () => {
+    setEditingAccountId(null);
+    setAccountDraft({
+      ...EMPTY_SETTLEMENT_ACCOUNT,
+      currency: 'GHS',
+      account_name: settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd',
+      is_default: false,
+    });
+    setAccountModalOpen(true);
+  };
+
+  const openEditSettlementAccount = (acct: SettlementAccountItem) => {
+    setEditingAccountId(acct.id);
+    setAccountDraft({ ...acct });
+    setAccountModalOpen(true);
+  };
+
+  const handleSaveAccountDraft = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canManage) return;
+    const currency = (accountDraft.currency || 'GHS').trim().toUpperCase().slice(0, 8);
+    const label = accountDraft.label.trim() || `${currency} Settlement Account`;
+    const bankName = accountDraft.bank_name.trim();
+    const momoNumber = accountDraft.momo_number.trim();
+    const momoMerchantId = accountDraft.momo_merchant_id.trim();
+
+    if (!bankName && !momoNumber && !momoMerchantId) {
+      notify(
+        'error',
+        'Provide at least a bank name or Mobile Money settlement number / Merchant ID.'
+      );
+      return;
+    }
+
+    const nextId =
+      editingAccountId ||
+      `${currency.toLowerCase()}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const existingOthers = settlementConfig.accounts.filter((a) => a.id !== nextId);
+    const hasCurrencyDefault = existingOthers.some(
+      (a) => a.currency.toUpperCase() === currency && a.is_default
+    );
+    const shouldBeDefault = accountDraft.is_default || !hasCurrencyDefault;
+
+    const preparedItem: SettlementAccountItem = {
+      ...accountDraft,
+      id: nextId,
+      currency,
+      label,
+      bank_name: bankName,
+      branch: accountDraft.branch.trim(),
+      account_name: accountDraft.account_name.trim() || 'TSL Sustainability Ltd',
+      account_number: accountDraft.account_number.trim(),
+      swift_code: accountDraft.swift_code.trim().toUpperCase(),
+      momo_network: accountDraft.momo_network.trim(),
+      momo_number: momoNumber,
+      momo_merchant_id: momoMerchantId,
+      is_default: shouldBeDefault,
+    };
+
+    const nextAccounts = (
+      editingAccountId
+        ? settlementConfig.accounts.map((a) => (a.id === editingAccountId ? preparedItem : a))
+        : [...settlementConfig.accounts, preparedItem]
+    ).map((a) => {
+      if (shouldBeDefault && a.currency.toUpperCase() === currency && a.id !== nextId) {
+        return { ...a, is_default: false };
+      }
+      return a;
+    });
+
+    const ok = await saveSettlementAccountsConfig(
+      { ...settlementConfig, accounts: nextAccounts },
+      editingAccountId
+        ? `Updated ${currency} settlement account "${label}".`
+        : `Added ${currency} settlement account "${label}".`
+    );
+    if (ok) {
+      setAccountModalOpen(false);
+      setEditingAccountId(null);
+    }
+  };
+
+  const handleSetDefaultAccount = async (target: SettlementAccountItem) => {
+    if (!canManage || target.is_default) return;
+    const targetCurrency = target.currency.toUpperCase();
+    const nextAccounts = settlementConfig.accounts.map((a) =>
+      a.currency.toUpperCase() === targetCurrency
+        ? { ...a, is_default: a.id === target.id }
+        : a
+    );
+    await saveSettlementAccountsConfig(
+      { ...settlementConfig, accounts: nextAccounts },
+      `Set "${target.label}" as the default ${targetCurrency} settlement account.`
+    );
+  };
+
+  const handleConfirmRemoveAccount = async () => {
+    if (!canManage || !removeAccountTarget) return;
+    if (settlementConfig.accounts.length <= 1) {
+      notify('error', 'At least one settlement account must remain configured.');
+      setRemoveAccountTarget(null);
+      return;
+    }
+
+    const removed = removeAccountTarget;
+    const remaining = settlementConfig.accounts.filter((a) => a.id !== removed.id);
+    const removedCurrency = removed.currency.toUpperCase();
+    const needsFallbackDefault =
+      removed.is_default &&
+      !remaining.some((a) => a.currency.toUpperCase() === removedCurrency && a.is_default);
+
+    let promoted = false;
+    const nextAccounts = remaining.map((a) => {
+      if (needsFallbackDefault && !promoted && a.currency.toUpperCase() === removedCurrency) {
+        promoted = true;
+        return { ...a, is_default: true };
+      }
+      return a;
+    });
+
+    const ok = await saveSettlementAccountsConfig(
+      { ...settlementConfig, accounts: nextAccounts },
+      `Removed settlement account "${removed.label}".`
+    );
+    if (ok) {
+      setRemoveAccountTarget(null);
+    }
+  };
+
+  const updateStampField = <K extends keyof InvoiceStampsConfig>(
+    key: K,
+    value: InvoiceStampsConfig[K]
+  ) => {
+    setSettlementConfig((prev) => ({
+      ...prev,
+      stamps: {
+        ...prev.stamps,
+        [key]: value,
+      },
+    }));
+  };
+
+  const handleResetStampDefaults = () => {
+    setSettlementConfig((prev) => ({
+      ...prev,
+      stamps: { ...DEFAULT_SETTLEMENT_ACCOUNTS_CONFIG.stamps },
+    }));
+    notify(
+      'info',
+      'Restored default invoice status stamp labels and footer terms. Select Save Stamps & Footer Terms to apply.'
+    );
   };
 
   // Corporate PO Review Actions
@@ -2964,12 +3253,15 @@ export function FinanceManager() {
           TAB 4: REFUND, DISPUTE & GHANA GRA TAX POLICIES
          ===================================================================== */}
       {activeTab === 'policies' && (
-        <form
+        <div
           role="tabpanel"
           aria-labelledby={`${fid}-tab-policies`}
-          onSubmit={(e) => void handleSaveFinancePolicy(e)}
           className="space-y-6"
         >
+          <form
+            onSubmit={(e) => void handleSaveFinancePolicy(e)}
+            className="space-y-6"
+          >
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
             {/* Refund & Payment Dispute Policy Editor */}
             <AdminSectionCard
@@ -3476,7 +3768,347 @@ export function FinanceManager() {
               </button>
             </div>
           )}
-        </form>
+          </form>
+
+          {/* Multi-Currency Settlement Accounts (GHS, USD, EUR, GBP + Mobile Money) */}
+          <AdminSectionCard
+            title="Multi-Currency Settlement Accounts (GHS, USD, EUR, GBP & Mobile Money)"
+            description="Configure official bank wire and Mobile Money settlement instructions printed automatically on proforma, official tax, and corporate PO invoices based on invoice currency."
+            icon={<Landmark className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              canManage ? (
+                <button
+                  type="button"
+                  disabled={savingSettlement || settlementConfig.accounts.length >= 12}
+                  onClick={openAddSettlementAccount}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-2"
+                >
+                  <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Add Settlement Account
+                </button>
+              ) : undefined
+            }
+          >
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {settlementConfig.accounts.map((acct) => {
+                  const currencyCode = acct.currency.toUpperCase();
+                  const currencyTone = CURRENCY_BADGE_TONES[currencyCode] ?? 'slate';
+                  const isLastRemaining = settlementConfig.accounts.length <= 1;
+                  return (
+                    <div
+                      key={acct.id}
+                      className={`rounded-xl border p-4 flex flex-col justify-between gap-4 ${
+                        acct.is_default
+                          ? 'border-[#0C6460]/40 bg-[#EFFDFC]/35'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <AdminStatusPill label={currencyCode} tone={currencyTone} />
+                              {acct.is_default && (
+                                <AdminStatusPill
+                                  label={`Default for ${currencyCode}`}
+                                  tone="emerald"
+                                  dot
+                                />
+                              )}
+                            </div>
+                            <h3 className="text-sm font-bold text-slate-900 mt-2">
+                              {acct.label}
+                            </h3>
+                          </div>
+                        </div>
+
+                        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-xs border-t border-slate-200/80 pt-3">
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              Bank Name
+                            </dt>
+                            <dd className="text-slate-900 font-medium mt-0.5">
+                              {acct.bank_name || '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              Branch
+                            </dt>
+                            <dd className="text-slate-800 mt-0.5">{acct.branch || '—'}</dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              Account Name
+                            </dt>
+                            <dd className="text-slate-900 font-medium mt-0.5">
+                              {acct.account_name || '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              Account Number
+                            </dt>
+                            <dd className="font-mono text-slate-900 mt-0.5 break-all" translate="no">
+                              {acct.account_number || '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              SWIFT / BIC
+                            </dt>
+                            <dd className="font-mono text-slate-800 mt-0.5" translate="no">
+                              {acct.swift_code || '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              Mobile Money Network
+                            </dt>
+                            <dd className="text-slate-800 mt-0.5">
+                              {acct.momo_network || '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                              MoMo Number
+                            </dt>
+                            <dd className="font-mono text-slate-900 mt-0.5 tabular-nums" translate="no">
+                              {acct.momo_number || '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 inline-flex items-center gap-1">
+                              <Smartphone className="w-3 h-3 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              Mobile Money Merchant ID
+                            </dt>
+                            <dd className="font-mono font-semibold text-[#024526] mt-0.5 tabular-nums" translate="no">
+                              {acct.momo_merchant_id || '—'}
+                            </dd>
+                          </div>
+                        </dl>
+                      </div>
+
+                      {canManage && (
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-200/80">
+                          {!acct.is_default && (
+                            <button
+                              type="button"
+                              disabled={savingSettlement}
+                              onClick={() => void handleSetDefaultAccount(acct)}
+                              className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                            >
+                              <Star className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                              Set as Default for {currencyCode}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={savingSettlement}
+                            onClick={() => openEditSettlementAccount(acct)}
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingSettlement || isLastRemaining}
+                            onClick={() => setRemoveAccountTarget(acct)}
+                            title={
+                              isLastRemaining
+                                ? 'At least one settlement account must remain configured.'
+                                : `Remove ${acct.label}`
+                            }
+                            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            Remove
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-slate-600">
+                Server-generated PDFs and interactive A4 invoice modals automatically match the default settlement account for each invoice currency ({settlementConfig.accounts.length} of 12 configured).
+              </p>
+            </div>
+          </AdminSectionCard>
+
+          {/* Official Invoice Status Stamps & Custom Footer Terms */}
+          <AdminSectionCard
+            title="Official Invoice Status Stamps & Custom Footer Terms"
+            description="Control diagonal status stamps and tailored payment footer disclosures printed across Proforma, Official Tax, and Corporate PO invoices."
+            icon={<Stamp className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />}
+            actions={
+              canManage ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingSettlement}
+                    onClick={handleResetStampDefaults}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Reset Stamp Defaults
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSettlement}
+                    onClick={() => void saveSettlementAccountsConfig(settlementConfig)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01331c] rounded-lg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    {savingSettlement ? (
+                      <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                    {savingSettlement ? 'Saving…' : 'Save Stamps & Footer Terms'}
+                  </button>
+                </div>
+              ) : undefined
+            }
+          >
+            <fieldset disabled={!canManage || savingSettlement} className="space-y-5 disabled:opacity-75">
+              <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl border border-slate-200 bg-slate-50/80">
+                <label className="inline-flex items-center gap-3 min-h-[44px] text-sm font-semibold text-slate-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settlementConfig.stamps.show_status_stamp}
+                    onChange={(e) => updateStampField('show_status_stamp', e.target.checked)}
+                    className="w-4 h-4 accent-[#0C6460]"
+                  />
+                  Show Status Stamp on Invoices
+                </label>
+
+                <div
+                  className={`flex flex-wrap items-center gap-2 ${
+                    settlementConfig.stamps.show_status_stamp ? 'opacity-100' : 'opacity-40'
+                  }`}
+                  aria-label="Invoice status stamp label preview"
+                >
+                  <span className="px-2.5 py-1 text-[11px] font-extrabold tracking-widest uppercase border-2 border-emerald-700 text-emerald-800 rounded">
+                    {settlementConfig.stamps.paid_label || 'PAID'}
+                  </span>
+                  <span className="px-2.5 py-1 text-[11px] font-extrabold tracking-widest uppercase border-2 border-amber-700 text-amber-800 rounded">
+                    {settlementConfig.stamps.proforma_label || 'PROFORMA INVOICE'}
+                  </span>
+                  <span className="px-2.5 py-1 text-[11px] font-extrabold tracking-widest uppercase border-2 border-[#0C6460] text-[#024526] rounded">
+                    {settlementConfig.stamps.approved_po_label || 'APPROVED CORPORATE PO'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label
+                    htmlFor={`${fid}-stamp-paid`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Paid Invoice Stamp Label
+                  </label>
+                  <input
+                    id={`${fid}-stamp-paid`}
+                    type="text"
+                    maxLength={48}
+                    value={settlementConfig.stamps.paid_label}
+                    onChange={(e) => updateStampField('paid_label', e.target.value)}
+                    placeholder="PAID"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm font-semibold uppercase tracking-wide border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${fid}-stamp-proforma`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Proforma Invoice Stamp Label
+                  </label>
+                  <input
+                    id={`${fid}-stamp-proforma`}
+                    type="text"
+                    maxLength={48}
+                    value={settlementConfig.stamps.proforma_label}
+                    onChange={(e) => updateStampField('proforma_label', e.target.value)}
+                    placeholder="PROFORMA INVOICE"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm font-semibold uppercase tracking-wide border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${fid}-stamp-po`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Approved Corporate PO Stamp Label
+                  </label>
+                  <input
+                    id={`${fid}-stamp-po`}
+                    type="text"
+                    maxLength={48}
+                    value={settlementConfig.stamps.approved_po_label}
+                    onChange={(e) => updateStampField('approved_po_label', e.target.value)}
+                    placeholder="APPROVED CORPORATE PO"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm font-semibold uppercase tracking-wide border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <div>
+                  <label
+                    htmlFor={`${fid}-footer-proforma`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Proforma Invoice Footer Terms
+                  </label>
+                  <textarea
+                    id={`${fid}-footer-proforma`}
+                    rows={4}
+                    maxLength={500}
+                    value={settlementConfig.stamps.footer_terms_proforma}
+                    onChange={(e) => updateStampField('footer_terms_proforma', e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${fid}-footer-tax`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Official Tax Invoice Footer Terms
+                  </label>
+                  <textarea
+                    id={`${fid}-footer-tax`}
+                    rows={4}
+                    maxLength={500}
+                    value={settlementConfig.stamps.footer_terms_tax}
+                    onChange={(e) => updateStampField('footer_terms_tax', e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${fid}-footer-po`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Corporate PO Invoice Footer Terms
+                  </label>
+                  <textarea
+                    id={`${fid}-footer-po`}
+                    rows={4}
+                    maxLength={500}
+                    value={settlementConfig.stamps.footer_terms_po}
+                    onChange={(e) => updateStampField('footer_terms_po', e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+              </div>
+            </fieldset>
+          </AdminSectionCard>
+        </div>
       )}
 
       {/* =====================================================================
@@ -5057,6 +5689,285 @@ export function FinanceManager() {
         )}
       </AdminDialog>
 
+      {/* ADD / EDIT SETTLEMENT ACCOUNT MODAL */}
+      <AdminDialog
+        open={accountModalOpen}
+        onClose={() => {
+          setAccountModalOpen(false);
+          setEditingAccountId(null);
+        }}
+        title={
+          editingAccountId
+            ? `Edit Settlement Account: ${accountDraft.label || accountDraft.currency}`
+            : 'Add Multi-Currency Settlement Account'
+        }
+        description="Configure bank wire and Mobile Money settlement details printed on official invoices for the selected currency."
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setAccountModalOpen(false);
+                setEditingAccountId(null);
+              }}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form={`${fid}-settlement-acct-form`}
+              disabled={savingSettlement}
+              className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              {savingSettlement ? (
+                <Loader2 className="w-4 h-4 motion-safe:animate-spin" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              {savingSettlement
+                ? 'Saving Account…'
+                : editingAccountId
+                  ? 'Save Account Changes'
+                  : 'Add Settlement Account'}
+            </button>
+          </>
+        }
+      >
+        <form
+          id={`${fid}-settlement-acct-form`}
+          onSubmit={(e) => void handleSaveAccountDraft(e)}
+          className="space-y-4"
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label
+                htmlFor={`${fid}-acct-curr`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Currency
+              </label>
+              <select
+                id={`${fid}-acct-curr`}
+                value={accountDraft.currency}
+                onChange={(e) =>
+                  setAccountDraft((p) => ({ ...p, currency: e.target.value.toUpperCase() }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                {SETTLEMENT_CURRENCY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label
+                htmlFor={`${fid}-acct-label`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Account Display Label
+              </label>
+              <input
+                id={`${fid}-acct-label`}
+                type="text"
+                required
+                maxLength={140}
+                value={accountDraft.label}
+                onChange={(e) => setAccountDraft((p) => ({ ...p, label: e.target.value }))}
+                placeholder="e.g. Primary Ghana Cedis Settlement Account"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor={`${fid}-acct-bank`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Bank Name
+              </label>
+              <input
+                id={`${fid}-acct-bank`}
+                type="text"
+                maxLength={160}
+                value={accountDraft.bank_name}
+                onChange={(e) => setAccountDraft((p) => ({ ...p, bank_name: e.target.value }))}
+                placeholder="e.g. Standard Chartered Bank Ghana"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-acct-branch`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Branch
+              </label>
+              <input
+                id={`${fid}-acct-branch`}
+                type="text"
+                maxLength={120}
+                value={accountDraft.branch}
+                onChange={(e) => setAccountDraft((p) => ({ ...p, branch: e.target.value }))}
+                placeholder="e.g. Airport City, Accra"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label
+                htmlFor={`${fid}-acct-name`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Account Name
+              </label>
+              <input
+                id={`${fid}-acct-name`}
+                type="text"
+                maxLength={160}
+                value={accountDraft.account_name}
+                onChange={(e) => setAccountDraft((p) => ({ ...p, account_name: e.target.value }))}
+                placeholder="TSL Sustainability Ltd"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-acct-num`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Account Number / IBAN
+              </label>
+              <input
+                id={`${fid}-acct-num`}
+                type="text"
+                spellCheck={false}
+                maxLength={120}
+                value={accountDraft.account_number}
+                onChange={(e) => setAccountDraft((p) => ({ ...p, account_number: e.target.value }))}
+                placeholder="0100123456789"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-acct-swift`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                SWIFT / BIC Code
+              </label>
+              <input
+                id={`${fid}-acct-swift`}
+                type="text"
+                spellCheck={false}
+                maxLength={32}
+                value={accountDraft.swift_code}
+                onChange={(e) =>
+                  setAccountDraft((p) => ({ ...p, swift_code: e.target.value.toUpperCase() }))
+                }
+                placeholder="SCBLGHAC"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono uppercase border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+            <p className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+              Mobile Money Settlement Details (Optional)
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label
+                  htmlFor={`${fid}-acct-momo-net`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Mobile Money Network
+                </label>
+                <input
+                  id={`${fid}-acct-momo-net`}
+                  type="text"
+                  maxLength={64}
+                  value={accountDraft.momo_network}
+                  onChange={(e) => setAccountDraft((p) => ({ ...p, momo_network: e.target.value }))}
+                  placeholder="MTN MoMo / Telecel Cash"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor={`${fid}-acct-momo-num`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  MoMo Number
+                </label>
+                <input
+                  id={`${fid}-acct-momo-num`}
+                  type="tel"
+                  maxLength={48}
+                  value={accountDraft.momo_number}
+                  onChange={(e) => setAccountDraft((p) => ({ ...p, momo_number: e.target.value }))}
+                  placeholder="+233 24 000 0000"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor={`${fid}-acct-momo-mid`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Mobile Money Merchant ID
+                </label>
+                <input
+                  id={`${fid}-acct-momo-mid`}
+                  type="text"
+                  spellCheck={false}
+                  maxLength={64}
+                  value={accountDraft.momo_merchant_id}
+                  onChange={(e) =>
+                    setAccountDraft((p) => ({ ...p, momo_merchant_id: e.target.value }))
+                  }
+                  placeholder="e.g. 482910"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={accountDraft.is_default}
+              onChange={(e) => setAccountDraft((p) => ({ ...p, is_default: e.target.checked }))}
+              className="w-4 h-4 accent-[#0C6460]"
+            />
+            Set as Default settlement account for {accountDraft.currency || 'GHS'} invoices
+          </label>
+        </form>
+      </AdminDialog>
+
+      {/* REMOVE SETTLEMENT ACCOUNT CONFIRMATION */}
+      <ConfirmDialog
+        open={Boolean(removeAccountTarget)}
+        onClose={() => setRemoveAccountTarget(null)}
+        onConfirm={() => void handleConfirmRemoveAccount()}
+        busy={savingSettlement}
+        confirmDisabled={settlementConfig.accounts.length <= 1}
+        title="Remove Settlement Account"
+        message={
+          removeAccountTarget
+            ? `Remove "${removeAccountTarget.label}" (${removeAccountTarget.currency.toUpperCase()}) from official invoice settlement instructions?`
+            : ''
+        }
+        confirmLabel="Remove Account"
+      />
+
       {/* OFFICIAL A4 INVOICE MODAL */}
       <InvoiceModal
         open={Boolean(viewInvoice)}
@@ -5067,6 +5978,7 @@ export function FinanceManager() {
         }}
         orgName={settings.org_name || 'TSL Sustainability Ltd'}
         orgTin={orgTin || undefined}
+        settlementAccountsConfig={settlementConfig}
         onEmailInvoice={viewInvoice?.id && canManage ? handleEmailActiveInvoice : undefined}
         emailing={emailingInvoice}
         emailStatus={invoiceEmailStatus}

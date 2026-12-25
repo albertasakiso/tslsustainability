@@ -3,10 +3,16 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import type {
   Database,
+  Json,
   NewsletterEditionType,
   NewsletterIssueStatus,
   NewsletterTargetAudience,
 } from '../src/lib/database.types';
+import {
+  isTrustedTslStorageUrl,
+  normalizeNewsletterSponsorSnapshot,
+  type NewsletterSponsorSnapshot,
+} from '../src/lib/documentBranding';
 import { normalizeGhanaPostGps, parseContactDisplayConfig } from '../src/lib/ghanaPostGps';
 import { createUnsubscribeToken } from './_lib/unsubscribeToken';
 import {
@@ -117,6 +123,8 @@ const createIssueSchema = z.object({
   status: z.enum(ISSUE_STATUSES).optional().default('draft'),
   scheduled_for: z.string().trim().max(64).optional().nullable(),
   published_publicly: z.boolean().optional().default(false),
+  sponsor_partner_id: z.string().uuid().optional().nullable(),
+  sponsor_snapshot: z.record(z.string(), z.unknown()).optional().nullable(),
 });
 
 const updateIssueSchema = z.object({
@@ -138,6 +146,8 @@ const updateIssueSchema = z.object({
   status: z.enum(ISSUE_STATUSES).optional(),
   scheduled_for: z.string().trim().max(64).optional().nullable(),
   published_publicly: z.boolean().optional(),
+  sponsor_partner_id: z.string().uuid().optional().nullable(),
+  sponsor_snapshot: z.record(z.string(), z.unknown()).optional().nullable(),
 });
 
 const deleteIssueSchema = z.object({
@@ -166,6 +176,8 @@ const previewHtmlSchema = z.object({
   pdf_url: safeOptionalUrl,
   pdf_filename: z.string().trim().max(240).optional().nullable(),
   sent_at: z.string().trim().max(64).optional().nullable(),
+  sponsor_partner_id: z.string().uuid().optional().nullable(),
+  sponsor_snapshot: z.record(z.string(), z.unknown()).optional().nullable(),
 });
 
 const sendTestSchema = z.object({
@@ -184,6 +196,8 @@ const sendTestSchema = z.object({
   body_html: z.string().max(150_000).optional().nullable(),
   pdf_url: safeOptionalUrl,
   pdf_filename: z.string().trim().max(240).optional().nullable(),
+  sponsor_partner_id: z.string().uuid().optional().nullable(),
+  sponsor_snapshot: z.record(z.string(), z.unknown()).optional().nullable(),
 });
 
 const sendIssueSchema = z
@@ -392,6 +406,159 @@ interface NewsletterRenderInput {
   pdf_url?: string | null;
   pdf_filename?: string | null;
   sent_at?: string | null;
+  sponsor_partner_id?: string | null;
+  sponsor_snapshot?: Json | NewsletterSponsorSnapshot | Record<string, unknown> | null;
+}
+
+type ResolvedSponsorResult =
+  | { ok: true; sponsor_partner_id: string | null; sponsor_snapshot: NewsletterSponsorSnapshot | null }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Validates and freezes a newsletter edition's sponsor attribution.
+ * Strictly blocks external image hotlinks (`logo_url` MUST reside inside
+ * TSL Supabase Storage `tsl-media`) with HTTP 400.
+ */
+async function resolveAndValidateSponsorInput(input: {
+  sponsor_partner_id?: string | null;
+  sponsor_snapshot?: Record<string, unknown> | null;
+}): Promise<ResolvedSponsorResult> {
+  const rawSnapshot = input.sponsor_snapshot;
+  const rawPartnerId = input.sponsor_partner_id ?? null;
+
+  // Explicit clearing when both are null/omitted
+  if (!rawSnapshot && !rawPartnerId) {
+    return { ok: true, sponsor_partner_id: null, sponsor_snapshot: null };
+  }
+
+  // Validate explicit snapshot logo_url before normalization (reject hotlinks with 400)
+  if (rawSnapshot && typeof rawSnapshot === 'object') {
+    const rawLogo = rawSnapshot.logo_url;
+    if (typeof rawLogo === 'string' && rawLogo.trim().length > 0 && !isTrustedTslStorageUrl(rawLogo.trim())) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Sponsor logo_url must be hosted in TSL Supabase Storage (tsl-media bucket). External image hotlinks are not permitted.',
+      };
+    }
+
+    const normalized = normalizeNewsletterSponsorSnapshot(rawSnapshot);
+    if (normalized) {
+      return {
+        ok: true,
+        sponsor_partner_id: rawPartnerId ?? normalized.partner_id,
+        sponsor_snapshot: {
+          ...normalized,
+          partner_id: rawPartnerId ?? normalized.partner_id,
+          captured_at: normalized.captured_at ?? new Date().toISOString(),
+        },
+      };
+    }
+
+    if (!rawPartnerId) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Sponsor snapshot must include a valid sponsor name.',
+      };
+    }
+  }
+
+  // Snapshot omitted — freeze from partners_sponsors row by sponsor_partner_id
+  if (rawPartnerId) {
+    const supabase = getAdminSupabase();
+    const { data: partner, error } = await supabase
+      .from('partners_sponsors')
+      .select('id, slug, name, category, logo_url, website_url, description')
+      .eq('id', rawPartnerId)
+      .maybeSingle();
+
+    if (error || !partner) {
+      return { ok: false, status: 400, error: 'Selected sponsor partner was not found.' };
+    }
+
+    const partnerLogo = (partner.logo_url || '').trim();
+    if (partnerLogo && !isTrustedTslStorageUrl(partnerLogo)) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Selected sponsor partner logo is an external URL. Upload the logo to TSL Supabase Storage before attaching it to a newsletter edition.',
+      };
+    }
+
+    const frozen = normalizeNewsletterSponsorSnapshot({
+      partner_id: partner.id,
+      slug: partner.slug,
+      name: partner.name,
+      category: partner.category,
+      logo_url: partnerLogo || null,
+      website_url: partner.website_url,
+      tagline: partner.description ? partner.description.trim().slice(0, 280) : null,
+      cta_label: 'This Edition Is Sponsored By',
+      captured_at: new Date().toISOString(),
+    });
+
+    return {
+      ok: true,
+      sponsor_partner_id: partner.id,
+      sponsor_snapshot: frozen,
+    };
+  }
+
+  return { ok: true, sponsor_partner_id: null, sponsor_snapshot: null };
+}
+
+function renderNewsletterSponsorHtml(sponsor: NewsletterSponsorSnapshot | null): string {
+  if (!sponsor) return '';
+  const bannerLabel = sponsor.cta_label || 'This Edition Is Sponsored By';
+  const logoHtml =
+    sponsor.logo_url && isTrustedTslStorageUrl(sponsor.logo_url)
+      ? `<td style="width:128px;vertical-align:middle;padding-right:16px">
+           <div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:8px 10px;text-align:center">
+             <img src="${escapeHtml(sponsor.logo_url)}" alt="${escapeHtml(sponsor.name)}" style="display:block;max-height:44px;max-width:110px;width:auto;height:auto;margin:0 auto;object-fit:contain" />
+           </div>
+         </td>`
+      : '';
+  const categoryLabel = sponsor.category ? sponsor.category.replace(/_/g, ' ').trim() : '';
+  const categoryHtml = categoryLabel
+    ? `<span style="display:inline-block;margin-left:8px;padding:2px 8px;border-radius:999px;background:#E0F2FE;color:#0C6460;font-size:10px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;vertical-align:middle">${escapeHtml(categoryLabel)}</span>`
+    : '';
+  const taglineHtml = sponsor.tagline
+    ? `<p style="margin:5px 0 0;font-size:13px;line-height:1.5;color:#475569">${escapeHtml(sponsor.tagline)}</p>`
+    : '';
+  const ctaHtml = sponsor.website_url
+    ? `<div style="margin-top:8px"><a href="${escapeHtml(sponsor.website_url)}" style="display:inline-block;font-size:12px;font-weight:700;color:#024526;text-decoration:underline">Visit Sponsor &rarr;</a></div>`
+    : '';
+
+  return `<div style="margin:0 0 22px;padding:16px 18px;background:#F8FAF9;border:1px solid #CBD5E1;border-top:3px solid #024526;border-radius:10px">
+      <div style="font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#0C6460;margin-bottom:10px">${escapeHtml(bannerLabel)}</div>
+      <table style="width:100%;border-collapse:collapse">
+        <tr>
+          ${logoHtml}
+          <td style="vertical-align:middle">
+            <div style="font-size:16px;font-weight:700;color:#0F172A;line-height:1.3">${escapeHtml(sponsor.name)}${categoryHtml}</div>
+            ${taglineHtml}
+            ${ctaHtml}
+          </td>
+        </tr>
+      </table>
+    </div>`;
+}
+
+function renderNewsletterSponsorText(sponsor: NewsletterSponsorSnapshot | null): string {
+  if (!sponsor) return '';
+  const bannerLabel = (sponsor.cta_label || 'This Edition Is Sponsored By').toUpperCase();
+  const categoryLabel = sponsor.category ? sponsor.category.replace(/_/g, ' ').trim() : '';
+  const parts = [
+    `${bannerLabel}: ${sponsor.name}${categoryLabel ? ` (${categoryLabel})` : ''}`,
+  ];
+  if (sponsor.tagline) parts.push(sponsor.tagline);
+  if (sponsor.website_url) {
+    parts.push(`Visit Sponsor: ${sponsor.website_url}`);
+  }
+  return `${parts.join('\n')}\n`;
 }
 
 interface NewsletterSiteFooter {
@@ -484,6 +651,10 @@ function renderNewsletterEmailDocument(params: {
     ? `<div style="margin:0 0 20px;padding:14px 16px;background:#EFFDFC;border:1px solid #BFEDE8;border-left:4px solid #0C6460;border-radius:8px;font-size:14px;line-height:1.6;color:#0F172A"><strong style="display:block;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#0C6460;margin-bottom:4px">Executive Summary</strong>${escapeHtml(summary)}</div>`
     : '';
 
+  const sponsor = normalizeNewsletterSponsorSnapshot(issue.sponsor_snapshot);
+  const sponsorHtml = renderNewsletterSponsorHtml(sponsor);
+  const sponsorText = renderNewsletterSponsorText(sponsor);
+
   const pdfCtaHtml = pdfUrl
     ? `<div style="margin:24px 0 8px;padding:18px 20px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px">
         <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#024526;margin-bottom:6px">Full PDF Edition Available</div>
@@ -524,6 +695,7 @@ function renderNewsletterEmailDocument(params: {
 
     <div style="padding:26px 28px">
       ${greetingHtml}
+      ${sponsorHtml}
       ${coverHtml}
       ${summaryHtml}
       <div>${contentHtml}</div>
@@ -551,6 +723,7 @@ function renderNewsletterEmailDocument(params: {
     issueDate,
     '',
     recipientName ? `Dear ${recipientName},` : '',
+    sponsorText,
     summary ? `Summary: ${summary}\n` : '',
     markdown || '',
     pdfUrl ? `\nDownload PDF Edition (${pdfLabel}): ${pdfUrl}` : '',
@@ -688,6 +861,8 @@ function projectPublicIssue(row: NewsletterRow) {
     body_html: row.body_html,
     pdf_url: row.pdf_url,
     pdf_filename: row.pdf_filename,
+    sponsor_partner_id: row.sponsor_partner_id,
+    sponsor_snapshot: normalizeNewsletterSponsorSnapshot(row.sponsor_snapshot),
     status: row.status,
     sent_at: row.sent_at,
     published_publicly: row.published_publicly,
@@ -1108,6 +1283,15 @@ async function handleCreate(
       ? new Date(payload.scheduled_for).toISOString()
       : null;
 
+  const sponsorResolved = await resolveAndValidateSponsorInput({
+    sponsor_partner_id: payload.sponsor_partner_id ?? null,
+    sponsor_snapshot: payload.sponsor_snapshot ?? null,
+  });
+  if (!sponsorResolved.ok) {
+    sendJson(res, sponsorResolved.status, { ok: false, error: sponsorResolved.error });
+    return;
+  }
+
   const { data: created, error } = await supabase
     .from('newsletter_issues')
     .insert({
@@ -1127,6 +1311,8 @@ async function handleCreate(
       status: payload.status,
       scheduled_for: scheduledFor,
       published_publicly: payload.published_publicly,
+      sponsor_partner_id: sponsorResolved.sponsor_partner_id,
+      sponsor_snapshot: sponsorResolved.sponsor_snapshot as unknown as Json,
       created_by: auth.user.id,
     })
     .select('*')
@@ -1202,6 +1388,18 @@ async function handleUpdate(
   }
   if (payload.published_publicly !== undefined) {
     patch.published_publicly = payload.published_publicly;
+  }
+  if (payload.sponsor_partner_id !== undefined || payload.sponsor_snapshot !== undefined) {
+    const sponsorResolved = await resolveAndValidateSponsorInput({
+      sponsor_partner_id: payload.sponsor_partner_id ?? null,
+      sponsor_snapshot: payload.sponsor_snapshot ?? null,
+    });
+    if (!sponsorResolved.ok) {
+      sendJson(res, sponsorResolved.status, { ok: false, error: sponsorResolved.error });
+      return;
+    }
+    patch.sponsor_partner_id = sponsorResolved.sponsor_partner_id;
+    patch.sponsor_snapshot = sponsorResolved.sponsor_snapshot as unknown as Json;
   }
 
   if (Object.keys(patch).length === 0) {
@@ -1329,6 +1527,8 @@ async function handleDuplicate(
       body_html: orig.body_html,
       pdf_url: orig.pdf_url,
       pdf_filename: orig.pdf_filename,
+      sponsor_partner_id: orig.sponsor_partner_id,
+      sponsor_snapshot: orig.sponsor_snapshot,
       target_audience: orig.target_audience,
       target_tags: orig.target_tags,
       status: 'draft',
@@ -1364,7 +1564,10 @@ async function handleDuplicate(
 
 async function resolvePreviewOrTestInput(
   payload: z.infer<typeof previewHtmlSchema> | z.infer<typeof sendTestSchema>
-): Promise<NewsletterRenderInput | null> {
+): Promise<
+  | { ok: true; input: NewsletterRenderInput }
+  | { ok: false; status: number; error: string }
+> {
   const issueId = payload.issue_id || payload.id;
   let base: NewsletterRenderInput = {};
 
@@ -1375,24 +1578,43 @@ async function resolvePreviewOrTestInput(
       .select('*')
       .eq('id', issueId)
       .maybeSingle();
-    if (!data) return null;
+    if (!data) return { ok: false, status: 404, error: 'Newsletter edition not found.' };
     base = data;
   }
 
+  let sponsorPatch: Partial<NewsletterRenderInput> = {};
+  if (payload.sponsor_partner_id !== undefined || payload.sponsor_snapshot !== undefined) {
+    const sponsorResolved = await resolveAndValidateSponsorInput({
+      sponsor_partner_id: payload.sponsor_partner_id ?? null,
+      sponsor_snapshot: payload.sponsor_snapshot ?? null,
+    });
+    if (!sponsorResolved.ok) {
+      return { ok: false, status: sponsorResolved.status, error: sponsorResolved.error };
+    }
+    sponsorPatch = {
+      sponsor_partner_id: sponsorResolved.sponsor_partner_id,
+      sponsor_snapshot: sponsorResolved.sponsor_snapshot,
+    };
+  }
+
   return {
-    ...base,
-    ...(payload.issue_number !== undefined ? { issue_number: payload.issue_number } : {}),
-    ...(payload.slug !== undefined ? { slug: payload.slug } : {}),
-    ...(payload.title !== undefined ? { title: payload.title } : {}),
-    ...(payload.subtitle !== undefined ? { subtitle: payload.subtitle } : {}),
-    ...(payload.edition_type !== undefined ? { edition_type: payload.edition_type } : {}),
-    ...(payload.cover_image_url !== undefined ? { cover_image_url: payload.cover_image_url } : {}),
-    ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
-    ...(payload.content_markdown !== undefined ? { content_markdown: payload.content_markdown } : {}),
-    ...(payload.body_html !== undefined ? { body_html: payload.body_html } : {}),
-    ...(payload.pdf_url !== undefined ? { pdf_url: payload.pdf_url } : {}),
-    ...(payload.pdf_filename !== undefined ? { pdf_filename: payload.pdf_filename } : {}),
-    ...('sent_at' in payload && payload.sent_at !== undefined ? { sent_at: payload.sent_at } : {}),
+    ok: true,
+    input: {
+      ...base,
+      ...(payload.issue_number !== undefined ? { issue_number: payload.issue_number } : {}),
+      ...(payload.slug !== undefined ? { slug: payload.slug } : {}),
+      ...(payload.title !== undefined ? { title: payload.title } : {}),
+      ...(payload.subtitle !== undefined ? { subtitle: payload.subtitle } : {}),
+      ...(payload.edition_type !== undefined ? { edition_type: payload.edition_type } : {}),
+      ...(payload.cover_image_url !== undefined ? { cover_image_url: payload.cover_image_url } : {}),
+      ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
+      ...(payload.content_markdown !== undefined ? { content_markdown: payload.content_markdown } : {}),
+      ...(payload.body_html !== undefined ? { body_html: payload.body_html } : {}),
+      ...(payload.pdf_url !== undefined ? { pdf_url: payload.pdf_url } : {}),
+      ...(payload.pdf_filename !== undefined ? { pdf_filename: payload.pdf_filename } : {}),
+      ...('sent_at' in payload && payload.sent_at !== undefined ? { sent_at: payload.sent_at } : {}),
+      ...sponsorPatch,
+    },
   };
 }
 
@@ -1412,11 +1634,12 @@ async function handlePreviewHtml(
     return;
   }
 
-  const issueInput = await resolvePreviewOrTestInput(payload);
-  if (!issueInput) {
-    sendJson(res, 404, { ok: false, error: 'Newsletter edition not found.' });
+  const resolved = await resolvePreviewOrTestInput(payload);
+  if (!resolved.ok) {
+    sendJson(res, resolved.status, { ok: false, error: resolved.error });
     return;
   }
+  const issueInput = resolved.input;
 
   const siteUrl = getSiteUrl();
   const site = await loadNewsletterSiteFooter();
@@ -1447,11 +1670,12 @@ async function handleSendTest(
     return;
   }
 
-  const issueInput = await resolvePreviewOrTestInput(payload);
-  if (!issueInput) {
-    sendJson(res, 404, { ok: false, error: 'Newsletter edition not found.' });
+  const resolved = await resolvePreviewOrTestInput(payload);
+  if (!resolved.ok) {
+    sendJson(res, resolved.status, { ok: false, error: resolved.error });
     return;
   }
+  const issueInput = resolved.input;
 
   const siteUrl = getSiteUrl();
   const site = await loadNewsletterSiteFooter();
