@@ -18,7 +18,11 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { AccessibilityFeedbackStatus, TableRow } from '../../../lib/database.types';
-import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminRealtimeSync,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
@@ -124,56 +128,72 @@ export function ComplianceManager() {
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [fbRes, ccRes, optRes, staffRes] = await Promise.all([
-        supabase
-          .from('accessibility_feedback')
-          .select('*')
-          .order('created_at', { ascending: false }),
-        canViewConsents
-          ? supabase
-              .from('cookie_consents')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(2000)
-          : Promise.resolve({ data: [] as ConsentRow[], error: null }),
-        canViewOptOuts
-          ? supabase
-              .from('opt_out_logs')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(2000)
-          : Promise.resolve({ data: [] as OptOutLogRow[], error: null }),
-        supabase
-          .from('user_profiles')
-          .select('id, full_name, email, role')
-          .neq('role', 'member')
-          .eq('is_active', true)
-          .order('full_name', { ascending: true }),
-      ]);
+  const loadData = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoading(true);
+      try {
+        const [fbRes, ccRes, optRes, staffRes] = await Promise.all([
+          supabase
+            .from('accessibility_feedback')
+            .select('*')
+            .order('created_at', { ascending: false }),
+          canViewConsents
+            ? supabase
+                .from('cookie_consents')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(2000)
+            : Promise.resolve({ data: [] as ConsentRow[], error: null }),
+          canViewOptOuts
+            ? supabase
+                .from('opt_out_logs')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(2000)
+            : Promise.resolve({ data: [] as OptOutLogRow[], error: null }),
+          supabase
+            .from('user_profiles')
+            .select('id, full_name, email, role')
+            .neq('role', 'member')
+            .eq('is_active', true)
+            .order('full_name', { ascending: true }),
+        ]);
 
-      if (fbRes.error) notify('error', `Accessibility feedback: ${fbRes.error.message}`);
-      else setFeedbackRows(fbRes.data ?? []);
+        if (fbRes.error) {
+          if (!silent) notify('error', `Accessibility feedback: ${fbRes.error.message}`);
+        } else setFeedbackRows(fbRes.data ?? []);
 
-      if (ccRes.error) notify('error', `Cookie consent ledger: ${ccRes.error.message}`);
-      else setConsentRows(ccRes.data ?? []);
+        if (ccRes.error) {
+          if (!silent) notify('error', `Cookie consent ledger: ${ccRes.error.message}`);
+        } else setConsentRows(ccRes.data ?? []);
 
-      if (optRes.error) notify('error', `Opt-out ledger: ${optRes.error.message}`);
-      else setOptOutRows(optRes.data ?? []);
+        if (optRes.error) {
+          if (!silent) notify('error', `Opt-out ledger: ${optRes.error.message}`);
+        } else setOptOutRows(optRes.data ?? []);
 
-      if (!staffRes.error) setStaff(staffRes.data ?? []);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Unable to load compliance records.');
-    } finally {
-      setLoading(false);
-    }
-  }, [canViewConsents, canViewOptOuts, notify]);
+        if (!staffRes.error) setStaff(staffRes.data ?? []);
+      } catch (err) {
+        if (!silent) {
+          notify('error', err instanceof Error ? err.message : 'Unable to load compliance records.');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [canViewConsents, canViewOptOuts, notify]
+  );
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useAdminRealtimeSync(
+    'admin-compliance-live',
+    ['accessibility_feedback', 'cookie_consents', 'opt_out_logs'],
+    () => loadData({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const setTab = (tab: ComplianceTab) => {
     const next = new URLSearchParams(searchParams);

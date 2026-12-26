@@ -61,6 +61,10 @@ import {
   type InvoiceBankDetails,
   type InvoiceRecord,
 } from '../shared/InvoiceModal';
+import {
+  OfficialReceiptModal,
+  type OfficialReceiptRecord,
+} from '../shared/OfficialReceiptModal';
 import { CalendarSyncMenu } from './CalendarSyncMenu';
 
 interface AttendeeInput {
@@ -264,6 +268,10 @@ export function EventRegistrationModal({
   const [invoiceLoading, setInvoiceLoading] = useState(false);
   const [invoiceError, setInvoiceError] = useState<string | null>(null);
   const [activeInvoice, setActiveInvoice] = useState<InvoiceRecord | null>(null);
+  const [receiptModalOpen, setReceiptModalOpen] = useState(false);
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  const [receiptError, setReceiptError] = useState<string | null>(null);
+  const [activeReceipt, setActiveReceipt] = useState<OfficialReceiptRecord | null>(null);
   const [passActionBusy, setPassActionBusy] = useState<string | null>(null);
   const [copiedActionKey, setCopiedActionKey] = useState<string | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
@@ -395,6 +403,10 @@ export function EventRegistrationModal({
     setInvoiceModalOpen(false);
     setActiveInvoice(null);
     setInvoiceError(null);
+    setReceiptModalOpen(false);
+    setReceiptLoading(false);
+    setReceiptError(null);
+    setActiveReceipt(null);
     setPassActionBusy(null);
     setCopiedActionKey(null);
     setPromoInput('');
@@ -485,6 +497,100 @@ export function EventRegistrationModal({
       cancelled = true;
     };
   }, [confirmation]);
+
+  // Silently sync payment status while Step 3 confirmation is pending (on tab focus + every 12s)
+  useEffect(() => {
+    const paymentState = (confirmation?.payment_status || '').toLowerCase();
+    const isPending = paymentState === 'pending' || paymentState === 'partially_paid';
+    const cleanEmail = primaryEmail.trim().toLowerCase();
+    if (!open || step !== 'confirmation' || !confirmation || !isPending || !cleanEmail) {
+      return;
+    }
+
+    let disposed = false;
+    let inFlight = false;
+
+    const pollLiveStatus = async () => {
+      if (disposed || inFlight) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      inFlight = true;
+      try {
+        const res = await fetch('/api/my-pass', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'lookup',
+            registration_code: confirmation.registration_code,
+            email: cleanEmail,
+          }),
+        });
+        if (!res.ok || disposed) return;
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          registration?: {
+            payment_status?: string;
+            status?: string;
+            payment_provider?: string | null;
+          };
+          receipt?: OfficialReceiptRecord | null;
+        } | null;
+        if (!json || json.ok === false || !json.registration || disposed) return;
+
+        const nextPaymentStatus = json.registration.payment_status || confirmation.payment_status;
+        const nextRegStatus = json.registration.status || confirmation.status;
+
+        if (json.receipt && json.receipt.receipt_number) {
+          setActiveReceipt(json.receipt);
+        }
+
+        if (
+          nextPaymentStatus !== confirmation.payment_status ||
+          nextRegStatus !== confirmation.status
+        ) {
+          setConfirmation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  payment_status: nextPaymentStatus,
+                  status: nextRegStatus,
+                  payment_provider: json.registration?.payment_provider ?? prev.payment_provider,
+                }
+              : prev
+          );
+          if (nextPaymentStatus === 'paid' || nextPaymentStatus === 'waived') {
+            setLiveStatus('Payment confirmed. Your official payment receipt is now ready.');
+            notify({
+              title: 'Payment Confirmed',
+              description: 'Your official payment receipt is ready to view, print, or download.',
+              tone: 'success',
+            });
+          }
+        }
+      } catch {
+        // Silent background poll — ignore transient network hiccups
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollLiveStatus();
+    }, 12000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pollLiveStatus();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [open, step, confirmation, primaryEmail, notify]);
 
   function switchBookingType(nextType: BookingType) {
     setBookingType(nextType);
@@ -1389,6 +1495,94 @@ export function EventRegistrationModal({
     }
   }
 
+  async function handleOpenOfficialReceipt() {
+    if (!event || !confirmation) return;
+    setInvoiceModalOpen(false);
+    setReceiptModalOpen(true);
+    setReceiptError(null);
+
+    const subtotal =
+      Math.round(confirmation.unit_price * confirmation.participant_count * 100) / 100;
+    const isWaived = confirmation.payment_status === 'waived';
+    const fallbackReceipt: OfficialReceiptRecord = {
+      receipt_number: activeReceipt?.receipt_number || confirmation.invoice_number,
+      invoice_number: confirmation.invoice_number,
+      registration_id: confirmation.registration_id,
+      registration_code: confirmation.registration_code,
+      event_id: event.id,
+      event_title: event.title,
+      event_dates: formatDateRange(event.start_date, event.end_date),
+      event_location: event.location_name || 'Accra, Ghana',
+      receipt_source: isWaived
+        ? 'waived'
+        : confirmation.paymentInit?.provider_key || confirmation.payment_provider || selectedProvider,
+      payer_name: primaryName.trim(),
+      payer_email: primaryEmail.trim().toLowerCase(),
+      payer_phone: primaryPhone.trim() || null,
+      payer_organization: organization.trim() || null,
+      currency: confirmation.currency || event.currency || 'GHS',
+      amount_paid: isWaived ? 0 : Number(confirmation.total_amount || 0),
+      line_items: [
+        {
+          description: `${event.title} (${formatDeliveryMode(event.delivery_mode)})`,
+          quantity: confirmation.participant_count,
+          unit_price: confirmation.unit_price,
+          total: subtotal,
+          note:
+            confirmation.attendees.length > 0
+              ? `Delegates: ${confirmation.attendees.map((a) => a.full_name).join(', ')}`
+              : null,
+        },
+      ],
+      payment_method:
+        confirmation.paymentInit?.provider_key || confirmation.payment_provider || selectedProvider,
+      gateway_provider:
+        confirmation.paymentInit?.provider_key || confirmation.payment_provider || selectedProvider,
+      gateway_reference: confirmation.paymentInit?.reference || null,
+      payment_date: new Date().toISOString(),
+      issued_at: new Date().toISOString(),
+      status: 'issued',
+      org_tin: settings.org_tin,
+    };
+
+    if (!activeReceipt) {
+      setActiveReceipt(fallbackReceipt);
+    }
+    setReceiptLoading(true);
+
+    try {
+      const res = await fetch('/api/invoices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'public_get_receipt',
+          registration_code: confirmation.registration_code,
+          email: primaryEmail.trim().toLowerCase(),
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          receipt?: Partial<OfficialReceiptRecord>;
+        } | null;
+        if (json?.receipt && json.receipt.receipt_number) {
+          setActiveReceipt({
+            ...fallbackReceipt,
+            ...json.receipt,
+            line_items:
+              Array.isArray(json.receipt.line_items) && json.receipt.line_items.length > 0
+                ? json.receipt.line_items
+                : fallbackReceipt.line_items,
+          });
+        }
+      }
+    } catch {
+      // Retain confirmation-backed receipt snapshot cleanly if offline
+    } finally {
+      setReceiptLoading(false);
+    }
+  }
+
   if (!event || !quote) return null;
 
   const remainingSeats =
@@ -1443,11 +1637,16 @@ export function EventRegistrationModal({
     },
   ];
 
+  const isPaidOrWaived = Boolean(
+    confirmation &&
+      (confirmation.payment_status === 'paid' || confirmation.payment_status === 'waived')
+  );
+
   return (
     <>
     <dialog
       ref={dialogRef}
-      data-printable={invoiceModalOpen ? 'false' : 'true'}
+      data-printable={invoiceModalOpen || receiptModalOpen ? 'false' : 'true'}
       aria-labelledby={headingId}
       style={{ maxInlineSize: 'min(56rem, calc(100vw - 1.5rem))' }}
       className="w-full p-0"
@@ -2592,10 +2791,23 @@ export function EventRegistrationModal({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5">
-                    {requirePayment && confirmation.payment_status !== 'waived' ? (
+                    {isPaidOrWaived ? (
                       <Button
                         type="button"
                         variant="primary"
+                        size="md"
+                        data-cta="event_confirmation_view_receipt"
+                        onClick={() => void handleOpenOfficialReceipt()}
+                        iconLeft={<BadgeCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                      >
+                        Official Receipt
+                      </Button>
+                    ) : null}
+
+                    {requirePayment && confirmation.payment_status !== 'waived' ? (
+                      <Button
+                        type="button"
+                        variant={isPaidOrWaived ? 'secondary' : 'primary'}
                         size="md"
                         data-cta="event_confirmation_view_invoice"
                         onClick={() => void handleOpenOfficialInvoice()}
@@ -2605,7 +2817,8 @@ export function EventRegistrationModal({
                       </Button>
                     ) : null}
 
-                    {(confirmation.paymentInit?.authorization_url ||
+                    {!isPaidOrWaived &&
+                    (confirmation.paymentInit?.authorization_url ||
                       confirmation.paymentInit?.checkout_url) ? (
                       <a
                         href={
@@ -2843,9 +3056,19 @@ export function EventRegistrationModal({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {requirePayment && confirmation.payment_status !== 'waived' ? (
+                  {isPaidOrWaived ? (
                     <Button
                       variant="primary"
+                      size="md"
+                      onClick={() => void handleOpenOfficialReceipt()}
+                      iconLeft={<BadgeCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                    >
+                      Official Receipt
+                    </Button>
+                  ) : null}
+                  {requirePayment && confirmation.payment_status !== 'waived' ? (
+                    <Button
+                      variant={isPaidOrWaived ? 'secondary' : 'primary'}
                       size="md"
                       onClick={() => void handleOpenOfficialInvoice()}
                       iconLeft={<Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
@@ -3294,13 +3517,35 @@ export function EventRegistrationModal({
       loading={invoiceLoading}
       error={invoiceError}
       onClose={() => setInvoiceModalOpen(false)}
+      onOpenReceipt={isPaidOrWaived ? () => void handleOpenOfficialReceipt() : undefined}
       orgName={settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd'}
       orgAddress={settings.address}
+      orgGhanaPostGps={settings.ghana_post_gps}
       orgEmail={settings.primary_email}
       orgPhone={settings.support_phone}
+      orgSecondaryPhone={settings.secondary_phone}
+      orgTertiaryPhone={settings.tertiary_phone}
       orgLogoUrl={settings.logo_url}
       orgTin={settings.org_tin}
       refundPolicySummary={refundPolicy.policy_summary}
+      settlementAccountsConfig={settings.settlement_accounts_config}
+    />
+
+    <OfficialReceiptModal
+      open={receiptModalOpen}
+      receipt={activeReceipt}
+      loading={receiptLoading}
+      error={receiptError}
+      onClose={() => setReceiptModalOpen(false)}
+      orgName={settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd'}
+      orgAddress={settings.address}
+      orgGhanaPostGps={settings.ghana_post_gps}
+      orgEmail={settings.primary_email}
+      orgPhone={settings.support_phone}
+      orgSecondaryPhone={settings.secondary_phone}
+      orgTertiaryPhone={settings.tertiary_phone}
+      orgLogoUrl={settings.logo_url}
+      orgTin={settings.org_tin}
     />
     </>
   );

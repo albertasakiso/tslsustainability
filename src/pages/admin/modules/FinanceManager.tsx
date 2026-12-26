@@ -44,7 +44,7 @@ import {
   Webhook,
   XCircle,
 } from 'lucide-react';
-import { supabase } from '../../../lib/supabase';
+import { subscribeToTableChanges, supabase } from '../../../lib/supabase';
 import type {
   CreditNotePolicyTier,
   InvoiceStatus,
@@ -52,8 +52,11 @@ import type {
   PaymentChallengePriority,
   PaymentChallengeStatus,
   PaymentChallengeType,
+  PaymentReceiptSource,
+  PaymentReceiptStatus,
   PaymentTerms,
   PoApprovalStatus,
+  PublicTableName,
   TableRow,
 } from '../../../lib/database.types';
 import {
@@ -88,6 +91,10 @@ import {
 import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
 import { useCms } from '../../../context/CmsContext';
 import { InvoiceModal, type InvoiceRecord } from '../../../components/shared/InvoiceModal';
+import {
+  OfficialReceiptModal,
+  type OfficialReceiptRecord,
+} from '../../../components/shared/OfficialReceiptModal';
 import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
@@ -113,7 +120,19 @@ import {
   toLocalDateTimeInput,
 } from '../../../components/admin/adminUtils';
 
-type FinanceTab = 'invoices' | 'challenges' | 'credit-notes' | 'policies' | 'webhooks';
+type FinanceTab =
+  | 'invoices'
+  | 'receipts'
+  | 'challenges'
+  | 'credit-notes'
+  | 'policies'
+  | 'webhooks';
+type ReceiptSortOption =
+  | 'issued_desc'
+  | 'issued_asc'
+  | 'amount_desc'
+  | 'amount_asc'
+  | 'number_asc';
 type InvoiceSortOption =
   | 'issued_desc'
   | 'issued_asc'
@@ -182,6 +201,13 @@ type ChallengeRow = TableRow<'payment_challenges'> & {
   invoice?: { id?: string; invoice_number?: string | null; total_amount?: number; amount_paid?: number } | null;
 };
 type WebhookEventRow = TableRow<'payment_webhook_events'>;
+type ReceiptRow = TableRow<'payment_receipts'> & {
+  invoice_number?: string | null;
+  registration_code?: string | null;
+  event_title?: string | null;
+  event_dates?: string | null;
+  event_location?: string | null;
+};
 
 interface DashboardSummary {
   total_billed: number;
@@ -194,12 +220,14 @@ interface DashboardSummary {
   count_overdue: number;
   count_open_challenges: number;
   count_credit_notes: number;
+  count_receipts?: number;
 }
 
 interface FinanceDashboardResponse extends Record<string, unknown> {
   ok?: boolean;
   summary?: Partial<DashboardSummary>;
   invoices?: InvoiceRow[];
+  receipts?: ReceiptRow[];
   payments?: InstallmentRow[];
   credit_notes?: CreditNoteRow[];
   challenges?: ChallengeRow[];
@@ -259,11 +287,192 @@ const PO_APPROVAL_META: Record<PoApprovalStatus, { label: string; tone: AdminTon
 
 const TAB_KEYS: readonly FinanceTab[] = [
   'invoices',
+  'receipts',
   'challenges',
   'credit-notes',
   'policies',
   'webhooks',
 ] as const;
+
+const FINANCE_REALTIME_TABLES = [
+  'invoices',
+  'invoice_payments',
+  'credit_notes',
+  'payment_challenges',
+  'payment_webhook_events',
+  'payment_receipts',
+  'event_registrations',
+] as readonly PublicTableName[];
+
+const RECEIPT_SOURCE_META: Record<PaymentReceiptSource, { label: string; tone: AdminTone }> = {
+  gateway: { label: 'Online Gateway', tone: 'emerald' },
+  bank_transfer: { label: 'Bank Transfer', tone: 'teal' },
+  mobile_money: { label: 'Mobile Money', tone: 'sky' },
+  manual_support: { label: 'Manual Support', tone: 'amber' },
+  cash: { label: 'Cash', tone: 'slate' },
+  cheque: { label: 'Cheque', tone: 'slate' },
+  waived: { label: 'Fee Waived', tone: 'forest' },
+};
+
+const RECEIPT_STATUS_META: Record<PaymentReceiptStatus, { label: string; tone: AdminTone }> = {
+  issued: { label: 'Issued', tone: 'emerald' },
+  void: { label: 'Void', tone: 'slate' },
+};
+
+const SUPPORT_REASON_PRESETS = [
+  'Client support request',
+  'Bank transfer settled',
+  'Gateway reconciliation',
+  'Mobile Money payment confirmed',
+  'Corporate sponsorship / fee waived',
+] as const;
+
+interface FinanceManualReceiptForm {
+  selectedInvoiceId: string;
+  registrationId: string;
+  payerName: string;
+  payerEmail: string;
+  payerPhone: string;
+  payerOrganization: string;
+  payerTin: string;
+  currency: string;
+  amountPaid: string;
+  paymentDate: string;
+  receiptSource: PaymentReceiptSource;
+  paymentMethod: string;
+  gatewayProvider: string;
+  gatewayReference: string;
+  supportReason: string;
+  notes: string;
+  confirmPayment: boolean;
+}
+
+const EMPTY_FINANCE_MANUAL_RECEIPT: FinanceManualReceiptForm = {
+  selectedInvoiceId: '',
+  registrationId: '',
+  payerName: '',
+  payerEmail: '',
+  payerPhone: '',
+  payerOrganization: '',
+  payerTin: '',
+  currency: 'GHS',
+  amountPaid: '',
+  paymentDate: '',
+  receiptSource: 'manual_support',
+  paymentMethod: 'bank_transfer',
+  gatewayProvider: '',
+  gatewayReference: '',
+  supportReason: 'Client support request',
+  notes: '',
+  confirmPayment: true,
+};
+
+function normalizeFinanceReceiptRecord(
+  raw: Record<string, unknown>,
+  meta?: {
+    eventMap?: Map<string, { id: string; title: string; start_date: string; end_date: string; location_name: string | null }>;
+    invoiceMap?: Map<string, InvoiceRow>;
+    orgTin?: string | null;
+    eventObj?: Record<string, unknown> | null;
+    siteObj?: Record<string, unknown> | null;
+  }
+): OfficialReceiptRecord {
+  const rawItems = Array.isArray(raw.line_items) ? raw.line_items : [];
+  const line_items = rawItems.map((entry) => {
+    const item = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    const quantity = Number(item.quantity ?? 1) || 1;
+    const unit_price = Number(item.unit_price ?? 0) || 0;
+    const totalRaw = item.total ?? item.line_total;
+    const total =
+      totalRaw !== undefined && totalRaw !== null && Number.isFinite(Number(totalRaw))
+        ? Number(totalRaw)
+        : quantity * unit_price;
+    return {
+      description: String(item.description ?? 'Event Registration'),
+      quantity,
+      unit_price,
+      total,
+      note: typeof item.note === 'string' ? item.note : null,
+    };
+  });
+
+  const invId = typeof raw.invoice_id === 'string' ? raw.invoice_id : null;
+  const evId = typeof raw.event_id === 'string' ? raw.event_id : null;
+  const linkedInv = invId ? meta?.invoiceMap?.get(invId) : undefined;
+  const linkedEv = evId ? meta?.eventMap?.get(evId) : undefined;
+  const evObj = meta?.eventObj ?? null;
+  const siteObj = meta?.siteObj ?? null;
+
+  const fallbackDates = linkedEv
+    ? `${formatDate(linkedEv.start_date)}${linkedEv.end_date && linkedEv.end_date !== linkedEv.start_date ? ` – ${formatDate(linkedEv.end_date)}` : ''}`
+    : null;
+
+  return {
+    id: typeof raw.id === 'string' ? raw.id : undefined,
+    receipt_number: String(raw.receipt_number ?? 'PENDING'),
+    invoice_id: invId,
+    invoice_number:
+      typeof raw.invoice_number === 'string'
+        ? raw.invoice_number
+        : linkedInv?.invoice_number ?? null,
+    registration_id: typeof raw.registration_id === 'string' ? raw.registration_id : null,
+    registration_code:
+      typeof raw.registration_code === 'string'
+        ? raw.registration_code
+        : linkedInv?.registration_code ?? linkedInv?.registration?.registration_code ?? null,
+    event_id: evId,
+    event_title:
+      typeof raw.event_title === 'string'
+        ? raw.event_title
+        : typeof evObj?.title === 'string'
+          ? evObj.title
+          : linkedEv?.title ?? linkedInv?.event_title ?? null,
+    event_dates:
+      typeof raw.event_dates === 'string'
+        ? raw.event_dates
+        : typeof evObj?.event_dates === 'string'
+          ? evObj.event_dates
+          : fallbackDates,
+    event_location:
+      typeof raw.event_location === 'string'
+        ? raw.event_location
+        : typeof evObj?.location_name === 'string'
+          ? evObj.location_name
+          : linkedEv?.location_name ?? linkedInv?.event_location ?? null,
+    receipt_source: typeof raw.receipt_source === 'string' ? raw.receipt_source : 'gateway',
+    payer_name: String(raw.payer_name ?? 'Client'),
+    payer_email: typeof raw.payer_email === 'string' ? raw.payer_email : null,
+    payer_phone: typeof raw.payer_phone === 'string' ? raw.payer_phone : null,
+    payer_organization:
+      typeof raw.payer_organization === 'string' ? raw.payer_organization : null,
+    payer_tin: typeof raw.payer_tin === 'string' ? raw.payer_tin : null,
+    currency: String(raw.currency ?? 'GHS'),
+    amount_paid: Number(raw.amount_paid ?? 0) || 0,
+    tax_amount: Number(raw.tax_amount ?? 0) || 0,
+    tax_breakdown:
+      raw.tax_breakdown && typeof raw.tax_breakdown === 'object' && !Array.isArray(raw.tax_breakdown)
+        ? (raw.tax_breakdown as OfficialReceiptRecord['tax_breakdown'])
+        : null,
+    line_items,
+    payment_method: typeof raw.payment_method === 'string' ? raw.payment_method : null,
+    gateway_provider: typeof raw.gateway_provider === 'string' ? raw.gateway_provider : null,
+    gateway_reference: typeof raw.gateway_reference === 'string' ? raw.gateway_reference : null,
+    payment_date: typeof raw.payment_date === 'string' ? raw.payment_date : null,
+    issued_at: typeof raw.issued_at === 'string' ? raw.issued_at : null,
+    issued_by_name: typeof raw.issued_by_name === 'string' ? raw.issued_by_name : null,
+    support_reason: typeof raw.support_reason === 'string' ? raw.support_reason : null,
+    reprint_count: Number(raw.reprint_count ?? 0) || 0,
+    status: typeof raw.status === 'string' ? raw.status : 'issued',
+    void_reason: typeof raw.void_reason === 'string' ? raw.void_reason : null,
+    notes: typeof raw.notes === 'string' ? raw.notes : null,
+    org_tin:
+      typeof raw.org_tin === 'string'
+        ? raw.org_tin
+        : typeof siteObj?.org_tin === 'string'
+          ? siteObj.org_tin
+          : meta?.orgTin ?? null,
+  };
+}
 
 const INVOICE_STATUS_META: Record<InvoiceStatus, { label: string; tone: AdminTone }> = {
   draft: { label: 'Draft', tone: 'slate' },
@@ -494,7 +703,7 @@ function normalizeInvoiceToModalRecord(
 }
 
 export function FinanceManager() {
-  const { settings, refreshAll } = useCms();
+  const { settings, contactVisibility, refreshAll } = useCms();
   const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
   const [searchParams, setSearchParams] = useAdminSearchParams();
   const fid = useId();
@@ -504,6 +713,7 @@ export function FinanceManager() {
 
   const rawTab = searchParams.get('tab');
   const activeTab: FinanceTab =
+    rawTab === 'receipts' ||
     rawTab === 'challenges' ||
     rawTab === 'credit-notes' ||
     rawTab === 'policies' ||
@@ -535,6 +745,7 @@ export function FinanceManager() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
+  const [receipts, setReceipts] = useState<ReceiptRow[]>([]);
   const [payments, setPayments] = useState<InstallmentRow[]>([]);
   const [creditNotes, setCreditNotes] = useState<CreditNoteRow[]>([]);
   const [challenges, setChallenges] = useState<ChallengeRow[]>([]);
@@ -626,6 +837,33 @@ export function FinanceManager() {
   const [reportTo, setReportTo] = useState('');
   const [selectedWebhook, setSelectedWebhook] = useState<WebhookEventRow | null>(null);
 
+  // Filters, Sort & Pagination: Tab 1B (Official Receipts)
+  const [recSearch, setRecSearch] = useState('');
+  const [recSourceFilter, setRecSourceFilter] = useState<'all' | PaymentReceiptSource>('all');
+  const [recStatusFilter, setRecStatusFilter] = useState<'all' | PaymentReceiptStatus>('all');
+  const [recDateFrom, setRecDateFrom] = useState('');
+  const [recDateTo, setRecDateTo] = useState('');
+  const [recSort, setRecSort] = useState<ReceiptSortOption>('issued_desc');
+  const [recPage, setRecPage] = useState(1);
+  const [recPageSize, setRecPageSize] = useState(10);
+  const [downloadingReceiptPdfId, setDownloadingReceiptPdfId] = useState<string | null>(null);
+
+  // Official Receipt Modal, Manual Issuance & Void state
+  const [receiptModalOpen, setReceiptModalOpen] = useState(false);
+  const [viewReceipt, setViewReceipt] = useState<OfficialReceiptRecord | null>(null);
+  const [receiptModalLoading, setReceiptModalLoading] = useState(false);
+  const [receiptModalError, setReceiptModalError] = useState<string | null>(null);
+  const [emailingReceipt, setEmailingReceipt] = useState(false);
+  const [receiptEmailStatus, setReceiptEmailStatus] = useState<string | null>(null);
+  const [manualReceiptOpen, setManualReceiptOpen] = useState(false);
+  const [manualReceiptForm, setManualReceiptForm] = useState<FinanceManualReceiptForm>(
+    EMPTY_FINANCE_MANUAL_RECEIPT
+  );
+  const [savingManualReceipt, setSavingManualReceipt] = useState(false);
+  const [voidReceiptTarget, setVoidReceiptTarget] = useState<ReceiptRow | null>(null);
+  const [voidReasonDraft, setVoidReasonDraft] = useState('');
+  const [voidingReceipt, setVoidingReceipt] = useState(false);
+
   // Invoice Modal state
   const [viewInvoice, setViewInvoice] = useState<InvoiceRecord | null>(null);
   const [emailingInvoice, setEmailingInvoice] = useState(false);
@@ -684,8 +922,10 @@ export function FinanceManager() {
   const [savingCase, setSavingCase] = useState(false);
   const [reconcileConfirmOpen, setReconcileConfirmOpen] = useState(false);
 
-  const loadDashboard = useCallback(async () => {
-    setLoading(true);
+  const loadDashboard = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) {
+      setLoading(true);
+    }
     setLoadError(null);
     try {
       const [apiRes, evRes] = await Promise.all([
@@ -707,6 +947,25 @@ export function FinanceManager() {
         setCreditNotes(Array.isArray(d.credit_notes) ? d.credit_notes : []);
         setChallenges(Array.isArray(d.challenges) ? d.challenges : []);
         setWebhooks(Array.isArray(d.webhook_events) ? d.webhook_events : []);
+        if (Array.isArray(d.receipts)) {
+          setReceipts(d.receipts);
+        } else {
+          const recApiRes = await callAdminApi<{ items?: ReceiptRow[] }>('/api/invoices', {
+            action: 'list_receipts',
+            page: 1,
+            page_size: 200,
+          });
+          if (recApiRes.ok && Array.isArray(recApiRes.data?.items)) {
+            setReceipts(recApiRes.data.items);
+          } else {
+            const { data: recRows } = await supabase
+              .from('payment_receipts')
+              .select('*')
+              .order('issued_at', { ascending: false })
+              .limit(200);
+            if (recRows) setReceipts(recRows as ReceiptRow[]);
+          }
+        }
         setOrgTin(typeof d.org_tin === 'string' ? d.org_tin : '');
         setTaxConfig(parseTaxConfig(d.tax_config));
         setRefundPolicy(parseRefundPolicyConfig(d.refund_policy_config));
@@ -760,8 +1019,13 @@ export function FinanceManager() {
       }
 
       // Direct RLS fallback when standalone Vite preview lacks serverless API middleware
-      const [invRes, payRes, cnRes, chRes, whRes, setRes] = await Promise.all([
+      const [invRes, recRes, payRes, cnRes, chRes, whRes, setRes] = await Promise.all([
         supabase.from('invoices').select('*').order('created_at', { ascending: false }).limit(500),
+        supabase
+          .from('payment_receipts')
+          .select('*')
+          .order('issued_at', { ascending: false })
+          .limit(200),
         supabase
           .from('invoice_payments')
           .select('*')
@@ -795,6 +1059,7 @@ export function FinanceManager() {
         setLoadError(apiRes.error);
       }
       setInvoices((invRes.data ?? []) as InvoiceRow[]);
+      setReceipts((recRes.data ?? []) as ReceiptRow[]);
       setPayments((payRes.data ?? []) as InstallmentRow[]);
       setCreditNotes((cnRes.data ?? []) as CreditNoteRow[]);
       setChallenges((chRes.data ?? []) as ChallengeRow[]);
@@ -817,12 +1082,47 @@ export function FinanceManager() {
         );
       }
     } finally {
-      setLoading(false);
+      if (!opts?.silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadDashboard();
+  }, [loadDashboard]);
+
+  // Zero-Refresh Real-Time Sync across finance tables (400ms debounce) + tab focus resync
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const scheduleSilentReload = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        void loadDashboard({ silent: true });
+      }, 400);
+    };
+
+    const unsubscribe = subscribeToTableChanges(
+      'admin-finance-desk-rt',
+      FINANCE_REALTIME_TABLES,
+      scheduleSilentReload
+    );
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboard({ silent: true });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [loadDashboard]);
 
   const eventMap = useMemo(
@@ -1862,6 +2162,365 @@ export function FinanceManager() {
     }
   };
 
+  // Filtered, sorted & paginated Official Receipts
+  const filteredReceipts = useMemo(() => {
+    const q = recSearch.trim().toLowerCase();
+    const list = receipts.filter((r) => {
+      if (recSourceFilter !== 'all' && r.receipt_source !== recSourceFilter) return false;
+      if (recStatusFilter !== 'all' && r.status !== recStatusFilter) return false;
+      if (!matchesIsoDateRange(r.issued_at || r.payment_date, recDateFrom, recDateTo)) return false;
+      if (!q) return true;
+      const linkedInv = r.invoice_id ? invoiceMap.get(r.invoice_id) : undefined;
+      const linkedEv = r.event_id ? eventMap.get(r.event_id) : undefined;
+      const hay = [
+        r.receipt_number,
+        r.invoice_number ?? linkedInv?.invoice_number ?? '',
+        r.registration_code ?? linkedInv?.registration_code ?? '',
+        r.payer_name,
+        r.payer_email ?? '',
+        r.payer_organization ?? '',
+        r.gateway_reference ?? '',
+        r.payment_method ?? '',
+        r.support_reason ?? '',
+        r.event_title ?? linkedEv?.title ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+    return [...list].sort((a, b) => {
+      switch (recSort) {
+        case 'issued_asc':
+          return (a.issued_at || a.created_at).localeCompare(b.issued_at || b.created_at);
+        case 'amount_desc':
+          return Number(b.amount_paid ?? 0) - Number(a.amount_paid ?? 0);
+        case 'amount_asc':
+          return Number(a.amount_paid ?? 0) - Number(b.amount_paid ?? 0);
+        case 'number_asc':
+          return a.receipt_number.localeCompare(b.receipt_number);
+        case 'issued_desc':
+        default:
+          return (b.issued_at || b.created_at).localeCompare(a.issued_at || a.created_at);
+      }
+    });
+  }, [
+    receipts,
+    recSearch,
+    recSourceFilter,
+    recStatusFilter,
+    recDateFrom,
+    recDateTo,
+    recSort,
+    invoiceMap,
+    eventMap,
+  ]);
+
+  const recSlice = useMemo(
+    () => paginateItems(filteredReceipts, recPage, recPageSize),
+    [filteredReceipts, recPage, recPageSize]
+  );
+
+  // Open Official Receipt Modal (either directly from a row or fetching/ensuring via /api/invoices)
+  const openOfficialReceiptModal = async (params: {
+    receiptRow?: ReceiptRow;
+    receiptId?: string;
+    invoiceId?: string;
+    registrationId?: string;
+  }) => {
+    setReceiptModalOpen(true);
+    setReceiptModalError(null);
+    setReceiptEmailStatus(null);
+
+    if (params.receiptRow) {
+      setReceiptModalLoading(false);
+      setViewReceipt(
+        normalizeFinanceReceiptRecord(params.receiptRow as unknown as Record<string, unknown>, {
+          eventMap,
+          invoiceMap,
+          orgTin,
+        })
+      );
+      return;
+    }
+
+    setReceiptModalLoading(true);
+    setViewReceipt(null);
+    try {
+      const res = await callAdminApi<{
+        receipt?: Record<string, unknown>;
+        event?: Record<string, unknown> | null;
+        site?: Record<string, unknown> | null;
+      }>('/api/invoices', {
+        action: 'get_receipt',
+        ...(params.receiptId ? { receipt_id: params.receiptId } : {}),
+        ...(params.invoiceId ? { invoice_id: params.invoiceId } : {}),
+        ...(params.registrationId ? { registration_id: params.registrationId } : {}),
+      });
+      if (!res.ok || !res.data?.receipt) {
+        setReceiptModalError(res.error || 'Unable to load official payment receipt.');
+        return;
+      }
+      setViewReceipt(
+        normalizeFinanceReceiptRecord(res.data.receipt, {
+          eventMap,
+          invoiceMap,
+          orgTin,
+          eventObj: res.data.event ?? null,
+          siteObj: res.data.site ?? null,
+        })
+      );
+    } finally {
+      setReceiptModalLoading(false);
+    }
+  };
+
+  // Direct Server Receipt PDF Download
+  const handleDownloadReceiptPdf = async (rec: ReceiptRow) => {
+    setDownloadingReceiptPdfId(rec.id);
+    try {
+      const token = await getAccessToken();
+      const response = await fetch(
+        `/api/invoices?action=download_receipt_pdf&receipt_id=${encodeURIComponent(rec.id)}`,
+        {
+          method: 'GET',
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
+      );
+      if (!response.ok) {
+        let errText = `Server Receipt PDF failed (${response.status}).`;
+        try {
+          const json = (await response.json()) as { error?: string };
+          if (json?.error) errText = json.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(errText);
+      }
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/pdf')) {
+        throw new Error('Server Receipt PDF endpoint is unavailable in standalone dev mode. Use View / Print.');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `tsl-receipt-${rec.receipt_number}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      notify('success', `Downloaded official PDF for ${rec.receipt_number}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to download receipt PDF.');
+    } finally {
+      setDownloadingReceiptPdfId(null);
+    }
+  };
+
+  // Email Official Receipt from OfficialReceiptModal
+  const handleEmailActiveReceipt = async () => {
+    if (!viewReceipt || !canManage) return;
+    setEmailingReceipt(true);
+    setReceiptEmailStatus(null);
+    try {
+      const res = await callAdminApi<{ receipt_number?: string; recipient?: string; message?: string }>(
+        '/api/notifications',
+        {
+          action: 'send_receipt_email',
+          ...(viewReceipt.id ? { receipt_id: viewReceipt.id } : {}),
+          ...(viewReceipt.invoice_id ? { invoice_id: viewReceipt.invoice_id } : {}),
+          ...(viewReceipt.registration_id ? { registration_id: viewReceipt.registration_id } : {}),
+        }
+      );
+      if (res.ok) {
+        const msg =
+          res.data?.message ||
+          `Dispatched official receipt ${res.data?.receipt_number || viewReceipt.receipt_number} to ${res.data?.recipient || viewReceipt.payer_email || 'client'}.`;
+        setReceiptEmailStatus(msg);
+        notify('success', msg);
+      } else {
+        notify('error', res.error || 'Failed to email official receipt.');
+      }
+    } finally {
+      setEmailingReceipt(false);
+    }
+  };
+
+  // Manual Official Receipt Issuance (Finance / Support Desk)
+  const applyInvoiceToManualReceiptForm = (invoiceId: string) => {
+    if (!invoiceId) {
+      setManualReceiptForm((prev) => ({
+        ...prev,
+        selectedInvoiceId: '',
+        registrationId: '',
+      }));
+      return;
+    }
+    const inv = invoiceMap.get(invoiceId);
+    if (!inv) return;
+    const isUnsettled = inv.status !== 'paid' && inv.status !== 'void';
+    const balance = Math.max(0, Number(inv.total_amount ?? 0) - Number(inv.amount_paid ?? 0));
+    const method = (inv.payment_method || 'bank_transfer').toLowerCase();
+    const source: PaymentReceiptSource =
+      method === 'bank_transfer'
+        ? 'bank_transfer'
+        : method === 'mobile_money'
+          ? 'mobile_money'
+          : method === 'paystack' || method === 'stripe' || method === 'hubtel' || method === 'flutterwave'
+            ? 'gateway'
+            : 'manual_support';
+    setManualReceiptForm({
+      selectedInvoiceId: inv.id,
+      registrationId: inv.registration_id ?? '',
+      payerName: inv.bill_to_name || '',
+      payerEmail: inv.bill_to_email || '',
+      payerPhone: inv.bill_to_phone || '',
+      payerOrganization: inv.bill_to_organization || '',
+      payerTin: inv.bill_to_tin || '',
+      currency: (inv.currency || 'GHS').toUpperCase(),
+      amountPaid: String(isUnsettled && balance > 0 ? balance : Number(inv.amount_paid || inv.total_amount || 0)),
+      paymentDate: toLocalDateTimeInput(inv.paid_at || new Date().toISOString()),
+      receiptSource: source,
+      paymentMethod: inv.payment_method || 'bank_transfer',
+      gatewayProvider:
+        method === 'paystack' || method === 'stripe' || method === 'hubtel' || method === 'flutterwave'
+          ? method
+          : '',
+      gatewayReference: inv.payment_reference || '',
+      supportReason: isUnsettled ? 'Bank transfer settled' : 'Client support request',
+      notes: '',
+      confirmPayment: isUnsettled,
+    });
+  };
+
+  const openFinanceManualReceiptModal = (preselectInvoice?: InvoiceRow) => {
+    setManualReceiptForm({
+      ...EMPTY_FINANCE_MANUAL_RECEIPT,
+      paymentDate: toLocalDateTimeInput(new Date().toISOString()),
+    });
+    if (preselectInvoice) {
+      applyInvoiceToManualReceiptForm(preselectInvoice.id);
+    }
+    setManualReceiptOpen(true);
+  };
+
+  const handleSubmitFinanceManualReceipt = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canManage) {
+      notify('error', 'You do not have permission to issue official receipts.');
+      return;
+    }
+    const amt = Number(manualReceiptForm.amountPaid);
+    if (!Number.isFinite(amt) || amt < 0) {
+      notify('error', 'Enter a valid non-negative amount paid.');
+      return;
+    }
+    if (!manualReceiptForm.payerName.trim()) {
+      notify('error', 'Payer name is required.');
+      return;
+    }
+
+    setSavingManualReceipt(true);
+    try {
+      const res = await callAdminApi<{
+        created?: boolean;
+        receipt?: Record<string, unknown>;
+        event?: Record<string, unknown> | null;
+        site?: Record<string, unknown> | null;
+      }>('/api/invoices', {
+        action: 'issue_manual_receipt',
+        ...(manualReceiptForm.selectedInvoiceId
+          ? { invoice_id: manualReceiptForm.selectedInvoiceId }
+          : {}),
+        ...(manualReceiptForm.registrationId
+          ? { registration_id: manualReceiptForm.registrationId }
+          : {}),
+        payer_name: manualReceiptForm.payerName.trim(),
+        payer_email: manualReceiptForm.payerEmail.trim() || null,
+        payer_phone: manualReceiptForm.payerPhone.trim() || null,
+        payer_organization: manualReceiptForm.payerOrganization.trim() || null,
+        payer_tin: manualReceiptForm.payerTin.trim() || null,
+        currency: manualReceiptForm.currency.trim().toUpperCase() || 'GHS',
+        amount_paid: amt,
+        payment_date:
+          fromLocalDateTimeInput(manualReceiptForm.paymentDate) || new Date().toISOString(),
+        receipt_source: manualReceiptForm.receiptSource,
+        payment_method: manualReceiptForm.paymentMethod.trim() || 'bank_transfer',
+        gateway_provider: manualReceiptForm.gatewayProvider.trim() || null,
+        gateway_reference: manualReceiptForm.gatewayReference.trim() || null,
+        support_reason: manualReceiptForm.supportReason.trim() || null,
+        notes: manualReceiptForm.notes.trim() || null,
+        confirm_payment: manualReceiptForm.confirmPayment,
+      });
+
+      if (!res.ok || !res.data?.receipt) {
+        notify('error', res.error || 'Unable to issue official receipt.');
+        return;
+      }
+
+      const normalized = normalizeFinanceReceiptRecord(res.data.receipt, {
+        eventMap,
+        invoiceMap,
+        orgTin,
+        eventObj: res.data.event ?? null,
+        siteObj: res.data.site ?? null,
+      });
+
+      await logAudit(actor, {
+        action: 'payment_receipt.manual_issue',
+        entityType: 'payment_receipts',
+        entityId: normalized.id ?? null,
+        summary: `Issued official receipt ${normalized.receipt_number} (${formatCurrency(normalized.amount_paid, normalized.currency)}) for ${normalized.payer_name}`,
+      });
+
+      setManualReceiptOpen(false);
+      notify('success', `Official receipt ${normalized.receipt_number} issued.`);
+      await loadDashboard({ silent: true });
+
+      setReceiptModalError(null);
+      setReceiptEmailStatus(null);
+      setReceiptModalLoading(false);
+      setViewReceipt(normalized);
+      setReceiptModalOpen(true);
+    } finally {
+      setSavingManualReceipt(false);
+    }
+  };
+
+  // Void Official Receipt
+  const handleConfirmVoidReceipt = async () => {
+    if (!voidReceiptTarget || !canManage) return;
+    const reason = voidReasonDraft.trim();
+    if (reason.length < 4) {
+      notify('error', 'Provide a brief reason (at least 4 characters) before voiding a receipt.');
+      return;
+    }
+    setVoidingReceipt(true);
+    try {
+      const res = await callAdminApi<{ receipt?: ReceiptRow }>('/api/invoices', {
+        action: 'void_receipt',
+        receipt_id: voidReceiptTarget.id,
+        void_reason: reason,
+      });
+      if (!res.ok) {
+        notify('error', res.error || 'Unable to void official receipt.');
+        return;
+      }
+      await logAudit(actor, {
+        action: 'payment_receipt.void',
+        entityType: 'payment_receipts',
+        entityId: voidReceiptTarget.id,
+        summary: `Voided official receipt ${voidReceiptTarget.receipt_number}: ${reason}`,
+      });
+      notify('success', `Receipt ${voidReceiptTarget.receipt_number} marked as void.`);
+      setVoidReceiptTarget(null);
+      setVoidReasonDraft('');
+      await loadDashboard({ silent: true });
+    } finally {
+      setVoidingReceipt(false);
+    }
+  };
+
   // Print Case Dossier
   const printChallengeDossier = (c: ChallengeRow) => {
     const linkedInv = c.invoice_id ? invoiceMap.get(c.invoice_id) : undefined;
@@ -2177,6 +2836,11 @@ export function FinanceManager() {
             key: 'invoices' as const,
             label: `Invoices & Installments (${formatNumber(invoices.length)})`,
             icon: Receipt,
+          },
+          {
+            key: 'receipts' as const,
+            label: `Official Receipts (${formatNumber(receipts.length)})`,
+            icon: FileCheck2,
           },
           {
             key: 'challenges' as const,
@@ -2614,6 +3278,22 @@ export function FinanceManager() {
                                 <Printer className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                                 View / A4
                               </button>
+                              {inv.status === 'paid' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openOfficialReceiptModal({
+                                      invoiceId: inv.id,
+                                      registrationId: inv.registration_id ?? undefined,
+                                    })
+                                  }
+                                  title="View or download Official Payment Receipt"
+                                  className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01361E] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                                >
+                                  <FileCheck2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  Official Receipt
+                                </button>
+                              )}
                               {canManage && inv.status !== 'void' && balance > 0 && (
                                 <button
                                   type="button"
@@ -2652,6 +3332,448 @@ export function FinanceManager() {
               pageSizeOptions={[10, 25, 50, 100]}
               itemLabel="invoices"
               ariaLabel="Invoices pagination"
+              className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
+            />
+          </AdminSectionCard>
+        </div>
+      )}
+
+      {/* =====================================================================
+          TAB 1B: OFFICIAL PAYMENT RECEIPTS REGISTRY
+         ===================================================================== */}
+      {activeTab === 'receipts' && (
+        <div role="tabpanel" aria-labelledby={`${fid}-tab-receipts`} className="space-y-4">
+          <AdminSectionCard
+            title={`Official Payment Receipts Ledger (${formatNumber(filteredReceipts.length)})`}
+            description="Gateway-settled and manual support-issued payment receipts with instant A4 print, archival server PDF, 300 DPI PNG export, client email delivery, and void audit tracking."
+            padding="none"
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportToCsv(
+                      'tsl-official-receipts.csv',
+                      [
+                        'Receipt No',
+                        'Invoice No',
+                        'Registration Code',
+                        'Payer Name',
+                        'Payer Email',
+                        'Organisation',
+                        'Source',
+                        'Method',
+                        'Gateway / Bank Ref',
+                        'Currency',
+                        'Amount Paid',
+                        'Status',
+                        'Issued By',
+                        'Support Reason',
+                        'Issued At',
+                      ],
+                      filteredReceipts.map((r) => [
+                        r.receipt_number,
+                        r.invoice_number ??
+                          (r.invoice_id ? invoiceMap.get(r.invoice_id)?.invoice_number ?? '' : ''),
+                        r.registration_code ??
+                          (r.invoice_id
+                            ? invoiceMap.get(r.invoice_id)?.registration_code ?? ''
+                            : ''),
+                        r.payer_name,
+                        r.payer_email ?? '',
+                        r.payer_organization ?? '',
+                        r.receipt_source,
+                        r.payment_method,
+                        r.gateway_reference ?? '',
+                        r.currency,
+                        Number(r.amount_paid ?? 0),
+                        r.status,
+                        r.issued_by_name ?? 'Automated Gateway',
+                        r.support_reason ?? '',
+                        formatDate(r.issued_at, true),
+                      ])
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Export CSV
+                </button>
+                {canManage && (
+                  <button
+                    type="button"
+                    onClick={() => openFinanceManualReceiptModal()}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Issue Manual Official Receipt
+                  </button>
+                )}
+              </div>
+            }
+          >
+            {/* Search, Filter, Date Range & Sort Toolbar */}
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
+              <div className="flex-1 min-w-[200px]">
+                <label
+                  htmlFor={`${fid}-rec-search`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Search
+                </label>
+                <div className="relative">
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <input
+                    id={`${fid}-rec-search`}
+                    type="search"
+                    value={recSearch}
+                    onChange={(e) => {
+                      setRecSearch(e.target.value);
+                      setRecPage(1);
+                    }}
+                    placeholder="TSL-RCP-…, invoice, payer, ref…"
+                    className="w-full min-h-[44px] pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${fid}-rec-source`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Source
+                </label>
+                <select
+                  id={`${fid}-rec-source`}
+                  value={recSourceFilter}
+                  onChange={(e) => {
+                    setRecSourceFilter(e.target.value as 'all' | PaymentReceiptSource);
+                    setRecPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Sources</option>
+                  <option value="gateway">Online Gateway</option>
+                  <option value="bank_transfer">Bank Transfer</option>
+                  <option value="mobile_money">Mobile Money</option>
+                  <option value="manual_support">Manual Support</option>
+                  <option value="cash">Cash</option>
+                  <option value="cheque">Cheque</option>
+                  <option value="waived">Fee Waived</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${fid}-rec-status`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Status
+                </label>
+                <select
+                  id={`${fid}-rec-status`}
+                  value={recStatusFilter}
+                  onChange={(e) => {
+                    setRecStatusFilter(e.target.value as 'all' | PaymentReceiptStatus);
+                    setRecPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="issued">Issued</option>
+                  <option value="void">Void</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${fid}-rec-from`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Issued From
+                </label>
+                <input
+                  id={`${fid}-rec-from`}
+                  type="date"
+                  value={recDateFrom}
+                  onChange={(e) => {
+                    setRecDateFrom(e.target.value);
+                    setRecPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${fid}-rec-to`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Issued To
+                </label>
+                <input
+                  id={`${fid}-rec-to`}
+                  type="date"
+                  value={recDateTo}
+                  onChange={(e) => {
+                    setRecDateTo(e.target.value);
+                    setRecPage(1);
+                  }}
+                  className="min-h-[44px] px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={`${fid}-rec-sort`}
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Sort By
+                </label>
+                <select
+                  id={`${fid}-rec-sort`}
+                  value={recSort}
+                  onChange={(e) => {
+                    setRecSort(e.target.value as ReceiptSortOption);
+                    setRecPage(1);
+                  }}
+                  className="min-h-[44px] px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <option value="issued_desc">Issued (Newest)</option>
+                  <option value="issued_asc">Issued (Oldest)</option>
+                  <option value="amount_desc">Amount (Highest)</option>
+                  <option value="amount_asc">Amount (Lowest)</option>
+                  <option value="number_asc">Receipt # (A–Z)</option>
+                </select>
+              </div>
+            </div>
+
+            {filteredReceipts.length === 0 ? (
+              <div className="p-6">
+                <AdminEmptyState
+                  icon={<FileCheck2 className="w-6 h-6" strokeWidth={1.75} aria-hidden="true" />}
+                  title="No official payment receipts found"
+                  description="Confirmed gateway settlements and manual support-issued payment receipts appear here automatically."
+                  action={
+                    canManage ? (
+                      <button
+                        type="button"
+                        onClick={() => openFinanceManualReceiptModal()}
+                        className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                      >
+                        <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                        Issue Manual Official Receipt
+                      </button>
+                    ) : undefined
+                  }
+                />
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      <th className="px-4 py-3">Receipt &amp; Linkage</th>
+                      <th className="px-3 py-3">Payer &amp; Event</th>
+                      <th className="px-3 py-3">Source &amp; Reference</th>
+                      <th className="px-3 py-3 text-right">Amount Paid</th>
+                      <th className="px-3 py-3">Status</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 bg-white">
+                    {recSlice.items.map((rec) => {
+                      const linkedInv = rec.invoice_id ? invoiceMap.get(rec.invoice_id) : undefined;
+                      const linkedEv = rec.event_id ? eventMap.get(rec.event_id) : undefined;
+                      const srcMeta =
+                        RECEIPT_SOURCE_META[rec.receipt_source] ?? RECEIPT_SOURCE_META.gateway;
+                      const stMeta =
+                        RECEIPT_STATUS_META[rec.status] ?? RECEIPT_STATUS_META.issued;
+                      const invNum = rec.invoice_number ?? linkedInv?.invoice_number ?? null;
+                      const regCode =
+                        rec.registration_code ??
+                        linkedInv?.registration_code ??
+                        linkedInv?.registration?.registration_code ??
+                        null;
+                      const evTitle = rec.event_title ?? linkedEv?.title ?? linkedInv?.event_title ?? null;
+
+                      return (
+                        <tr key={rec.id} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="px-4 py-3 align-top">
+                            <p
+                              className="font-mono font-bold text-[#024526] whitespace-nowrap"
+                              translate="no"
+                            >
+                              {rec.receipt_number}
+                            </p>
+                            {invNum && (
+                              <p className="font-mono text-[11px] text-slate-600 mt-0.5" translate="no">
+                                Inv: {invNum}
+                              </p>
+                            )}
+                            {regCode && (
+                              <p className="font-mono text-[11px] text-slate-500" translate="no">
+                                Reg: {regCode}
+                              </p>
+                            )}
+                            <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                              Issued {formatDate(rec.issued_at, true)}
+                            </p>
+                          </td>
+                          <td className="px-3 py-3 align-top max-w-[230px]">
+                            <p className="font-semibold text-slate-900 truncate" title={rec.payer_name}>
+                              {rec.payer_name}
+                            </p>
+                            {rec.payer_organization && (
+                              <p
+                                className="text-slate-700 truncate"
+                                title={rec.payer_organization}
+                              >
+                                {rec.payer_organization}
+                              </p>
+                            )}
+                            {rec.payer_email && (
+                              <p className="text-slate-500 truncate" title={rec.payer_email}>
+                                {rec.payer_email}
+                              </p>
+                            )}
+                            {evTitle && (
+                              <p
+                                className="text-[11px] font-medium text-[#0C6460] truncate mt-0.5"
+                                title={evTitle}
+                              >
+                                {evTitle}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 py-3 align-top max-w-[220px]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <AdminStatusPill label={srcMeta.label} tone={srcMeta.tone} />
+                              <span className="text-[11px] text-slate-600 capitalize">
+                                {formatMethodLabel(rec.payment_method)}
+                              </span>
+                            </div>
+                            {rec.gateway_reference && (
+                              <p
+                                className="font-mono text-[11px] text-slate-700 truncate mt-1"
+                                title={rec.gateway_reference}
+                                translate="no"
+                              >
+                                Ref: {rec.gateway_reference}
+                              </p>
+                            )}
+                            {rec.issued_by_name && (
+                              <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                                By: {rec.issued_by_name}
+                              </p>
+                            )}
+                            {rec.support_reason && (
+                              <p
+                                className="text-[11px] text-amber-900 truncate mt-0.5"
+                                title={rec.support_reason}
+                              >
+                                {rec.support_reason}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 py-3 text-right align-top whitespace-nowrap">
+                            <p className="font-bold text-[#024526] tabular-nums">
+                              {formatCurrency(Number(rec.amount_paid ?? 0), rec.currency)}
+                            </p>
+                            <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                              Paid {formatDate(rec.payment_date)}
+                            </p>
+                            {Number(rec.reprint_count ?? 0) > 0 && (
+                              <p className="text-[10px] text-slate-500 tabular-nums">
+                                {formatNumber(rec.reprint_count)} download(s)
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 py-3 align-top">
+                            <div className="flex flex-col items-start gap-1">
+                              <AdminStatusPill label={stMeta.label} tone={stMeta.tone} dot />
+                              {rec.void_reason && (
+                                <span
+                                  className="text-[11px] text-slate-500 max-w-[140px] truncate"
+                                  title={rec.void_reason}
+                                >
+                                  {rec.void_reason}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right align-top">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void openOfficialReceiptModal({ receiptRow: rec })}
+                                className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-white bg-[#024526] hover:bg-[#01361E] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                <Printer className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                View / Print
+                              </button>
+                              <button
+                                type="button"
+                                disabled={downloadingReceiptPdfId === rec.id}
+                                onClick={() => void handleDownloadReceiptPdf(rec)}
+                                title="Download official server-generated Receipt PDF"
+                                className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-[#d8f8f5] disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                              >
+                                {downloadingReceiptPdfId === rec.id ? (
+                                  <Loader2
+                                    className="w-3.5 h-3.5 motion-safe:animate-spin"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <FileDown
+                                    className="w-3.5 h-3.5"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                PDF
+                              </button>
+                              {canManage && rec.status === 'issued' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setVoidReceiptTarget(rec);
+                                    setVoidReasonDraft('');
+                                  }}
+                                  className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+                                >
+                                  <XCircle
+                                    className="w-3.5 h-3.5"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                  Void
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <AdminPaginationBar
+              totalItems={filteredReceipts.length}
+              page={recSlice.page}
+              pageSize={recSlice.pageSize}
+              onPageChange={setRecPage}
+              onPageSizeChange={setRecPageSize}
+              pageSizeOptions={[10, 25, 50, 100]}
+              itemLabel="receipts"
+              ariaLabel="Official receipts pagination"
               className="border-0 border-t border-slate-200 rounded-none shadow-none bg-slate-50/50"
             />
           </AdminSectionCard>
@@ -5968,6 +7090,432 @@ export function FinanceManager() {
         confirmLabel="Remove Account"
       />
 
+      {/* ISSUE MANUAL OFFICIAL RECEIPT DIALOG */}
+      <AdminDialog
+        open={manualReceiptOpen}
+        onClose={() => setManualReceiptOpen(false)}
+        title="Issue Manual Official Payment Receipt"
+        description="Link an existing invoice or issue a standalone official payment receipt for bank transfers, Mobile Money settlements, gateway reconciliations, or support desk requests."
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setManualReceiptOpen(false)}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="finance-manual-receipt-form"
+              disabled={savingManualReceipt}
+              className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              {savingManualReceipt ? (
+                <Loader2
+                  className="w-4 h-4 motion-safe:animate-spin"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+              ) : (
+                <FileCheck2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              {savingManualReceipt ? 'Issuing Official Receipt…' : 'Issue Official Receipt'}
+            </button>
+          </>
+        }
+      >
+        <form
+          id="finance-manual-receipt-form"
+          onSubmit={(e) => void handleSubmitFinanceManualReceipt(e)}
+          className="space-y-4"
+        >
+          <div>
+            <label
+              htmlFor={`${fid}-fm-inv`}
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Link Existing Invoice / Registration (Optional)
+            </label>
+            <select
+              id={`${fid}-fm-inv`}
+              value={manualReceiptForm.selectedInvoiceId}
+              onChange={(e) => applyInvoiceToManualReceiptForm(e.target.value)}
+              className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <option value="">Standalone / Custom Manual Receipt (No linked invoice)</option>
+              {invoices
+                .filter((i) => i.status !== 'void')
+                .map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {i.invoice_number} — {i.bill_to_name} (
+                    {formatCurrency(i.total_amount, i.currency)} · {i.status.toUpperCase()})
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label
+                htmlFor={`${fid}-fm-name`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Payer Name *
+              </label>
+              <input
+                id={`${fid}-fm-name`}
+                type="text"
+                required
+                value={manualReceiptForm.payerName}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, payerName: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-org`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Organisation
+              </label>
+              <input
+                id={`${fid}-fm-org`}
+                type="text"
+                value={manualReceiptForm.payerOrganization}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, payerOrganization: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-email`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Payer Email
+              </label>
+              <input
+                id={`${fid}-fm-email`}
+                type="email"
+                value={manualReceiptForm.payerEmail}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, payerEmail: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-phone`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Payer Phone
+              </label>
+              <input
+                id={`${fid}-fm-phone`}
+                type="tel"
+                value={manualReceiptForm.payerPhone}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, payerPhone: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-amount`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Amount Paid *
+              </label>
+              <input
+                id={`${fid}-fm-amount`}
+                type="number"
+                step="0.01"
+                min={0}
+                required
+                value={manualReceiptForm.amountPaid}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, amountPaid: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-curr`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Currency
+              </label>
+              <select
+                id={`${fid}-fm-curr`}
+                value={manualReceiptForm.currency}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, currency: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="GHS">GHS — Ghana Cedi</option>
+                <option value="USD">USD — US Dollar</option>
+                <option value="EUR">EUR — Euro</option>
+                <option value="GBP">GBP — British Pound</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-source`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Receipt Source
+              </label>
+              <select
+                id={`${fid}-fm-source`}
+                value={manualReceiptForm.receiptSource}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({
+                    ...p,
+                    receiptSource: e.target.value as PaymentReceiptSource,
+                  }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <option value="manual_support">Manual Support Desk</option>
+                <option value="gateway">Online Gateway (Paystack / Stripe)</option>
+                <option value="bank_transfer">Bank Transfer / Corporate EFT</option>
+                <option value="mobile_money">Mobile Money</option>
+                <option value="cash">Cash Receipt</option>
+                <option value="cheque">Corporate Cheque</option>
+                <option value="waived">Fee Waived / Complimentary</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-method`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Payment Method / Channel
+              </label>
+              <input
+                id={`${fid}-fm-method`}
+                type="text"
+                value={manualReceiptForm.paymentMethod}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, paymentMethod: e.target.value }))
+                }
+                placeholder="e.g. bank_transfer, paystack, mobile_money"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-ref`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Gateway / Bank / MoMo Reference
+              </label>
+              <input
+                id={`${fid}-fm-ref`}
+                type="text"
+                spellCheck={false}
+                value={manualReceiptForm.gatewayReference}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, gatewayReference: e.target.value }))
+                }
+                placeholder="e.g. TSL-PAY-... or EFT-2026-0091"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-date`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Payment Date &amp; Time
+              </label>
+              <input
+                id={`${fid}-fm-date`}
+                type="datetime-local"
+                value={manualReceiptForm.paymentDate}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, paymentDate: e.target.value }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-tin`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Client GRA TIN (Optional)
+              </label>
+              <input
+                id={`${fid}-fm-tin`}
+                type="text"
+                spellCheck={false}
+                value={manualReceiptForm.payerTin}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, payerTin: e.target.value }))
+                }
+                placeholder="e.g. C00XXXXXXXX"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${fid}-fm-reason`}
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Support / Issuance Reason
+              </label>
+              <input
+                id={`${fid}-fm-reason`}
+                type="text"
+                value={manualReceiptForm.supportReason}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, supportReason: e.target.value }))
+                }
+                placeholder="Client support request"
+                className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {SUPPORT_REASON_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() =>
+                  setManualReceiptForm((p) => ({ ...p, supportReason: preset }))
+                }
+                className="min-h-[36px] px-2.5 py-1 text-[11px] font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 hover:bg-emerald-100/70 rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+
+          <div>
+            <label
+              htmlFor={`${fid}-fm-notes`}
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Receipt Notes (Optional)
+            </label>
+            <textarea
+              id={`${fid}-fm-notes`}
+              rows={2}
+              value={manualReceiptForm.notes}
+              onChange={(e) =>
+                setManualReceiptForm((p) => ({ ...p, notes: e.target.value }))
+              }
+              placeholder="Optional receipt remarks…"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            />
+          </div>
+
+          {manualReceiptForm.selectedInvoiceId && (
+            <label className="flex items-start gap-3 p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/60 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={manualReceiptForm.confirmPayment}
+                onChange={(e) =>
+                  setManualReceiptForm((p) => ({ ...p, confirmPayment: e.target.checked }))
+                }
+                className="w-4 h-4 mt-0.5 accent-[#0C6460] shrink-0"
+              />
+              <span className="text-xs text-slate-800 leading-relaxed">
+                <strong className="text-[#024526]">
+                  Confirm linked invoice &amp; registration as Paid
+                </strong>{' '}
+                — marks pending balances paid, confirms the delegate booking, and records an
+                installment ledger entry if needed.
+              </span>
+            </label>
+          )}
+        </form>
+      </AdminDialog>
+
+      {/* VOID OFFICIAL RECEIPT DIALOG */}
+      <AdminDialog
+        open={Boolean(voidReceiptTarget)}
+        onClose={() => {
+          if (!voidingReceipt) {
+            setVoidReceiptTarget(null);
+            setVoidReasonDraft('');
+          }
+        }}
+        title={`Void Official Receipt ${voidReceiptTarget?.receipt_number ?? ''}`}
+        description="Voiding preserves the receipt number in the audit trail while marking it invalid on all exports and delegate lookups."
+        size="sm"
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={voidingReceipt}
+              onClick={() => {
+                setVoidReceiptTarget(null);
+                setVoidReasonDraft('');
+              }}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={voidingReceipt || voidReasonDraft.trim().length < 4}
+              onClick={() => void handleConfirmVoidReceipt()}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700"
+            >
+              {voidingReceipt ? (
+                <Loader2
+                  className="w-4 h-4 motion-safe:animate-spin"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+              ) : (
+                <XCircle className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              {voidingReceipt ? 'Voiding…' : 'Confirm Void Receipt'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-xs text-slate-700 leading-relaxed">
+            Provide the audit reason for voiding receipt{' '}
+            <code className="font-mono font-bold text-slate-900" translate="no">
+              {voidReceiptTarget?.receipt_number}
+            </code>{' '}
+            ({voidReceiptTarget?.payer_name}).
+          </p>
+          <div>
+            <label
+              htmlFor={`${fid}-void-reason`}
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Mandatory Void Reason *
+            </label>
+            <textarea
+              id={`${fid}-void-reason`}
+              rows={3}
+              required
+              value={voidReasonDraft}
+              onChange={(e) => setVoidReasonDraft(e.target.value)}
+              placeholder="e.g. Duplicate manual entry superseded by gateway settlement…"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            />
+          </div>
+        </div>
+      </AdminDialog>
+
       {/* OFFICIAL A4 INVOICE MODAL */}
       <InvoiceModal
         open={Boolean(viewInvoice)}
@@ -5977,11 +7525,58 @@ export function FinanceManager() {
           setInvoiceEmailStatus(null);
         }}
         orgName={settings.org_name || 'TSL Sustainability Ltd'}
-        orgTin={orgTin || undefined}
+        orgAddress={settings.address}
+        orgGhanaPostGps={settings.ghana_post_gps}
+        orgEmail={settings.primary_email}
+        orgPhone={settings.support_phone}
+        orgSecondaryPhone={settings.secondary_phone}
+        orgTertiaryPhone={settings.tertiary_phone}
+        orgLogoUrl={settings.logo_url}
+        orgTin={orgTin || settings.org_tin || undefined}
         settlementAccountsConfig={settlementConfig}
+        contactVisibility={contactVisibility}
         onEmailInvoice={viewInvoice?.id && canManage ? handleEmailActiveInvoice : undefined}
         emailing={emailingInvoice}
         emailStatus={invoiceEmailStatus}
+        onOpenReceipt={
+          viewInvoice &&
+          (viewInvoice.status === 'paid' || viewInvoice.status === 'waived')
+            ? () => {
+                const invId = viewInvoice.id;
+                const regId = viewInvoice.registration_id ?? undefined;
+                setViewInvoice(null);
+                void openOfficialReceiptModal({
+                  invoiceId: invId,
+                  registrationId: regId,
+                });
+              }
+            : undefined
+        }
+      />
+
+      {/* OFFICIAL PAYMENT RECEIPT MODAL */}
+      <OfficialReceiptModal
+        open={receiptModalOpen}
+        receipt={viewReceipt}
+        loading={receiptModalLoading}
+        error={receiptModalError}
+        onClose={() => {
+          setReceiptModalOpen(false);
+          setReceiptEmailStatus(null);
+        }}
+        orgName={settings.org_name || 'TSL Sustainability Ltd'}
+        orgAddress={settings.address}
+        orgGhanaPostGps={settings.ghana_post_gps}
+        orgEmail={settings.primary_email}
+        orgPhone={settings.support_phone}
+        orgSecondaryPhone={settings.secondary_phone}
+        orgTertiaryPhone={settings.tertiary_phone}
+        orgLogoUrl={settings.logo_url}
+        orgTin={viewReceipt?.org_tin || orgTin || settings.org_tin || undefined}
+        contactVisibility={contactVisibility}
+        onEmailReceipt={viewReceipt && canManage ? handleEmailActiveReceipt : undefined}
+        emailing={emailingReceipt}
+        emailStatus={receiptEmailStatus}
       />
     </div>
   );

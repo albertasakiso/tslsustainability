@@ -817,6 +817,20 @@ html[data-a11y-motion="reduce"] .tsl-back-to-top {
     display: none !important;
   }
 
+  /* Preserve letterheads and QR seals inside printable A4 invoices, receipts, and certificates */
+  [data-printable-document="true"] header,
+  [data-printable-document="true"] footer,
+  [data-tsl-invoice-sheet="true"] header,
+  [data-tsl-invoice-sheet="true"] footer,
+  [data-tsl-receipt-sheet="true"] header,
+  [data-tsl-receipt-sheet="true"] footer,
+  [data-tsl-certificate-sheet="true"] header,
+  [data-tsl-certificate-sheet="true"] footer,
+  #tsl-dynamic-invoice-print-portal header,
+  #tsl-dynamic-invoice-print-portal footer {
+    display: flex !important;
+  }
+
   dialog[data-printable="true"] {
     position: static !important;
     inset: auto !important;

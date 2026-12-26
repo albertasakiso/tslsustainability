@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
+  BadgeCheck,
   CheckCircle2,
   FileDown,
   FileText,
@@ -173,6 +174,8 @@ export interface InvoiceModalProps {
   onEmailInvoice?: () => void | Promise<void>;
   emailing?: boolean;
   emailStatus?: string | null;
+  /** Optional callback to open the Official Payment Receipt modal when paid or waived. */
+  onOpenReceipt?: () => void;
   /** Optional authenticated alumni OTP session token for server-generated PDF download. */
   alumniToken?: string | null;
 }
@@ -296,79 +299,157 @@ function formatPaymentMethod(method: string | null | undefined): string {
 }
 
 /**
- * Injects an exact A4 portrait print stylesheet scoped strictly to the target invoice sheet,
- * runs `window.print()`, and removes the injected stylesheet afterward.
+ * Prints an institutional A4 portrait document (`InvoiceDocument` or `OfficialReceiptDocument`)
+ * inside a clean isolated hidden `<iframe>` with all active stylesheets cloned, preserving
+ * `<header>`, `<footer>`, SVG/PNG images, and exact backgrounds without top-layer `<dialog>`
+ * collision or blank print sheets.
  */
-export function triggerInvoicePrint(sheetId: string): void {
+export function triggerDocumentA4Print(
+  sheetId: string,
+  docTitle = 'TSL Official Document'
+): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   const target = document.getElementById(sheetId);
   if (!target) return;
 
-  const portalId = 'tsl-dynamic-invoice-print-portal';
-  const styleId = 'tsl-dynamic-invoice-print-style';
-  document.getElementById(portalId)?.remove();
-  document.getElementById(styleId)?.remove();
+  const iframeId = 'tsl-dynamic-document-print-iframe';
+  document.getElementById(iframeId)?.remove();
 
-  const portal = document.createElement('div');
-  portal.id = portalId;
+  const iframe = document.createElement('iframe');
+  iframe.id = iframeId;
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.title = docTitle;
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '210mm';
+  iframe.style.height = '297mm';
+  iframe.style.border = '0';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
+  iframe.style.zIndex = '-1';
+  document.body.appendChild(iframe);
+
+  const iframeDoc = iframe.contentDocument;
+  const iframeWin = iframe.contentWindow;
+  if (!iframeDoc || !iframeWin) {
+    iframe.remove();
+    return;
+  }
+
+  // Collect all active stylesheets so Tailwind & custom tokens render identically inside iframe
+  const headStyles: string[] = [];
+  for (const node of Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))) {
+    if (node.id === 'tsl-dynamic-invoice-print-style') continue;
+    headStyles.push(node.outerHTML);
+  }
+
   const clone = target.cloneNode(true) as HTMLElement;
   clone.id = `${sheetId}-print-clone`;
-  portal.appendChild(clone);
+  clone.setAttribute('data-printable-document', 'true');
 
-  const style = document.createElement('style');
-  style.id = styleId;
-  style.textContent = `
-    #${portalId} { display: none; }
-    @media print {
-      @page {
-        size: A4 portrait;
-        margin: 10mm;
-      }
-      html, body {
-        margin: 0 !important;
-        padding: 0 !important;
-        height: auto !important;
-        overflow: visible !important;
-        background: #ffffff !important;
-        -webkit-print-color-adjust: exact !important;
-        print-color-adjust: exact !important;
-      }
-      body > *:not(#${portalId}) {
-        display: none !important;
-      }
-      #${portalId} {
-        display: block !important;
-        width: 100% !important;
-        margin: 0 !important;
-        padding: 0 !important;
-        background: #ffffff !important;
-      }
-      #${portalId} > * {
-        width: 100% !important;
-        max-width: none !important;
-        margin: 0 !important;
-        padding: 0 !important;
-        border: none !important;
-        box-shadow: none !important;
-        background: #ffffff !important;
-      }
+  const safeTitle = docTitle.replace(/[<>&"]/g, '');
+
+  iframeDoc.open();
+  iframeDoc.write(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  ${headStyles.join('\n  ')}
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 10mm;
     }
-  `;
-  document.head.appendChild(style);
-  document.body.appendChild(portal);
+    html, body {
+      margin: 0 !important;
+      padding: 0 !important;
+      background: #ffffff !important;
+      color: #0f172a !important;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    body {
+      width: 100% !important;
+      min-height: auto !important;
+    }
+    [data-printable-document="true"] {
+      width: 100% !important;
+      max-width: none !important;
+      margin: 0 !important;
+      border: 1px solid #cbd5e1 !important;
+      box-shadow: none !important;
+      background: #ffffff !important;
+    }
+    [data-printable-document="true"] header,
+    [data-printable-document="true"] footer {
+      display: flex !important;
+    }
+    [data-printable-document="true"] .no-print,
+    [data-printable-document="true"] [data-no-print="true"] {
+      display: none !important;
+    }
+    img, svg {
+      max-width: 100%;
+      break-inside: avoid;
+    }
+  </style>
+</head>
+<body></body>
+</html>`);
+  iframeDoc.close();
+
+  iframeDoc.body.appendChild(iframeDoc.importNode(clone, true));
 
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    portal.remove();
-    style.remove();
+    iframeWin.removeEventListener('afterprint', cleanup);
     window.removeEventListener('afterprint', cleanup);
+    iframe.remove();
   };
 
+  iframeWin.addEventListener('afterprint', cleanup);
   window.addEventListener('afterprint', cleanup);
-  window.print();
-  window.setTimeout(cleanup, 60_000);
+
+  const imgs = Array.from(iframeDoc.querySelectorAll('img'));
+  const waitForImages = Promise.all(
+    imgs.map((img) => {
+      if (img.complete && img.naturalWidth > 0) {
+        return typeof img.decode === 'function' ? img.decode().catch(() => undefined) : Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        img.addEventListener('load', () => resolve(), { once: true });
+        img.addEventListener('error', () => resolve(), { once: true });
+      });
+    })
+  );
+
+  void Promise.race([
+    waitForImages,
+    new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
+  ]).then(() => {
+    if (cleaned) return;
+    window.requestAnimationFrame(() => {
+      if (cleaned) return;
+      try {
+        iframeWin.focus();
+        iframeWin.print();
+      } catch {
+        window.print();
+      }
+      window.setTimeout(cleanup, 60_000);
+    });
+  });
+}
+
+/**
+ * Prints the target A4 invoice sheet cleanly inside an isolated hidden print iframe.
+ */
+export function triggerInvoicePrint(sheetId: string): void {
+  triggerDocumentA4Print(sheetId, 'TSL Sustainability Official Invoice');
 }
 
 export function InvoiceDocument({
@@ -649,6 +730,7 @@ export function InvoiceDocument({
     <article
       id={sheetId}
       data-tsl-invoice-sheet="true"
+      data-printable-document="true"
       className="mx-auto w-full max-w-[210mm] rounded-xl border border-slate-300 bg-white text-slate-900 shadow-xs"
     >
       {/* Top Institutional Accent Rule */}
@@ -1254,22 +1336,30 @@ export function InvoiceModal({
   onEmailInvoice,
   emailing = false,
   emailStatus = null,
+  onOpenReceipt,
   alumniToken = null,
 }: InvoiceModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const headingId = useId();
   const sheetId = `tsl-invoice-sheet-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
 
   useModalDialog(dialogRef, open, onClose, { lightDismiss: true });
+
+  useEffect(() => {
+    if (open) setPdfNotice(null);
+  }, [open, invoice?.invoice_number]);
 
   async function handleDownloadOfficialPdf() {
     if (!invoice || downloadingPdf) return;
     setDownloadingPdf(true);
+    setPdfNotice(null);
     try {
       const params = new URLSearchParams({ action: 'download_pdf' });
       if (invoice.id) params.set('id', invoice.id);
       if (invoice.invoice_number) params.set('invoice_number', invoice.invoice_number);
+      if (invoice.registration_id) params.set('registration_id', invoice.registration_id);
       if (invoice.registration_code) params.set('registration_code', invoice.registration_code);
       if (invoice.bill_to_email) params.set('email', invoice.bill_to_email);
       if (alumniToken) params.set('alumni_token', alumniToken);
@@ -1301,14 +1391,21 @@ export function InvoiceModal({
         window.setTimeout(() => URL.revokeObjectURL(url), 5000);
         return;
       }
-      // Graceful Print fallback when server PDF is unavailable (e.g., offline preview)
-      triggerInvoicePrint(sheetId);
+      setPdfNotice('Direct server PDF is unavailable for this preview — opened the A4 Print / Save as PDF view instead.');
+      triggerDocumentA4Print(sheetId, `TSL Invoice ${invoice.invoice_number}`);
     } catch {
-      triggerInvoicePrint(sheetId);
+      setPdfNotice('Could not reach the PDF service — opened the A4 Print / Save as PDF view instead.');
+      triggerDocumentA4Print(sheetId, `TSL Invoice ${invoice.invoice_number}`);
     } finally {
       setDownloadingPdf(false);
     }
   }
+
+  const canShowReceiptShortcut = Boolean(
+    onOpenReceipt &&
+      invoice &&
+      ['paid', 'waived'].includes((invoice.status || '').trim().toLowerCase())
+  );
 
   if (!open) return null;
 
@@ -1338,6 +1435,18 @@ export function InvoiceModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {canShowReceiptShortcut && onOpenReceipt ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={onOpenReceipt}
+                iconLeft={<BadgeCheck className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />}
+              >
+                Official Receipt
+              </Button>
+            ) : null}
+
             {onEmailInvoice && invoice ? (
               <Button
                 type="button"
@@ -1371,7 +1480,9 @@ export function InvoiceModal({
                 type="button"
                 variant="secondary"
                 size="sm"
-                onClick={() => triggerInvoicePrint(sheetId)}
+                onClick={() =>
+                  triggerDocumentA4Print(sheetId, `TSL Invoice ${invoice.invoice_number}`)
+                }
                 iconLeft={<Printer className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
               >
                 Print A4
@@ -1395,6 +1506,15 @@ export function InvoiceModal({
             className="no-print border-b border-emerald-200 bg-emerald-50 px-5 py-2.5 text-xs font-medium text-emerald-900"
           >
             {emailStatus}
+          </div>
+        ) : null}
+
+        {pdfNotice ? (
+          <div
+            role="status"
+            className="no-print border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-xs font-medium text-amber-950"
+          >
+            {pdfNotice}
           </div>
         ) : null}
 

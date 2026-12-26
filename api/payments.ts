@@ -20,7 +20,10 @@ import {
   loadPaymentSmsSecuritySettings,
   logPaymentFraudEvent,
 } from './_lib/antiAbuse';
-import { ensureInvoiceForRegistration } from './_lib/invoiceHelpers';
+import {
+  ensureInvoiceForRegistration,
+  ensureReceiptForRegistrationOrInvoice,
+} from './_lib/invoiceHelpers';
 import { dispatchOpsAlert } from './_lib/opsAlerts';
 import {
   countEncryptionStatus,
@@ -369,6 +372,19 @@ async function handleInitiate(
         payment_provider: 'free_registration',
       })
       .eq('id', reg.id);
+
+    try {
+      const ensuredInv = await ensureInvoiceForRegistration(reg.id);
+      await ensureReceiptForRegistrationOrInvoice({
+        registrationId: reg.id,
+        invoiceId: ensuredInv.invoice.id,
+        receiptSource: 'waived',
+        paymentMethod: 'free_registration',
+        amountPaid: 0,
+      });
+    } catch {
+      // Non-fatal
+    }
 
     sendJson(res, 200, {
       ok: true,
@@ -1703,7 +1719,17 @@ async function handleVerify(
         .eq('id', tx.registration_id);
 
       try {
-        await ensureInvoiceForRegistration(tx.registration_id);
+        const ensuredInv = await ensureInvoiceForRegistration(tx.registration_id);
+        await ensureReceiptForRegistrationOrInvoice({
+          registrationId: tx.registration_id,
+          invoiceId: ensuredInv.invoice.id,
+          receiptSource: 'gateway',
+          paymentMethod: providerKey,
+          gatewayProvider: providerKey,
+          gatewayReference: tx.external_reference,
+          paymentDate: nowIso,
+          amountPaid: Number(tx.amount),
+        });
       } catch {
         // Non-fatal
       }
@@ -1943,7 +1969,17 @@ async function settleTransactionFromWebhook(params: {
       .eq('id', tx.registration_id);
 
     try {
-      await ensureInvoiceForRegistration(tx.registration_id);
+      const ensuredInv = await ensureInvoiceForRegistration(tx.registration_id);
+      await ensureReceiptForRegistrationOrInvoice({
+        registrationId: tx.registration_id,
+        invoiceId: ensuredInv.invoice.id,
+        receiptSource: 'gateway',
+        paymentMethod: params.providerKey,
+        gatewayProvider: params.providerKey,
+        gatewayReference: tx.external_reference,
+        paymentDate: nowIso,
+        amountPaid: Number(tx.amount),
+      });
     } catch {
       // Non-fatal
     }

@@ -43,7 +43,11 @@ import type {
 } from '../../../lib/database.types';
 import { safeCmsHref } from '../../../lib/cmsSafety';
 import { formatFileSize } from '../../../lib/mediaUpload';
-import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminRealtimeSync,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import { AdminImageUploader } from '../../../components/admin/AdminImageUploader';
@@ -314,47 +318,59 @@ export function AcademyManager() {
   } | null>(null);
   const [deletingMaterial, setDeletingMaterial] = useState(false);
 
-  const loadPrograms = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [progRes, matRes, evRes] = await Promise.all([
-        supabase
-          .from('academy_programs')
-          .select('*')
-          .order('sort_order', { ascending: true })
-          .order('title', { ascending: true }),
-        supabase
-          .from('course_materials')
-          .select('*')
-          .order('sort_order', { ascending: true })
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('events')
-          .select('id, title, start_date')
-          .order('start_date', { ascending: false }),
-      ]);
-      if (progRes.error) notify('error', progRes.error.message);
-      else setRows(progRes.data ?? []);
+  const loadPrograms = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoading(true);
+      try {
+        const [progRes, matRes, evRes] = await Promise.all([
+          supabase
+            .from('academy_programs')
+            .select('*')
+            .order('sort_order', { ascending: true })
+            .order('title', { ascending: true }),
+          supabase
+            .from('course_materials')
+            .select('*')
+            .order('sort_order', { ascending: true })
+            .order('created_at', { ascending: false }),
+          supabase
+            .from('events')
+            .select('id, title, start_date')
+            .order('start_date', { ascending: false }),
+        ]);
+        if (progRes.error) {
+          if (!silent) notify('error', progRes.error.message);
+        } else setRows(progRes.data ?? []);
 
-      if (matRes.error) {
-        if (!matRes.error.message.toLowerCase().includes('permission')) {
-          notify('error', matRes.error.message);
+        if (matRes.error) {
+          if (!silent && !matRes.error.message.toLowerCase().includes('permission')) {
+            notify('error', matRes.error.message);
+          }
+        } else {
+          setMaterials(matRes.data ?? []);
         }
-      } else {
-        setMaterials(matRes.data ?? []);
-      }
 
-      if (!evRes.error && evRes.data) {
-        setEventsLookup(evRes.data);
+        if (!evRes.error && evRes.data) {
+          setEventsLookup(evRes.data);
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void loadPrograms();
   }, [loadPrograms]);
+
+  useAdminRealtimeSync(
+    'admin-academy-live',
+    ['academy_programs', 'inquiries', 'course_materials', 'events'],
+    () => loadPrograms({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const setTab = (tab: AcademyTab) => {
     const next = new URLSearchParams(searchParams);

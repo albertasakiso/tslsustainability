@@ -41,7 +41,11 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { InquiryStatus, Json, TableRow } from '../../../lib/database.types';
-import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminRealtimeSync,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import {
@@ -282,82 +286,106 @@ export function ContentMediaManager() {
   } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    const [newsRes, albRes, medRes, carRes, appRes, inqRes, staffRes] = await Promise.all([
-      supabase.from('news_articles').select('*').order('created_at', { ascending: false }),
-      supabase.from('gallery_albums').select('*').order('sort_order', { ascending: true }),
-      supabase.from('gallery_media').select('*').order('sort_order', { ascending: true }),
-      supabase.from('career_openings').select('*').order('created_at', { ascending: false }),
-      supabase.from('career_applications').select('*').order('created_at', { ascending: false }),
-      supabase.from('inquiries').select('*').order('created_at', { ascending: false }),
-      supabase
-        .from('user_profiles')
-        .select('id, full_name, email, role')
-        .neq('role', 'member')
-        .eq('is_active', true),
-    ]);
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoading(true);
+      const [newsRes, albRes, medRes, carRes, appRes, inqRes, staffRes] = await Promise.all([
+        supabase.from('news_articles').select('*').order('created_at', { ascending: false }),
+        supabase.from('gallery_albums').select('*').order('sort_order', { ascending: true }),
+        supabase.from('gallery_media').select('*').order('sort_order', { ascending: true }),
+        supabase.from('career_openings').select('*').order('created_at', { ascending: false }),
+        supabase.from('career_applications').select('*').order('created_at', { ascending: false }),
+        supabase.from('inquiries').select('*').order('created_at', { ascending: false }),
+        supabase
+          .from('user_profiles')
+          .select('id, full_name, email, role')
+          .neq('role', 'member')
+          .eq('is_active', true),
+      ]);
 
-    if (newsRes.error) notify('error', `News articles: ${newsRes.error.message}`);
-    else setArticles(newsRes.data ?? []);
+      if (newsRes.error) {
+        if (!silent) notify('error', `News articles: ${newsRes.error.message}`);
+      } else setArticles(newsRes.data ?? []);
 
-    if (albRes.error) notify('error', `Gallery albums: ${albRes.error.message}`);
-    else setAlbums(albRes.data ?? []);
+      if (albRes.error) {
+        if (!silent) notify('error', `Gallery albums: ${albRes.error.message}`);
+      } else setAlbums(albRes.data ?? []);
 
-    if (medRes.error) notify('error', `Gallery media: ${medRes.error.message}`);
-    else setMediaItems(medRes.data ?? []);
+      if (medRes.error) {
+        if (!silent) notify('error', `Gallery media: ${medRes.error.message}`);
+      } else setMediaItems(medRes.data ?? []);
 
-    if (carRes.error) notify('error', `Career openings: ${carRes.error.message}`);
-    else setCareers(carRes.data ?? []);
+      if (carRes.error) {
+        if (!silent) notify('error', `Career openings: ${carRes.error.message}`);
+      } else setCareers(carRes.data ?? []);
 
-    if (appRes.error) notify('error', `Career applications: ${appRes.error.message}`);
-    else setApplications(appRes.data ?? []);
+      if (appRes.error) {
+        if (!silent) notify('error', `Career applications: ${appRes.error.message}`);
+      } else setApplications(appRes.data ?? []);
 
-    if (inqRes.error) notify('error', `Inquiries: ${inqRes.error.message}`);
-    else setInquiries(inqRes.data ?? []);
+      if (inqRes.error) {
+        if (!silent) notify('error', `Inquiries: ${inqRes.error.message}`);
+      } else setInquiries(inqRes.data ?? []);
 
-    if (!staffRes.error) setStaff(staffRes.data ?? []);
+      if (!staffRes.error) setStaff(staffRes.data ?? []);
 
-    // Compute live frontend usage references across all tables via check_media_references RPC
-    if (!albRes.error && !medRes.error) {
-      const nextAlbums = albRes.data ?? [];
-      const nextMedia = medRes.data ?? [];
-      const uniqueUrls = Array.from(
-        new Set(
-          [
-            ...nextAlbums.map((a) => a.cover_image_url),
-            ...nextMedia.map((m) => m.image_url),
-          ]
-            .map((u) => (u ?? '').trim())
-            .filter(Boolean)
-        )
-      );
-      if (uniqueUrls.length > 0) {
-        const { data: refRows, error: refErr } = await supabase.rpc('check_media_references', {
-          p_urls: uniqueUrls,
-        });
-        if (refErr) {
-          notify('error', `Media usage verification: ${refErr.message}`);
-        } else if (Array.isArray(refRows)) {
-          const map = new Map<string, MediaReferenceRow[]>();
-          for (const r of refRows as MediaReferenceRow[]) {
-            const existing = map.get(r.url) ?? [];
-            existing.push(r);
-            map.set(r.url, existing);
+      // Compute live frontend usage references across all tables via check_media_references RPC
+      if (!albRes.error && !medRes.error) {
+        const nextAlbums = albRes.data ?? [];
+        const nextMedia = medRes.data ?? [];
+        const uniqueUrls = Array.from(
+          new Set(
+            [
+              ...nextAlbums.map((a) => a.cover_image_url),
+              ...nextMedia.map((m) => m.image_url),
+            ]
+              .map((u) => (u ?? '').trim())
+              .filter(Boolean)
+          )
+        );
+        if (uniqueUrls.length > 0) {
+          const { data: refRows, error: refErr } = await supabase.rpc('check_media_references', {
+            p_urls: uniqueUrls,
+          });
+          if (refErr) {
+            if (!silent) notify('error', `Media usage check: ${refErr.message}`);
+          } else if (Array.isArray(refRows)) {
+            const map = new Map<string, MediaReferenceRow[]>();
+            for (const r of refRows as MediaReferenceRow[]) {
+              const existing = map.get(r.url) ?? [];
+              existing.push(r);
+              map.set(r.url, existing);
+            }
+            setMediaRefMap(map);
           }
-          setMediaRefMap(map);
+        } else {
+          setMediaRefMap(new Map());
         }
-      } else {
-        setMediaRefMap(new Map());
       }
-    }
 
-    setLoading(false);
-  }, [notify]);
+      if (!silent) setLoading(false);
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useAdminRealtimeSync(
+    'admin-content-media-live',
+    [
+      'inquiries',
+      'career_applications',
+      'career_openings',
+      'news_articles',
+      'gallery_albums',
+      'gallery_media',
+    ],
+    () => loadAll({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const setTab = (tab: ContentTab) => {
     const next = new URLSearchParams(searchParams);

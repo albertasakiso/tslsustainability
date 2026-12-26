@@ -29,7 +29,11 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { TableRow } from '../../../lib/database.types';
-import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminRealtimeSync,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -154,47 +158,58 @@ export function MarketingCrmManager() {
   } | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [conRes, campRes, delRes, evRes, regRes, provRes] = await Promise.all([
-        supabase.from('contacts').select('*').order('created_at', { ascending: false }),
-        supabase.from('marketing_campaigns').select('*').order('created_at', { ascending: false }),
-        supabase
-          .from('campaign_deliveries')
-          .select('*')
-          .order('sent_at', { ascending: false })
-          .limit(200),
-        supabase.from('events').select('id, title').order('start_date', { ascending: false }),
-        supabase.from('event_registrations').select('event_id, primary_contact_email'),
-        fetchAdminNotificationProviders(),
-      ]);
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoading(true);
+      try {
+        const [conRes, campRes, delRes, evRes, regRes, provRes] = await Promise.all([
+          supabase.from('contacts').select('*').order('created_at', { ascending: false }),
+          supabase.from('marketing_campaigns').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('campaign_deliveries')
+            .select('*')
+            .order('sent_at', { ascending: false })
+            .limit(200),
+          supabase.from('events').select('id, title').order('start_date', { ascending: false }),
+          supabase.from('event_registrations').select('event_id, primary_contact_email'),
+          fetchAdminNotificationProviders(),
+        ]);
 
-      const firstErr =
-        conRes.error?.message ||
-        campRes.error?.message ||
-        delRes.error?.message ||
-        evRes.error?.message ||
-        regRes.error?.message ||
-        provRes.error;
-      if (firstErr) {
-        notify('error', firstErr);
+        const firstErr =
+          conRes.error?.message ||
+          campRes.error?.message ||
+          delRes.error?.message ||
+          evRes.error?.message ||
+          regRes.error?.message ||
+          provRes.error;
+        if (firstErr && !silent) {
+          notify('error', firstErr);
+        }
+
+        if (!conRes.error) setContacts(conRes.data ?? []);
+        if (!campRes.error) setCampaigns(campRes.data ?? []);
+        if (!delRes.error) setDeliveries(delRes.data ?? []);
+        if (!evRes.error) setEvents(evRes.data ?? []);
+        if (!regRes.error) setRegEmails(regRes.data ?? []);
+        if (!provRes.error) setProviders(provRes.data ?? []);
+      } finally {
+        if (!silent) setLoading(false);
       }
-
-      if (!conRes.error) setContacts(conRes.data ?? []);
-      if (!campRes.error) setCampaigns(campRes.data ?? []);
-      if (!delRes.error) setDeliveries(delRes.data ?? []);
-      if (!evRes.error) setEvents(evRes.data ?? []);
-      if (!regRes.error) setRegEmails(regRes.data ?? []);
-      if (!provRes.error) setProviders(provRes.data ?? []);
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useAdminRealtimeSync(
+    'admin-marketing-crm-live',
+    ['contacts', 'marketing_campaigns', 'campaign_deliveries', 'event_registrations'],
+    () => loadAll({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const setTab = (tab: CrmTab) => {
     const next = new URLSearchParams(searchParams);

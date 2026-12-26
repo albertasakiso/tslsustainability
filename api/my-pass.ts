@@ -21,9 +21,12 @@ import {
   verifyPublicFormGuard,
 } from './_lib/antiAbuse';
 import {
+  enrichReceiptForUi,
   ensureInvoiceForRegistration,
+  ensureReceiptForRegistrationOrInvoice,
   loadInvoiceFinancialRecords,
   loadInvoiceSiteSummary,
+  resolveRegistrationForCodeAndEmail,
 } from './_lib/invoiceHelpers';
 import { dispatchOpsAlert } from './_lib/opsAlerts';
 import { generateOfficialCertificatePdf } from './_lib/pdfGenerator';
@@ -45,11 +48,16 @@ const challengeTypeEnum = z.enum(
   PAYMENT_CHALLENGE_TYPES as unknown as [PaymentChallengeType, ...PaymentChallengeType[]]
 );
 
-const lookupSchema = z.object({
-  action: z.literal('lookup'),
-  registration_code: z.string().trim().min(4, 'Enter your registration code.').max(80),
-  email: z.string().trim().email('Enter the email address used during registration.').max(200),
-});
+const lookupSchema = z
+  .object({
+    action: z.literal('lookup'),
+    registration_code: z.string().trim().min(4, 'Enter your registration, ticket, invoice, or receipt code.').max(80).optional(),
+    code: z.string().trim().min(4, 'Enter your registration, ticket, invoice, or receipt code.').max(80).optional(),
+    email: z.string().trim().email('Enter the email address used during registration.').max(200),
+  })
+  .refine((v) => Boolean(v.registration_code || v.code), {
+    message: 'Enter your registration, ticket, invoice, or receipt code.',
+  });
 
 const validatePromoSchema = z.object({
   action: z.literal('validate_promo'),
@@ -349,38 +357,35 @@ function parseRawBody(req: VercelRequest): Record<string, unknown> | null {
 }
 
 async function resolveRegistrationForEmail(
-  registrationCode: string,
+  code: string,
   email: string
 ) {
-  const supabase = getAdminSupabase();
-  const normalizedCode = registrationCode.trim().toUpperCase();
-  const normalizedEmail = email.trim().toLowerCase();
+  const resolved = await resolveRegistrationForCodeAndEmail(code, email);
+  if (!resolved) return null;
 
-  const { data: reg, error } = await supabase
-    .from('event_registrations')
-    .select(
-      '*, events(id, slug, title, subtitle, category, delivery_mode, start_date, end_date, timezone, location_name, location_address, virtual_meeting_url, cover_image_url, status, require_payment, require_feedback_for_certificate)'
-    )
-    .eq('registration_code', normalizedCode)
-    .maybeSingle();
+  const supabase = getAdminSupabase();
+  const [{ data: reg, error }, { data: attendees }] = await Promise.all([
+    supabase
+      .from('event_registrations')
+      .select(
+        '*, events(id, slug, title, subtitle, category, delivery_mode, start_date, end_date, timezone, location_name, location_address, virtual_meeting_url, cover_image_url, status, require_payment, require_feedback_for_certificate)'
+      )
+      .eq('id', resolved.registration.id)
+      .maybeSingle(),
+    supabase
+      .from('registration_attendees')
+      .select('*')
+      .eq('registration_id', resolved.registration.id)
+      .order('created_at', { ascending: true }),
+  ]);
 
   if (error || !reg) return null;
 
-  const { data: attendees } = await supabase
-    .from('registration_attendees')
-    .select('*')
-    .eq('registration_id', reg.id)
-    .order('created_at', { ascending: true });
-
-  const attList = attendees ?? [];
-  const matchesPrimary = reg.primary_contact_email.trim().toLowerCase() === normalizedEmail;
-  const matchesAttendee = attList.some(
-    (a) => a.email && a.email.trim().toLowerCase() === normalizedEmail
-  );
-
-  if (!matchesPrimary && !matchesAttendee) return null;
-
-  return { reg, attendees: attList };
+  return {
+    reg,
+    attendees: attendees ?? [],
+    matched_by: resolved.matched_by,
+  };
 }
 
 async function handleLookup(
@@ -400,16 +405,17 @@ async function handleLookup(
     return;
   }
 
-  const matched = await resolveRegistrationForEmail(payload.registration_code, payload.email);
+  const lookupCode = (payload.code || payload.registration_code || '').trim();
+  const matched = await resolveRegistrationForEmail(lookupCode, payload.email);
   if (!matched) {
     sendJson(res, 404, {
       ok: false,
-      error: 'No registration matched that code and email address. Check your confirmation details or submit a Payment Challenge below.',
+      error: 'No registration matched that reference code and email address. Check your confirmation details or submit a Payment Challenge below.',
     });
     return;
   }
 
-  const { reg, attendees } = matched;
+  const { reg, attendees, matched_by } = matched;
   const supabase = getAdminSupabase();
   const normalizedEmail = payload.email.trim().toLowerCase();
   const eventInfo = Array.isArray(reg.events) ? reg.events[0] : reg.events;
@@ -501,14 +507,47 @@ async function handleLookup(
     };
   }
 
+  let publicReceipt: Record<string, unknown> | null = null;
+  if (reg.payment_status === 'paid' || reg.payment_status === 'waived') {
+    try {
+      const ensuredReceipt = await ensureReceiptForRegistrationOrInvoice({
+        registrationId: reg.id,
+        invoiceId: ensuredInvoice?.invoice.id ?? null,
+      });
+      if (ensuredReceipt) {
+        publicReceipt = enrichReceiptForUi(ensuredReceipt.receipt, {
+          invoiceNumber: ensuredInvoice?.invoice.invoice_number ?? null,
+          registrationCode: reg.registration_code,
+          event: eventInfo
+            ? {
+                id: eventInfo.id,
+                slug: eventInfo.slug,
+                title: eventInfo.title,
+                start_date: eventInfo.start_date,
+                end_date: eventInfo.end_date,
+                location_name: eventInfo.location_name,
+                delivery_mode: eventInfo.delivery_mode,
+              }
+            : null,
+          site,
+          publicSanitized: true,
+        }) as unknown as Record<string, unknown>;
+      }
+    } catch {
+      // Non-fatal: pass lookup still succeeds even if receipt generation fails
+    }
+  }
+
   const { events: _evNested, ...cleanReg } = reg;
 
   sendJson(res, 200, {
     ok: true,
+    matched_by,
     registration: cleanReg,
     event: eventInfo ?? null,
     attendees: enrichedAttendees,
     invoice: publicInvoice,
+    receipt: publicReceipt,
     site,
     certificates: visibleCertificates,
     certificates_gated_by_feedback: certificatesGatedByFeedback,

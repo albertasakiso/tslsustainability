@@ -64,7 +64,11 @@ import {
 } from '../../../lib/documentBranding';
 import { formatFileSize, MAX_UPLOAD_BYTES, TSL_MEDIA_BUCKET } from '../../../lib/mediaUpload';
 import { safeCmsHref } from '../../../lib/cmsSafety';
-import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminRealtimeSync,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -563,41 +567,54 @@ export function NewsletterManager() {
     }
   }, [actor?.email, testEmail]);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [issuesRes, contactsRes, partnersRes] = await Promise.all([
-        supabase
-          .from('newsletter_issues')
-          .select('*')
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('contacts')
-          .select('*')
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('partners_sponsors')
-          .select('*')
-          .eq('is_published', true)
-          .order('display_order', { ascending: true })
-          .order('name', { ascending: true }),
-      ]);
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoading(true);
+      try {
+        const [issuesRes, contactsRes, partnersRes] = await Promise.all([
+          supabase
+            .from('newsletter_issues')
+            .select('*')
+            .order('created_at', { ascending: false }),
+          supabase
+            .from('contacts')
+            .select('*')
+            .order('created_at', { ascending: false }),
+          supabase
+            .from('partners_sponsors')
+            .select('*')
+            .eq('is_published', true)
+            .order('display_order', { ascending: true })
+            .order('name', { ascending: true }),
+        ]);
 
-      if (issuesRes.error) notify('error', issuesRes.error.message);
-      else setIssues(issuesRes.data ?? []);
+        if (issuesRes.error) {
+          if (!silent) notify('error', issuesRes.error.message);
+        } else setIssues(issuesRes.data ?? []);
 
-      if (contactsRes.error) notify('error', contactsRes.error.message);
-      else setContacts(contactsRes.data ?? []);
+        if (contactsRes.error) {
+          if (!silent) notify('error', contactsRes.error.message);
+        } else setContacts(contactsRes.data ?? []);
 
-      if (!partnersRes.error) setPartners(partnersRes.data ?? []);
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+        if (!partnersRes.error) setPartners(partnersRes.data ?? []);
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useAdminRealtimeSync(
+    'admin-newsletter-live',
+    ['newsletter_issues', 'contacts', 'partners_sponsors'],
+    () => loadAll({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const setTab = (tab: StudioTab) => {
     const next = new URLSearchParams(searchParams);

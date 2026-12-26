@@ -25,10 +25,14 @@ export function useModalDialog(
     if (!dialog) return;
 
     if (open) {
-      if (!dialog.open) {
+      if (dialog.isConnected && !dialog.open) {
         closingProgrammaticallyRef.current = false;
         dialog.removeAttribute('data-closing');
-        dialog.showModal();
+        try {
+          dialog.showModal();
+        } catch {
+          // Ignore InvalidStateError if dialog is already open or detached during rapid re-renders
+        }
       }
     } else if (dialog.open) {
       const closeProgrammatically = () => {
@@ -126,7 +130,7 @@ export function useModalDialog(
       dialog.removeEventListener('close', handleClose);
       dialog.removeEventListener('cancel', handleCancel);
     };
-  }, [dialogRef, lightDismiss, preventClose]);
+  }, [dialogRef, open, lightDismiss, preventClose]);
 }
 
 export function getClosedByProps(mode: 'any' | 'closerequest' | 'none'): Record<string, unknown> {

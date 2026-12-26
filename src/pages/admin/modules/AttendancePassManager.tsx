@@ -45,7 +45,7 @@ import {
   VolumeX,
   XCircle,
 } from 'lucide-react';
-import { supabase, subscribeToTableChanges } from '../../../lib/supabase';
+import { supabase } from '../../../lib/supabase';
 import {
   DeskWalkInModal,
   VenueEntranceQrModal,
@@ -83,6 +83,7 @@ import {
 import {
   useAdmin,
   useAdminModuleActive,
+  useAdminRealtimeSync,
   useAdminSearchParams,
 } from '../../../components/admin/AdminContext';
 import {
@@ -466,7 +467,7 @@ export function AttendancePassManager() {
 
         const firstError =
           evRes.error || regRes.error || attRes.error || logRes.error || badgeRes.error;
-        if (firstError) {
+        if (firstError && !opts?.silent) {
           notify('error', firstError.message);
         }
 
@@ -495,7 +496,7 @@ export function AttendancePassManager() {
         if (!attRes.error) setAttendees((attRes.data ?? []) as AttendeeRow[]);
         if (!logRes.error) setAttendanceLogs((logRes.data ?? []) as AttendanceLogRow[]);
         if (!badgeRes.error) setBadgeTemplates(badgeList);
-        if (!brandingRes.error && brandingRes.data) {
+        if (!opts?.silent && !brandingRes.error && brandingRes.data) {
           setBadgeBrandingConfig(
             normalizeBadgeBrandingConfig(brandingRes.data.badge_branding_config)
           );
@@ -2274,16 +2275,12 @@ export function AttendancePassManager() {
   const [venueQrOpen, setVenueQrOpen] = useState(false);
   const [walkInOpen, setWalkInOpen] = useState(false);
 
-  useEffect(() => {
-    const unsub = subscribeToTableChanges(
-      'tsl-attendance-mgr-live',
-      ['attendance_logs', 'registration_attendees'],
-      () => {
-        void loadData({ silent: true });
-      }
-    );
-    return unsub;
-  }, [loadData]);
+  useAdminRealtimeSync(
+    'tsl-attendance-mgr-live',
+    ['event_registrations', 'registration_attendees', 'attendance_logs', 'events'],
+    () => loadData({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const queuedForBadgePrint = useMemo(
     () =>

@@ -212,6 +212,26 @@ export type PaymentTransactionFraudStatus = 'clear' | 'flagged' | 'blocked' | 'r
 export type SmsDispatchStatus = 'sent' | 'blocked' | 'failed' | 'test';
 export type TurnstileEnforcementMode = 'deferred_svg_only' | 'auto_when_configured';
 export type QrLinkTargetType = 'event' | 'academy_program';
+export type PaymentReceiptSource =
+  | 'gateway'
+  | 'bank_transfer'
+  | 'mobile_money'
+  | 'manual_support'
+  | 'cash'
+  | 'cheque'
+  | 'waived';
+export type PaymentReceiptStatus = 'issued' | 'void';
+export type AdminNotificationCategory =
+  | 'registration'
+  | 'payment'
+  | 'dispute'
+  | 'inquiry'
+  | 'career'
+  | 'attendance'
+  | 'receipt'
+  | 'compliance'
+  | 'system';
+export type AdminNotificationSeverity = 'info' | 'success' | 'warning' | 'urgent';
 
 export interface Database {
   public: {
@@ -2568,6 +2588,114 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['registration_qr_links']['Insert']>;
         Relationships: [];
       };
+      payment_receipts: {
+        Row: {
+          id: string;
+          receipt_number: string;
+          invoice_id: string | null;
+          registration_id: string | null;
+          event_id: string | null;
+          invoice_payment_id: string | null;
+          receipt_source: PaymentReceiptSource;
+          payer_name: string;
+          payer_email: string | null;
+          payer_phone: string | null;
+          payer_organization: string | null;
+          payer_tin: string | null;
+          currency: string;
+          amount_paid: number;
+          tax_amount: number;
+          tax_breakdown: Json;
+          line_items: Json;
+          payment_method: string;
+          gateway_provider: string | null;
+          gateway_reference: string | null;
+          payment_date: string;
+          issued_at: string;
+          issued_by: string | null;
+          issued_by_name: string | null;
+          support_reason: string | null;
+          reprint_count: number;
+          last_downloaded_at: string | null;
+          status: PaymentReceiptStatus;
+          void_reason: string | null;
+          voided_at: string | null;
+          notes: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          receipt_number?: string;
+          invoice_id?: string | null;
+          registration_id?: string | null;
+          event_id?: string | null;
+          invoice_payment_id?: string | null;
+          receipt_source?: PaymentReceiptSource;
+          payer_name: string;
+          payer_email?: string | null;
+          payer_phone?: string | null;
+          payer_organization?: string | null;
+          payer_tin?: string | null;
+          currency?: string;
+          amount_paid?: number;
+          tax_amount?: number;
+          tax_breakdown?: Json;
+          line_items?: Json;
+          payment_method?: string;
+          gateway_provider?: string | null;
+          gateway_reference?: string | null;
+          payment_date?: string;
+          issued_at?: string;
+          issued_by?: string | null;
+          issued_by_name?: string | null;
+          support_reason?: string | null;
+          reprint_count?: number;
+          last_downloaded_at?: string | null;
+          status?: PaymentReceiptStatus;
+          void_reason?: string | null;
+          voided_at?: string | null;
+          notes?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['payment_receipts']['Insert']>;
+        Relationships: [];
+      };
+      admin_notifications: {
+        Row: {
+          id: string;
+          category: AdminNotificationCategory;
+          severity: AdminNotificationSeverity;
+          title: string;
+          body: string;
+          target_route: string;
+          entity_type: string | null;
+          entity_id: string | null;
+          metadata: Json;
+          is_read: boolean;
+          read_by: string | null;
+          read_at: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          category: AdminNotificationCategory;
+          severity?: AdminNotificationSeverity;
+          title: string;
+          body: string;
+          target_route?: string;
+          entity_type?: string | null;
+          entity_id?: string | null;
+          metadata?: Json;
+          is_read?: boolean;
+          read_by?: string | null;
+          read_at?: string | null;
+          created_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['admin_notifications']['Insert']>;
+        Relationships: [];
+      };
     };
     Views: {
       public_payment_providers: {
@@ -2743,6 +2871,10 @@ export interface Database {
         Returns: string;
       };
       generate_payment_challenge_number: {
+        Args: Record<string, never>;
+        Returns: string;
+      };
+      generate_payment_receipt_number: {
         Args: Record<string, never>;
         Returns: string;
       };

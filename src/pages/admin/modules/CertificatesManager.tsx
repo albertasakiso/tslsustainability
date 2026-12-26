@@ -70,7 +70,11 @@ import {
 import { TSL_DEFAULT_LOGO_URL } from '../../../lib/mediaDefaults';
 import { formatFileSize, uploadImageAsWebp } from '../../../lib/mediaUpload';
 import { useCms } from '../../../context/CmsContext';
-import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminContext';
+import {
+  useAdmin,
+  useAdminRealtimeSync,
+  useAdminSearchParams,
+} from '../../../components/admin/AdminContext';
 import {
   AdminDataTable,
   type BulkAction,
@@ -753,56 +757,69 @@ export function CertificatesManager() {
     [mapRowToForm]
   );
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [tplRes, issRes, evRes, attRes, partRes] = await Promise.all([
-        supabase
-          .from('certificate_templates')
-          .select('*')
-          .order('is_default', { ascending: false })
-          .order('event_type', { ascending: true })
-          .order('name', { ascending: true }),
-        supabase.from('issued_certificates').select('*').order('created_at', { ascending: false }),
-        supabase
-          .from('events')
-          .select('id, title, end_date, program_id, certificate_template_id')
-          .order('start_date', { ascending: false }),
-        supabase.from('registration_attendees').select('*'),
-        supabase
-          .from('partners_sponsors')
-          .select('*')
-          .eq('is_published', true)
-          .order('display_order', { ascending: true })
-          .order('name', { ascending: true }),
-      ]);
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoading(true);
+      try {
+        const [tplRes, issRes, evRes, attRes, partRes] = await Promise.all([
+          supabase
+            .from('certificate_templates')
+            .select('*')
+            .order('is_default', { ascending: false })
+            .order('event_type', { ascending: true })
+            .order('name', { ascending: true }),
+          supabase.from('issued_certificates').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('events')
+            .select('id, title, end_date, program_id, certificate_template_id')
+            .order('start_date', { ascending: false }),
+          supabase.from('registration_attendees').select('*'),
+          supabase
+            .from('partners_sponsors')
+            .select('*')
+            .eq('is_published', true)
+            .order('display_order', { ascending: true })
+            .order('name', { ascending: true }),
+        ]);
 
-      const firstErr =
-        tplRes.error || issRes.error || evRes.error || attRes.error || partRes.error;
-      if (firstErr) {
-        notify('error', firstErr.message);
+        const firstErr =
+          tplRes.error || issRes.error || evRes.error || attRes.error || partRes.error;
+        if (firstErr && !silent) {
+          notify('error', firstErr.message);
+        }
+
+        const tplData = tplRes.data ?? [];
+        if (!tplRes.error) setTemplates(tplData);
+        if (!issRes.error) setIssued(issRes.data ?? []);
+        if (!evRes.error) setEvents(evRes.data ?? []);
+        if (!attRes.error) setAttendees(attRes.data ?? []);
+        if (!partRes.error) setPartners(partRes.data ?? []);
+
+        if (!silent) {
+          setForm((prev) => {
+            if (prev.id || tplData.length === 0) return prev;
+            const def = tplData.find((t) => t.is_default) ?? tplData[0];
+            return mapRowToForm(def);
+          });
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-
-      const tplData = tplRes.data ?? [];
-      if (!tplRes.error) setTemplates(tplData);
-      if (!issRes.error) setIssued(issRes.data ?? []);
-      if (!evRes.error) setEvents(evRes.data ?? []);
-      if (!attRes.error) setAttendees(attRes.data ?? []);
-      if (!partRes.error) setPartners(partRes.data ?? []);
-
-      setForm((prev) => {
-        if (prev.id || tplData.length === 0) return prev;
-        const def = tplData.find((t) => t.is_default) ?? tplData[0];
-        return mapRowToForm(def);
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [mapRowToForm, notify]);
+    },
+    [mapRowToForm, notify]
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useAdminRealtimeSync(
+    'admin-certificates-live',
+    ['issued_certificates', 'certificate_templates', 'registration_attendees', 'events'],
+    () => loadAll({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const setTab = (tab: CertTab) => {
     const next = new URLSearchParams(searchParams);

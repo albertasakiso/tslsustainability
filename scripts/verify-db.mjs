@@ -99,6 +99,8 @@ const EXPECTED_TABLES = [
   'sms_dispatch_logs',
   'payment_fraud_events',
   'registration_qr_links',
+  'payment_receipts',
+  'admin_notifications',
 ];
 
 const SERVER_ONLY_TABLES = new Set([
@@ -2790,6 +2792,202 @@ async function run() {
         'Migration 022 (24c) PostgREST: anon strictly BLOCKED from registration_qr_links & increment_qr_link_scan()',
         !qrTblResp.ok && !qrRpcResp.ok,
         `statuses=${qrTblResp.status}/${qrRpcResp.status}`
+      );
+    }
+
+    // 25. Migration 023: Official Payment Receipts, Real-Time Admin Notifications & Operational Realtime Publication
+    const m23MetaRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'payment_receipts') AS rcp_cols,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'payment_receipts'
+           AND indexname IN (
+             'idx_payment_receipts_registration_id',
+             'idx_payment_receipts_invoice_id',
+             'idx_payment_receipts_event_id',
+             'idx_payment_receipts_invoice_payment_id',
+             'idx_payment_receipts_issued_by',
+             'idx_payment_receipts_gateway_reference',
+             'idx_payment_receipts_payer_email_lower',
+             'idx_payment_receipts_status_issued_at'
+           )) AS rcp_indexes,
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'admin_notifications') AS notif_cols,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'admin_notifications'
+           AND indexname IN (
+             'idx_admin_notifications_is_read_created_at',
+             'idx_admin_notifications_category_created_at',
+             'idx_admin_notifications_read_by',
+             'idx_admin_notifications_entity'
+           )) AS notif_indexes,
+        (SELECT count(*)::int FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND NOT t.tgisinternal
+           AND t.tgname IN (
+             'trg_notify_event_registration_insert',
+             'trg_notify_event_registration_paid',
+             'trg_notify_payment_challenge_insert',
+             'trg_notify_inquiry_insert',
+             'trg_notify_accessibility_feedback_insert',
+             'trg_notify_career_application_insert',
+             'trg_notify_event_waitlist_insert',
+             'trg_notify_event_feedback_survey_insert',
+             'trg_notify_payment_receipt_insert'
+           )) AS notif_triggers,
+        (SELECT count(*)::int FROM pg_publication_tables
+         WHERE pubname = 'supabase_realtime' AND schemaname = 'public'
+           AND tablename = ANY(ARRAY[
+             'event_registrations','registration_attendees','attendance_logs','events',
+             'event_waitlist','event_feedback_surveys','invoices','invoice_payments',
+             'credit_notes','payment_challenges','payment_webhook_events','payment_receipts',
+             'inquiries','accessibility_feedback','career_applications','contacts',
+             'issued_certificates','certificate_templates','badge_templates',
+             'registration_qr_links','notification_templates','admin_notifications',
+             'site_settings','cms_sections','ad_campaigns','services','academy_programs',
+             'news_articles','gallery_albums','gallery_media','career_openings',
+             'partners_sponsors','team_members','newsletter_issues','course_materials'
+           ])) AS realtime_tables,
+        (SELECT count(*)::int FROM public.event_registrations r
+         WHERE r.payment_status IN ('paid', 'waived')
+           AND NOT EXISTS (
+             SELECT 1 FROM public.payment_receipts pr
+             WHERE pr.registration_id = r.id AND pr.status = 'issued'
+           )) AS settled_missing_receipt
+    `);
+    const m23m = m23MetaRes.rows[0];
+    check(
+      'Migration 023 (25a): payment_receipts (33 cols, 8 idx), admin_notifications (13 cols, 4 idx), 9 notify triggers, 35 realtime tables & 0 settled registrations missing receipt',
+      m23m.rcp_cols === 33 &&
+        m23m.rcp_indexes === 8 &&
+        m23m.notif_cols === 13 &&
+        m23m.notif_indexes === 4 &&
+        m23m.notif_triggers === 9 &&
+        m23m.realtime_tables === 35 &&
+        m23m.settled_missing_receipt === 0,
+      JSON.stringify(m23m)
+    );
+
+    let m23AutoNumOk = false;
+    let m23ChecksOk = false;
+    let m23TriggersOk = false;
+    let m23AnonSqlBlocked = false;
+    await client.query('BEGIN');
+    try {
+      const seqBefore = await client.query('SELECT last_value, is_called FROM public.payment_receipt_seq');
+      const insRcp = await client.query(`
+        INSERT INTO public.payment_receipts (
+          receipt_number, receipt_source, payer_name, payer_email, currency, amount_paid, payment_method
+        )
+        VALUES ('', 'manual_support', 'QA Official Payer', 'qa.receipt@example.com', 'GHS', 2800, 'bank_transfer')
+        RETURNING id, receipt_number
+      `);
+      const rcpRow = insRcp.rows[0];
+      m23AutoNumOk = /^TSL-RCP-\d{8}-\d{6}$/.test(rcpRow?.receipt_number || '');
+
+      const rcpNotif = await client.query(
+        "SELECT category, severity FROM public.admin_notifications WHERE entity_type = 'payment_receipt' AND entity_id = $1",
+        [rcpRow.id]
+      );
+      const insInq = await client.query(`
+        INSERT INTO public.inquiries (inquiry_type, full_name, email, subject, message)
+        VALUES ('esg_advisory', 'QA Realtime Inquiry', 'qa.inq@example.com', 'Realtime check', 'Testing trigger')
+        RETURNING id
+      `);
+      const inqNotif = await client.query(
+        "SELECT category, severity FROM public.admin_notifications WHERE entity_type = 'inquiry' AND entity_id = $1",
+        [insInq.rows[0].id]
+      );
+      const insChal = await client.query(`
+        INSERT INTO public.payment_challenges (challenge_type, reporter_name, reporter_email, amount_claimed, description)
+        VALUES ('deducted_not_reflected', 'QA Realtime Dispute', 'qa.chal@example.com', 1200, 'Testing dispute trigger')
+        RETURNING id
+      `);
+      const chalNotif = await client.query(
+        "SELECT category, severity FROM public.admin_notifications WHERE entity_type = 'payment_challenge' AND entity_id = $1",
+        [insChal.rows[0].id]
+      );
+      m23TriggersOk =
+        rcpNotif.rows[0]?.category === 'receipt' &&
+        rcpNotif.rows[0]?.severity === 'success' &&
+        inqNotif.rows[0]?.category === 'inquiry' &&
+        chalNotif.rows[0]?.category === 'dispute' &&
+        chalNotif.rows[0]?.severity === 'urgent';
+
+      // Restore payment_receipt_seq so rolled-back QA row leaves zero sequence gap
+      await client.query('SELECT setval($1, $2, $3)', [
+        'public.payment_receipt_seq',
+        Number(seqBefore.rows[0].last_value),
+        Boolean(seqBefore.rows[0].is_called),
+      ]);
+
+      const blkBadSource = await expectError(
+        client,
+        `INSERT INTO public.payment_receipts (receipt_number, receipt_source, payer_name, amount_paid)
+         VALUES ('', 'crypto_invalid', 'Bad Source', 100)`,
+        [],
+        'sp_m23_bad_source'
+      );
+      const blkBadCat = await expectError(
+        client,
+        `INSERT INTO public.admin_notifications (category, title, body)
+         VALUES ('invalid_cat', 'Bad', 'Bad')`,
+        [],
+        'sp_m23_bad_cat'
+      );
+      m23ChecksOk = blkBadSource.blocked && blkBadCat.blocked;
+
+      await client.query('SET LOCAL ROLE anon');
+      const blkAnonRcp = await expectError(
+        client,
+        'SELECT * FROM public.payment_receipts',
+        [],
+        'sp_m23_anon_rcp'
+      );
+      const blkAnonNotif = await expectError(
+        client,
+        'SELECT * FROM public.admin_notifications',
+        [],
+        'sp_m23_anon_notif'
+      );
+      const blkAnonGen = await expectError(
+        client,
+        'SELECT public.generate_payment_receipt_number()',
+        [],
+        'sp_m23_anon_gen'
+      );
+      m23AnonSqlBlocked = blkAnonRcp.blocked && blkAnonNotif.blocked && blkAnonGen.blocked;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 023 (25b): auto TSL-RCP number, CHECK guards, auto-notification triggers & anon SQL blocked',
+      m23AutoNumOk && m23ChecksOk && m23TriggersOk && m23AnonSqlBlocked,
+      `auto_num=${m23AutoNumOk}, checks=${m23ChecksOk}, triggers=${m23TriggersOk}, anon_blocked=${m23AnonSqlBlocked}`
+    );
+
+    if (supabaseUrl && publishableKey) {
+      const m23Headers = {
+        apikey: publishableKey,
+        Authorization: `Bearer ${publishableKey}`,
+        'Content-Type': 'application/json',
+      };
+      const [rcpResp, notifResp, genResp] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/payment_receipts?select=*`, { headers: m23Headers }),
+        fetch(`${supabaseUrl}/rest/v1/admin_notifications?select=*`, { headers: m23Headers }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/generate_payment_receipt_number`, {
+          method: 'POST',
+          headers: m23Headers,
+          body: '{}',
+        }),
+      ]);
+      check(
+        'Migration 023 (25c) PostgREST: anon strictly BLOCKED from payment_receipts, admin_notifications & generate_payment_receipt_number()',
+        !rcpResp.ok && !notifResp.ok && !genResp.ok,
+        `statuses=${rcpResp.status}/${notifResp.status}/${genResp.status}`
       );
     }
 

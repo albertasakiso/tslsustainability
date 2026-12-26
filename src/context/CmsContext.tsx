@@ -10,7 +10,7 @@ import React, {
 import {
   isSupabaseConfigured,
   REALTIME_CMS_TABLES,
-  subscribeToTableChanges,
+  subscribeToTableChangesDebounced,
   supabase,
 } from '../lib/supabase';
 import type { PublicTableName, TableRow } from '../lib/database.types';
@@ -288,11 +288,7 @@ function requestLiveSiteSettings(): Promise<SiteSettingsRow | null> {
     .catch(() => null);
 }
 
-const REALTIME_PUBLIC_TABLES: readonly PublicTableName[] = [
-  ...REALTIME_CMS_TABLES,
-  'team_members',
-  'newsletter_issues',
-];
+const REALTIME_PUBLIC_TABLES: readonly PublicTableName[] = REALTIME_CMS_TABLES;
 
 function isStandaloneCheckinPathname(): boolean {
   if (typeof window === 'undefined') return false;
@@ -659,56 +655,70 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       const tablesToWatch: readonly PublicTableName[] = isStandaloneCheckinPathname()
         ? (['site_settings', 'events'] as const)
         : REALTIME_PUBLIC_TABLES;
-      unsubscribe = subscribeToTableChanges(
+      unsubscribe = subscribeToTableChangesDebounced(
         'tsl-public-cms-live',
         tablesToWatch,
-        (payload) => {
+        (_latestPayload, batchedTables) => {
+          if (disposed) return;
           setRealtimeConnected(true);
           setLastUpdatedAt(new Date().toISOString());
-          switch (payload.table) {
-            case 'site_settings':
-              void fetchSettings();
-              break;
-            case 'cms_sections':
-              void fetchSections();
-              break;
-            case 'ad_campaigns':
-              void fetchAds();
-              break;
-            case 'services':
-              void fetchServices();
-              break;
-            case 'academy_programs':
-              void fetchPrograms();
-              break;
-            case 'events':
-              void fetchEvents();
-              break;
-            case 'news_articles':
-              void fetchArticles();
-              break;
-            case 'gallery_albums':
-            case 'gallery_media':
-              void fetchGallery();
-              break;
-            case 'career_openings':
-              void fetchCareers();
-              break;
-            case 'partners_sponsors':
-              void fetchPartnersSponsors();
-              break;
-            case 'team_members':
-              void fetchTeamMembers();
-              break;
-            case 'newsletter_issues':
-              void fetchNewsletters();
-              break;
-            default:
-              break;
+          let galleryQueued = false;
+          for (const table of batchedTables) {
+            switch (table) {
+              case 'site_settings':
+                void fetchSettings();
+                break;
+              case 'cms_sections':
+                void fetchSections();
+                break;
+              case 'ad_campaigns':
+                void fetchAds();
+                break;
+              case 'services':
+                void fetchServices();
+                break;
+              case 'academy_programs':
+                void fetchPrograms();
+                break;
+              case 'events':
+                void fetchEvents();
+                break;
+              case 'news_articles':
+                void fetchArticles();
+                break;
+              case 'gallery_albums':
+              case 'gallery_media':
+                if (!galleryQueued) {
+                  galleryQueued = true;
+                  void fetchGallery();
+                }
+                break;
+              case 'career_openings':
+                void fetchCareers();
+                break;
+              case 'partners_sponsors':
+                void fetchPartnersSponsors();
+                break;
+              case 'team_members':
+                void fetchTeamMembers();
+                break;
+              case 'newsletter_issues':
+                void fetchNewsletters();
+                break;
+              default:
+                break;
+            }
           }
+        },
+        {
+          debounceMs: 250,
+          onStatusChange: (status) => {
+            if (!disposed) {
+              setRealtimeConnected(status === 'SUBSCRIBED');
+            }
+          },
         }
       );
-      setRealtimeConnected(true);
     };
 
     const win = window as Window & {
@@ -747,6 +757,51 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
     fetchTeamMembers,
     fetchNewsletters,
   ]);
+
+  // Silent tab-focus and network-recovery resync so public visitors always see fresh CMS changes without reloading
+  useEffect(() => {
+    if (!isSupabaseConfigured || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+
+    let lastResyncAt = 0;
+    let disposed = false;
+
+    const runSilentResync = (force: boolean) => {
+      if (disposed) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const now = Date.now();
+      if (!force && now - lastResyncAt < 5000) return;
+      lastResyncAt = now;
+
+      const jobs = isStandaloneCheckinPathname()
+        ? [fetchSettings(), fetchEvents()]
+        : [fetchSettings(), fetchSections(), fetchEvents(), fetchServices(), fetchPrograms()];
+
+      void Promise.allSettled(jobs).then(() => {
+        if (!disposed) {
+          setLastUpdatedAt(new Date().toISOString());
+        }
+      });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        runSilentResync(false);
+      }
+    };
+    const onOnline = () => {
+      runSilentResync(true);
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [fetchSettings, fetchSections, fetchEvents, fetchServices, fetchPrograms]);
 
   const cmsReady = !loading && sectionsFetched;
 

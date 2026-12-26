@@ -45,6 +45,10 @@ import {
   type InvoiceRecord,
 } from '../../components/shared/InvoiceModal';
 import {
+  OfficialReceiptModal,
+  type OfficialReceiptRecord,
+} from '../../components/shared/OfficialReceiptModal';
+import {
   Badge,
   Button,
   ButtonLink,
@@ -322,6 +326,7 @@ interface LookupPassPayload {
   event: PassEventSummary;
   attendees: PassAttendee[];
   invoice?: InvoiceRecord | null;
+  receipt?: OfficialReceiptRecord | null;
   certificates?: PassCertificate[];
   certificates_gated_by_feedback?: boolean;
   certificates_available_count?: number;
@@ -467,6 +472,8 @@ export function MyPassPortalPage() {
   const [qrMap, setQrMap] = useState<Record<string, string>>({});
   const [loadedFromCache, setLoadedFromCache] = useState(false);
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+  const [receiptModalOpen, setReceiptModalOpen] = useState(false);
+  const [receiptLoading, setReceiptLoading] = useState(false);
   const [passActionBusy, setPassActionBusy] = useState<string | null>(null);
   const [copiedPassActionKey, setCopiedPassActionKey] = useState<string | null>(null);
   const copiedPassTimerRef = useRef<number | null>(null);
@@ -670,7 +677,7 @@ export function MyPassPortalPage() {
       const cleanEmail = rawEmail.trim().toLowerCase();
       if (cleanCode.length < 4 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
         setLookupError(
-          'Enter both your exact Registration Code (e.g. TSL-REG-...) and registered email address.'
+          'Enter your Registration, Ticket, Invoice, or Receipt Code (e.g. TSL-REG-..., TSL-TKT-..., or TSL-RCP-...) along with your registered email address.'
         );
         return null;
       }
@@ -767,6 +774,95 @@ export function MyPassPortalPage() {
     }
   }, [initialCode, initialEmail, performPassLookup]);
 
+  // Silent live payment-status sync while loaded pass is pending or partially paid
+  useEffect(() => {
+    const payStatus = (passData?.registration.payment_status || '').toLowerCase();
+    const needsSync = payStatus === 'pending' || payStatus === 'partially_paid';
+    const regCode = passData?.registration.registration_code;
+    const regEmail = passData?.registration.primary_contact_email;
+    if (!passData || !needsSync || isOffline || !regCode || !regEmail) {
+      return;
+    }
+
+    let disposed = false;
+    let inFlight = false;
+
+    const silentSyncPass = async () => {
+      if (disposed || inFlight) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      inFlight = true;
+      try {
+        const res = await fetch('/api/my-pass', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'lookup',
+            registration_code: regCode,
+            email: regEmail,
+          }),
+        });
+        if (!res.ok || disposed) return;
+        const data = (await res.json().catch(() => null)) as
+          | (LookupPassPayload & { ok?: boolean })
+          | null;
+        if (!data || data.ok === false || !data.registration || !data.event || disposed) return;
+
+        const nextPay = (data.registration.payment_status || '').toLowerCase();
+        const statusChanged =
+          nextPay !== payStatus ||
+          data.registration.status !== passData.registration.status ||
+          Boolean(data.receipt?.receipt_number && data.receipt.receipt_number !== passData.receipt?.receipt_number) ||
+          (data.certificates?.length ?? 0) !== (passData.certificates?.length ?? 0);
+
+        if (statusChanged) {
+          const nextQrs = await generateQrCodesForAttendees(data.attendees ?? []);
+          if (disposed) return;
+          setPassData(data);
+          setQrMap(nextQrs);
+          setLoadedFromCache(false);
+          const snapshot: OfflinePassSnapshot = {
+            savedAt: new Date().toISOString(),
+            lookupCode: data.registration.registration_code,
+            lookupEmail: data.registration.primary_contact_email,
+            payload: data,
+            qrMap: nextQrs,
+          };
+          writeOfflineCache(snapshot);
+          setCachedSnapshot(snapshot);
+          if (nextPay === 'paid' || nextPay === 'waived') {
+            notify({
+              title: 'Payment Confirmed',
+              description: 'Your official payment receipt is now ready to view, print, or download.',
+              tone: 'success',
+            });
+          }
+        }
+      } catch {
+        // Silent background sync — keep existing loaded pass untouched
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void silentSyncPass();
+    }, 12000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void silentSyncPass();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [passData, isOffline, generateQrCodesForAttendees, notify]);
+
   function switchTab(nextId: string) {
     const nextTab = parseTabParam(nextId);
     const nextParams = new URLSearchParams(searchParams);
@@ -839,7 +935,7 @@ export function MyPassPortalPage() {
       }
       if (!eventId) {
         setSurveyError(
-          'Could not verify your registration for this evaluation. Confirm your registration code and email.'
+          'Could not confirm your registration for this evaluation. Check your registration code and email.'
         );
         return;
       }
@@ -1514,6 +1610,107 @@ export function MyPassPortalPage() {
     };
   }, [passData, liveOrgTin, policy.policy_summary]);
 
+  const receiptRecordForModal = useMemo<OfficialReceiptRecord | null>(() => {
+    if (!passData) return null;
+    if (passData.receipt && passData.receipt.receipt_number) {
+      return {
+        ...passData.receipt,
+        event_title: passData.receipt.event_title || passData.event.title,
+        event_dates:
+          passData.receipt.event_dates ||
+          formatDateRange(passData.event.start_date, passData.event.end_date),
+        event_location:
+          passData.receipt.event_location || passData.event.location_name || 'Accra, Ghana',
+        org_tin: passData.receipt.org_tin || liveOrgTin,
+      };
+    }
+
+    const payStatus = (passData.registration.payment_status || '').toLowerCase();
+    if (payStatus !== 'paid' && payStatus !== 'waived') return null;
+
+    const reg = passData.registration;
+    const total = Number(reg.total_amount ?? 0);
+    return {
+      receipt_number: reg.invoice_number || reg.registration_code,
+      invoice_number: reg.invoice_number || reg.registration_code,
+      registration_id: reg.id,
+      registration_code: reg.registration_code,
+      event_id: passData.event.id,
+      event_title: passData.event.title,
+      event_dates: formatDateRange(passData.event.start_date, passData.event.end_date),
+      event_location: passData.event.location_name || 'Accra, Ghana',
+      receipt_source: payStatus === 'waived' ? 'waived' : reg.payment_provider || 'gateway',
+      payer_name: reg.primary_contact_name,
+      payer_email: reg.primary_contact_email,
+      payer_phone: reg.primary_contact_phone,
+      payer_organization: reg.organization,
+      currency: reg.currency || passData.event.currency || 'GHS',
+      amount_paid: payStatus === 'waived' ? 0 : total,
+      line_items:
+        invoiceRecordForModal?.line_items && invoiceRecordForModal.line_items.length > 0
+          ? invoiceRecordForModal.line_items
+          : [
+              {
+                description: `${passData.event.title} (${formatDeliveryMode(passData.event.delivery_mode)})`,
+                quantity: Math.max(1, reg.participant_count || 1),
+                unit_price:
+                  reg.participant_count > 0
+                    ? Math.round((total / reg.participant_count) * 100) / 100
+                    : total,
+                total,
+              },
+            ],
+      payment_method: reg.payment_provider,
+      gateway_provider: reg.payment_provider,
+      gateway_reference: reg.payment_reference,
+      payment_date: invoiceRecordForModal?.paid_at || invoiceRecordForModal?.issued_at || null,
+      issued_at: invoiceRecordForModal?.paid_at || invoiceRecordForModal?.issued_at || null,
+      status: 'issued',
+      org_tin: liveOrgTin,
+    };
+  }, [passData, invoiceRecordForModal, liveOrgTin]);
+
+  const canOpenOfficialReceipt = Boolean(
+    passData &&
+      (passData.receipt?.receipt_number ||
+        passData.registration.payment_status === 'paid' ||
+        passData.registration.payment_status === 'waived')
+  );
+
+  async function handleOpenOfficialReceipt() {
+    if (!passData) return;
+    setInvoiceModalOpen(false);
+    setReceiptModalOpen(true);
+
+    if (passData.receipt?.receipt_number || isOffline) return;
+
+    setReceiptLoading(true);
+    try {
+      const res = await fetch('/api/invoices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'public_get_receipt',
+          registration_code: passData.registration.registration_code,
+          email: passData.registration.primary_contact_email,
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          receipt?: OfficialReceiptRecord | null;
+        } | null;
+        if (json?.receipt && json.receipt.receipt_number) {
+          setPassData((prev) => (prev ? { ...prev, receipt: json.receipt } : prev));
+        }
+      }
+    } catch {
+      // Keep locally built receipt record when offline
+    } finally {
+      setReceiptLoading(false);
+    }
+  }
+
   const certificatesBlockedByFeedback = Boolean(
     passData &&
       (passData.certificates_gated_by_feedback ||
@@ -1579,8 +1776,10 @@ export function MyPassPortalPage() {
               Retrieve Your Delegate Pass, Invoice &amp; Certificates
             </h2>
             <p className="mt-1 text-sm text-slate-600">
-              Enter your registration code and email address. Retrieved passes are saved automatically
-              on this device so your QR code and 6-digit PIN stay readable inside conference halls.
+              Enter your registration code, ticket code on your badge or pass, invoice number, or
+              receipt number along with your registered email address. Retrieved passes are saved
+              automatically on this device so your QR code and 6-digit PIN stay readable inside
+              conference halls.
             </p>
           </div>
           <ButtonLink
@@ -1596,7 +1795,7 @@ export function MyPassPortalPage() {
         <form onSubmit={(e) => void handleLookupSubmit(e)} noValidate className="mt-5 grid gap-4 md:grid-cols-12 md:items-end">
           <div className="md:col-span-4">
             <label htmlFor={lookupCodeId} className="block text-sm font-semibold text-slate-800">
-              Registration Code <span className="text-rose-700">*</span>
+              Registration, Ticket, or Receipt Code <span className="text-rose-700">*</span>
             </label>
             <input
               id={lookupCodeId}
@@ -1608,7 +1807,7 @@ export function MyPassPortalPage() {
               spellCheck={false}
               value={lookupCode}
               onChange={(e) => setLookupCode(e.target.value.toUpperCase())}
-              placeholder="TSL-REG-2026-..."
+              placeholder="TSL-REG-..., TSL-TKT-..., or TSL-RCP-..."
               className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-sm font-semibold text-slate-900 uppercase"
             />
           </div>
@@ -1693,6 +1892,9 @@ export function MyPassPortalPage() {
                   {passData.registration.invoice_number
                     ? ` · Invoice: ${passData.registration.invoice_number}`
                     : ''}
+                  {passData.receipt?.receipt_number
+                    ? ` · Receipt: ${passData.receipt.receipt_number}`
+                    : ''}
                 </p>
                 <ul role="list" className="flex flex-wrap gap-x-5 gap-y-1.5 pt-1 text-xs font-medium text-slate-700">
                   <li className="inline-flex items-center gap-1.5">
@@ -1713,9 +1915,20 @@ export function MyPassPortalPage() {
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                {canOpenOfficialReceipt ? (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="md"
+                    onClick={() => void handleOpenOfficialReceipt()}
+                    iconLeft={<BadgeCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    Official Payment Receipt
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
-                  variant="primary"
+                  variant={canOpenOfficialReceipt ? 'secondary' : 'primary'}
                   size="md"
                   onClick={() => setInvoiceModalOpen(true)}
                   iconLeft={<Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
@@ -3660,6 +3873,7 @@ export function MyPassPortalPage() {
   return (
     <>
       <PageHero
+        compact
         eyebrow="Delegate Self-Service Portal"
         title="My Pass, Official Receipts & Payment Support"
         lede="Access your offline-ready QR check-in pass and 6-digit PIN, print official A4 GRA-compliant receipts, submit post-event evaluations, or log and track a payment reconciliation or refund case."
@@ -3710,6 +3924,11 @@ export function MyPassPortalPage() {
           setInvoiceModalOpen(false);
           setPreviewAlumniInvoice(null);
         }}
+        onOpenReceipt={
+          !previewAlumniInvoice && canOpenOfficialReceipt
+            ? () => void handleOpenOfficialReceipt()
+            : undefined
+        }
         orgName={settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd'}
         orgAddress={settings.address}
         orgGhanaPostGps={settings.ghana_post_gps}
@@ -3720,6 +3939,24 @@ export function MyPassPortalPage() {
         orgLogoUrl={settings.logo_url}
         orgTin={liveOrgTin}
         refundPolicySummary={policy.policy_summary}
+        settlementAccountsConfig={settings.settlement_accounts_config}
+      />
+
+      <OfficialReceiptModal
+        open={receiptModalOpen}
+        receipt={receiptRecordForModal}
+        loading={receiptLoading}
+        alumniToken={alumniSession?.token ?? null}
+        onClose={() => setReceiptModalOpen(false)}
+        orgName={settings.org_name ? `${settings.org_name} Ltd` : 'TSL Sustainability Ltd'}
+        orgAddress={settings.address}
+        orgGhanaPostGps={settings.ghana_post_gps}
+        orgEmail={settings.primary_email}
+        orgPhone={settings.support_phone}
+        orgSecondaryPhone={settings.secondary_phone}
+        orgTertiaryPhone={settings.tertiary_phone}
+        orgLogoUrl={settings.logo_url}
+        orgTin={liveOrgTin}
       />
 
       {lookupLoading ? (

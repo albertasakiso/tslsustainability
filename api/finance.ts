@@ -23,12 +23,17 @@ import {
 } from '../src/lib/financePolicy';
 import { isAllowedTslMediaUrl } from './_lib/alumniAuth';
 import {
+  enrichReceiptForUi,
   ensureInvoiceForRegistration,
+  ensureReceiptForRegistrationOrInvoice,
   loadInvoiceFinancialRecords,
   loadInvoiceSiteSummary,
   normalizeInvoiceRecord,
+  normalizeReceiptRecord,
   renderPremiumInvoiceHtml,
   renderPremiumInvoiceText,
+  type InvoiceEventSummary,
+  type InvoiceSiteSummary,
 } from './_lib/invoiceHelpers';
 import { dispatchOpsAlert } from './_lib/opsAlerts';
 import { generateOfficialInvoicePdf } from './_lib/pdfGenerator';
@@ -388,7 +393,15 @@ async function handleDashboard(
   if (fromIso) chalQuery = chalQuery.gte('created_at', fromIso);
   if (toIso) chalQuery = chalQuery.lte('created_at', toIso);
 
-  const [invRes, payRes, cnRes, chalRes, whRes, settingsRes] = await Promise.all([
+  let rcpQuery = untyped
+    .from('payment_receipts')
+    .select('*')
+    .order('issued_at', { ascending: false })
+    .limit(200);
+  if (fromIso) rcpQuery = rcpQuery.gte('issued_at', fromIso);
+  if (toIso) rcpQuery = rcpQuery.lte('issued_at', toIso);
+
+  const [invRes, payRes, cnRes, chalRes, whRes, rcpRes, settingsRes] = await Promise.all([
     invQuery,
     payQuery,
     cnQuery,
@@ -398,6 +411,7 @@ async function handleDashboard(
       .select('*')
       .order('created_at', { ascending: false })
       .limit(100),
+    rcpQuery,
     supabase
       .from('site_settings')
       .select(
@@ -471,6 +485,86 @@ async function handleDashboard(
     (inv) => inv.po_approval_status === 'pending_review'
   ).length;
 
+  const rawReceipts = (rcpRes.data ?? []).map((row) =>
+    normalizeReceiptRecord(row as Record<string, unknown>)
+  );
+
+  // Build quick lookup maps from loaded invoices + batch fetch any missing IDs
+  const invNumMap = new Map<string, string>();
+  const regCodeMap = new Map<string, string>();
+  const evSummaryMap = new Map<string, InvoiceEventSummary>();
+  for (const inv of invoices) {
+    invNumMap.set(inv.id, inv.invoice_number);
+    const invReg = inv.registration as { id?: string; registration_code?: string } | null;
+    if (invReg?.id && invReg.registration_code) {
+      regCodeMap.set(invReg.id, invReg.registration_code);
+    }
+    const invEv = inv.event as InvoiceEventSummary | null;
+    if (invEv?.id) {
+      evSummaryMap.set(invEv.id, invEv);
+    }
+  }
+
+  const missingInvIds = Array.from(
+    new Set(
+      rawReceipts
+        .map((r) => r.invoice_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && !invNumMap.has(id))
+    )
+  );
+  const missingRegIds = Array.from(
+    new Set(
+      rawReceipts
+        .map((r) => r.registration_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && !regCodeMap.has(id))
+    )
+  );
+  const missingEvIds = Array.from(
+    new Set(
+      rawReceipts
+        .map((r) => r.event_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && !evSummaryMap.has(id))
+    )
+  );
+
+  if (missingInvIds.length > 0 || missingRegIds.length > 0 || missingEvIds.length > 0) {
+    const [mInv, mReg, mEv] = await Promise.all([
+      missingInvIds.length > 0
+        ? untyped.from('invoices').select('id, invoice_number').in('id', missingInvIds)
+        : Promise.resolve({ data: [] }),
+      missingRegIds.length > 0
+        ? supabase.from('event_registrations').select('id, registration_code').in('id', missingRegIds)
+        : Promise.resolve({ data: [] }),
+      missingEvIds.length > 0
+        ? supabase
+            .from('events')
+            .select('id, slug, title, start_date, end_date, location_name, delivery_mode')
+            .in('id', missingEvIds)
+        : Promise.resolve({ data: [] }),
+    ]);
+    for (const row of (mInv.data ?? []) as { id: string; invoice_number: string }[]) {
+      invNumMap.set(row.id, row.invoice_number);
+    }
+    for (const row of mReg.data ?? []) {
+      regCodeMap.set(row.id, row.registration_code);
+    }
+    for (const row of mEv.data ?? []) {
+      evSummaryMap.set(row.id, row as InvoiceEventSummary);
+    }
+  }
+
+  const orgTin = settingsRes.data?.org_tin?.trim() || null;
+  const receipts = rawReceipts.map((r) =>
+    enrichReceiptForUi(r, {
+      invoiceNumber: r.invoice_id ? invNumMap.get(r.invoice_id) ?? null : null,
+      registrationCode: r.registration_id ? regCodeMap.get(r.registration_id) ?? null : null,
+      event: r.event_id ? evSummaryMap.get(r.event_id) ?? null : null,
+      site: orgTin ? ({ org_tin: orgTin } as InvoiceSiteSummary) : null,
+    })
+  );
+
+  const countReceipts = receipts.filter((r) => r.status === 'issued').length;
+
   const fxRaw = Number(settingsRes.data?.fx_usd_rate);
   const fxUsdRate = Number.isFinite(fxRaw) && fxRaw > 0 ? fxRaw : DEFAULT_FX_USD_RATE;
 
@@ -488,14 +582,16 @@ async function handleDashboard(
       count_open_challenges: countOpenChallenges,
       count_credit_notes: creditNotes.length,
       count_pending_po: countPendingPo,
+      count_receipts: countReceipts,
     },
     invoices,
     payments,
     credit_notes: creditNotes,
     challenges,
+    receipts,
     webhook_events: whRes.data ?? [],
     tax_config: parseTaxConfig(settingsRes.data?.tax_config),
-    org_tin: settingsRes.data?.org_tin?.trim() || null,
+    org_tin: orgTin,
     refund_policy_config: parseRefundPolicyConfig(settingsRes.data?.refund_policy_config),
     settlement_accounts_config: normalizeSettlementAccountsConfig(
       settingsRes.data?.settlement_accounts_config
@@ -626,6 +722,28 @@ async function handleRecordInstallment(
     }
   }
 
+  let issuedReceipt: Record<string, unknown> | null = null;
+  if (isFullyPaid) {
+    try {
+      const ensuredRcp = await ensureReceiptForRegistrationOrInvoice({
+        invoiceId: invoice.id,
+        registrationId: invoice.registration_id,
+        invoicePaymentId: insertedPayment.id,
+        paymentMethod: payload.payment_method,
+        gatewayReference: payload.reference?.trim() || updatedInvoice.payment_reference || null,
+        paymentDate: receivedAt,
+        amountPaid: cumulativePaid,
+        issuedBy: auth.user.id,
+        issuedByName: auth.user.full_name || auth.user.email,
+      });
+      if (ensuredRcp) {
+        issuedReceipt = ensuredRcp.receipt as unknown as Record<string, unknown>;
+      }
+    } catch {
+      // Non-fatal: installment and invoice updates already committed
+    }
+  }
+
   await logAuditEvent({
     actorId: auth.user.id,
     actorEmail: auth.user.email,
@@ -641,6 +759,7 @@ async function handleRecordInstallment(
       total_amount: invoice.total_amount,
       next_status: nextStatus,
       reference: payload.reference ?? null,
+      ...(issuedReceipt?.receipt_number ? { receipt_number: issuedReceipt.receipt_number } : {}),
     },
   });
 
@@ -648,6 +767,7 @@ async function handleRecordInstallment(
     ok: true,
     payment: { ...insertedPayment, amount: Number(insertedPayment.amount) || 0 },
     invoice: updatedInvoice,
+    receipt: issuedReceipt,
     confirmation,
   });
 }
@@ -1119,12 +1239,31 @@ async function handleUpdateChallenge(
       })
       .eq('id', ensured.invoice.id);
 
+    let reconciledReceiptNumber: string | null = null;
+    try {
+      const ensuredRcp = await ensureReceiptForRegistrationOrInvoice({
+        invoiceId: ensured.invoice.id,
+        registrationId: resolvedRegId,
+        paymentMethod: payMethod,
+        gatewayReference: payRef,
+        paymentDate: existing.deducted_at || nowIso,
+        amountPaid: ensured.invoice.total_amount,
+        issuedBy: auth.user.id,
+        issuedByName: auth.user.full_name || auth.user.email,
+        supportReason: `Reconciled via Payment Challenge ${existing.case_number}`,
+      });
+      if (ensuredRcp) reconciledReceiptNumber = ensuredRcp.receipt.receipt_number;
+    } catch {
+      // Non-fatal
+    }
+
     const conf = await dispatchVerifiedPaymentConfirmation(resolvedRegId);
 
     reconciled = {
       registration_id: resolvedRegId,
       invoice_id: ensured.invoice.id,
       invoice_number: ensured.invoice.invoice_number,
+      ...(reconciledReceiptNumber ? { receipt_number: reconciledReceiptNumber } : {}),
       confirmation_dispatched: conf.emailSent,
     };
   }

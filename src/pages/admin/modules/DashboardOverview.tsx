@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
 import type { TableRow } from '../../../lib/database.types';
-import { useAdmin } from '../../../components/admin/AdminContext';
+import { useAdmin, useAdminRealtimeSync } from '../../../components/admin/AdminContext';
 import {
   AdminEmptyState,
   AdminKpiCard,
@@ -98,9 +98,12 @@ export function DashboardOverview() {
   const [recentAudits, setRecentAudits] = useState<TableRow<'audit_logs'>[]>([]);
   const [copiedFeed, setCopiedFeed] = useState<'https' | 'webcal' | null>(null);
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadOverview = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [
         eventsRes,
@@ -199,15 +202,35 @@ export function DashboardOverview() {
       setNotifProviders(notifProvRes.data);
       setRecentAudits(auditsRes.data ?? []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load dashboard metrics.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Unable to load dashboard metrics.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useAdminRealtimeSync(
+    'admin-dashboard-overview-live',
+    [
+      'event_registrations',
+      'invoices',
+      'payment_challenges',
+      'payment_receipts',
+      'inquiries',
+      'events',
+      'issued_certificates',
+      'registration_attendees',
+    ],
+    () => loadOverview({ silent: true }),
+    { debounceMs: 400 }
+  );
 
   const defaultPayment =
     paymentProviders.find((p) => p.is_default) ?? paymentProviders.find((p) => p.is_active);

@@ -1818,9 +1818,20 @@ async function main() {
           return `${rCreate.body.invoice.invoice_number} created, public_get + Server PDF (${rPdf.body.byteLength}B) verified, status->paid synced, send_invoice_email gated`;
         } finally {
           if (invoiceId) {
+            try {
+              const { data: rcps } = await adminClient
+                .from('payment_receipts')
+                .select('id')
+                .eq('invoice_id', invoiceId);
+              for (const r of rcps ?? []) {
+                try { await adminClient.from('admin_notifications').delete().eq('entity_id', r.id); } catch {}
+              }
+              await adminClient.from('payment_receipts').delete().eq('invoice_id', invoiceId);
+            } catch {}
             try { await adminClient.from('invoices').delete().eq('id', invoiceId); } catch {}
           }
           if (regId) {
+            try { await adminClient.from('admin_notifications').delete().eq('entity_id', regId); } catch {}
             try { await adminClient.from('event_registrations').delete().eq('id', regId); } catch {}
           }
           try { await adminClient.from('contacts').delete().eq('email', qaInvEmail); } catch {}
@@ -1837,9 +1848,9 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
-            rExp.body?.snapshot?.schema_version === '022' &&
+            rExp.body?.snapshot?.schema_version === '023' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
-            rExp.body?.snapshot?.tables?.length === 39,
+            rExp.body?.snapshot?.tables?.length === 40,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
         );
         cleanupIds.backupId = rExp.body.backup?.id || null;
@@ -1858,8 +1869,9 @@ async function main() {
         ]) {
           assert(!(forbidden in snap.data), `SECURITY FAILURE: forbidden table ${forbidden} exported!`);
         }
-        assert('course_materials' in snap.data, 'course_materials missing from schema 022 backup');
-        assert('registration_qr_links' in snap.data, 'registration_qr_links missing from schema 022 backup');
+        assert('course_materials' in snap.data, 'course_materials missing from schema 023 backup');
+        assert('registration_qr_links' in snap.data, 'registration_qr_links missing from schema 023 backup');
+        assert('payment_receipts' in snap.data, 'payment_receipts missing from schema 023 backup');
         assert(
           !(snap.data.services?.[0] && 'search_vector' in snap.data.services[0]),
           'Generated column search_vector should be stripped from backup'
@@ -1903,7 +1915,7 @@ async function main() {
           `Scoped restore failed: ${JSON.stringify(rRes.body)}`
         );
 
-        return `39 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
+        return `40 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
       });
 
       await runCheck('POST /api/backup-restore (AES-256-GCM encrypted .tslbackup.enc round-trip + get_offsite_config)', async () => {
@@ -2123,14 +2135,16 @@ async function main() {
         assert(r.statusCode === 200 && r.body?.ok === true, `Finance dashboard failed: ${r.statusCode} ${JSON.stringify(r.body)}`);
         assert(
           r.body.summary &&
+            typeof r.body.summary.count_receipts === 'number' &&
             Array.isArray(r.body.invoices) &&
             Array.isArray(r.body.payments) &&
             Array.isArray(r.body.credit_notes) &&
             Array.isArray(r.body.challenges) &&
+            Array.isArray(r.body.receipts) &&
             Array.isArray(r.body.webhook_events),
           'Missing required Finance dashboard collections'
         );
-        return `invoices=${r.body.invoices.length}, payments=${r.body.payments.length}, credit_notes=${r.body.credit_notes.length}, challenges=${r.body.challenges.length}, webhooks=${r.body.webhook_events.length}`;
+        return `invoices=${r.body.invoices.length}, payments=${r.body.payments.length}, receipts=${r.body.receipts.length}, credit_notes=${r.body.credit_notes.length}, challenges=${r.body.challenges.length}, webhooks=${r.body.webhook_events.length}`;
       });
 
       await runCheck('POST /api/finance (FX manual lock guard + save_fx_settings round-trip + PO URL validation & auth gate)', async () => {
@@ -3200,6 +3214,364 @@ async function main() {
               });
             } catch {}
           }
+        }
+      });
+
+      // 8q. Migration 023: Official Payment Receipts, Single-Page A4 Receipt PDF & Multi-Code Lookup (TSL-TKT / TSL-REG / INV-TSL / TSL-RCP)
+      await runCheck('Official Payment Receipts (/api/invoices + /api/my-pass + /api/notifications: manual issue, multi-code TSL-TKT/TSL-RCP lookup, A4 Receipt PDF, reprint_count, kill switch & void)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+
+        // 1. Auth guards on staff receipt endpoints
+        const rListUnauth = await invokeHandler(handlers.invoices, {
+          method: 'POST',
+          body: { action: 'list_receipts' },
+        });
+        assert(rListUnauth.statusCode === 401, `Expected 401 for unauth list_receipts, got ${rListUnauth.statusCode}`);
+
+        const rIssueUnauth = await invokeHandler(handlers.invoices, {
+          method: 'POST',
+          body: { action: 'issue_manual_receipt', payer_name: 'Unauth Test', amount_paid: 100 },
+        });
+        assert(rIssueUnauth.statusCode === 401, `Expected 401 for unauth issue_manual_receipt, got ${rIssueUnauth.statusCode}`);
+
+        const rPdfUnauth = await invokeHandler(handlers.invoices, {
+          method: 'GET',
+          query: { action: 'download_receipt_pdf', receipt_number: 'TSL-RCP-00000000-000000' },
+        });
+        assert(rPdfUnauth.statusCode === 401, `Expected 401 for unauth download_receipt_pdf, got ${rPdfUnauth.statusCode}`);
+
+        const rMailUnauth = await invokeHandler(handlers.notifications, {
+          method: 'POST',
+          body: { action: 'send_receipt_email', receipt_number: 'TSL-RCP-00000000-000000' },
+        });
+        assert(rMailUnauth.statusCode === 401, `Expected 401 for unauth send_receipt_email, got ${rMailUnauth.statusCode}`);
+
+        // 2. Seed a QA registration + attendee with TSL-TKT ticket_qr_code
+        const { data: evRow } = await adminClient
+          .from('events')
+          .select('id, title')
+          .in('status', ['registration_open', 'published'])
+          .limit(1)
+          .maybeSingle();
+        assert(Boolean(evRow?.id), 'No published event available for official receipt QA test');
+
+        const ts = Date.now();
+        const qaRegCode = `TSL-REG-QA-${String(ts).slice(-6)}`;
+        const qaTicketCode = `TSL-TKT-QA-${String(ts).slice(-6)}`;
+        const qaPrimaryEmail = `qa-receipt-primary-${ts}@example.com`;
+        const qaAttendeeEmail = `qa-receipt-delegate-${ts}@example.com`;
+
+        let regId = null;
+        let attendeeId = null;
+        let invoiceId = null;
+        let receiptId = null;
+        let receiptNumber = null;
+
+        try {
+          const { data: regIns, error: regErr } = await adminClient
+            .from('event_registrations')
+            .insert({
+              event_id: evRow.id,
+              registration_code: qaRegCode,
+              booking_type: 'group',
+              primary_contact_name: 'QA Finance Primary Contact',
+              primary_contact_email: qaPrimaryEmail,
+              primary_contact_phone: '+233244000111',
+              organization: 'QA Sustainability Corp Ltd',
+              participant_count: 1,
+              currency: 'GHS',
+              unit_price: 1850,
+              total_amount: 1850,
+              status: 'pending',
+              payment_status: 'pending',
+            })
+            .select('id')
+            .single();
+          assert(!regErr && regIns?.id, `QA registration insert failed: ${regErr?.message}`);
+          regId = regIns.id;
+
+          const { data: attIns, error: attErr } = await adminClient
+            .from('registration_attendees')
+            .insert({
+              registration_id: regId,
+              event_id: evRow.id,
+              full_name: 'QA Delegate Attendee',
+              email: qaAttendeeEmail,
+              phone: '+233244000222',
+              organization: 'QA Sustainability Corp Ltd',
+              ticket_qr_code: qaTicketCode,
+              checked_in: false,
+            })
+            .select('id')
+            .single();
+          assert(!attErr && attIns?.id, `QA attendee insert failed: ${attErr?.message}`);
+          attendeeId = attIns.id;
+
+          // 3. Unpaid registration must NOT return a public receipt (404)
+          const rUnpaidRcp = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'public_get_receipt',
+              code: qaTicketCode,
+              email: qaAttendeeEmail,
+            },
+          });
+          assert(
+            rUnpaidRcp.statusCode === 404,
+            `Expected 404 for unpaid public_get_receipt, got ${rUnpaidRcp.statusCode}: ${JSON.stringify(rUnpaidRcp.body)}`
+          );
+
+          // 4. Issue manual official receipt with confirm_payment: true
+          const rIssue = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'issue_manual_receipt',
+              registration_id: regId,
+              payment_method: 'bank_transfer',
+              receipt_source: 'bank_transfer',
+              gateway_reference: `QA-BANK-${String(ts).slice(-5)}`,
+              support_reason: 'QA corporate wire transfer confirmed on statement',
+              confirm_payment: true,
+            },
+          });
+          assert(
+            rIssue.statusCode === 201 &&
+              rIssue.body?.ok === true &&
+              rIssue.body?.created === true &&
+              String(rIssue.body?.receipt?.receipt_number || '').startsWith('TSL-RCP-') &&
+              rIssue.body?.receipt?.status === 'issued' &&
+              rIssue.body?.receipt?.registration_code === qaRegCode &&
+              Boolean(rIssue.body?.receipt?.invoice_number),
+            `issue_manual_receipt failed: ${rIssue.statusCode} ${JSON.stringify(rIssue.body)}`
+          );
+          receiptId = rIssue.body.receipt.id;
+          receiptNumber = rIssue.body.receipt.receipt_number;
+          invoiceId = rIssue.body.receipt.invoice_id;
+          const invoiceNumber = rIssue.body.receipt.invoice_number;
+
+          // Confirm invoice handleGet returns true registration_code + receipt
+          const rInvGet = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'get', invoice_id: invoiceId },
+          });
+          assert(
+            rInvGet.statusCode === 200 &&
+              rInvGet.body?.invoice?.registration_code === qaRegCode &&
+              rInvGet.body?.receipt?.receipt_number === receiptNumber,
+            `invoice get missing registration_code or receipt: ${JSON.stringify(rInvGet.body)}`
+          );
+
+          // 5. list_receipts & get_receipt
+          const rListRcp = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'list_receipts', search: receiptNumber },
+          });
+          assert(
+            rListRcp.statusCode === 200 &&
+              rListRcp.body?.items?.some((x) => x.id === receiptId) &&
+              rListRcp.body?.summary &&
+              rListRcp.body.summary.count_issued >= 1,
+            `list_receipts failed: ${JSON.stringify(rListRcp.body)}`
+          );
+
+          const rGetRcp = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'get_receipt', receipt_id: receiptId },
+          });
+          assert(
+            rGetRcp.statusCode === 200 &&
+              rGetRcp.body?.receipt?.receipt_number === receiptNumber &&
+              rGetRcp.body?.receipt?.registration_code === qaRegCode,
+            `get_receipt failed: ${JSON.stringify(rGetRcp.body)}`
+          );
+
+          // 6. Multi-code /api/my-pass lookup using TSL-TKT + attendee email, INV-TSL, and TSL-RCP!
+          const rPassByTicket = await invokeHandler(handlers['my-pass'], {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'lookup',
+              registration_code: qaTicketCode,
+              email: qaAttendeeEmail,
+            },
+          });
+          assert(
+            rPassByTicket.statusCode === 200 &&
+              rPassByTicket.body?.ok === true &&
+              rPassByTicket.body?.matched_by === 'ticket_code' &&
+              rPassByTicket.body?.registration?.registration_code === qaRegCode &&
+              rPassByTicket.body?.invoice?.invoice_number === invoiceNumber &&
+              rPassByTicket.body?.receipt?.receipt_number === receiptNumber &&
+              rPassByTicket.body?.receipt?.issued_by === null,
+            `my-pass lookup via TSL-TKT + attendee email failed: ${rPassByTicket.statusCode} ${JSON.stringify(rPassByTicket.body)}`
+          );
+
+          const rPassByReceipt = await invokeHandler(handlers['my-pass'], {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'lookup',
+              registration_code: receiptNumber,
+              email: qaPrimaryEmail,
+            },
+          });
+          assert(
+            rPassByReceipt.statusCode === 200 &&
+              rPassByReceipt.body?.matched_by === 'receipt_number' &&
+              rPassByReceipt.body?.receipt?.receipt_number === receiptNumber,
+            `my-pass lookup via TSL-RCP failed: ${rPassByReceipt.statusCode} ${JSON.stringify(rPassByReceipt.body)}`
+          );
+
+          const rPassByInvoice = await invokeHandler(handlers['my-pass'], {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: {
+              action: 'lookup',
+              registration_code: invoiceNumber,
+              email: qaAttendeeEmail,
+            },
+          });
+          assert(
+            rPassByInvoice.statusCode === 200 &&
+              rPassByInvoice.body?.matched_by === 'invoice_number',
+            `my-pass lookup via INV-TSL failed: ${rPassByInvoice.statusCode} ${JSON.stringify(rPassByInvoice.body)}`
+          );
+
+          // 7. public_get + public_get_receipt via TSL-TKT + attendee email
+          const rPubInv = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: { action: 'public_get', code: qaTicketCode, email: qaAttendeeEmail },
+          });
+          assert(
+            rPubInv.statusCode === 200 &&
+              rPubInv.body?.invoice?.invoice_number === invoiceNumber &&
+              rPubInv.body?.receipt?.receipt_number === receiptNumber,
+            `public_get via TSL-TKT failed: ${JSON.stringify(rPubInv.body)}`
+          );
+
+          const rPubRcp = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: { 'x-forwarded-for': qaIp },
+            body: { action: 'public_get_receipt', code: qaTicketCode, email: qaAttendeeEmail },
+          });
+          assert(
+            rPubRcp.statusCode === 200 &&
+              rPubRcp.body?.receipt?.receipt_number === receiptNumber &&
+              rPubRcp.body?.receipt?.issued_by === null,
+            `public_get_receipt via TSL-TKT failed: ${JSON.stringify(rPubRcp.body)}`
+          );
+
+          // 8. Download single-page A4 Official Receipt PDF via public TSL-TKT + email & verify reprint_count increment
+          const rRcpPdf = await invokeHandler(handlers.invoices, {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'download_receipt_pdf', code: qaTicketCode, email: qaAttendeeEmail },
+          });
+          assert(
+            rRcpPdf.statusCode === 200 &&
+              String(rRcpPdf.headers['content-type'] || '').includes('application/pdf') &&
+              Buffer.isBuffer(rRcpPdf.body) &&
+              rRcpPdf.body.subarray(0, 5).toString('utf8') === '%PDF-' &&
+              rRcpPdf.body.byteLength > 1500,
+            `download_receipt_pdf failed: status=${rRcpPdf.statusCode}, ct=${rRcpPdf.headers['content-type']}`
+          );
+          const parsedRcpPdf = await PDFDocument.load(rRcpPdf.body);
+          assert(
+            parsedRcpPdf.getPageCount() === 1,
+            `Expected strictly 1-page A4 Official Receipt PDF, got ${parsedRcpPdf.getPageCount()} pages`
+          );
+
+          const { data: rcpAfterDl } = await adminClient
+            .from('payment_receipts')
+            .select('reprint_count, last_downloaded_at')
+            .eq('id', receiptId)
+            .single();
+          assert(
+            rcpAfterDl && rcpAfterDl.reprint_count >= 1 && Boolean(rcpAfterDl.last_downloaded_at),
+            `Expected reprint_count >= 1 after PDF download, got ${JSON.stringify(rcpAfterDl)}`
+          );
+
+          // Also confirm download_pdf (Invoice PDF) works via TSL-TKT + attendee email
+          const rInvPdfByTkt = await invokeHandler(handlers.invoices, {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'download_pdf', code: qaTicketCode, email: qaAttendeeEmail },
+          });
+          assert(
+            rInvPdfByTkt.statusCode === 200 &&
+              Buffer.isBuffer(rInvPdfByTkt.body) &&
+              rInvPdfByTkt.body.subarray(0, 5).toString('utf8') === '%PDF-',
+            `download_pdf via TSL-TKT failed: status=${rInvPdfByTkt.statusCode}`
+          );
+
+          // 9. send_receipt_email strictly obeys outbound_email_enabled kill switch
+          try {
+            await invokeHandler(handlers.notifications, {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'save_anti_abuse_settings', outbound_email_enabled: false },
+            });
+            const rRcpMail = await invokeHandler(handlers.notifications, {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'send_receipt_email', receipt_id: receiptId },
+            });
+            assert(
+              rRcpMail.statusCode === 403 && rRcpMail.body?.code === 'master_switch_blocked',
+              `send_receipt_email must obey kill switch (403), got ${rRcpMail.statusCode}: ${JSON.stringify(rRcpMail.body)}`
+            );
+          } finally {
+            await invokeHandler(handlers.notifications, {
+              method: 'POST',
+              headers: authHeaders,
+              body: { action: 'save_anti_abuse_settings', outbound_email_enabled: true },
+            });
+          }
+
+          // 10. void_receipt
+          const rVoid = await invokeHandler(handlers.invoices, {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'void_receipt',
+              receipt_id: receiptId,
+              void_reason: 'QA automated verification cleanup test',
+            },
+          });
+          assert(
+            rVoid.statusCode === 200 &&
+              rVoid.body?.receipt?.status === 'void' &&
+              rVoid.body?.receipt?.void_reason === 'QA automated verification cleanup test',
+            `void_receipt failed: ${rVoid.statusCode} ${JSON.stringify(rVoid.body)}`
+          );
+
+          return `${receiptNumber} issued + TSL-TKT/INV-TSL/TSL-RCP lookup + 1-page A4 PDF (${rRcpPdf.body.byteLength}B, reprint=${rcpAfterDl.reprint_count}) + kill switch + void passed`;
+        } finally {
+          if (receiptId) {
+            try { await adminClient.from('admin_notifications').delete().eq('entity_id', receiptId); } catch {}
+            try { await adminClient.from('payment_receipts').delete().eq('id', receiptId); } catch {}
+          }
+          if (invoiceId) {
+            try { await adminClient.from('invoice_payments').delete().eq('invoice_id', invoiceId); } catch {}
+            try { await adminClient.from('invoices').delete().eq('id', invoiceId); } catch {}
+          }
+          if (attendeeId) {
+            try { await adminClient.from('registration_attendees').delete().eq('id', attendeeId); } catch {}
+          }
+          if (regId) {
+            try { await adminClient.from('admin_notifications').delete().eq('entity_id', regId); } catch {}
+            try { await adminClient.from('event_registrations').delete().eq('id', regId); } catch {}
+          }
+          try { await adminClient.from('contacts').delete().eq('email', qaPrimaryEmail); } catch {}
+          try { await adminClient.from('contacts').delete().eq('email', qaAttendeeEmail); } catch {}
         }
       });
     }

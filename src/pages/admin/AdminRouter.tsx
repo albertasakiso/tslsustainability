@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   Award,
@@ -22,7 +22,6 @@ import {
   FileCode2,
   GraduationCap,
   Handshake,
-  Inbox,
   KeyRound,
   Landmark,
   Layers,
@@ -45,15 +44,21 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { isSupabaseConfigured, supabase, subscribeToTableChanges } from '../../lib/supabase';
-import type { Session } from '@supabase/supabase-js';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { useCms } from '../../context/CmsContext';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 import {
   AdminContext,
   AdminModuleActiveContext,
+  INITIAL_ADMIN_PILE_COUNTS,
   type AdminDensity,
+  type AdminNotificationCategory,
+  type AdminNotificationItem,
+  type AdminNotificationSeverity,
+  type AdminPileCounts,
 } from '../../components/admin/AdminContext';
+import { AdminNotificationsPopover } from '../../components/admin/AdminNotificationsPopover';
 import {
   AdminBackToTop,
   AdminCommandPalette,
@@ -392,6 +397,106 @@ const ROUTE_TITLES: Record<string, string> = {
 
 const DENSITY_STORAGE_KEY = 'tsl_admin_density';
 
+const ADMIN_REALTIME_SHELL_TABLES = [
+  'admin_notifications',
+  'event_registrations',
+  'registration_attendees',
+  'invoices',
+  'payment_challenges',
+  'payment_receipts',
+  'inquiries',
+  'accessibility_feedback',
+  'career_applications',
+  'event_waitlist',
+  'site_settings',
+] as const;
+
+const VALID_NOTIFICATION_CATEGORIES = new Set<AdminNotificationCategory>([
+  'registration',
+  'payment',
+  'dispute',
+  'inquiry',
+  'career',
+  'attendance',
+  'receipt',
+  'compliance',
+  'system',
+]);
+
+const VALID_NOTIFICATION_SEVERITIES = new Set<AdminNotificationSeverity>([
+  'info',
+  'success',
+  'warning',
+  'urgent',
+]);
+
+function sanitizeAdminTargetRoute(raw: unknown): string {
+  if (typeof raw !== 'string') return '/admin';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/admin')) return '/admin';
+  return trimmed;
+}
+
+function normalizeAdminNotification(raw: unknown): AdminNotificationItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === 'string' ? rec.id : '';
+  const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+  const body = typeof rec.body === 'string' ? rec.body.trim() : '';
+  if (!id || !title) return null;
+
+  const rawCategory = String(rec.category ?? 'system') as AdminNotificationCategory;
+  const category: AdminNotificationCategory = VALID_NOTIFICATION_CATEGORIES.has(rawCategory)
+    ? rawCategory
+    : 'system';
+
+  const rawSeverity = String(rec.severity ?? 'info') as AdminNotificationSeverity;
+  const severity: AdminNotificationSeverity = VALID_NOTIFICATION_SEVERITIES.has(rawSeverity)
+    ? rawSeverity
+    : 'info';
+
+  const metadata =
+    rec.metadata && typeof rec.metadata === 'object' && !Array.isArray(rec.metadata)
+      ? (rec.metadata as Record<string, unknown>)
+      : {};
+
+  return {
+    id,
+    category,
+    severity,
+    title,
+    body,
+    target_route: sanitizeAdminTargetRoute(rec.target_route),
+    entity_type: typeof rec.entity_type === 'string' ? rec.entity_type : null,
+    entity_id: typeof rec.entity_id === 'string' ? rec.entity_id : null,
+    metadata,
+    is_read: Boolean(rec.is_read),
+    read_by: typeof rec.read_by === 'string' ? rec.read_by : null,
+    read_at: typeof rec.read_at === 'string' ? rec.read_at : null,
+    created_at:
+      typeof rec.created_at === 'string' && rec.created_at
+        ? rec.created_at
+        : new Date().toISOString(),
+  };
+}
+
+function getSidebarPileCount(routePath: string, counts: AdminPileCounts): number {
+  switch (routePath) {
+    case '/admin/events':
+      return counts.pendingRegistrations + counts.pendingWaitlist;
+    case '/admin/attendance':
+      return counts.pendingBadgePrints;
+    case '/admin/finance':
+      return counts.openChallenges;
+    case '/admin/content':
+      return counts.pendingInquiries + counts.pendingCareers;
+    case '/admin/compliance':
+      return counts.openAccessibility;
+    default:
+      return 0;
+  }
+}
+
 interface AdminModuleSpec {
   path: string;
   label: string;
@@ -556,6 +661,7 @@ export default function AdminRouter() {
   const brandLogoUrl = settings.logo_url || TSL_DEFAULT_LOGO_URL;
   const brandName = settings.org_name || 'TSL Sustainability';
   const location = useLocation();
+  const navigate = useNavigate();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const setScrollContainerNode = useCallback((node: HTMLDivElement | null) => {
@@ -589,7 +695,13 @@ export default function AdminRouter() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
-  const [pendingAttentionCount, setPendingAttentionCount] = useState(0);
+  const [pileCounts, setPileCounts] = useState<AdminPileCounts>(INITIAL_ADMIN_PILE_COUNTS);
+  const [notifications, setNotifications] = useState<AdminNotificationItem[]>([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [realtimeLive, setRealtimeLive] = useState(false);
+  const notificationsHydratedRef = useRef(false);
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const toastedNotifIdsRef = useRef<Set<string>>(new Set());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [density, setDensityState] = useState<AdminDensity>(() => {
     if (typeof window === 'undefined') return 'comfortable';
@@ -621,25 +733,156 @@ export default function AdminRouter() {
 
   const refreshMaintenance = useCallback(async () => {
     if (!isSupabaseConfigured) return;
-    const [settingsRes, inqRes, a11yRes] = await Promise.all([
+    const { data } = await supabase
+      .from('site_settings')
+      .select('maintenance_mode, mfa_required_roles')
+      .limit(1)
+      .maybeSingle();
+    if (data) {
+      setMaintenanceMode(Boolean(data.maintenance_mode));
+      const rawRoles = data.mfa_required_roles;
+      setMfaRequiredRoles(Array.isArray(rawRoles) ? rawRoles.map(String) : []);
+    }
+  }, []);
+
+  const refreshNotifications = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!isSupabaseConfigured) return;
+    const silent = Boolean(opts?.silent);
+    if (!silent) setNotificationsLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('admin_notifications')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(40);
+      if (!error && Array.isArray(data)) {
+        const normalized = data
+          .map((row) => normalizeAdminNotification(row))
+          .filter((item): item is AdminNotificationItem => item !== null);
+        seenNotificationIdsRef.current = new Set(normalized.map((item) => item.id));
+        setNotifications(normalized);
+      }
+    } catch {
+      // Keep existing list on transient errors or before migration rollout
+    } finally {
+      notificationsHydratedRef.current = true;
+      if (!silent) setNotificationsLoading(false);
+    }
+  }, []);
+
+  const refreshAdminCounts = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const [
+      pendingRegsRes,
+      challengesRes,
+      inquiriesRes,
+      careersRes,
+      a11yRes,
+      badgePrintsRes,
+      waitlistRes,
+      unreadNotifsRes,
+    ] = await Promise.all([
       supabase
-        .from('site_settings')
-        .select('maintenance_mode, mfa_required_roles')
-        .limit(1)
-        .maybeSingle(),
-      supabase.from('inquiries').select('id', { count: 'exact', head: true }).eq('status', 'new'),
+        .from('event_registrations')
+        .select('id', { count: 'exact', head: true })
+        .or('payment_status.eq.pending,status.eq.pending')
+        .neq('status', 'cancelled'),
+      supabase
+        .from('payment_challenges')
+        .select('id', { count: 'exact', head: true })
+        .in('status', ['open', 'investigating']),
+      supabase
+        .from('inquiries')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'new'),
+      supabase
+        .from('career_applications')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'new'),
       supabase
         .from('accessibility_feedback')
         .select('id', { count: 'exact', head: true })
         .eq('status', 'new'),
+      supabase
+        .from('registration_attendees')
+        .select('id', { count: 'exact', head: true })
+        .eq('checked_in', true)
+        .eq('badge_printed', false),
+      supabase
+        .from('event_waitlist')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'waiting'),
+      supabase
+        .from('admin_notifications')
+        .select('id', { count: 'exact', head: true })
+        .eq('is_read', false),
     ]);
-    if (settingsRes.data) {
-      setMaintenanceMode(Boolean(settingsRes.data.maintenance_mode));
-      const rawRoles = settingsRes.data.mfa_required_roles;
-      setMfaRequiredRoles(Array.isArray(rawRoles) ? rawRoles.map(String) : []);
-    }
-    setPendingAttentionCount((inqRes.count ?? 0) + (a11yRes.count ?? 0));
+
+    setPileCounts({
+      pendingRegistrations: pendingRegsRes.error ? 0 : (pendingRegsRes.count ?? 0),
+      openChallenges: challengesRes.error ? 0 : (challengesRes.count ?? 0),
+      pendingInquiries: inquiriesRes.error ? 0 : (inquiriesRes.count ?? 0),
+      pendingCareers: careersRes.error ? 0 : (careersRes.count ?? 0),
+      openAccessibility: a11yRes.error ? 0 : (a11yRes.count ?? 0),
+      pendingBadgePrints: badgePrintsRes.error ? 0 : (badgePrintsRes.count ?? 0),
+      pendingWaitlist: waitlistRes.error ? 0 : (waitlistRes.count ?? 0),
+      unreadNotifications: unreadNotifsRes.error ? 0 : (unreadNotifsRes.count ?? 0),
+    });
   }, []);
+
+  const handleSelectNotification = useCallback(
+    (item: AdminNotificationItem) => {
+      const targetRoute = sanitizeAdminTargetRoute(item.target_route);
+      if (!item.is_read) {
+        const nowIso = new Date().toISOString();
+        const currentActorId = actorRef.current?.id ?? null;
+        setNotifications((prev) =>
+          prev.map((row) =>
+            row.id === item.id
+              ? { ...row, is_read: true, read_by: currentActorId, read_at: nowIso }
+              : row
+          )
+        );
+        setPileCounts((prev) => ({
+          ...prev,
+          unreadNotifications: Math.max(0, prev.unreadNotifications - 1),
+        }));
+        if (isSupabaseConfigured) {
+          void supabase
+            .from('admin_notifications')
+            .update({ is_read: true, read_by: currentActorId, read_at: nowIso })
+            .eq('id', item.id);
+        }
+      }
+      navigate(targetRoute);
+    },
+    [navigate]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    const nowIso = new Date().toISOString();
+    const currentActorId = actorRef.current?.id ?? null;
+    setNotifications((prev) =>
+      prev.map((row) =>
+        row.is_read
+          ? row
+          : { ...row, is_read: true, read_by: currentActorId, read_at: nowIso }
+      )
+    );
+    setPileCounts((prev) => ({ ...prev, unreadNotifications: 0 }));
+    if (!isSupabaseConfigured) return;
+    try {
+      const { error } = await supabase
+        .from('admin_notifications')
+        .update({ is_read: true, read_by: currentActorId, read_at: nowIso })
+        .eq('is_read', false);
+      if (error) {
+        await Promise.all([refreshAdminCounts(), refreshNotifications({ silent: true })]);
+      }
+    } catch {
+      await Promise.all([refreshAdminCounts(), refreshNotifications({ silent: true })]);
+    }
+  }, [refreshAdminCounts, refreshNotifications]);
 
   const resolveSession = useCallback(
     async (options?: { silent?: boolean; sessionOverride?: Session | null }) => {
@@ -892,19 +1135,169 @@ export default function AdminRouter() {
     document.title = `${currentLabel} | TSL Sustainability Admin`;
   }, [actorId, isKioskRoute, normalizedPath]);
 
-  // Subscribe once per signed-in session for live maintenance status & attention badge updates
+  // Subscribe ONCE per signed-in session for live notifications, sidebar pile counts & maintenance sync
   useEffect(() => {
-    if (!actorId) return;
-    void refreshMaintenance();
-    const unsubscribe = subscribeToTableChanges(
-      'admin-maintenance-watch',
-      ['site_settings'],
-      () => {
-        void refreshMaintenance();
+    if (!actorId) {
+      notificationsHydratedRef.current = false;
+      seenNotificationIdsRef.current.clear();
+      toastedNotifIdsRef.current.clear();
+      setRealtimeLive(false);
+      setNotifications([]);
+      setPileCounts(INITIAL_ADMIN_PILE_COUNTS);
+      return;
+    }
+
+    let mounted = true;
+    let countsTimer: ReturnType<typeof setTimeout> | null = null;
+    let maintenanceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleCountsRefresh = () => {
+      if (!mounted) return;
+      if (countsTimer !== null) clearTimeout(countsTimer);
+      countsTimer = setTimeout(() => {
+        countsTimer = null;
+        if (mounted) void refreshAdminCounts();
+      }, 400);
+    };
+
+    const scheduleMaintenanceRefresh = () => {
+      if (!mounted) return;
+      if (maintenanceTimer !== null) clearTimeout(maintenanceTimer);
+      maintenanceTimer = setTimeout(() => {
+        maintenanceTimer = null;
+        if (mounted) void refreshMaintenance();
+      }, 350);
+    };
+
+    void Promise.all([
+      refreshMaintenance(),
+      refreshAdminCounts(),
+      refreshNotifications({ silent: false }),
+    ]);
+
+    let channel: RealtimeChannel | null = null;
+    if (isSupabaseConfigured) {
+      let nextChannel = supabase.channel(`admin-shell-realtime-${actorId}`);
+      for (const table of ADMIN_REALTIME_SHELL_TABLES) {
+        nextChannel = nextChannel.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table },
+          (payload) => {
+            if (!mounted) return;
+            if (table === 'site_settings') {
+              scheduleMaintenanceRefresh();
+              return;
+            }
+            if (table === 'admin_notifications') {
+              if (payload.eventType === 'INSERT') {
+                const incoming = normalizeAdminNotification(payload.new);
+                if (incoming) {
+                  const isNew = !seenNotificationIdsRef.current.has(incoming.id);
+                  if (isNew) {
+                    seenNotificationIdsRef.current.add(incoming.id);
+                    setNotifications((prev) =>
+                      prev.some((row) => row.id === incoming.id)
+                        ? prev
+                        : [incoming, ...prev].slice(0, 40)
+                    );
+                    if (!incoming.is_read) {
+                      setPileCounts((prev) => ({
+                        ...prev,
+                        unreadNotifications: prev.unreadNotifications + 1,
+                      }));
+                    }
+                  }
+                  if (
+                    notificationsHydratedRef.current &&
+                    !toastedNotifIdsRef.current.has(incoming.id)
+                  ) {
+                    toastedNotifIdsRef.current.add(incoming.id);
+                    if (toastedNotifIdsRef.current.size > 200) {
+                      const firstId = toastedNotifIdsRef.current.values().next().value;
+                      if (firstId) toastedNotifIdsRef.current.delete(firstId);
+                    }
+                    const tone = incoming.severity === 'success' ? 'success' : 'info';
+                    const summary = incoming.body
+                      ? `${incoming.title}: ${incoming.body}`
+                      : incoming.title;
+                    notify(
+                      tone,
+                      summary.length > 140 ? `${summary.slice(0, 137)}…` : summary
+                    );
+                  }
+                }
+                scheduleCountsRefresh();
+                return;
+              }
+              if (payload.eventType === 'UPDATE') {
+                const updated = normalizeAdminNotification(payload.new);
+                if (updated) {
+                  setNotifications((prev) =>
+                    prev.map((row) => (row.id === updated.id ? updated : row))
+                  );
+                }
+                scheduleCountsRefresh();
+                return;
+              }
+              if (payload.eventType === 'DELETE') {
+                const deletedId =
+                  payload.old && typeof (payload.old as Record<string, unknown>).id === 'string'
+                    ? String((payload.old as Record<string, unknown>).id)
+                    : null;
+                if (deletedId) {
+                  seenNotificationIdsRef.current.delete(deletedId);
+                  setNotifications((prev) => prev.filter((row) => row.id !== deletedId));
+                }
+                scheduleCountsRefresh();
+                return;
+              }
+              return;
+            }
+
+            scheduleCountsRefresh();
+          }
+        );
       }
-    );
-    return unsubscribe;
-  }, [actorId, refreshMaintenance]);
+
+      channel = nextChannel.subscribe((status) => {
+        if (!mounted) return;
+        setRealtimeLive(status === 'SUBSCRIBED');
+      });
+    }
+
+    const resyncAll = () => {
+      if (!mounted) return;
+      void Promise.all([
+        refreshMaintenance(),
+        refreshAdminCounts(),
+        refreshNotifications({ silent: true }),
+      ]);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        resyncAll();
+      }
+    };
+
+    const handleOnline = () => {
+      resyncAll();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      mounted = false;
+      if (countsTimer !== null) clearTimeout(countsTimer);
+      if (maintenanceTimer !== null) clearTimeout(maintenanceTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      if (channel) {
+        void supabase.removeChannel(channel);
+      }
+    };
+  }, [actorId, notify, refreshAdminCounts, refreshMaintenance, refreshNotifications]);
 
   useEffect(() => {
     setMobileMenuOpen(false);
@@ -1094,6 +1487,12 @@ export default function AdminRouter() {
     setVisitedRoutes([]);
     setLastSearchByRoute({});
     scrollPositionsRef.current = {};
+    setPileCounts(INITIAL_ADMIN_PILE_COUNTS);
+    setNotifications([]);
+    setRealtimeLive(false);
+    notificationsHydratedRef.current = false;
+    seenNotificationIdsRef.current.clear();
+    toastedNotifIdsRef.current.clear();
   };
 
   const adminContextValue = useMemo(
@@ -1109,6 +1508,9 @@ export default function AdminRouter() {
             notify,
             refreshMaintenance,
             refreshProfile,
+            pileCounts,
+            realtimeLive,
+            refreshAdminCounts,
           }
         : null,
     [
@@ -1121,6 +1523,9 @@ export default function AdminRouter() {
       notify,
       refreshMaintenance,
       refreshProfile,
+      pileCounts,
+      realtimeLive,
+      refreshAdminCounts,
     ]
   );
 
@@ -1292,22 +1697,61 @@ export default function AdminRouter() {
                 const savedSearch =
                   item.to === normalizedPath ? location.search : lastSearchByRoute[item.to];
                 const navTarget = savedSearch ? `${item.to}${savedSearch}` : item.to;
+                const pileCount = getSidebarPileCount(item.to, pileCounts);
+                const pileBadgeText = pileCount > 99 ? '99+' : String(pileCount);
                 return (
                   <li key={item.to}>
                     <NavLink
                       to={navTarget}
                       end={item.end}
-                      title={collapsed ? item.label : undefined}
+                      title={
+                        collapsed
+                          ? pileCount > 0
+                            ? `${item.label} (${pileCount} pending)`
+                            : item.label
+                          : undefined
+                      }
+                      aria-label={
+                        pileCount > 0 ? `${item.label}, ${pileCount} pending` : undefined
+                      }
                       className={({ isActive }) =>
-                        `flex items-center gap-2.5 min-h-[42px] px-2.5 py-2 rounded-lg text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+                        `relative flex items-center gap-2.5 min-h-[42px] px-2.5 py-2 rounded-lg text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
                           isActive
                             ? 'bg-[#0C6460] text-white'
                             : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
                         } ${collapsed ? 'justify-center' : ''}`
                       }
                     >
-                      <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                      {!collapsed && <span className="truncate">{item.label}</span>}
+                      {({ isActive }) => (
+                        <>
+                          <Icon
+                            className="w-4 h-4 shrink-0"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          {!collapsed && <span className="truncate flex-1">{item.label}</span>}
+                          {pileCount > 0 && !collapsed && (
+                            <span
+                              aria-hidden="true"
+                              className={`ml-auto inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold tabular-nums border shrink-0 ${
+                                isActive
+                                  ? 'bg-white/20 text-white border-white/25'
+                                  : 'bg-amber-500/20 text-amber-200 border-amber-400/35'
+                              }`}
+                            >
+                              {pileBadgeText}
+                            </span>
+                          )}
+                          {pileCount > 0 && collapsed && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute top-1 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#B45309] text-white text-[10px] font-bold tabular-nums leading-none inline-flex items-center justify-center ring-2 ring-slate-950"
+                            >
+                              {pileBadgeText}
+                            </span>
+                          )}
+                        </>
+                      )}
                     </NavLink>
                   </li>
                 );
@@ -1447,21 +1891,48 @@ export default function AdminRouter() {
                   {maintenanceMode ? 'Maintenance Mode' : 'Operational'}
                 </span>
               </Link>
+
+              {/* Realtime Feed Status Indicator */}
+              <span
+                role="status"
+                aria-live="polite"
+                title={
+                  realtimeLive
+                    ? 'Realtime updates connected'
+                    : 'Synchronizing realtime connection'
+                }
+                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border shrink-0 ${
+                  realtimeLive
+                    ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                    : 'bg-amber-50 text-[#92400E] border-amber-200'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    realtimeLive ? 'bg-emerald-600' : 'bg-[#B45309]'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>{realtimeLive ? 'Live' : 'Syncing'}</span>
+              </span>
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              {/* Pending Inquiries + Accessibility Feedback Indicator */}
-              {pendingAttentionCount > 0 && (
-                <Link
-                  to="/admin/content?tab=inquiries"
-                  aria-label={`${pendingAttentionCount} pending inquiries or accessibility reports`}
-                  title="Pending inquiries and accessibility feedback"
-                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-2.5 py-1.5 text-xs font-semibold text-[#92400E] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]"
-                >
-                  <Inbox className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  <span>{pendingAttentionCount}</span>
-                </Link>
-              )}
+              {/* Live Activity & Notifications Center */}
+              <AdminNotificationsPopover
+                notifications={notifications}
+                unreadCount={pileCounts.unreadNotifications}
+                realtimeLive={realtimeLive}
+                loading={notificationsLoading}
+                onSelectNotification={handleSelectNotification}
+                onMarkAllRead={handleMarkAllNotificationsRead}
+                onRefresh={async () => {
+                  await Promise.all([
+                    refreshAdminCounts(),
+                    refreshNotifications({ silent: false }),
+                  ]);
+                }}
+              />
 
               {/* Density Toggle */}
               <button

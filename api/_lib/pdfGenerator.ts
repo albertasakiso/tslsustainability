@@ -14,12 +14,15 @@ import {
   type SettlementAccountsConfig,
 } from '../../src/lib/documentBranding';
 import type { GhanaTaxBreakdown } from '../../src/lib/financePolicy';
-import type {
-  InvoiceCreditNoteRecord,
-  InvoiceEventSummary,
-  InvoicePaymentRecord,
-  InvoiceRecord,
-  InvoiceSiteSummary,
+import {
+  amountToWords,
+  formatReceiptEventDates,
+  type InvoiceCreditNoteRecord,
+  type InvoiceEventSummary,
+  type InvoicePaymentRecord,
+  type InvoiceRecord,
+  type InvoiceSiteSummary,
+  type PaymentReceiptRecord,
 } from './invoiceHelpers';
 import { formatMoney, getSiteUrl } from './supabase';
 
@@ -1508,6 +1511,726 @@ export async function generateOfficialCertificatePdf(
     y: outerPad + 16,
     size: 7.8,
     font: fontHelvetica,
+    color: COLOR_MUTED,
+  });
+
+  return pdfDoc.save();
+}
+
+export interface OfficialReceiptPdfInput {
+  receipt: PaymentReceiptRecord;
+  invoiceNumber?: string | null;
+  registrationCode?: string | null;
+  event?: InvoiceEventSummary | null;
+  site: InvoiceSiteSummary;
+  siteUrl?: string;
+}
+
+function formatDateTimeAccra(iso: string | null | undefined): string {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return safePdfText(iso);
+  return `${d.toLocaleString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Africa/Accra',
+  })} GMT`;
+}
+
+function formatReceiptChannelLabel(method: string): string {
+  const m = (method || '').trim().toLowerCase();
+  const labels: Record<string, string> = {
+    paystack: 'Paystack (Card / Mobile Money)',
+    stripe: 'Stripe Card',
+    flutterwave: 'Flutterwave',
+    hubtel: 'Hubtel',
+    bank_transfer: 'Bank Transfer',
+    mobile_money: 'Mobile Money',
+    manual_support: 'Manual Support Settlement',
+    cash: 'Cash',
+    cheque: 'Cheque',
+    free_registration: 'Fee Waived',
+    waived: 'Fee Waived',
+  };
+  return labels[m] || safePdfText(method.replace(/_/g, ' '));
+}
+
+function formatReceiptSourceLabel(source: PaymentReceiptRecord['receipt_source']): string {
+  const map: Record<PaymentReceiptRecord['receipt_source'], string> = {
+    gateway: 'Online Payment Gateway',
+    bank_transfer: 'Bank Transfer',
+    mobile_money: 'Direct Mobile Money',
+    manual_support: 'TSL Support Issuance',
+    cash: 'Cash Counter',
+    cheque: 'Corporate Cheque',
+    waived: 'Complimentary / Waived',
+  };
+  return map[source] || 'Official Settlement';
+}
+
+/**
+ * Generates a crisp, archival single-page A4 Portrait Official Payment Receipt PDF
+ * (`595.28 x 841.89 pt`) with TSL forest/gold institutional header, payment seal,
+ * GRA tax breakdown (when applicable), amount in words, and embedded QR code.
+ */
+export async function generateOfficialReceiptPdf(
+  input: OfficialReceiptPdfInput
+): Promise<Uint8Array> {
+  const { receipt, invoiceNumber, registrationCode, event, site } = input;
+  const siteUrl = (input.siteUrl || getSiteUrl()).replace(/\/+$/, '');
+
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(`Official Payment Receipt ${safePdfText(receipt.receipt_number)}`);
+  pdfDoc.setAuthor(safePdfText(site.org_name));
+  pdfDoc.setSubject(
+    `Official Payment Receipt ${safePdfText(receipt.receipt_number)} - ${safePdfText(receipt.payer_name)}`
+  );
+  pdfDoc.setCreator('TSL Sustainability Platform PDF Engine');
+
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontItalic = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+
+  const pageWidth = 595.28; // A4 Portrait
+  const pageHeight = 841.89;
+  const margin = 40;
+  const contentWidth = pageWidth - margin * 2;
+  const rightX = pageWidth - margin;
+
+  const page = pdfDoc.addPage([pageWidth, pageHeight]);
+
+  const isVoid = receipt.status === 'void';
+  const isWaived = !isVoid && receipt.receipt_source === 'waived' && receipt.amount_paid <= 0;
+  const statusLabel = isVoid ? 'VOID' : isWaived ? 'FEE WAIVED' : 'PAID IN FULL';
+  const badgeStyle = isVoid
+    ? { bg: COLOR_RED_BG, txt: COLOR_RED_TXT }
+    : isWaived
+      ? { bg: COLOR_TEAL_BG, txt: COLOR_TEAL }
+      : { bg: COLOR_EMERALD_BG, txt: COLOR_EMERALD_TXT };
+
+  // 1. Header Banner (88pt tall)
+  const headerH = 88;
+  page.drawRectangle({
+    x: 0,
+    y: pageHeight - headerH,
+    width: pageWidth,
+    height: headerH,
+    color: COLOR_FOREST,
+  });
+  page.drawRectangle({
+    x: 0,
+    y: pageHeight - headerH,
+    width: pageWidth,
+    height: 4,
+    color: COLOR_GOLD,
+  });
+
+  page.drawText(safePdfText(site.org_name || 'TSL Sustainability & TSL Academy'), {
+    x: margin,
+    y: pageHeight - 33,
+    size: 15.5,
+    font: fontBold,
+    color: COLOR_WHITE,
+  });
+
+  const orgLine1 = [
+    site.org_tin ? `GRA TIN: ${site.org_tin}` : '',
+    site.email || '',
+    site.phone || '',
+  ]
+    .filter(Boolean)
+    .join('  |  ');
+  if (orgLine1) {
+    page.drawText(safePdfText(orgLine1).slice(0, 86), {
+      x: margin,
+      y: pageHeight - 50,
+      size: 8.2,
+      font: fontRegular,
+      color: COLOR_MINT_TEXT,
+    });
+  }
+
+  const orgLine2 = [
+    site.address || '',
+    site.ghana_post_gps ? `GhanaPostGPS: ${site.ghana_post_gps}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  if (orgLine2) {
+    page.drawText(safePdfText(orgLine2).slice(0, 92), {
+      x: margin,
+      y: pageHeight - 64,
+      size: 7.8,
+      font: fontRegular,
+      color: COLOR_MINT_TEXT,
+    });
+  }
+
+  drawRightAligned(
+    page,
+    'OFFICIAL PAYMENT RECEIPT',
+    rightX,
+    pageHeight - 30,
+    fontBold,
+    9,
+    COLOR_MINT_TEXT
+  );
+  drawRightAligned(
+    page,
+    receipt.receipt_number || 'TSL-RCP',
+    rightX,
+    pageHeight - 48,
+    fontBold,
+    13.5,
+    COLOR_WHITE
+  );
+
+  // Header status badge pill
+  const pillTextW = fontBold.widthOfTextAtSize(statusLabel, 8.2);
+  const pillW = pillTextW + 18;
+  const pillX = rightX - pillW;
+  const pillY = pageHeight - 72;
+  page.drawRectangle({
+    x: pillX,
+    y: pillY,
+    width: pillW,
+    height: 17,
+    color: badgeStyle.bg,
+    borderColor: COLOR_GOLD,
+    borderWidth: 0.6,
+  });
+  drawCentered(page, statusLabel, pillX + pillW / 2, pillY + 5, fontBold, 8.2, badgeStyle.txt);
+
+  let y = pageHeight - headerH - 14;
+
+  // 2. Reference Metadata Strip
+  const stripH = 22;
+  page.drawRectangle({
+    x: margin,
+    y: y - stripH,
+    width: contentWidth,
+    height: stripH,
+    color: COLOR_SURFACE,
+    borderColor: COLOR_BORDER,
+    borderWidth: 0.6,
+  });
+
+  const stripParts = [
+    invoiceNumber ? `Invoice: ${invoiceNumber}` : '',
+    registrationCode ? `Registration: ${registrationCode}` : '',
+    `Issued: ${formatDateTimeAccra(receipt.issued_at)}`,
+  ].filter(Boolean);
+  page.drawText(safePdfText(stripParts.join('    |    ')).slice(0, 108), {
+    x: margin + 10,
+    y: y - 14,
+    size: 8.2,
+    font: fontBold,
+    color: COLOR_SLATE,
+  });
+  y -= stripH + 14;
+
+  // 3. Two-Column Info Cards: Received From (Left) & Payment Details (Right)
+  const colGap = 14;
+  const leftColW = Math.floor((contentWidth - colGap) * 0.48);
+  const rightColW = contentWidth - colGap - leftColW;
+  const cardH = 114;
+  const cardBottomY = y - cardH;
+
+  // Left card: Received From
+  page.drawRectangle({
+    x: margin,
+    y: cardBottomY,
+    width: leftColW,
+    height: cardH,
+    color: COLOR_WHITE,
+    borderColor: COLOR_BORDER,
+    borderWidth: 0.7,
+  });
+  page.drawText('RECEIVED FROM', {
+    x: margin + 12,
+    y: y - 16,
+    size: 7.8,
+    font: fontBold,
+    color: COLOR_TEAL,
+  });
+  let ly = y - 32;
+  for (const nameLine of wrapText(receipt.payer_name || 'Valued Client', fontBold, 11, leftColW - 24).slice(0, 2)) {
+    page.drawText(nameLine, { x: margin + 12, y: ly, size: 11, font: fontBold, color: COLOR_INK });
+    ly -= 14;
+  }
+  const payerDetails = [
+    receipt.payer_organization || '',
+    receipt.payer_email || '',
+    receipt.payer_phone || '',
+    receipt.payer_tin ? `Client TIN: ${receipt.payer_tin}` : '',
+  ].filter(Boolean);
+  for (const line of payerDetails.slice(0, 4)) {
+    const trimmed = wrapText(line, fontRegular, 8.6, leftColW - 24)[0] || '';
+    if (trimmed && ly > cardBottomY + 8) {
+      page.drawText(trimmed, { x: margin + 12, y: ly, size: 8.6, font: fontRegular, color: COLOR_SLATE });
+      ly -= 13;
+    }
+  }
+
+  // Right card: Payment Details
+  const rightCardX = margin + leftColW + colGap;
+  page.drawRectangle({
+    x: rightCardX,
+    y: cardBottomY,
+    width: rightColW,
+    height: cardH,
+    color: COLOR_SURFACE,
+    borderColor: COLOR_BORDER,
+    borderWidth: 0.7,
+  });
+  page.drawText('PAYMENT DETAILS', {
+    x: rightCardX + 12,
+    y: y - 16,
+    size: 7.8,
+    font: fontBold,
+    color: COLOR_TEAL,
+  });
+
+  const detailRows: [string, string][] = [
+    ['Payment Date:', formatDateTimeAccra(receipt.payment_date || receipt.issued_at)],
+    ['Channel:', formatReceiptChannelLabel(receipt.payment_method)],
+    ['Reference:', receipt.gateway_reference || invoiceNumber || registrationCode || '-'],
+    ['Source:', formatReceiptSourceLabel(receipt.receipt_source)],
+    ['Issued By:', receipt.issued_by_name || 'TSL Automated Settlement'],
+  ];
+  let ry = y - 32;
+  const labelW = 74;
+  const valMaxW = rightColW - labelW - 22;
+  for (const [label, val] of detailRows) {
+    if (ry <= cardBottomY + 8) break;
+    page.drawText(safePdfText(label), {
+      x: rightCardX + 12,
+      y: ry,
+      size: 8.2,
+      font: fontBold,
+      color: COLOR_MUTED,
+    });
+    const valLine = wrapText(val, fontRegular, 8.4, valMaxW)[0] || '-';
+    page.drawText(valLine, {
+      x: rightCardX + 12 + labelW,
+      y: ry,
+      size: 8.4,
+      font: label === 'Reference:' ? fontBold : fontRegular,
+      color: label === 'Reference:' ? COLOR_FOREST : COLOR_INK,
+    });
+    ry -= 15;
+  }
+
+  y = cardBottomY - 12;
+
+  // 4. Programme / Event Callout Banner
+  if (event) {
+    const evDates = formatReceiptEventDates(event);
+    const evLoc = event.location_name || (event.delivery_mode === 'virtual' ? 'Online' : '');
+    const evMeta = [evDates, evLoc].filter(Boolean).join('  |  ');
+    const bannerH = evMeta ? 36 : 26;
+    page.drawRectangle({
+      x: margin,
+      y: y - bannerH,
+      width: contentWidth,
+      height: bannerH,
+      color: COLOR_TEAL_BG,
+      borderColor: COLOR_TEAL,
+      borderWidth: 0.6,
+    });
+    page.drawRectangle({
+      x: margin,
+      y: y - bannerH,
+      width: 3.5,
+      height: bannerH,
+      color: COLOR_FOREST,
+    });
+    const evTitleLine = wrapText(`Programme / Event: ${event.title}`, fontBold, 9.2, contentWidth - 22)[0] || '';
+    page.drawText(evTitleLine, {
+      x: margin + 12,
+      y: y - 14,
+      size: 9.2,
+      font: fontBold,
+      color: COLOR_FOREST,
+    });
+    if (evMeta) {
+      page.drawText(safePdfText(evMeta).slice(0, 96), {
+        x: margin + 12,
+        y: y - 27,
+        size: 8.1,
+        font: fontRegular,
+        color: COLOR_SLATE,
+      });
+    }
+    y -= bannerH + 12;
+  }
+
+  // 5. Itemized Payment Table (compact for single-page A4 certainty)
+  const tblHeaderH = 22;
+  const descColW = contentWidth - 40 - 82 - 88;
+  const qtyColX = margin + descColW;
+  const unitColX = qtyColX + 40;
+  const amtColX = unitColX + 82;
+
+  page.drawRectangle({
+    x: margin,
+    y: y - tblHeaderH,
+    width: contentWidth,
+    height: tblHeaderH,
+    color: COLOR_FOREST,
+  });
+  page.drawText('DESCRIPTION', { x: margin + 10, y: y - 14.5, size: 8, font: fontBold, color: COLOR_WHITE });
+  drawCentered(page, 'QTY', qtyColX + 20, y - 14.5, fontBold, 8, COLOR_WHITE);
+  drawRightAligned(page, 'UNIT PRICE', amtColX - 8, y - 14.5, fontBold, 8, COLOR_WHITE);
+  drawRightAligned(page, 'AMOUNT', rightX - 10, y - 14.5, fontBold, 8, COLOR_WHITE);
+  y -= tblHeaderH;
+
+  const rawItems =
+    receipt.line_items.length > 0
+      ? receipt.line_items
+      : [
+          {
+            description: event?.title || 'TSL Sustainability / Academy Payment',
+            quantity: 1,
+            unit_price: receipt.amount_paid,
+            total: receipt.amount_paid,
+          },
+        ];
+
+  const maxVisibleRows = 6;
+  const visibleItems =
+    rawItems.length <= maxVisibleRows
+      ? rawItems
+      : [
+          ...rawItems.slice(0, maxVisibleRows - 1),
+          {
+            description: `+ ${rawItems.length - (maxVisibleRows - 1)} additional delegate / line items`,
+            quantity: rawItems.slice(maxVisibleRows - 1).reduce((a, b) => a + b.quantity, 0),
+            unit_price: 0,
+            total: rawItems.slice(maxVisibleRows - 1).reduce((a, b) => a + b.total, 0),
+          },
+        ];
+
+  visibleItems.forEach((item, idx) => {
+    const subLabel = item.attendee_name
+      ? `Delegate: ${item.attendee_name}${item.ticket_code ? ` (${item.ticket_code})` : ''}`
+      : '';
+    const descLines = wrapText(item.description, fontBold, 8.8, descColW - 18).slice(0, 2);
+    const rowH = Math.max(22, descLines.length * 11 + (subLabel ? 11 : 0) + 8);
+    const rowBottomY = y - rowH;
+
+    page.drawRectangle({
+      x: margin,
+      y: rowBottomY,
+      width: contentWidth,
+      height: rowH,
+      color: idx % 2 === 0 ? COLOR_WHITE : COLOR_SURFACE,
+      borderColor: COLOR_BORDER,
+      borderWidth: 0.4,
+    });
+
+    let ty = y - 13;
+    for (const dLine of descLines) {
+      page.drawText(dLine, { x: margin + 10, y: ty, size: 8.8, font: fontBold, color: COLOR_INK });
+      ty -= 11;
+    }
+    if (subLabel) {
+      page.drawText(safePdfText(subLabel).slice(0, 68), {
+        x: margin + 10,
+        y: ty,
+        size: 7.6,
+        font: fontRegular,
+        color: COLOR_MUTED,
+      });
+    }
+
+    const midY = rowBottomY + rowH / 2 - 3;
+    drawCentered(page, String(item.quantity), qtyColX + 20, midY, fontRegular, 8.6, COLOR_SLATE);
+    drawRightAligned(
+      page,
+      item.unit_price > 0 || rawItems.length <= maxVisibleRows
+        ? formatMoney(item.unit_price, receipt.currency)
+        : '-',
+      amtColX - 8,
+      midY,
+      fontRegular,
+      8.6,
+      COLOR_SLATE
+    );
+    drawRightAligned(
+      page,
+      formatMoney(item.total, receipt.currency),
+      rightX - 10,
+      midY,
+      fontBold,
+      8.8,
+      COLOR_INK
+    );
+
+    y = rowBottomY;
+  });
+
+  y -= 16;
+
+  // 6. Totals & GRA Tax Breakdown (Right) + Seal & Amount in Words (Left)
+  const totalsW = 220;
+  const totalsX = rightX - totalsW;
+  const leftSummaryW = contentWidth - totalsW - 18;
+  const sectionTopY = y;
+
+  // Left: Amount in Words Box + Seal
+  const wordsText = amountToWords(receipt.amount_paid, receipt.currency);
+  const wordsLines = wrapText(wordsText, fontBold, 9.2, leftSummaryW - 20).slice(0, 3);
+  const wordsBoxH = Math.max(46, 24 + wordsLines.length * 12);
+
+  page.drawRectangle({
+    x: margin,
+    y: sectionTopY - wordsBoxH,
+    width: leftSummaryW,
+    height: wordsBoxH,
+    color: isVoid ? COLOR_RED_BG : COLOR_EMERALD_BG,
+    borderColor: isVoid ? COLOR_RED_TXT : COLOR_FOREST,
+    borderWidth: 0.7,
+  });
+  page.drawText(isVoid ? 'RECEIPT VOIDED:' : 'RECEIVED WITH THANKS THE SUM OF:', {
+    x: margin + 10,
+    y: sectionTopY - 14,
+    size: 7.4,
+    font: fontBold,
+    color: isVoid ? COLOR_RED_TXT : COLOR_TEAL,
+  });
+  let wy = sectionTopY - 28;
+  for (const wLine of wordsLines) {
+    page.drawText(wLine, {
+      x: margin + 10,
+      y: wy,
+      size: 9.2,
+      font: fontBold,
+      color: isVoid ? COLOR_RED_TXT : COLOR_FOREST,
+    });
+    wy -= 12;
+  }
+
+  let leftCursorY = sectionTopY - wordsBoxH - 10;
+
+  if (isVoid && receipt.void_reason) {
+    const voidLines = wrapText(`Void Reason: ${receipt.void_reason}`, fontRegular, 8, leftSummaryW).slice(0, 2);
+    for (const vl of voidLines) {
+      page.drawText(vl, { x: margin, y: leftCursorY, size: 8, font: fontBold, color: COLOR_RED_TXT });
+      leftCursorY -= 11;
+    }
+  }
+  if (receipt.support_reason) {
+    const srLines = wrapText(`Support Note: ${receipt.support_reason}`, fontRegular, 8, leftSummaryW).slice(0, 2);
+    for (const sl of srLines) {
+      page.drawText(sl, { x: margin, y: leftCursorY, size: 8, font: fontRegular, color: COLOR_SLATE });
+      leftCursorY -= 11;
+    }
+  }
+  if (receipt.notes) {
+    const nLines = wrapText(`Notes: ${receipt.notes}`, fontItalic, 8, leftSummaryW).slice(0, 2);
+    for (const nl of nLines) {
+      page.drawText(nl, { x: margin, y: leftCursorY, size: 8, font: fontItalic, color: COLOR_MUTED });
+      leftCursorY -= 11;
+    }
+  }
+
+  // Right: Tax breakdown (if applicable) + Highlighted Total Amount Received Box
+  let rightCursorY = sectionTopY;
+  const tb = receipt.tax_breakdown as Partial<GhanaTaxBreakdown>;
+  const taxLines: [string, string][] = [];
+  if (tb && tb.enabled && Number(tb.total_tax ?? 0) > 0) {
+    if (Number(tb.nhil_amount ?? 0) > 0) {
+      taxLines.push([
+        `NHIL (${Number(tb.nhil_rate ?? 2.5)}%)`,
+        formatMoney(Number(tb.nhil_amount), receipt.currency),
+      ]);
+    }
+    if (Number(tb.getfund_amount ?? 0) > 0) {
+      taxLines.push([
+        `GETFund (${Number(tb.getfund_rate ?? 2.5)}%)`,
+        formatMoney(Number(tb.getfund_amount), receipt.currency),
+      ]);
+    }
+    if (Number(tb.covid_levy_amount ?? 0) > 0) {
+      taxLines.push([
+        `COVID-19 Levy (${Number(tb.covid_levy_rate ?? 1)}%)`,
+        formatMoney(Number(tb.covid_levy_amount), receipt.currency),
+      ]);
+    }
+    if (Number(tb.vat_amount ?? 0) > 0) {
+      taxLines.push([
+        `VAT (${Number(tb.vat_rate ?? 15)}%)`,
+        formatMoney(Number(tb.vat_amount), receipt.currency),
+      ]);
+    }
+  } else if (receipt.tax_amount > 0) {
+    taxLines.push(['Statutory Tax', formatMoney(receipt.tax_amount, receipt.currency)]);
+  }
+
+  for (const [lbl, amtStr] of taxLines) {
+    page.drawText(safePdfText(lbl), {
+      x: totalsX + 6,
+      y: rightCursorY - 10,
+      size: 8.3,
+      font: fontRegular,
+      color: COLOR_SLATE,
+    });
+    drawRightAligned(page, amtStr, rightX - 6, rightCursorY - 10, fontRegular, 8.3, COLOR_INK);
+    rightCursorY -= 14;
+  }
+
+  const totalBoxH = 44;
+  page.drawRectangle({
+    x: totalsX,
+    y: rightCursorY - totalBoxH,
+    width: totalsW,
+    height: totalBoxH,
+    color: isVoid ? COLOR_RED_TXT : COLOR_FOREST,
+  });
+  page.drawRectangle({
+    x: totalsX,
+    y: rightCursorY - totalBoxH,
+    width: totalsW,
+    height: 3,
+    color: COLOR_GOLD,
+  });
+  page.drawText('TOTAL AMOUNT RECEIVED', {
+    x: totalsX + 12,
+    y: rightCursorY - 15,
+    size: 7.5,
+    font: fontBold,
+    color: COLOR_MINT_TEXT,
+  });
+  drawRightAligned(
+    page,
+    formatMoney(receipt.amount_paid, receipt.currency),
+    rightX - 12,
+    rightCursorY - 33,
+    fontBold,
+    14,
+    COLOR_WHITE
+  );
+  rightCursorY -= totalBoxH + 14;
+
+  // Institutional Official Seal Stamp below totals box (only when space permits above footer)
+  const sealCenterX = totalsX + totalsW / 2;
+  const sealCenterY = Math.max(158, rightCursorY - 26);
+  if (sealCenterY >= 148) {
+    page.drawCircle({
+      x: sealCenterX,
+      y: sealCenterY,
+      size: 32,
+      color: badgeStyle.bg,
+      borderColor: isVoid ? COLOR_RED_TXT : COLOR_GOLD,
+      borderWidth: 2,
+    });
+    page.drawCircle({
+      x: sealCenterX,
+      y: sealCenterY,
+      size: 26,
+      borderColor: isVoid ? COLOR_RED_TXT : COLOR_FOREST,
+      borderWidth: 0.9,
+    });
+    drawCentered(
+      page,
+      'TSL OFFICIAL',
+      sealCenterX,
+      sealCenterY + 6,
+      fontBold,
+      5.8,
+      isVoid ? COLOR_RED_TXT : COLOR_TEAL
+    );
+    drawCentered(
+      page,
+      statusLabel,
+      sealCenterX,
+      sealCenterY - 4,
+      fontBold,
+      6.8,
+      badgeStyle.txt
+    );
+    drawCentered(
+      page,
+      formatDateShort(receipt.issued_at),
+      sealCenterX,
+      sealCenterY - 13,
+      fontRegular,
+      5.4,
+      COLOR_MUTED
+    );
+  }
+
+  // 7. Footer Authentication Strip + Live QR PNG (anchored cleanly at bottom of page)
+  const footerRuleY = 114;
+  page.drawLine({
+    start: { x: margin, y: footerRuleY },
+    end: { x: rightX, y: footerRuleY },
+    thickness: 0.8,
+    color: COLOR_BORDER,
+  });
+
+  const qrSize = 64;
+  const qrX = rightX - qrSize - 2;
+  const qrY = 38;
+  const qrUrl = `${siteUrl}/my-pass?code=${encodeURIComponent(receipt.receipt_number)}`;
+
+  try {
+    const qrBuf = await QRCode.toBuffer(qrUrl, {
+      type: 'png',
+      width: 220,
+      margin: 1,
+      color: { dark: '#024526', light: '#FFFFFF' },
+    });
+    const qrImage = await pdfDoc.embedPng(qrBuf);
+    page.drawRectangle({
+      x: qrX - 3,
+      y: qrY - 3,
+      width: qrSize + 6,
+      height: qrSize + 6,
+      color: COLOR_WHITE,
+      borderColor: COLOR_BORDER,
+      borderWidth: 0.6,
+    });
+    page.drawImage(qrImage, { x: qrX, y: qrY, width: qrSize, height: qrSize });
+    drawCentered(page, 'SCAN PASS PORTAL', qrX + qrSize / 2, qrY - 11, fontBold, 5.8, COLOR_TEAL);
+  } catch {
+    // Non-fatal fallback if QR rendering fails
+  }
+
+  const footerTextMaxW = contentWidth - qrSize - 24;
+  page.drawText('OFFICIAL ELECTRONIC RECEIPT', {
+    x: margin,
+    y: footerRuleY - 16,
+    size: 8,
+    font: fontBold,
+    color: COLOR_FOREST,
+  });
+
+  const authNotice = `This computer-generated receipt is issued by ${site.org_name} and confirms settlement of the amount stated above. Scan the QR code or visit ${siteUrl}/my-pass with receipt number ${receipt.receipt_number} and the payer email to retrieve a fresh copy.`;
+  let fy = footerRuleY - 29;
+  for (const line of wrapText(authNotice, fontRegular, 7.6, footerTextMaxW).slice(0, 4)) {
+    page.drawText(line, { x: margin, y: fy, size: 7.6, font: fontRegular, color: COLOR_SLATE });
+    fy -= 10.5;
+  }
+
+  const footerOrgLine = [
+    site.org_name,
+    site.org_tin ? `TIN: ${site.org_tin}` : '',
+    site.email || '',
+    site.phone || '',
+    siteUrl,
+  ]
+    .filter(Boolean)
+    .join('  |  ');
+  page.drawText(safePdfText(footerOrgLine).slice(0, 102), {
+    x: margin,
+    y: 26,
+    size: 7.2,
+    font: fontRegular,
     color: COLOR_MUTED,
   });
 

@@ -53,6 +53,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
   'event_feedback_surveys',
   'invoices',
   'invoice_payments',
+  'payment_receipts',
   'credit_notes',
   'payment_challenges',
   'payment_transactions',
@@ -71,7 +72,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
 const ALLOWLIST_SET = new Set<string>(BACKUP_TABLE_ALLOWLIST);
 const GENERATED_COLUMNS_TO_STRIP = new Set<string>(['search_vector']);
 const MAX_SNAPSHOT_BYTES = 15 * 1024 * 1024; // 15 MB snapshot ceiling
-export const SCHEMA_VERSION = '022';
+export const SCHEMA_VERSION = '023';
 const PBKDF2_ITERATIONS = 210_000;
 const ENCRYPTED_FORMAT = 'tsl-encrypted-backup-v1';
 

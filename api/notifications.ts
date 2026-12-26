@@ -32,16 +32,22 @@ import {
 } from './_lib/secretVault';
 import {
   ensureInvoiceForRegistration,
+  ensureReceiptForRegistrationOrInvoice,
   loadInvoiceFinancialRecords,
   loadInvoiceSiteSummary,
   normalizeInvoiceRecord,
+  normalizeReceiptRecord,
+  renderOfficialReceiptEmailHtml,
+  renderOfficialReceiptEmailText,
   renderPremiumInvoiceHtml,
   renderPremiumInvoiceText,
   type InvoiceEventSummary,
+  type PaymentReceiptRecord,
 } from './_lib/invoiceHelpers';
 import {
   generateOfficialCertificatePdf,
   generateOfficialInvoicePdf,
+  generateOfficialReceiptPdf,
 } from './_lib/pdfGenerator';
 import { createUnsubscribeToken } from './_lib/unsubscribeToken';
 import {
@@ -49,6 +55,7 @@ import {
   asStringRecord,
   checkRateLimit,
   escapeHtml,
+  escapeLikeExact,
   formatMoney,
   getAdminSupabase,
   getSiteUrl,
@@ -196,6 +203,23 @@ const sendInvoiceEmailSchema = z
     message: 'Provide either invoice_id or registration_id.',
   });
 
+const sendReceiptEmailSchema = z
+  .object({
+    action: z.literal('send_receipt_email'),
+    receipt_id: z.string().uuid().optional(),
+    receipt_number: z.string().trim().min(4).max(80).optional(),
+    registration_id: z.string().uuid().optional(),
+    invoice_id: z.string().uuid().optional(),
+    recipient_email: z.string().trim().email().optional(),
+    custom_note: z.string().trim().max(1000).optional(),
+  })
+  .refine(
+    (v) => Boolean(v.receipt_id || v.receipt_number || v.registration_id || v.invoice_id),
+    {
+      message: 'Provide receipt_id, receipt_number, registration_id, or invoice_id.',
+    }
+  );
+
 const sendCertificateEmailSchema = z.object({
   action: z.literal('send_certificate_email'),
   certificate_id: z.string().uuid(),
@@ -217,6 +241,7 @@ const notificationRequestSchema = z.discriminatedUnion('action', [
   previewTemplateSchema,
   testTemplateSchema,
   sendInvoiceEmailSchema,
+  sendReceiptEmailSchema,
   sendCertificateEmailSchema,
 ]);
 
@@ -4398,6 +4423,206 @@ async function handleSendInvoiceEmail(
   });
 }
 
+async function handleSendReceiptEmail(
+  req: VercelRequest,
+  payload: z.infer<typeof sendReceiptEmailSchema>,
+  res: VercelResponse
+): Promise<void> {
+  const auth = await verifyAnyPermissionRequest(req, [
+    'finance.manage',
+    'events.manage',
+    'marketing.manage',
+    'settings.manage',
+  ]);
+  if (!auth.ok) {
+    sendJson(res, auth.status, { ok: false, error: auth.error });
+    return;
+  }
+
+  const supabase = getAdminSupabase();
+  const untyped = supabase as unknown as SupabaseClient;
+  const siteUrl = getSiteUrl();
+
+  let receipt: PaymentReceiptRecord | null = null;
+  let invoiceNumber: string | null = null;
+  let registrationCode: string | null = null;
+  let eventSummary: InvoiceEventSummary | null = null;
+
+  if (payload.receipt_id || payload.receipt_number) {
+    let q = untyped.from('payment_receipts').select('*').limit(1);
+    if (payload.receipt_id) q = q.eq('id', payload.receipt_id);
+    else if (payload.receipt_number) {
+      q = q.ilike('receipt_number', escapeLikeExact(payload.receipt_number.trim()));
+    }
+    const { data, error } = await q.maybeSingle();
+    if (error || !data) {
+      sendJson(res, 404, { ok: false, error: 'Official receipt not found.' });
+      return;
+    }
+    receipt = normalizeReceiptRecord(data as Record<string, unknown>);
+  } else {
+    const ensured = await ensureReceiptForRegistrationOrInvoice({
+      registrationId: payload.registration_id ?? null,
+      invoiceId: payload.invoice_id ?? null,
+    });
+    if (!ensured) {
+      sendJson(res, 404, {
+        ok: false,
+        error: 'No official receipt exists yet for this registration or invoice.',
+      });
+      return;
+    }
+    receipt = ensured.receipt;
+    invoiceNumber = ensured.invoice?.invoice_number ?? null;
+    registrationCode = ensured.registrationCode;
+    eventSummary = ensured.event;
+  }
+
+  if (receipt.status === 'void') {
+    sendJson(res, 400, { ok: false, error: 'Cannot email a void official receipt.' });
+    return;
+  }
+
+  const rawRecipient = (payload.recipient_email || receipt.payer_email || '').trim();
+  let safeRecipient = '';
+  try {
+    safeRecipient = assertSafeEmailAddress(rawRecipient, 'receipt recipient');
+  } catch {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'No valid recipient email address found for this official receipt.',
+    });
+    return;
+  }
+
+  const emailProvider = await getDefaultProvider('email');
+  if (!emailProvider) {
+    sendJson(res, 400, { ok: false, error: 'No active email provider configured.' });
+    return;
+  }
+
+  const emailGate = await assertOutboundEmailAllowed({
+    isAdminAction: true,
+    isVerifiedPaidTransaction: receipt.status === 'issued',
+    recipientEmail: safeRecipient,
+    providerKey: emailProvider.provider_key,
+    context: `send_receipt_email:${receipt.receipt_number}`,
+  });
+  if (!emailGate.allowed) {
+    sendJson(res, 403, { ok: false, code: emailGate.code, error: emailGate.reason });
+    return;
+  }
+
+  const [site, invMeta, regMeta, evMeta] = await Promise.all([
+    loadInvoiceSiteSummary(),
+    !invoiceNumber && receipt.invoice_id
+      ? untyped
+          .from('invoices')
+          .select('invoice_number')
+          .eq('id', receipt.invoice_id)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+    !registrationCode && receipt.registration_id
+      ? supabase
+          .from('event_registrations')
+          .select('registration_code')
+          .eq('id', receipt.registration_id)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+    !eventSummary && receipt.event_id
+      ? supabase
+          .from('events')
+          .select('id, slug, title, start_date, end_date, location_name, delivery_mode')
+          .eq('id', receipt.event_id)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const finalInvoiceNumber =
+    invoiceNumber ?? (invMeta.data as { invoice_number?: string } | null)?.invoice_number ?? null;
+  const finalRegCode = registrationCode ?? regMeta.data?.registration_code ?? null;
+  const finalEvent = eventSummary ?? ((evMeta.data as InvoiceEventSummary | null) ?? null);
+
+  const introHtml = payload.custom_note
+    ? `<p>${escapeHtml(payload.custom_note)}</p>`
+    : `<p>Dear <strong>${escapeHtml(receipt.payer_name)}</strong>, thank you for your payment. Please find below and attached your Official Payment Receipt from ${escapeHtml(site.org_name)}.</p>`;
+
+  const html = renderOfficialReceiptEmailHtml({
+    receipt,
+    invoiceNumber: finalInvoiceNumber,
+    registrationCode: finalRegCode,
+    event: finalEvent,
+    site,
+    introHtml,
+    siteUrl,
+  });
+  const text = renderOfficialReceiptEmailText({
+    receipt,
+    invoiceNumber: finalInvoiceNumber,
+    registrationCode: finalRegCode,
+    event: finalEvent,
+    site,
+    siteUrl,
+  });
+  const subject = `Official Payment Receipt ${receipt.receipt_number} - ${finalEvent?.title || site.org_name}`;
+
+  const receiptAttachments: EmailBinaryAttachment[] = [];
+  try {
+    const pdfBytes = await generateOfficialReceiptPdf({
+      receipt,
+      invoiceNumber: finalInvoiceNumber,
+      registrationCode: finalRegCode,
+      event: finalEvent,
+      site,
+      siteUrl,
+    });
+    const safeNum = receipt.receipt_number.replace(/[^a-zA-Z0-9._-]/g, '-');
+    receiptAttachments.push({
+      filename: `tsl-receipt-${safeNum}.pdf`,
+      contentType: 'application/pdf',
+      base64Content: Buffer.from(pdfBytes).toString('base64'),
+    });
+  } catch {
+    // Non-fatal: HTML receipt email still delivers cleanly
+  }
+
+  const delivery = await dispatchEmail(emailProvider, {
+    to: safeRecipient,
+    toName: receipt.payer_name,
+    subject,
+    html,
+    text,
+    attachments: receiptAttachments.length > 0 ? receiptAttachments : undefined,
+  });
+
+  await logAuditEvent({
+    req,
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: 'receipt.email_sent',
+    entityType: 'payment_receipts',
+    entityId: receipt.id,
+    category: 'payment',
+    summary: `Emailed official receipt ${receipt.receipt_number} to ${safeRecipient} (${delivery.status})`,
+    metadata: {
+      receipt_number: receipt.receipt_number,
+      recipient_email: safeRecipient,
+      pdf_attached: receiptAttachments.length > 0,
+      provider_key: delivery.providerKey,
+    },
+  });
+
+  sendJson(res, delivery.ok ? 200 : 502, {
+    ok: delivery.ok,
+    receipt_id: receipt.id,
+    receipt_number: receipt.receipt_number,
+    recipient: safeRecipient,
+    pdf_attached: receiptAttachments.length > 0,
+    delivery,
+    ...(delivery.error ? { error: delivery.error } : {}),
+  });
+}
+
 async function handleSendCertificateEmail(
   req: VercelRequest,
   payload: z.infer<typeof sendCertificateEmailSchema>,
@@ -4661,6 +4886,9 @@ export default async function handler(
         return;
       case 'send_invoice_email':
         await handleSendInvoiceEmail(req, parsed.data, res);
+        return;
+      case 'send_receipt_email':
+        await handleSendReceiptEmail(req, parsed.data, res);
         return;
       case 'send_certificate_email':
         await handleSendCertificateEmail(req, parsed.data, res);
