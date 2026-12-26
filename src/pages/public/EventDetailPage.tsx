@@ -86,6 +86,7 @@ export function EventDetailPage() {
   const [selectedSpeaker, setSelectedSpeaker] = useState<EventSpeakerProfile | null>(null);
   const [displayCurrency, setDisplayCurrency] = useState<'GHS' | 'USD'>('GHS');
   const [estimatorDelegates, setEstimatorDelegates] = useState<number>(3);
+  const [closedFromQrNotice, setClosedFromQrNotice] = useState(false);
   const [callbackStatus, setCallbackStatus] = useState<{
     checked: boolean;
     ok?: boolean;
@@ -220,20 +221,24 @@ export function EventDetailPage() {
     }
   }
 
-  // Auto-open registration modal once when navigated with ?register=1 (from WebMCP or Ad links)
+  // Auto-open registration modal once when navigated with ?register=1 (from /q/:code QR scan, WebMCP, or Ad links)
   useEffect(() => {
     if (
-      event &&
-      searchParams.get('register') === '1' &&
-      consumedRegisterRef.current !== event.id &&
-      isRegistrationOpenNow
+      !event ||
+      searchParams.get('register') !== '1' ||
+      consumedRegisterRef.current === event.id
     ) {
-      consumedRegisterRef.current = event.id;
-      openEventRegistration(event);
-      const next = new URLSearchParams(searchParams);
-      next.delete('register');
-      setSearchParams(next, { replace: true });
+      return;
     }
+    consumedRegisterRef.current = event.id;
+    if (isRegistrationOpenNow) {
+      openEventRegistration(event);
+    } else {
+      setClosedFromQrNotice(true);
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete('register');
+    setSearchParams(next, { replace: true });
   }, [event, searchParams, setSearchParams, openEventRegistration, isRegistrationOpenNow]);
 
   // Confirm returning payment gateway callback if payment params present
@@ -707,6 +712,33 @@ export function EventDetailPage() {
 
       <Section tone="plain" padding="md">
         <Container>
+          {closedFromQrNotice && !isRegistrationOpenNow ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mb-8 flex flex-col justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-950 sm:flex-row sm:items-center"
+            >
+              <div className="flex min-w-0 items-start gap-2.5">
+                <AlertCircle
+                  className="mt-0.5 h-5 w-5 shrink-0 text-amber-800"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <p className="min-w-0 flex-1">
+                  Registration for this event has closed. Join the cohort waitlist in the sidebar
+                  for future editions or browse currently open TSL Academy events.
+                </p>
+              </div>
+              <Link
+                to="/events"
+                className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl border border-amber-400 bg-white px-4 py-2 text-xs font-semibold text-[#024526] transition-colors hover:bg-[#EFFDFC]"
+              >
+                <span>Browse Upcoming Events</span>
+                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              </Link>
+            </div>
+          ) : null}
+
           {callbackStatus.checked ? (
             <div
               role={callbackStatus.ok ? 'status' : 'alert'}

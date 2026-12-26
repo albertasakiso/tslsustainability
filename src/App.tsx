@@ -96,6 +96,9 @@ const UnsubscribePage = lazyPreloadable(() =>
 const VenueCheckInPage = lazyPreloadable(() =>
   import('./pages/public/VenueCheckInPage').then((m) => ({ default: m.VenueCheckInPage }))
 );
+const QrLinkLandingPage = lazyPreloadable(() =>
+  import('./pages/public/QrLinkLandingPage').then((m) => ({ default: m.QrLinkLandingPage }))
+);
 const PrivacyPolicyPage = lazyPreloadable(() =>
   import('./pages/public/PrivacyPolicyPage').then((m) => ({ default: m.PrivacyPolicyPage }))
 );
@@ -162,6 +165,8 @@ function preloadRouteChunk(pathname: string): void {
     void UnsubscribePage.preload();
   } else if (p === '/checkin' || p.startsWith('/checkin/')) {
     void VenueCheckInPage.preload();
+  } else if (p.startsWith('/q/')) {
+    void QrLinkLandingPage.preload();
   } else if (p === '/privacy') {
     void PrivacyPolicyPage.preload();
   } else if (p === '/cookies') {
@@ -320,6 +325,8 @@ export function App() {
               <Route path="/contact" element={<LazyPublic><ContactPage /></LazyPublic>} />
               <Route path="/request" element={<Navigate to="/contact?tab=rfp" replace />} />
               <Route path="/register" element={<Navigate to="/events" replace />} />
+              <Route path="/q" element={<Navigate to="/events" replace />} />
+              <Route path="/q/:code" element={<LazyPublic><QrLinkLandingPage /></LazyPublic>} />
               <Route path="/verify" element={<LazyPublic><VerifyCertificatePage /></LazyPublic>} />
               <Route path="/verify/:code" element={<LazyPublic><VerifyCertificatePage /></LazyPublic>} />
               <Route path="/my-pass" element={<LazyPublic><MyPassPortalPage /></LazyPublic>} />

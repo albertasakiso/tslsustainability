@@ -141,6 +141,7 @@ async function main() {
     'finance',
     'my-pass',
     'newsletters',
+    'qr-links',
     'cron-jobs',
   ];
 
@@ -1802,9 +1803,9 @@ async function main() {
         assert(
           rExp.statusCode === 200 &&
             rExp.body?.ok === true &&
-            rExp.body?.snapshot?.schema_version === '021' &&
+            rExp.body?.snapshot?.schema_version === '022' &&
             rExp.body?.snapshot?.sha256?.length === 64 &&
-            rExp.body?.snapshot?.tables?.length === 38,
+            rExp.body?.snapshot?.tables?.length === 39,
           `Export failed: ${rExp.statusCode} ${JSON.stringify(rExp.body?.error || rExp.body)}`
         );
         cleanupIds.backupId = rExp.body.backup?.id || null;
@@ -1823,7 +1824,8 @@ async function main() {
         ]) {
           assert(!(forbidden in snap.data), `SECURITY FAILURE: forbidden table ${forbidden} exported!`);
         }
-        assert('course_materials' in snap.data, 'course_materials missing from schema 019 backup');
+        assert('course_materials' in snap.data, 'course_materials missing from schema 022 backup');
+        assert('registration_qr_links' in snap.data, 'registration_qr_links missing from schema 022 backup');
         assert(
           !(snap.data.services?.[0] && 'search_vector' in snap.data.services[0]),
           'Generated column search_vector should be stripped from backup'
@@ -1867,7 +1869,7 @@ async function main() {
           `Scoped restore failed: ${JSON.stringify(rRes.body)}`
         );
 
-        return `38 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
+        return `39 tables (${snap.total_rows} rows, schema ${snap.schema_version}) exported, SHA-256 checked, tamper blocked (400), scoped restore ok`;
       });
 
       await runCheck('POST /api/backup-restore (AES-256-GCM encrypted .tslbackup.enc round-trip + get_offsite_config)', async () => {
@@ -2886,6 +2888,284 @@ async function main() {
               turnstile_enforcement_mode: origMode,
             },
           });
+        }
+      });
+
+      // 8q. Migration 022: Expiring Registration QR Links (/api/qr-links)
+      await runCheck('GET & POST /api/qr-links (auth gate, get_or_create idempotency, resolve + scan_count, custom expiry, revoke/reactivate, academy program & auto-expired past event)', async () => {
+        const adminClient = createClient(supabaseUrl, secretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const createdLinkIds = [];
+
+        // 1. Unauthenticated POST must return 401; invalid code -> 400; unknown code -> 404 with suggestions
+        const rUnauth = await invokeHandler(handlers['qr-links'], {
+          method: 'POST',
+          body: { action: 'list_for_target' },
+        });
+        assert(rUnauth.statusCode === 401, `Expected 401 for unauth POST /api/qr-links, got ${rUnauth.statusCode}`);
+
+        const rBadCode = await invokeHandler(handlers['qr-links'], {
+          method: 'GET',
+          headers: { 'x-forwarded-for': qaIp },
+          query: { action: 'resolve', code: 'A' },
+        });
+        assert(rBadCode.statusCode === 400, `Expected 400 for short invalid code, got ${rBadCode.statusCode}`);
+
+        const rNotFound = await invokeHandler(handlers['qr-links'], {
+          method: 'GET',
+          headers: { 'x-forwarded-for': qaIp },
+          query: { action: 'resolve', code: 'TSL-NOPE99' },
+        });
+        assert(
+          rNotFound.statusCode === 404 &&
+            rNotFound.body?.state === 'not_found' &&
+            Array.isArray(rNotFound.body?.upcoming_events) &&
+            Array.isArray(rNotFound.body?.featured_programs),
+          `Expected 404 not_found with suggestions, got ${rNotFound.statusCode}: ${JSON.stringify(rNotFound.body)}`
+        );
+
+        try {
+          const openEv = await findOpenFutureEvent(adminClient);
+
+          // 2. get_or_create idempotency on active event (first create or reuse, second always created=false)
+          const rCreate1 = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'get_or_create',
+              target_type: 'event',
+              event_id: openEv.id,
+              label: 'QA Primary Event Flyer QR',
+            },
+          });
+          assert(
+            (rCreate1.statusCode === 201 || rCreate1.statusCode === 200) &&
+              rCreate1.body?.ok === true &&
+              rCreate1.body?.link?.id &&
+              rCreate1.body?.link?.short_code,
+            `get_or_create event failed: ${rCreate1.statusCode} ${JSON.stringify(rCreate1.body)}`
+          );
+          if (rCreate1.body.created === true) {
+            createdLinkIds.push(rCreate1.body.link.id);
+          }
+
+          const rCreate2 = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'get_or_create',
+              target_type: 'event',
+              event_id: openEv.id,
+            },
+          });
+          assert(
+            rCreate2.statusCode === 200 &&
+              rCreate2.body?.created === false &&
+              rCreate2.body?.link?.id === rCreate1.body.link.id,
+            `Expected idempotent created=false returning same link, got ${rCreate2.statusCode}: ${JSON.stringify(rCreate2.body)}`
+          );
+
+          // Create a dedicated QA campaign link on openEv so expiry/revoke mutations never touch a real link
+          const rQaEv = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'get_or_create',
+              target_type: 'event',
+              event_id: openEv.id,
+              label: 'QA Lifecycle Test QR',
+              force_create_new: true,
+            },
+          });
+          assert(
+            rQaEv.statusCode === 201 && rQaEv.body?.created === true && rQaEv.body?.link?.id,
+            `force_create_new event QR failed: ${rQaEv.statusCode} ${JSON.stringify(rQaEv.body)}`
+          );
+          const qaEvLink = rQaEv.body.link;
+          createdLinkIds.push(qaEvLink.id);
+
+          // 3. Public resolve (case-insensitive) -> active + redirect_path + scan_count increment
+          const rResActive = await invokeHandler(handlers['qr-links'], {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'resolve', code: qaEvLink.short_code.toLowerCase() },
+          });
+          assert(
+            rResActive.statusCode === 200 &&
+              rResActive.body?.state === 'active' &&
+              String(rResActive.body?.redirect_path || '').includes(`/events/${openEv.slug}?register=1&qr=${qaEvLink.short_code}`) &&
+              rResActive.body?.scan_count >= 1,
+            `Active event resolve failed: ${rResActive.statusCode} ${JSON.stringify(rResActive.body)}`
+          );
+
+          // Confirm scan_count persisted in DB
+          const { data: scanRow } = await adminClient
+            .from('registration_qr_links')
+            .select('scan_count')
+            .eq('id', qaEvLink.id)
+            .single();
+          assert((scanRow?.scan_count ?? 0) >= 1, `Expected DB scan_count >= 1, got ${scanRow?.scan_count}`);
+
+          // 4. Setting expires_at in the past immediately flips resolve -> state: 'expired' with upcoming_events
+          const rExpUpd = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'update',
+              id: qaEvLink.id,
+              expires_at: '2020-01-01T00:00:00.000Z',
+            },
+          });
+          assert(
+            rExpUpd.statusCode === 200 && rExpUpd.body?.link?.evaluation?.status === 'expired',
+            `Expected expired evaluation after past expires_at: ${JSON.stringify(rExpUpd.body)}`
+          );
+
+          const rResExp = await invokeHandler(handlers['qr-links'], {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'resolve', code: qaEvLink.short_code },
+          });
+          assert(
+            rResExp.statusCode === 200 &&
+              rResExp.body?.state === 'expired' &&
+              Array.isArray(rResExp.body?.upcoming_events) &&
+              rResExp.body.upcoming_events.length >= 1,
+            `Expected state=expired with upcoming_events, got ${rResExp.statusCode}: ${JSON.stringify(rResExp.body)}`
+          );
+
+          // 5. Revoke -> state: 'revoked', then reactivate + clear expires_at -> state: 'active'
+          const rRevoke = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'update', id: qaEvLink.id, is_revoked: true },
+          });
+          assert(rRevoke.statusCode === 200 && rRevoke.body?.link?.is_revoked === true, 'Revoke failed');
+
+          const rResRev = await invokeHandler(handlers['qr-links'], {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'resolve', code: qaEvLink.short_code },
+          });
+          assert(
+            rResRev.statusCode === 200 && rResRev.body?.state === 'revoked',
+            `Expected state=revoked, got ${JSON.stringify(rResRev.body)}`
+          );
+
+          const rReact = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'update', id: qaEvLink.id, is_revoked: false, expires_at: null },
+          });
+          assert(
+            rReact.statusCode === 200 && rReact.body?.link?.evaluation?.status === 'active',
+            `Reactivate failed: ${JSON.stringify(rReact.body)}`
+          );
+
+          // 6. Academy Programme QR -> redirect_path /academy/<slug>?enroll=1&qr=...
+          const { data: progRow } = await adminClient
+            .from('academy_programs')
+            .select('id, slug, title')
+            .eq('is_published', true)
+            .limit(1)
+            .maybeSingle();
+          assert(Boolean(progRow?.id && progRow?.slug), 'No published academy_program found');
+
+          const rProgQr = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'get_or_create',
+              target_type: 'academy_program',
+              program_id: progRow.id,
+              label: 'QA Academy Enrolment Flyer',
+              force_create_new: true,
+            },
+          });
+          assert(
+            rProgQr.statusCode === 201 && rProgQr.body?.link?.id,
+            `Academy QR create failed: ${rProgQr.statusCode} ${JSON.stringify(rProgQr.body)}`
+          );
+          createdLinkIds.push(rProgQr.body.link.id);
+
+          const rResProg = await invokeHandler(handlers['qr-links'], {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'resolve', code: rProgQr.body.link.short_code },
+          });
+          assert(
+            rResProg.statusCode === 200 &&
+              rResProg.body?.state === 'active' &&
+              String(rResProg.body?.redirect_path || '').includes(`/academy/${progRow.slug}?enroll=1&qr=${rProgQr.body.link.short_code}`),
+            `Academy QR resolve failed: ${rResProg.statusCode} ${JSON.stringify(rResProg.body)}`
+          );
+
+          // 7. Already-ended / past event with expires_at=null & auto_expire_with_event=true auto-expires/closes!
+          const nowIso = new Date().toISOString();
+          const { data: pastEvs } = await adminClient
+            .from('events')
+            .select('id, slug, status, end_date')
+            .or(`end_date.lt.${nowIso},status.in.(completed,cancelled,archived)`)
+            .limit(1);
+          const pastEv = pastEvs?.[0];
+          assert(Boolean(pastEv?.id), 'Expected at least 1 ended/completed event for auto-expiry check');
+
+          const rPastQr = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: {
+              action: 'get_or_create',
+              target_type: 'event',
+              event_id: pastEv.id,
+              label: 'QA Ended Event Auto-Expire Check',
+              auto_expire_with_event: true,
+              expires_at: null,
+              force_create_new: true,
+            },
+          });
+          assert(
+            rPastQr.statusCode === 201 && rPastQr.body?.link?.id,
+            `Ended event QR create failed: ${rPastQr.statusCode} ${JSON.stringify(rPastQr.body)}`
+          );
+          createdLinkIds.push(rPastQr.body.link.id);
+
+          const rResPast = await invokeHandler(handlers['qr-links'], {
+            method: 'GET',
+            headers: { 'x-forwarded-for': qaIp },
+            query: { action: 'resolve', code: rPastQr.body.link.short_code },
+          });
+          assert(
+            rResPast.statusCode === 200 &&
+              (rResPast.body?.state === 'expired' || rResPast.body?.state === 'closed') &&
+              Array.isArray(rResPast.body?.upcoming_events),
+            `Expected past event QR to auto-expire/close, got ${rResPast.statusCode}: ${JSON.stringify(rResPast.body)}`
+          );
+
+          // 8. list_for_target returns hydrated evaluation + short_url
+          const rList = await invokeHandler(handlers['qr-links'], {
+            method: 'POST',
+            headers: authHeaders,
+            body: { action: 'list_for_target', event_id: openEv.id },
+          });
+          assert(
+            rList.statusCode === 200 &&
+              Array.isArray(rList.body?.links) &&
+              rList.body.links.some((l) => l.id === qaEvLink.id && Boolean(l.short_url) && Boolean(l.evaluation)),
+            `list_for_target failed: ${rList.statusCode} ${JSON.stringify(rList.body)}`
+          );
+
+          return `idempotent get_or_create + active scan (${qaEvLink.short_code}) + expired/revoked/reactivated + academy enroll QR + past-event auto-${rResPast.body.state} passed`;
+        } finally {
+          for (const id of createdLinkIds) {
+            try {
+              await invokeHandler(handlers['qr-links'], {
+                method: 'POST',
+                headers: authHeaders,
+                body: { action: 'delete', id },
+              });
+            } catch {}
+          }
         }
       });
     }

@@ -98,6 +98,7 @@ const EXPECTED_TABLES = [
   'payment_sms_security_settings',
   'sms_dispatch_logs',
   'payment_fraud_events',
+  'registration_qr_links',
 ];
 
 const SERVER_ONLY_TABLES = new Set([
@@ -2638,6 +2639,157 @@ async function run() {
         'Migration 021 (23c) PostgREST: anon strictly BLOCKED from payment_sms_security_settings, sms_dispatch_logs, payment_fraud_events & verify_audit_log_chain()',
         !secResp.ok && !smsResp.ok && !fraudResp.ok && !chainRpcResp.ok,
         `statuses=${secResp.status}/${smsResp.status}/${fraudResp.status}/${chainRpcResp.status}`
+      );
+    }
+
+    // 24. Migration 022: Expiring Registration QR Links (public.registration_qr_links)
+    const m22MetaRes = await client.query(`
+      SELECT
+        (SELECT count(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'registration_qr_links'
+           AND column_name IN (
+             'id','short_code','target_type','event_id','program_id','label',
+             'auto_expire_with_event','expires_at','is_revoked','revoked_at',
+             'scan_count','last_scanned_at','utm_source','utm_medium','utm_campaign',
+             'created_by','created_at','updated_at'
+           )) AS qr_cols,
+        (SELECT count(*)::int FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'registration_qr_links'
+           AND indexname IN (
+             'idx_registration_qr_links_event_id',
+             'idx_registration_qr_links_program_id',
+             'idx_registration_qr_links_created_by',
+             'idx_registration_qr_links_active_code'
+           )) AS qr_indexes,
+        (SELECT count(*)::int FROM pg_constraint
+         WHERE conrelid = 'public.registration_qr_links'::regclass
+           AND conname = 'registration_qr_links_target_ref_check') AS target_chk,
+        (SELECT count(*)::int FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public' AND p.proname = 'increment_qr_link_scan') AS scan_rpc
+    `);
+    const m22m = m22MetaRes.rows[0];
+    check(
+      'Migration 022 (24a): registration_qr_links schema (18 cols), 4 indexes (incl. lower(short_code) unique), target CHECK & increment_qr_link_scan() RPC',
+      m22m.qr_cols === 18 &&
+        m22m.qr_indexes === 4 &&
+        m22m.target_chk === 1 &&
+        m22m.scan_rpc === 1,
+      JSON.stringify(m22m)
+    );
+
+    let m22TargetCheckOk = false;
+    let m22CiUniqueOk = false;
+    let m22ScanRpcOk = false;
+    let m22AnonSqlBlocked = false;
+    await client.query('BEGIN');
+    try {
+      const evtRes = await client.query('SELECT id FROM public.events LIMIT 1');
+      const progRes = await client.query('SELECT id FROM public.academy_programs LIMIT 1');
+      const sampleEvtId = evtRes.rows[0]?.id;
+      const sampleProgId = progRes.rows[0]?.id;
+
+      // Target integrity CHECK rejects missing/conflicting FK references
+      const blkMissingRef = await expectError(
+        client,
+        `INSERT INTO public.registration_qr_links (short_code, target_type)
+         VALUES ('QA22MISS', 'event')`,
+        [],
+        'sp_m22_missing_ref'
+      );
+      const blkBothRefs =
+        sampleEvtId && sampleProgId
+          ? await expectError(
+              client,
+              `INSERT INTO public.registration_qr_links (short_code, target_type, event_id, program_id)
+               VALUES ('QA22BOTH', 'event', $1, $2)`,
+              [sampleEvtId, sampleProgId],
+              'sp_m22_both_refs'
+            )
+          : { blocked: true };
+      const blkBadCode = sampleEvtId
+        ? await expectError(
+            client,
+            `INSERT INTO public.registration_qr_links (short_code, target_type, event_id)
+             VALUES ('ab', 'event', $1)`,
+            [sampleEvtId],
+            'sp_m22_short_code'
+          )
+        : { blocked: true };
+      m22TargetCheckOk = blkMissingRef.blocked && blkBothRefs.blocked && blkBadCode.blocked;
+
+      // Valid insert + case-insensitive unique short_code + atomic increment_qr_link_scan RPC
+      if (sampleEvtId) {
+        const insQr = await client.query(
+          `INSERT INTO public.registration_qr_links (short_code, target_type, event_id, label)
+           VALUES ('QA22TEST', 'event', $1, 'QA Flyer QR')
+           RETURNING id, scan_count`,
+          [sampleEvtId]
+        );
+        const qrId = insQr.rows[0].id;
+        const blkCiDup = await expectError(
+          client,
+          `INSERT INTO public.registration_qr_links (short_code, target_type, event_id)
+           VALUES ('qa22test', 'event', $1)`,
+          [sampleEvtId],
+          'sp_m22_ci_dup'
+        );
+        m22CiUniqueOk = blkCiDup.blocked;
+
+        await client.query('SELECT public.increment_qr_link_scan($1)', [qrId]);
+        await client.query('SELECT public.increment_qr_link_scan($1)', [qrId]);
+        const afterScan = await client.query(
+          'SELECT scan_count, last_scanned_at FROM public.registration_qr_links WHERE id = $1',
+          [qrId]
+        );
+        m22ScanRpcOk =
+          Number(afterScan.rows[0]?.scan_count) === 2 &&
+          Boolean(afterScan.rows[0]?.last_scanned_at);
+      }
+
+      // Anon blocked from both table and scan RPC
+      await client.query('SET LOCAL ROLE anon');
+      const blkAnonTbl = await expectError(
+        client,
+        'SELECT * FROM public.registration_qr_links',
+        [],
+        'sp_m22_anon_tbl'
+      );
+      const blkAnonRpc = await expectError(
+        client,
+        "SELECT public.increment_qr_link_scan('00000000-0000-0000-0000-000000000000'::uuid)",
+        [],
+        'sp_m22_anon_rpc'
+      );
+      m22AnonSqlBlocked = blkAnonTbl.blocked && blkAnonRpc.blocked;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+
+    check(
+      'Migration 022 (24b): target CHECK constraint, case-insensitive unique short_code, atomic increment_qr_link_scan() & anon SQL blocked',
+      m22TargetCheckOk && m22CiUniqueOk && m22ScanRpcOk && m22AnonSqlBlocked,
+      `target_chk=${m22TargetCheckOk}, ci_unique=${m22CiUniqueOk}, scan_rpc=${m22ScanRpcOk}, anon_blocked=${m22AnonSqlBlocked}`
+    );
+
+    if (supabaseUrl && publishableKey) {
+      const m22Headers = {
+        apikey: publishableKey,
+        Authorization: `Bearer ${publishableKey}`,
+        'Content-Type': 'application/json',
+      };
+      const [qrTblResp, qrRpcResp] = await Promise.all([
+        fetch(`${supabaseUrl}/rest/v1/registration_qr_links?select=*`, { headers: m22Headers }),
+        fetch(`${supabaseUrl}/rest/v1/rpc/increment_qr_link_scan`, {
+          method: 'POST',
+          headers: m22Headers,
+          body: JSON.stringify({ p_link_id: '00000000-0000-0000-0000-000000000000' }),
+        }),
+      ]);
+      check(
+        'Migration 022 (24c) PostgREST: anon strictly BLOCKED from registration_qr_links & increment_qr_link_scan()',
+        !qrTblResp.ok && !qrRpcResp.ok,
+        `statuses=${qrTblResp.status}/${qrRpcResp.status}`
       );
     }
 

@@ -3,13 +3,16 @@ import QRCode from 'qrcode';
 import {
   Check,
   Copy,
+  Download,
   ExternalLink,
+  Loader2,
   Printer,
   QrCode,
   UserPlus,
 } from 'lucide-react';
 import { AdminDialog } from './AdminDialog';
-import { callAdminApi } from './adminUtils';
+import { callAdminApi, slugify } from './adminUtils';
+import { downloadQrCleanPng } from '../../lib/qrFlyerExport';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
 
 export interface VenueQrEventOption {
@@ -43,6 +46,8 @@ export function VenueEntranceQrModal({
   const [chosenEventId, setChosenEventId] = useState(selectedEventId || events[0]?.id || '');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copied, setCopied] = useState(false);
+  const [downloadingPng, setDownloadingPng] = useState<'white' | 'transparent' | null>(null);
+  const [downloadNote, setDownloadNote] = useState<string | null>(null);
 
   useEffect(() => {
     if (selectedEventId) {
@@ -90,6 +95,38 @@ export function VenueEntranceQrModal({
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleDownloadVenuePng = async (transparent: boolean) => {
+    setDownloadingPng(transparent ? 'transparent' : 'white');
+    setDownloadNote(null);
+    try {
+      const title =
+        scope === 'single_event' && activeEvent
+          ? activeEvent.title
+          : 'Venue Entrance Self-Check-In';
+      const baseName =
+        scope === 'single_event' && activeEvent?.slug
+          ? `venue-checkin-${slugify(activeEvent.slug)}`
+          : 'venue-checkin-all-live-events';
+      const res = await downloadQrCleanPng(
+        {
+          url: checkInUrl,
+          title,
+          orgName,
+          orgLogoUrl: orgLogoUrl || TSL_DEFAULT_LOGO_URL,
+          includeCenterLogo: true,
+          colorPreset: 'forest',
+          filenameBase: baseName,
+        },
+        { transparent, sizePx: 1200 }
+      );
+      setDownloadNote(`Downloaded ${res.filename} (${res.width}×${res.height} px · ${res.dpi} DPI).`);
+    } catch {
+      setDownloadNote('Unable to generate 300 DPI PNG right now. Try again.');
+    } finally {
+      setDownloadingPng(null);
     }
   };
 
@@ -275,8 +312,44 @@ export function VenueEntranceQrModal({
 
             <button
               type="button"
+              disabled={downloadingPng !== null}
+              onClick={() => void handleDownloadVenuePng(false)}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#024526] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-emerald-100/70 rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              {downloadingPng === 'white' ? (
+                <Loader2
+                  className="w-4 h-4 motion-safe:animate-spin"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              Download QR PNG (300 DPI)
+            </button>
+
+            <button
+              type="button"
+              disabled={downloadingPng !== null}
+              onClick={() => void handleDownloadVenuePng(true)}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              {downloadingPng === 'transparent' ? (
+                <Loader2
+                  className="w-4 h-4 motion-safe:animate-spin"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Download className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              Download Transparent PNG
+            </button>
+
+            <button
+              type="button"
               onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               {copied ? (
                 <Check className="w-4 h-4 text-emerald-700" strokeWidth={1.75} aria-hidden="true" />
@@ -290,12 +363,18 @@ export function VenueEntranceQrModal({
               href={checkInUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
             >
               <ExternalLink className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
               Preview Phone Form
             </a>
           </div>
+
+          {downloadNote && (
+            <p className="text-xs font-medium text-[#024526] bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+              {downloadNote}
+            </p>
+          )}
         </div>
       </div>
     </AdminDialog>

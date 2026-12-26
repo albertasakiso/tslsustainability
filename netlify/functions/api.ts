@@ -16,6 +16,7 @@ import newslettersHandler from '../../api/newsletters';
 import notificationsHandler from '../../api/notifications';
 import paymentsHandler from '../../api/payments';
 import publicSubmitHandler from '../../api/public-submit';
+import qrLinksHandler from '../../api/qr-links';
 import renderHandler from '../../api/render';
 import robotsHandler from '../../api/robots';
 import sitemapHandler from '../../api/sitemap';
@@ -44,6 +45,7 @@ const API_HANDLERS: Record<string, ApiHandler> = {
   notifications: notificationsHandler,
   payments: paymentsHandler,
   'public-submit': publicSubmitHandler,
+  'qr-links': qrLinksHandler,
   render: renderHandler,
   robots: robotsHandler,
   sitemap: sitemapHandler,

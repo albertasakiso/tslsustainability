@@ -1,5 +1,5 @@
-import { useId, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -140,13 +140,31 @@ function selectRelatedServices(
 
 export function ProgramDetailPage() {
   const { slug } = useParams<{ slug: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { programs, services, events, settings, loading, openEventRegistration } = useCms();
   const [inquiryOpen, setInquiryOpen] = useState(false);
+  const consumedEnrollRef = useRef<string | null>(null);
   const [displayCurrency, setDisplayCurrency] = useState<'GHS' | 'USD'>('GHS');
   const [estimatorDelegates, setEstimatorDelegates] = useState<number>(3);
   const estimatorRangeId = useId();
 
   const program = programs.find((p) => p.slug === slug);
+
+  // Auto-open Academy enrolment dialog once when arriving with ?enroll=1 (e.g. from /q/:code QR scan)
+  useEffect(() => {
+    if (
+      !program ||
+      searchParams.get('enroll') !== '1' ||
+      consumedEnrollRef.current === program.id
+    ) {
+      return;
+    }
+    consumedEnrollRef.current = program.id;
+    setInquiryOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete('enroll');
+    setSearchParams(next, { replace: true });
+  }, [program, searchParams, setSearchParams]);
 
   const fxUsdRate =
     typeof settings.fx_usd_rate === 'number' && settings.fx_usd_rate > 0

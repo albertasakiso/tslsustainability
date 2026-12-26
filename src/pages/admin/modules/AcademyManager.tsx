@@ -25,6 +25,7 @@ import {
   Loader2,
   Lock,
   Plus,
+  QrCode,
   RefreshCw,
   Save,
   Star,
@@ -33,6 +34,7 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '../../../lib/supabase';
+import { useCms } from '../../../context/CmsContext';
 import type {
   CourseMaterialType,
   DeliveryMode,
@@ -45,6 +47,10 @@ import { useAdmin, useAdminSearchParams } from '../../../components/admin/AdminC
 import { AdminDataTable, type BulkAction, type TableColumn } from '../../../components/admin/AdminDataTable';
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import { AdminImageUploader } from '../../../components/admin/AdminImageUploader';
+import {
+  RegistrationQrFlyerModal,
+  type RegistrationQrFlyerTarget,
+} from '../../../components/admin/RegistrationQrFlyerModal';
 import {
   AdminKpiCard,
   AdminKpiGrid,
@@ -258,6 +264,7 @@ const DELIVERY_LABELS: Record<DeliveryMode, string> = {
 
 export function AcademyManager() {
   const { actor, hasPermission, isSuperAdmin, notify } = useAdmin();
+  const { settings } = useCms();
   const canManage = isSuperAdmin || hasPermission('academy.manage');
   const canManageMaterials =
     canManage || hasPermission('events.manage') || hasPermission('cms.edit');
@@ -273,6 +280,17 @@ export function AcademyManager() {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [detailRow, setDetailRow] = useState<ProgramRow | null>(null);
+  const [flyerQrTarget, setFlyerQrTarget] = useState<RegistrationQrFlyerTarget | null>(null);
+
+  const buildProgramQrTarget = (row: ProgramRow): RegistrationQrFlyerTarget => ({
+    targetType: 'academy_program',
+    id: row.id,
+    slug: row.slug,
+    title: row.title,
+    subtitle: row.subtitle,
+    deliveryMode: row.delivery_mode,
+    isPublished: row.is_published,
+  });
   const [form, setForm] = useState<ProgramForm>(EMPTY_FORM);
   const [slugTouched, setSlugTouched] = useState(false);
   const [outcomeDraft, setOutcomeDraft] = useState('');
@@ -1037,6 +1055,16 @@ export function AcademyManager() {
         <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
           <button
             type="button"
+            onClick={() => setFlyerQrTarget(buildProgramQrTarget(row))}
+            aria-label={`Open Flyer QR Studio for ${row.title}`}
+            title="Generate or download 300 DPI Enrolment Flyer QR PNG"
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+          >
+            <QrCode className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>Flyer QR</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setDetailRow(row)}
             aria-label={`View program ${row.title}`}
             className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] p-2 text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
@@ -1680,29 +1708,43 @@ export function AcademyManager() {
         }
         size="lg"
         footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setDetailRow(null)}
-              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              Close
-            </button>
-            {detailRow && canManage && (
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <div>
+              {detailRow && (
+                <button
+                  type="button"
+                  onClick={() => setFlyerQrTarget(buildProgramQrTarget(detailRow))}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Flyer QR Studio
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  const target = detailRow;
-                  setDetailRow(null);
-                  openEdit(target);
-                }}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                onClick={() => setDetailRow(null)}
+                className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
-                <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                Edit Program
+                Close
               </button>
-            )}
-          </>
+              {detailRow && canManage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = detailRow;
+                    setDetailRow(null);
+                    openEdit(target);
+                  }}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Edit3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Edit Program
+                </button>
+              )}
+            </div>
+          </div>
         }
       >
         {detailRow && (
@@ -1822,26 +1864,55 @@ export function AcademyManager() {
         title={form.id ? `Edit Program: ${form.title}` : 'Create Academy Program'}
         size="xl"
         footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setModalOpen(false)}
-              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              Cancel
-            </button>
-            {canManage && (
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <div>
+              {form.id && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const matched = rows.find((item) => item.id === form.id);
+                    if (matched) {
+                      setFlyerQrTarget(buildProgramQrTarget(matched));
+                    } else {
+                      setFlyerQrTarget({
+                        targetType: 'academy_program',
+                        id: form.id!,
+                        slug: form.slug || slugify(form.title),
+                        title: form.title,
+                        subtitle: form.subtitle || null,
+                        deliveryMode: form.delivery_mode,
+                        isPublished: form.is_published,
+                      });
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Generate / Download Flyer QR
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <button
-                type="submit"
-                form="academy-program-form"
-                disabled={saving}
-                className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
               >
-                <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                {saving ? 'Saving…' : 'Save Program'}
+                Cancel
               </button>
-            )}
-          </>
+              {canManage && (
+                <button
+                  type="submit"
+                  form="academy-program-form"
+                  disabled={saving}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  {saving ? 'Saving…' : 'Save Program'}
+                </button>
+              )}
+            </div>
+          </div>
         }
       >
         <form id="academy-program-form" onSubmit={(e) => void handleSave(e)} className="space-y-5">
@@ -2668,6 +2739,16 @@ export function AcademyManager() {
         }
         confirmLabel="Delete Permanently"
         variant="danger"
+      />
+
+      {/* EXPIRING ENROLMENT FLYER QR STUDIO MODAL */}
+      <RegistrationQrFlyerModal
+        open={Boolean(flyerQrTarget)}
+        onClose={() => setFlyerQrTarget(null)}
+        target={flyerQrTarget}
+        orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+        orgLogoUrl={settings.logo_url}
+        canManage={canManage || canManageMaterials}
       />
     </div>
   );

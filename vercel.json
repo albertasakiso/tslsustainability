@@ -80,6 +80,10 @@
       "destination": "/api/newsletters"
     },
     {
+      "source": "/api/qr-links",
+      "destination": "/api/qr-links"
+    },
+    {
       "source": "/",
       "has": [
         {

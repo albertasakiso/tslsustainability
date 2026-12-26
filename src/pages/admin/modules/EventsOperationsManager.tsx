@@ -107,6 +107,10 @@ import {
 import { AdminDialog, ConfirmDialog } from '../../../components/admin/AdminDialog';
 import { AdminImageUploader } from '../../../components/admin/AdminImageUploader';
 import {
+  RegistrationQrFlyerModal,
+  type RegistrationQrFlyerTarget,
+} from '../../../components/admin/RegistrationQrFlyerModal';
+import {
   AdminEmptyState,
   AdminKpiCard,
   AdminKpiGrid,
@@ -655,12 +659,29 @@ export function EventsOperationsManager() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const calendarFeed = useMemo(() => getCalendarFeedUrls(), []);
 
-  // Event Editor Modal
+  // Event Editor Modal & Flyer QR Studio
   const [eventModalOpen, setEventModalOpen] = useState(false);
   const [eventForm, setEventForm] = useState<EventFormState>(EMPTY_EVENT_FORM);
   const [inclusionDraft, setInclusionDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [deleteEventTarget, setDeleteEventTarget] = useState<EventRow | null>(null);
+  const [flyerQrTarget, setFlyerQrTarget] = useState<RegistrationQrFlyerTarget | null>(null);
+  const [newlyCreatedEventBanner, setNewlyCreatedEventBanner] =
+    useState<RegistrationQrFlyerTarget | null>(null);
+
+  const buildEventQrTarget = (ev: EventRow): RegistrationQrFlyerTarget => ({
+    targetType: 'event',
+    id: ev.id,
+    slug: ev.slug,
+    title: ev.title,
+    subtitle: ev.subtitle,
+    startDate: ev.start_date,
+    endDate: ev.end_date,
+    registrationDeadline: ev.registration_deadline,
+    locationName: ev.location_name,
+    deliveryMode: ev.delivery_mode,
+    status: ev.status,
+  });
 
   // Registration Detail, Payment Override & Invoices
   const [activeReg, setActiveReg] = useState<RegistrationRow | null>(null);
@@ -1149,6 +1170,19 @@ export function EventsOperationsManager() {
           entityId: data.id,
           summary: `Created event "${payload.title}" (${paymentModeLabel})`,
           metadata: auditMetadata,
+        });
+        setNewlyCreatedEventBanner({
+          targetType: 'event',
+          id: data.id,
+          slug: payload.slug,
+          title: payload.title,
+          subtitle: payload.subtitle,
+          startDate: payload.start_date,
+          endDate: payload.end_date,
+          registrationDeadline: payload.registration_deadline,
+          locationName: payload.location_name,
+          deliveryMode: payload.delivery_mode,
+          status: payload.status,
         });
         notify('success', `Created event "${payload.title}".`);
       }
@@ -3503,6 +3537,16 @@ export function EventsOperationsManager() {
                 <Link2 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => setFlyerQrTarget(buildEventQrTarget(ev))}
+              aria-label={`Open Flyer QR Studio for ${ev.title}`}
+              title="Generate or download 300 DPI Flyer QR PNG"
+              className="inline-flex items-center gap-1 min-h-[44px] px-2.5 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/30 rounded-lg hover:bg-emerald-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+            >
+              <QrCode className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span>Flyer QR</span>
+            </button>
             {canManageEvents && (
               <>
                 <button
@@ -4573,6 +4617,47 @@ export function EventsOperationsManager() {
         {/* TAB 1: EVENTS CATALOGUE */}
         {activeTab === 'catalog' && (
           <div role="tabpanel" aria-labelledby={`${fid}-tab-catalog`} className="space-y-4">
+            {/* Newly Created Event Quick Flyer QR Banner */}
+            {newlyCreatedEventBanner && (
+              <div
+                role="status"
+                className="rounded-xl border border-emerald-300 bg-emerald-50/85 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              >
+                <div className="flex items-start gap-3 min-w-0">
+                  <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-[#0C6460] text-white shrink-0">
+                    <QrCode className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-[#024526]">
+                      Event “{newlyCreatedEventBanner.title}” created — ready to share!
+                    </p>
+                    <p className="text-xs text-emerald-900 mt-0.5 leading-relaxed">
+                      Generate its auto-expiring registration QR link and download 300 DPI PNG
+                      flyer assets immediately.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setFlyerQrTarget(newlyCreatedEventBanner)}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460] focus-visible:ring-offset-1"
+                  >
+                    <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                    Open Flyer QR &amp; Download PNG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewlyCreatedEventBanner(null)}
+                    aria-label="Dismiss new event share banner"
+                    className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] text-emerald-900 bg-white border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                  >
+                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Live RFC 5545 Calendar Sync Control Bar */}
             <AdminSectionCard
               title="Live Calendar Subscription Feed (RFC 5545)"
@@ -6437,24 +6522,59 @@ export function EventsOperationsManager() {
         title={eventForm.id ? `Edit Event: ${eventForm.title}` : 'Create Event / Cohort'}
         size="xl"
         footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setEventModalOpen(false)}
-              className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="event-form"
-              disabled={saving}
-              className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
-            >
-              <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-              {saving ? 'Saving…' : 'Save Event'}
-            </button>
-          </>
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <div>
+              {eventForm.id && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const matched = events.find((item) => item.id === eventForm.id);
+                    if (matched) {
+                      setFlyerQrTarget(buildEventQrTarget(matched));
+                    } else {
+                      setFlyerQrTarget({
+                        targetType: 'event',
+                        id: eventForm.id!,
+                        slug: eventForm.slug || slugify(eventForm.title),
+                        title: eventForm.title,
+                        subtitle: eventForm.subtitle || null,
+                        startDate: fromLocalDateTimeInput(eventForm.start_date),
+                        endDate: fromLocalDateTimeInput(eventForm.end_date),
+                        registrationDeadline: fromLocalDateTimeInput(
+                          eventForm.registration_deadline
+                        ),
+                        locationName: eventForm.location_name || null,
+                        deliveryMode: eventForm.delivery_mode,
+                        status: eventForm.status,
+                      });
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-semibold text-[#0C6460] bg-[#EFFDFC] border border-[#0C6460]/35 hover:bg-emerald-100/70 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+                >
+                  <QrCode className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  Generate / Download Flyer QR
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEventModalOpen(false)}
+                className="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="event-form"
+                disabled={saving}
+                className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-[#0C6460] hover:bg-[#094F4C] rounded-lg disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0C6460]"
+              >
+                <Save className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                {saving ? 'Saving…' : 'Save Event'}
+              </button>
+            </div>
+          </div>
         }
       >
         <form id="event-form" onSubmit={(e) => void handleSaveEvent(e)} className="space-y-4">
@@ -9116,6 +9236,16 @@ export function EventsOperationsManager() {
         }
         emailing={emailingInvoice}
         emailStatus={invoiceEmailStatus}
+      />
+
+      {/* EXPIRING REGISTRATION FLYER QR STUDIO MODAL */}
+      <RegistrationQrFlyerModal
+        open={Boolean(flyerQrTarget)}
+        onClose={() => setFlyerQrTarget(null)}
+        target={flyerQrTarget}
+        orgName={settings.org_name || 'TSL Sustainability & TSL Academy'}
+        orgLogoUrl={settings.logo_url}
+        canManage={canManageEvents}
       />
     </div>
   );

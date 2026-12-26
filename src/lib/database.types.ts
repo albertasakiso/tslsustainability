@@ -211,6 +211,7 @@ export type AuditLogSeverity = 'info' | 'warning' | 'high' | 'critical';
 export type PaymentTransactionFraudStatus = 'clear' | 'flagged' | 'blocked' | 'reviewed';
 export type SmsDispatchStatus = 'sent' | 'blocked' | 'failed' | 'test';
 export type TurnstileEnforcementMode = 'deferred_svg_only' | 'auto_when_configured';
+export type QrLinkTargetType = 'event' | 'academy_program';
 
 export interface Database {
   public: {
@@ -2523,6 +2524,50 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['payment_fraud_events']['Insert']>;
         Relationships: [];
       };
+      registration_qr_links: {
+        Row: {
+          id: string;
+          short_code: string;
+          target_type: QrLinkTargetType;
+          event_id: string | null;
+          program_id: string | null;
+          label: string;
+          auto_expire_with_event: boolean;
+          expires_at: string | null;
+          is_revoked: boolean;
+          revoked_at: string | null;
+          scan_count: number;
+          last_scanned_at: string | null;
+          utm_source: string;
+          utm_medium: string;
+          utm_campaign: string | null;
+          created_by: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          short_code: string;
+          target_type: QrLinkTargetType;
+          event_id?: string | null;
+          program_id?: string | null;
+          label?: string;
+          auto_expire_with_event?: boolean;
+          expires_at?: string | null;
+          is_revoked?: boolean;
+          revoked_at?: string | null;
+          scan_count?: number;
+          last_scanned_at?: string | null;
+          utm_source?: string;
+          utm_medium?: string;
+          utm_campaign?: string | null;
+          created_by?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<Database['public']['Tables']['registration_qr_links']['Insert']>;
+        Relationships: [];
+      };
     };
     Views: {
       public_payment_providers: {
@@ -2725,6 +2770,12 @@ export interface Database {
           p_limit?: number;
         };
         Returns: Json;
+      };
+      increment_qr_link_scan: {
+        Args: {
+          p_link_id: string;
+        };
+        Returns: undefined;
       };
     };
     Enums: {

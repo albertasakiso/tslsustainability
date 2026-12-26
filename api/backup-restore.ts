@@ -37,6 +37,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
   'team_members',
   'events',
   'course_materials',
+  'registration_qr_links',
   'promo_codes',
   'event_waitlist',
   'ad_campaigns',
@@ -70,7 +71,7 @@ export const BACKUP_TABLE_ALLOWLIST = [
 const ALLOWLIST_SET = new Set<string>(BACKUP_TABLE_ALLOWLIST);
 const GENERATED_COLUMNS_TO_STRIP = new Set<string>(['search_vector']);
 const MAX_SNAPSHOT_BYTES = 15 * 1024 * 1024; // 15 MB snapshot ceiling
-export const SCHEMA_VERSION = '021';
+export const SCHEMA_VERSION = '022';
 const PBKDF2_ITERATIONS = 210_000;
 const ENCRYPTED_FORMAT = 'tsl-encrypted-backup-v1';
 
