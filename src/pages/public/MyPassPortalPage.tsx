@@ -4,12 +4,15 @@ import QRCode from 'qrcode';
 import {
   AlertCircle,
   Award,
+  BadgeCheck,
   BookOpen,
   Calendar,
+  Check,
   CheckCircle2,
   ClipboardCheck,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   FileDown,
   FileText,
@@ -17,6 +20,7 @@ import {
   FolderLock,
   GraduationCap,
   HelpCircle,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   LogOut,
@@ -62,6 +66,7 @@ import type {
   PaymentChallengeType,
 } from '../../lib/database.types';
 import { TSL_DEFAULT_LOGO_URL } from '../../lib/mediaDefaults';
+import type { DelegatePassExportData } from '../../lib/passExport';
 import {
   DEFAULT_REFUND_POLICY_CONFIG,
   PAYMENT_CHALLENGE_STATUS_META,
@@ -462,6 +467,9 @@ export function MyPassPortalPage() {
   const [qrMap, setQrMap] = useState<Record<string, string>>({});
   const [loadedFromCache, setLoadedFromCache] = useState(false);
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+  const [passActionBusy, setPassActionBusy] = useState<string | null>(null);
+  const [copiedPassActionKey, setCopiedPassActionKey] = useState<string | null>(null);
+  const copiedPassTimerRef = useRef<number | null>(null);
 
   // Tab 2: NPS & Post-Event Course Evaluation state
   const [surveyCode, setSurveyCode] = useState(initialCode);
@@ -1321,6 +1329,140 @@ export function MyPassPortalPage() {
     }
   }
 
+  function markPassActionCopied(key: string) {
+    setCopiedPassActionKey(key);
+    if (copiedPassTimerRef.current !== null) {
+      window.clearTimeout(copiedPassTimerRef.current);
+    }
+    copiedPassTimerRef.current = window.setTimeout(() => {
+      setCopiedPassActionKey((prev) => (prev === key ? null : prev));
+    }, 2400);
+  }
+
+  function buildPortalPassExportData(att: PassAttendee): DelegatePassExportData {
+    return {
+      fullName: att.full_name,
+      organization: att.organization || passData?.registration.organization || null,
+      jobTitle: att.job_title || null,
+      attendeeRole: 'Delegate',
+      ticketQrCode: att.ticket_qr_code,
+      checkinPin: att.checkin_pin || null,
+      registrationCode: passData?.registration.registration_code || null,
+      eventTitle: passData?.event.title || 'TSL Academy Event',
+      eventDateLine: passData?.event
+        ? formatDateRange(passData.event.start_date, passData.event.end_date)
+        : null,
+      eventLocation: passData?.event.location_name || 'Accra, Ghana',
+      orgName: settings.org_name
+        ? `${settings.org_name} & TSL Academy`
+        : 'TSL Sustainability & TSL Academy',
+      orgLogoUrl: settings.logo_url,
+    };
+  }
+
+  async function handlePortalDownloadPassPng(att: PassAttendee) {
+    const busyKey = `dl-pass:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { downloadCheckInPassPng } = await import('../../lib/passExport');
+      const filename = await downloadCheckInPassPng(buildPortalPassExportData(att));
+      notify({
+        title: 'Check-In Pass PNG Downloaded',
+        description: `Saved 300 DPI pass (${filename}).`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Download Failed',
+        description: 'Could not generate Check-In Pass PNG right now.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handlePortalDownloadBadgePng(att: PassAttendee) {
+    const busyKey = `dl-badge:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { downloadLanyardBadgePng } = await import('../../lib/passExport');
+      const filename = await downloadLanyardBadgePng(buildPortalPassExportData(att));
+      notify({
+        title: 'Name Badge PNG Downloaded',
+        description: `Saved 300 DPI lanyard badge (${filename}).`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Download Failed',
+        description: 'Could not generate Lanyard Name Badge PNG right now.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handlePortalCopyPassImage(att: PassAttendee) {
+    const busyKey = `cp-pass:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { renderCheckInPassPngBlob, copyPngImageToClipboard, formatPassShareText } =
+        await import('../../lib/passExport');
+      const exportData = buildPortalPassExportData(att);
+      const blob = await renderCheckInPassPngBlob(exportData);
+      const mode = await copyPngImageToClipboard(blob, formatPassShareText(exportData));
+      markPassActionCopied(busyKey);
+      notify({
+        title: mode === 'image' ? 'Pass Image Copied' : 'Pass Details Copied',
+        description:
+          mode === 'image'
+            ? '300 DPI Check-In Pass PNG copied to your clipboard.'
+            : 'Browser restricted image clipboard write — pass details copied as text.',
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Copy Unavailable',
+        description: 'Could not copy pass image to clipboard in this browser.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handlePortalCopyCodeAndPin(att: PassAttendee) {
+    const copyKey = `cp-pin:${att.ticket_qr_code}`;
+    const lines = [
+      `Delegate: ${att.full_name}`,
+      `Ticket Code: ${att.ticket_qr_code}`,
+      ...(att.checkin_pin ? [`6-Digit Check-In PIN: ${att.checkin_pin}`] : []),
+      ...(passData?.registration.registration_code
+        ? [`Registration Code: ${passData.registration.registration_code}`]
+        : []),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      markPassActionCopied(copyKey);
+      notify({
+        title: 'Code & PIN Copied',
+        description: `${att.ticket_qr_code}${att.checkin_pin ? ` · PIN ${att.checkin_pin}` : ''} copied to clipboard.`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Clipboard Unavailable',
+        description: 'Select and copy your ticket code and 6-digit PIN manually.',
+        tone: 'error',
+      });
+    }
+  }
+
   const invoiceRecordForModal = useMemo<InvoiceRecord | null>(() => {
     if (!passData) return null;
     if (passData.invoice && passData.invoice.invoice_number) {
@@ -1704,6 +1846,94 @@ export function MyPassPortalPage() {
                           <Badge label="Awaiting Venue Check-In" tone="slate" />
                         )}
                       </div>
+                    </div>
+
+                    {/* 300 DPI Pass / Badge PNG Download & Clipboard Actions */}
+                    <div className="no-print flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                      <button
+                        type="button"
+                        disabled={Boolean(passActionBusy)}
+                        onClick={() => void handlePortalDownloadPassPng(att)}
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#0C6460] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#024526] disabled:opacity-60"
+                      >
+                        {passActionBusy === `dl-pass:${att.ticket_qr_code}` ? (
+                          <Loader2
+                            className="h-4 w-4 motion-safe:animate-spin"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        <span>
+                          {passActionBusy === `dl-pass:${att.ticket_qr_code}`
+                            ? 'Generating…'
+                            : 'Download Pass PNG'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(passActionBusy)}
+                        onClick={() => void handlePortalDownloadBadgePng(att)}
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#024526] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0C6460] disabled:opacity-60"
+                      >
+                        {passActionBusy === `dl-badge:${att.ticket_qr_code}` ? (
+                          <Loader2
+                            className="h-4 w-4 motion-safe:animate-spin"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <BadgeCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        <span>
+                          {passActionBusy === `dl-badge:${att.ticket_qr_code}`
+                            ? 'Generating…'
+                            : 'Download Badge PNG'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(passActionBusy)}
+                        onClick={() => void handlePortalCopyPassImage(att)}
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526] disabled:opacity-60"
+                      >
+                        {passActionBusy === `cp-pass:${att.ticket_qr_code}` ? (
+                          <Loader2
+                            className="h-4 w-4 motion-safe:animate-spin text-[#0C6460]"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        ) : copiedPassActionKey === `cp-pass:${att.ticket_qr_code}` ? (
+                          <Check className="h-4 w-4 text-[#024526]" strokeWidth={2} aria-hidden="true" />
+                        ) : (
+                          <ImageIcon className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        <span>
+                          {copiedPassActionKey === `cp-pass:${att.ticket_qr_code}`
+                            ? 'Copied!'
+                            : 'Copy Image'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handlePortalCopyCodeAndPin(att)}
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
+                      >
+                        {copiedPassActionKey === `cp-pin:${att.ticket_qr_code}` ? (
+                          <Check className="h-4 w-4 text-[#024526]" strokeWidth={2} aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        <span>
+                          {copiedPassActionKey === `cp-pin:${att.ticket_qr_code}`
+                            ? 'Copied!'
+                            : 'Copy Code & PIN'}
+                        </span>
+                      </button>
                     </div>
                   </article>
                 );

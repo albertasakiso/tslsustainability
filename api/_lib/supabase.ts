@@ -445,19 +445,113 @@ export function escapeLikeExact(input: string): string {
   return input.replace(/[\\%_]/g, '\\$&');
 }
 
+function extractNormalizedOrigin(raw: string | undefined): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const u = new URL(withProto);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return u.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isTrustedDeployHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  if (!h) return false;
+  if (h === 'tslsustainability.com' || h === 'www.tslsustainability.com') return true;
+  if (h.endsWith('.tslsustainability.com') && h.length > '.tslsustainability.com'.length) {
+    return true;
+  }
+  if (h.endsWith('.netlify.app') && h.length > '.netlify.app'.length) {
+    return true;
+  }
+  if (h.endsWith('.vercel.app') && h.length > '.vercel.app'.length) {
+    return true;
+  }
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+}
+
+function extractRequestHost(req?: VercelRequest): string | null {
+  if (!req?.headers) return null;
+  const fwd = req.headers['x-forwarded-host'];
+  const rawFwd = Array.isArray(fwd) ? fwd[0] : fwd;
+  if (typeof rawFwd === 'string' && rawFwd.trim()) {
+    return rawFwd.split(',')[0].trim().toLowerCase();
+  }
+  const host = req.headers.host;
+  const rawHost = Array.isArray(host) ? host[0] : host;
+  if (typeof rawHost === 'string' && rawHost.trim()) {
+    return rawHost.split(',')[0].trim().toLowerCase();
+  }
+  return null;
+}
+
 /**
- * Validates that a callback URL targets the canonical site origin (or localhost in dev).
+ * Validates that a callback URL targets the canonical site origin, a configured
+ * Netlify/Vercel deployment origin, the matching trusted deployment Host header,
+ * or localhost in non-production environments — blocking third-party open redirects.
  */
-export function isAllowedCallbackUrl(candidate: string, siteUrl: string): boolean {
+export function isAllowedCallbackUrl(
+  candidate: string,
+  siteUrl: string,
+  req?: VercelRequest
+): boolean {
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const siteOrigin = new URL(siteUrl).origin;
-    if (parsed.origin === siteOrigin) return true;
+    if (parsed.username || parsed.password) return false;
+
+    const candidateOrigin = parsed.origin.toLowerCase();
+    const candidateHost = parsed.host.toLowerCase();
+    const candidateHostname = parsed.hostname.toLowerCase();
+
+    const allowedOrigins = new Set<string>();
+    const siteOrigin = extractNormalizedOrigin(siteUrl);
+    if (siteOrigin) {
+      allowedOrigins.add(siteOrigin);
+      const siteParsed = new URL(siteOrigin);
+      const siteHost = siteParsed.hostname.toLowerCase();
+      if (siteHost === 'tslsustainability.com') {
+        allowedOrigins.add(`${siteParsed.protocol}//www.tslsustainability.com`);
+      } else if (siteHost === 'www.tslsustainability.com') {
+        allowedOrigins.add(`${siteParsed.protocol}//tslsustainability.com`);
+      }
+    }
+
+    const deployEnvCandidates = [
+      process.env.URL,
+      process.env.DEPLOY_PRIME_URL,
+      process.env.DEPLOY_URL,
+      process.env.NETLIFY_SITE_URL,
+      process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, '')}` : undefined,
+    ];
+    for (const envUrl of deployEnvCandidates) {
+      const origin = extractNormalizedOrigin(envUrl);
+      if (origin) allowedOrigins.add(origin);
+    }
+
+    if (allowedOrigins.has(candidateOrigin)) return true;
+
     const isLocal =
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === '[::1]';
+      candidateHostname === 'localhost' ||
+      candidateHostname === '127.0.0.1' ||
+      candidateHostname === '[::1]' ||
+      candidateHostname === '::1';
+
+    // Allow matching trusted Netlify/Vercel/TSL deploy Host header (enables preview deploys prior to DNS transfer)
+    const reqHost = extractRequestHost(req);
+    if (
+      reqHost &&
+      reqHost === candidateHost &&
+      isTrustedDeployHostname(candidateHostname) &&
+      (isLocal || parsed.protocol === 'https:')
+    ) {
+      return true;
+    }
+
     if (isLocal && process.env.VERCEL_ENV !== 'production') return true;
     return false;
   } catch {

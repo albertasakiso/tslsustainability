@@ -7,11 +7,15 @@ import {
   Building2,
   Calendar,
   CalendarCheck2,
+  Check,
   CheckCircle2,
+  Copy,
   CreditCard,
+  Download,
   ExternalLink,
   FileText,
   FileUp,
+  Image as ImageIcon,
   Landmark,
   Loader2,
   Plus,
@@ -48,10 +52,10 @@ import {
   Button,
   PublicFormGuard,
   submitPublicForm,
-  Tabs,
   usePublicFormGuard,
-  type TabItem,
+  useToast,
 } from '../ui';
+import type { DelegatePassExportData } from '../../lib/passExport';
 import {
   InvoiceModal,
   type InvoiceBankDetails,
@@ -209,6 +213,7 @@ export function EventRegistrationModal({
   onClose: () => void;
 }) {
   const { settings } = useCms();
+  const { notify } = useToast();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const errorSummaryRef = useRef<HTMLDivElement>(null);
@@ -259,6 +264,9 @@ export function EventRegistrationModal({
   const [invoiceLoading, setInvoiceLoading] = useState(false);
   const [invoiceError, setInvoiceError] = useState<string | null>(null);
   const [activeInvoice, setActiveInvoice] = useState<InvoiceRecord | null>(null);
+  const [passActionBusy, setPassActionBusy] = useState<string | null>(null);
+  const [copiedActionKey, setCopiedActionKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   // Promo / Voucher Code state
   const promoInputId = useId();
@@ -387,6 +395,8 @@ export function EventRegistrationModal({
     setInvoiceModalOpen(false);
     setActiveInvoice(null);
     setInvoiceError(null);
+    setPassActionBusy(null);
+    setCopiedActionKey(null);
     setPromoInput('');
     setPromoError(null);
     setAppliedPromo(null);
@@ -1076,6 +1086,196 @@ export function EventRegistrationModal({
     }
   }
 
+  function markCopied(key: string) {
+    setCopiedActionKey(key);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedActionKey((prev) => (prev === key ? null : prev));
+    }, 2400);
+  }
+
+  function buildPassExportData(
+    att: RegistrationConfirmation['attendees'][number]
+  ): DelegatePassExportData {
+    return {
+      fullName: att.full_name,
+      organization: att.organization || organization.trim() || null,
+      jobTitle: att.job_title || null,
+      attendeeRole: 'Delegate',
+      ticketQrCode: att.ticket_qr_code,
+      checkinPin: att.checkin_pin || null,
+      registrationCode: confirmation?.registration_code || null,
+      eventTitle: event?.title || confirmation?.event_title || 'TSL Academy Event',
+      eventDateLine: event ? formatDateRange(event.start_date, event.end_date) : null,
+      eventLocation: event?.location_name || 'Accra, Ghana',
+      orgName: settings.org_name ? `${settings.org_name} & TSL Academy` : 'TSL Sustainability & TSL Academy',
+      orgLogoUrl: settings.logo_url,
+    };
+  }
+
+  async function handleDownloadPassPng(att: RegistrationConfirmation['attendees'][number]) {
+    const busyKey = `dl-pass:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { downloadCheckInPassPng } = await import('../../lib/passExport');
+      const filename = await downloadCheckInPassPng(buildPassExportData(att));
+      notify({
+        title: 'Check-In Pass PNG Downloaded',
+        description: `Saved 300 DPI pass (${filename}).`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Download Failed',
+        description: 'Could not generate Check-In Pass PNG right now. Please try Print / Save PDF.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handleCopyPassImage(att: RegistrationConfirmation['attendees'][number]) {
+    const busyKey = `cp-pass:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { renderCheckInPassPngBlob, copyPngImageToClipboard, formatPassShareText } =
+        await import('../../lib/passExport');
+      const exportData = buildPassExportData(att);
+      const blob = await renderCheckInPassPngBlob(exportData);
+      const mode = await copyPngImageToClipboard(blob, formatPassShareText(exportData));
+      markCopied(busyKey);
+      notify({
+        title: mode === 'image' ? 'Pass Image Copied' : 'Pass Details Copied',
+        description:
+          mode === 'image'
+            ? '300 DPI Check-In Pass PNG copied to your clipboard.'
+            : 'Browser restricted image clipboard write — pass code & PIN copied as text.',
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Copy Unavailable',
+        description: 'Could not copy pass image to clipboard in this browser.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handleDownloadBadgePng(att: RegistrationConfirmation['attendees'][number]) {
+    const busyKey = `dl-badge:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { downloadLanyardBadgePng } = await import('../../lib/passExport');
+      const filename = await downloadLanyardBadgePng(buildPassExportData(att));
+      notify({
+        title: 'Name Badge PNG Downloaded',
+        description: `Saved 300 DPI lanyard badge (${filename}).`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Download Failed',
+        description: 'Could not generate Lanyard Name Badge PNG right now.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handleCopyBadgeImage(att: RegistrationConfirmation['attendees'][number]) {
+    const busyKey = `cp-badge:${att.ticket_qr_code}`;
+    if (passActionBusy) return;
+    setPassActionBusy(busyKey);
+    try {
+      const { renderLanyardBadgePngBlob, copyPngImageToClipboard, formatPassShareText } =
+        await import('../../lib/passExport');
+      const exportData = buildPassExportData(att);
+      const blob = await renderLanyardBadgePngBlob(exportData);
+      const mode = await copyPngImageToClipboard(blob, formatPassShareText(exportData));
+      markCopied(busyKey);
+      notify({
+        title: mode === 'image' ? 'Badge Image Copied' : 'Badge Details Copied',
+        description:
+          mode === 'image'
+            ? '300 DPI Lanyard Name Badge PNG copied to your clipboard.'
+            : 'Browser restricted image clipboard write — badge details copied as text.',
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Copy Unavailable',
+        description: 'Could not copy badge image to clipboard in this browser.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handleDownloadAllBadgesPng() {
+    if (!confirmation || passActionBusy) return;
+    setPassActionBusy('dl-all-badges');
+    try {
+      const { downloadLanyardBadgePng } = await import('../../lib/passExport');
+      for (const att of confirmation.attendees) {
+        await downloadLanyardBadgePng(buildPassExportData(att));
+        await new Promise((r) => window.setTimeout(r, 180));
+      }
+      notify({
+        title: 'All Name Badges Downloaded',
+        description: `Downloaded ${confirmation.attendees.length} high-resolution 300 DPI badge PNG files.`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Batch Download Interrupted',
+        description: 'You can still download individual badges below or use Print / Save PDF.',
+        tone: 'error',
+      });
+    } finally {
+      setPassActionBusy(null);
+    }
+  }
+
+  async function handleCopyCodeAndPin(
+    att: RegistrationConfirmation['attendees'][number],
+    scopePrefix: 'pass' | 'badge'
+  ) {
+    const copyKey = `cp-pin:${scopePrefix}:${att.ticket_qr_code}`;
+    const lines = [
+      `Delegate: ${att.full_name}`,
+      `Ticket Code: ${att.ticket_qr_code}`,
+      ...(att.checkin_pin ? [`6-Digit Check-In PIN: ${att.checkin_pin}`] : []),
+      ...(confirmation?.registration_code
+        ? [`Registration Code: ${confirmation.registration_code}`]
+        : []),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      markCopied(copyKey);
+      notify({
+        title: 'Code & PIN Copied',
+        description: `${att.ticket_qr_code}${att.checkin_pin ? ` · PIN ${att.checkin_pin}` : ''} copied to clipboard.`,
+        tone: 'success',
+      });
+    } catch {
+      notify({
+        title: 'Clipboard Unavailable',
+        description: 'Select and copy your ticket code and 6-digit PIN manually.',
+        tone: 'error',
+      });
+    }
+  }
+
   async function handleOpenOfficialInvoice() {
     if (!event || !confirmation) return;
     setInvoiceModalOpen(true);
@@ -1217,25 +1417,29 @@ export function EventRegistrationModal({
     attendees: attendeesHeadingId,
   };
 
-  const confirmationTabs: TabItem[] = [
+  const confirmationTabs: {
+    id: 'pass' | 'invoice' | 'badge';
+    label: string;
+    icon: React.ReactNode;
+  }[] = [
     {
       id: 'pass',
       label: 'QR Tickets',
-      icon: <QrCode className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />,
+      icon: <QrCode className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
     },
     ...(requirePayment
       ? [
           {
-            id: 'invoice',
+            id: 'invoice' as const,
             label: 'Proforma Invoice',
-            icon: <Receipt className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />,
+            icon: <Receipt className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
           },
         ]
       : []),
     {
       id: 'badge',
       label: 'Lanyard Name Badge',
-      icon: <BadgeCheck className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />,
+      icon: <BadgeCheck className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
     },
   ];
 
@@ -2560,7 +2764,7 @@ export function EventRegistrationModal({
                 ) : null}
               </div>
 
-              {/* Calendar Sync & Verification Notice (No Unverified Auto-Email Claim) */}
+              {/* Calendar Sync & Confirmation Notice (No Unconfirmed Auto-Email Claim) */}
               <div className="no-print rounded-2xl border border-[#0C6460]/25 bg-[#EFFDFC]/80 p-4 sm:p-5">
                 <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                   <div className="flex min-w-0 items-start gap-3">
@@ -2609,16 +2813,34 @@ export function EventRegistrationModal({
                 </div>
               </div>
 
-              {/* View Switcher (Accessible Tabs) & Print */}
-              <div className="no-print flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-                <Tabs
-                  items={confirmationTabs}
-                  value={printView}
-                  onChange={(id) => setPrintView(id as 'pass' | 'invoice' | 'badge')}
-                  ariaLabel="Switch registration document preview"
-                  tabsOnly
-                  className="min-w-0 flex-1"
-                />
+              {/* View Switcher (Unclipped Wrapping 2-Group Toolbar) & Print */}
+              <div className="no-print flex flex-col gap-3 border-b border-slate-200 pb-3.5">
+                <div
+                  role="tablist"
+                  aria-label="Switch registration document preview"
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  {confirmationTabs.map((tab) => {
+                    const active = printView === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setPrintView(tab.id)}
+                        className={`inline-flex min-h-11 items-center gap-2 rounded-xl border px-4 py-2 text-sm font-semibold whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C6460] ${
+                          active
+                            ? 'border-[#024526] bg-[#024526] text-white shadow-2xs'
+                            : 'border-slate-300 bg-white text-slate-800 hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]'
+                        }`}
+                      >
+                        {tab.icon}
+                        <span>{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
 
                 <div className="flex flex-wrap items-center gap-2">
                   {requirePayment && confirmation.payment_status !== 'waived' ? (
@@ -2645,47 +2867,109 @@ export function EventRegistrationModal({
               {/* VIEW A: Digital QR Tickets */}
               {printView === 'pass' ? (
                 <div className="grid gap-4 sm:grid-cols-2">
-                  {confirmation.attendees.map((att) => (
-                    <article
-                      key={att.ticket_qr_code}
-                      className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-[11px] font-bold tracking-wider text-[#0C6460] uppercase">
-                          Official Check-In Pass
-                        </p>
-                        <h3 className="mt-1 truncate text-base font-bold text-slate-900">
-                          {att.full_name}
-                        </h3>
-                        {att.organization ? (
-                          <p className="truncate text-xs text-slate-600">{att.organization}</p>
-                        ) : null}
-                        <p className="mt-2 font-mono text-xs font-semibold text-slate-700">
-                          {att.ticket_qr_code}
-                        </p>
-                        {att.checkin_pin ? (
-                          <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#0C6460]/30 bg-[#EFFDFC] px-2.5 py-1 font-mono text-xs font-bold text-[#024526] tabular-nums">
-                            <span className="font-sans text-[10px] font-semibold tracking-wider text-[#0C6460] uppercase">
-                              Check-In PIN
-                            </span>
-                            <span>{att.checkin_pin}</span>
-                          </p>
-                        ) : null}
-                        <p className="mt-1 text-xs text-slate-500">
-                          {formatDateRange(event.start_date, event.end_date)}
-                        </p>
-                      </div>
-                      {qrMap[att.ticket_qr_code] ? (
-                        <img
-                          src={qrMap[att.ticket_qr_code]}
-                          alt={`QR check-in code for ${att.full_name}`}
-                          width={108}
-                          height={108}
-                          className="h-27 w-27 shrink-0 rounded-lg border border-slate-200 p-1"
-                        />
-                      ) : null}
-                    </article>
-                  ))}
+                  {confirmation.attendees.map((att) => {
+                    const dlBusy = passActionBusy === `dl-pass:${att.ticket_qr_code}`;
+                    const cpImgBusy = passActionBusy === `cp-pass:${att.ticket_qr_code}`;
+                    const cpImgDone = copiedActionKey === `cp-pass:${att.ticket_qr_code}`;
+                    const cpPinDone = copiedActionKey === `cp-pin:pass:${att.ticket_qr_code}`;
+
+                    return (
+                      <article
+                        key={att.ticket_qr_code}
+                        className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
+                      >
+                        <div className="flex items-start justify-between gap-4">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-bold tracking-wider text-[#0C6460] uppercase">
+                              Official Check-In Pass
+                            </p>
+                            <h3 className="mt-1 truncate text-base font-bold text-slate-900">
+                              {att.full_name}
+                            </h3>
+                            {att.organization ? (
+                              <p className="truncate text-xs text-slate-600">{att.organization}</p>
+                            ) : null}
+                            <p className="mt-2 font-mono text-xs font-semibold text-slate-700">
+                              {att.ticket_qr_code}
+                            </p>
+                            {att.checkin_pin ? (
+                              <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#0C6460]/30 bg-[#EFFDFC] px-2.5 py-1 font-mono text-xs font-bold text-[#024526] tabular-nums">
+                                <span className="font-sans text-[10px] font-semibold tracking-wider text-[#0C6460] uppercase">
+                                  Check-In PIN
+                                </span>
+                                <span>{att.checkin_pin}</span>
+                              </p>
+                            ) : null}
+                            <p className="mt-1 text-xs text-slate-500">
+                              {formatDateRange(event.start_date, event.end_date)}
+                            </p>
+                          </div>
+                          {qrMap[att.ticket_qr_code] ? (
+                            <img
+                              src={qrMap[att.ticket_qr_code]}
+                              alt={`QR check-in code for ${att.full_name}`}
+                              width={108}
+                              height={108}
+                              className="h-27 w-27 shrink-0 rounded-lg border border-slate-200 p-1"
+                            />
+                          ) : null}
+                        </div>
+
+                        <div className="no-print mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                          <button
+                            type="button"
+                            disabled={Boolean(passActionBusy)}
+                            onClick={() => void handleDownloadPassPng(att)}
+                            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#0C6460] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#024526] disabled:opacity-60"
+                          >
+                            {dlBusy ? (
+                              <Loader2
+                                className="h-4 w-4 motion-safe:animate-spin"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            <span>{dlBusy ? 'Generating…' : 'Download Pass PNG'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(passActionBusy)}
+                            onClick={() => void handleCopyPassImage(att)}
+                            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526] disabled:opacity-60"
+                          >
+                            {cpImgBusy ? (
+                              <Loader2
+                                className="h-4 w-4 motion-safe:animate-spin text-[#0C6460]"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                            ) : cpImgDone ? (
+                              <Check className="h-4 w-4 text-[#024526]" strokeWidth={2} aria-hidden="true" />
+                            ) : (
+                              <ImageIcon className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            <span>{cpImgDone ? 'Copied!' : 'Copy Image'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyCodeAndPin(att, 'pass')}
+                            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
+                          >
+                            {cpPinDone ? (
+                              <Check className="h-4 w-4 text-[#024526]" strokeWidth={2} aria-hidden="true" />
+                            ) : (
+                              <Copy className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            <span>{cpPinDone ? 'Copied!' : 'Copy Code & PIN'}</span>
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -2814,84 +3098,166 @@ export function EventRegistrationModal({
 
               {/* VIEW C: Print-Ready Physical Lanyard Name Badge Sheet */}
               {printView === 'badge' ? (
-                <div className="print-badge-sheet grid justify-center gap-6 sm:grid-cols-2">
-                  {confirmation.attendees.map((att) => (
-                    <div
-                      key={att.ticket_qr_code}
-                      className="print-badge-card mx-auto flex w-full max-w-[325px] flex-col overflow-hidden rounded-2xl border-2 border-[#024526] bg-white shadow-md"
-                    >
-                      <div className="bg-[#024526] px-5 pt-3 pb-4 text-center text-white">
-                        <div
-                          aria-hidden="true"
-                          className="mx-auto mb-3 h-2.5 w-14 rounded-full border border-white/30 bg-[#022c22]"
-                        />
-                        <div className="flex items-center justify-center gap-2.5">
-                          <img
-                            src={
-                              settings.logo_url ||
-                              TSL_DEFAULT_LOGO_URL
-                            }
-                            alt=""
-                            width={36}
-                            height={36}
-                            className="h-9 w-9 rounded-full border border-white/25 bg-white object-cover"
-                          />
-                          <div className="text-left">
-                            <p className="text-xs font-bold tracking-wide uppercase" translate="no">
-                              TSL Academy
-                            </p>
-                            <p className="text-[10px] text-emerald-200">ISSB Training Partner</p>
-                          </div>
-                        </div>
-                        <p className="mt-3 line-clamp-2 text-[11px] font-semibold text-amber-200">
-                          {event.title}
-                        </p>
-                      </div>
-
-                      <div className="flex flex-1 flex-col items-center justify-between px-5 py-5 text-center">
-                        <div>
-                          <p className="text-xl font-extrabold tracking-tight text-slate-900">
-                            {att.full_name}
-                          </p>
-                          {att.job_title ? (
-                            <p className="mt-1 text-xs font-semibold text-[#0C6460]">
-                              {att.job_title}
-                            </p>
-                          ) : null}
-                          {att.organization ? (
-                            <p className="mt-1 inline-flex items-center gap-1 text-xs text-slate-600">
-                              <Building2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                              {att.organization}
-                            </p>
-                          ) : null}
-                        </div>
-
-                        {qrMap[att.ticket_qr_code] ? (
-                          <div className="mt-4">
-                            <img
-                              src={qrMap[att.ticket_qr_code]}
-                              alt={`Lanyard badge QR code for ${att.full_name}`}
-                              width={116}
-                              height={116}
-                              className="mx-auto h-29 w-29 rounded-lg border border-slate-200 p-1"
-                            />
-                            <p className="mt-1.5 font-mono text-[10px] font-semibold text-slate-500">
-                              {att.ticket_qr_code}
-                            </p>
-                            {att.checkin_pin ? (
-                              <p className="mt-1 inline-flex items-center gap-1 rounded-md border border-[#0C6460]/25 bg-[#EFFDFC] px-2 py-0.5 font-mono text-[11px] font-bold text-[#024526] tabular-nums">
-                                PIN: {att.checkin_pin}
-                              </p>
-                            ) : null}
-                          </div>
-                        ) : null}
-                      </div>
-
-                      <div className="bg-[#0C6460] py-2 text-center text-xs font-bold tracking-widest text-white uppercase">
-                        Delegate
-                      </div>
+                <div className="space-y-4">
+                  {confirmation.attendees.length > 1 ? (
+                    <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                      <p className="text-xs font-medium text-slate-700">
+                        {confirmation.attendees.length} delegate lanyard badges ready for 300 DPI
+                        PNG download or direct printing.
+                      </p>
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        loading={passActionBusy === 'dl-all-badges'}
+                        loadingText="Downloading Badges…"
+                        disabled={Boolean(passActionBusy) && passActionBusy !== 'dl-all-badges'}
+                        onClick={() => void handleDownloadAllBadgesPng()}
+                        iconLeft={<Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />}
+                      >
+                        Download All Badges PNG
+                      </Button>
                     </div>
-                  ))}
+                  ) : null}
+
+                  <div className="print-badge-sheet grid justify-center gap-6 sm:grid-cols-2">
+                    {confirmation.attendees.map((att) => {
+                      const dlBusy = passActionBusy === `dl-badge:${att.ticket_qr_code}`;
+                      const cpImgBusy = passActionBusy === `cp-badge:${att.ticket_qr_code}`;
+                      const cpImgDone = copiedActionKey === `cp-badge:${att.ticket_qr_code}`;
+                      const cpPinDone = copiedActionKey === `cp-pin:badge:${att.ticket_qr_code}`;
+
+                      return (
+                        <div
+                          key={att.ticket_qr_code}
+                          className="mx-auto flex w-full max-w-[345px] flex-col items-center gap-3"
+                        >
+                          <div className="print-badge-card mx-auto flex w-full max-w-[325px] flex-col overflow-hidden rounded-2xl border-2 border-[#024526] bg-white shadow-md">
+                            <div className="bg-[#024526] px-5 pt-3 pb-4 text-center text-white">
+                              <div
+                                aria-hidden="true"
+                                className="mx-auto mb-3 h-2.5 w-14 rounded-full border border-white/30 bg-[#022c22]"
+                              />
+                              <div className="flex items-center justify-center gap-2.5">
+                                <img
+                                  src={settings.logo_url || TSL_DEFAULT_LOGO_URL}
+                                  alt=""
+                                  width={36}
+                                  height={36}
+                                  className="h-9 w-9 rounded-full border border-white/25 bg-white object-cover"
+                                />
+                                <div className="text-left">
+                                  <p className="text-xs font-bold tracking-wide uppercase" translate="no">
+                                    TSL Academy
+                                  </p>
+                                  <p className="text-[10px] text-emerald-200">ISSB Training Partner</p>
+                                </div>
+                              </div>
+                              <p className="mt-3 line-clamp-2 text-[11px] font-semibold text-amber-200">
+                                {event.title}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-1 flex-col items-center justify-between px-5 py-5 text-center">
+                              <div>
+                                <p className="text-xl font-extrabold tracking-tight text-slate-900">
+                                  {att.full_name}
+                                </p>
+                                {att.job_title ? (
+                                  <p className="mt-1 text-xs font-semibold text-[#0C6460]">
+                                    {att.job_title}
+                                  </p>
+                                ) : null}
+                                {att.organization ? (
+                                  <p className="mt-1 inline-flex items-center gap-1 text-xs text-slate-600">
+                                    <Building2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    {att.organization}
+                                  </p>
+                                ) : null}
+                              </div>
+
+                              {qrMap[att.ticket_qr_code] ? (
+                                <div className="mt-4">
+                                  <img
+                                    src={qrMap[att.ticket_qr_code]}
+                                    alt={`Lanyard badge QR code for ${att.full_name}`}
+                                    width={116}
+                                    height={116}
+                                    className="mx-auto h-29 w-29 rounded-lg border border-slate-200 p-1"
+                                  />
+                                  <p className="mt-1.5 font-mono text-[10px] font-semibold text-slate-500">
+                                    {att.ticket_qr_code}
+                                  </p>
+                                  {att.checkin_pin ? (
+                                    <p className="mt-1 inline-flex items-center gap-1 rounded-md border border-[#0C6460]/25 bg-[#EFFDFC] px-2 py-0.5 font-mono text-[11px] font-bold text-[#024526] tabular-nums">
+                                      PIN: {att.checkin_pin}
+                                    </p>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </div>
+
+                            <div className="bg-[#0C6460] py-2 text-center text-xs font-bold tracking-widest text-white uppercase">
+                              Delegate
+                            </div>
+                          </div>
+
+                          <div className="no-print flex flex-wrap items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(passActionBusy)}
+                              onClick={() => void handleDownloadBadgePng(att)}
+                              className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#024526] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0C6460] disabled:opacity-60"
+                            >
+                              {dlBusy ? (
+                                <Loader2
+                                  className="h-4 w-4 motion-safe:animate-spin"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                              )}
+                              <span>{dlBusy ? 'Generating…' : 'Download Badge PNG'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={Boolean(passActionBusy)}
+                              onClick={() => void handleCopyBadgeImage(att)}
+                              className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526] disabled:opacity-60"
+                            >
+                              {cpImgBusy ? (
+                                <Loader2
+                                  className="h-4 w-4 motion-safe:animate-spin text-[#0C6460]"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                              ) : cpImgDone ? (
+                                <Check className="h-4 w-4 text-[#024526]" strokeWidth={2} aria-hidden="true" />
+                              ) : (
+                                <ImageIcon className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              )}
+                              <span>{cpImgDone ? 'Copied!' : 'Copy Badge Image'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCodeAndPin(att, 'badge')}
+                              className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#0C6460] hover:bg-[#EFFDFC] hover:text-[#024526]"
+                            >
+                              {cpPinDone ? (
+                                <Check className="h-4 w-4 text-[#024526]" strokeWidth={2} aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-4 w-4 text-[#0C6460]" strokeWidth={1.75} aria-hidden="true" />
+                              )}
+                              <span>{cpPinDone ? 'Copied!' : 'Copy Code & PIN'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               ) : null}
 

@@ -386,7 +386,7 @@ async function handleInitiate(
   }
 
   // Enforce same-origin callback_url to prevent open-redirect spoofing
-  if (payload.callback_url && !isAllowedCallbackUrl(payload.callback_url, siteUrl)) {
+  if (payload.callback_url && !isAllowedCallbackUrl(payload.callback_url, siteUrl, req)) {
     sendJson(res, 400, {
       ok: false,
       code: 'invalid_callback_url',

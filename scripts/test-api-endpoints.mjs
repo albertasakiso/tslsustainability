@@ -1480,19 +1480,53 @@ async function main() {
             `Expected 403 unverified_reply_blocked for sms, got ${rUnverifiedSms.statusCode}: ${JSON.stringify(rUnverifiedSms.body)}`
           );
 
-          // H5: Foreign callback_url rejected with HTTP 400 invalid_callback_url
+          // H5: Foreign callback_url rejected with HTTP 400 invalid_callback_url (even with spoofed Host header or mismatched Netlify host)
           const rEvilCallback = await invokeHandler(handlers.payments, {
             method: 'POST',
+            headers: { host: 'evil-phish.example.com' },
             body: {
               action: 'initiate',
               registration_id: testRegId,
               provider_key: 'paystack',
-              callback_url: 'https://evil.example/phish',
+              callback_url: 'https://evil-phish.example.com/steal',
             },
           });
           assert(
             rEvilCallback.statusCode === 400 && rEvilCallback.body?.code === 'invalid_callback_url',
-            `Expected 400 invalid_callback_url, got ${rEvilCallback.statusCode}: ${JSON.stringify(rEvilCallback.body)}`
+            `Expected 400 invalid_callback_url for phishing domain, got ${rEvilCallback.statusCode}: ${JSON.stringify(rEvilCallback.body)}`
+          );
+
+          const rCrossNetlify = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: { host: 'tslsustainability.netlify.app' },
+            body: {
+              action: 'initiate',
+              registration_id: testRegId,
+              provider_key: 'paystack',
+              callback_url: 'https://attacker-site.netlify.app/steal',
+            },
+          });
+          assert(
+            rCrossNetlify.statusCode === 400 && rCrossNetlify.body?.code === 'invalid_callback_url',
+            `Expected 400 invalid_callback_url for cross-tenant netlify host, got ${rCrossNetlify.statusCode}: ${JSON.stringify(rCrossNetlify.body)}`
+          );
+
+          // Matching Netlify deploy Host + https://tslsustainability.netlify.app callback_url MUST pass callback guard
+          const rNetlifyCallback = await invokeHandler(handlers.payments, {
+            method: 'POST',
+            headers: { host: 'tslsustainability.netlify.app' },
+            body: {
+              action: 'initiate',
+              registration_id: testRegId,
+              provider_key: 'paystack',
+              callback_url: 'https://tslsustainability.netlify.app/events/payment-callback',
+            },
+          });
+          assert(
+            rNetlifyCallback.body?.code !== 'invalid_callback_url' &&
+              rNetlifyCallback.statusCode === 400 &&
+              rNetlifyCallback.body?.code === 'online_payment_disabled',
+            `Expected matching Netlify callback_url to pass open-redirect guard (and hit online_payment_disabled), got ${rNetlifyCallback.statusCode}: ${JSON.stringify(rNetlifyCallback.body)}`
           );
 
           // C4: Invalid Paystack webhook signature rejected with HTTP 401; verify nonexistent returns ok:false, verified:false
